@@ -19,7 +19,7 @@ framework behind the App Sandbox that every Mac App Store app uses.
 MXC translates your JSON policy into a Seatbelt profile and applies it with
 `sandbox_init()` between `fork()` and `exec()`. The profile is passed as a
 string — no temp files. The child keeps the parent's Mach bootstrap namespace,
-which is what lets GUI apps run under the sandbox when `guiAccess` is enabled.
+which is what lets GUI apps reach the system services they need.
 The sandbox lives exactly as long as the process tree it wraps.
 
 ## Quick start
@@ -359,21 +359,22 @@ Set under a top-level `"seatbelt"` key.
 | Option | Type | Default | What it does |
 |---|---|---|---|
 | `nestedPty` | bool | `true` | Lets the inner process allocate and use its own ptys, without granting access to unrelated host terminals. Needed by anything that spawns a shell — test runners, `git`, `gh`, REPLs, agent tools. Set `false` for a tighter sandbox. |
-| `guiAccess` | bool | `false` | Adds Mach/IOKit rules so GUI apps can create windows, and widens the filesystem — see below. **Requires UI to be enabled**, which is spelled `ui.disable: false` (there is no `ui.enable`). |
 | `keychainAccess` | bool | `false` | Opens the sandbox enough for `keytar` / Security.framework to reach the Keychain. Opt in only if genuinely needed. |
 | `profileOverride` | string | unset | Replaces the generated profile with raw TinyScheme. **All `filesystem`/`network`/`ui` policy is ignored for profile generation.** MXC still appends the two [process cleanup](#process-cleanup) rules, and rejects an override that contains their `com.microsoft.mxc.run.` names. Last resort. |
-| `extraMachLookups` | string[] | `[]` | **Deprecated in `1.1.0-alpha`: use `customMachLookups.allow`.** Additional Mach services the sandbox may look up, as exact `global-name` values. Names starting with `com.microsoft.mxc.run.` are rejected. An entry for a Keychain server is granted even without `keychainAccess`; `ui.clipboard` and `ui.disable` still block their services. |
 | `customMachLookups` | object | unset | **Requires config version `1.1.0-alpha`.** Mach services the sandbox may look up. See [Custom Mach, IOKit, and shared memory lists](#custom-mach-iokit-and-shared-memory-lists). |
 | `customMachRegisters` | object | unset | **Requires config version `1.1.0-alpha`.** Mach services the sandbox may register, split into `global` and `local` names. See [Custom Mach, IOKit, and shared memory lists](#custom-mach-iokit-and-shared-memory-lists). |
 | `customIoKits` | object | unset | **Requires config version `1.1.0-alpha`.** IOKit user-client classes the sandbox may open. See [Custom Mach, IOKit, and shared memory lists](#custom-mach-iokit-and-shared-memory-lists). |
 | `customPosixShm` | object | unset | **Requires config version `1.1.0-alpha`.** POSIX shared memory regions the sandbox may read, write, or create. See [Custom Mach, IOKit, and shared memory lists](#custom-mach-iokit-and-shared-memory-lists). |
 | `captureDenials` | object | unset | **Requires config version `1.1.0-alpha`.** Records what the sandbox blocked into a JSON report. See [Learning mode](#learning-mode-capturedenials). |
+| `extraMachLookups` | string[] | `[]` | **Deprecated in `1.1.0-alpha`: use `customMachLookups.allow`.** Additional Mach services the sandbox may look up, as exact `global-name` values. An entry for a Keychain server is granted even without `keychainAccess`. |
+| `guiAccess` | bool | `false` | **Deprecated in `1.1.0-alpha`: Replace with [Custom Mach, IOKit, and shared memory lists](#custom-mach-iokit-and-shared-memory-lists).** Allows every Mach lookup / registration, IOKit user client, and POSIX shared memory region, and adds additional filesystem grants (see below). This includes system services that can make network requests for the sandbox. **Requires UI to be enabled**. |
 
 <details>
 <summary><code>guiAccess</code> — exactly what it opens</summary>
 
-All `mach-lookup`, plus `mach-register`, `iokit-open` for GPU/Metal,
-and POSIX shared memory. A `customMachLookups`, `customIoKits`, or
+Every `mach-lookup`, `mach-register`, `iokit-open`, and POSIX shared memory
+operation, with no name limits. This includes system services that can make
+network requests for the sandbox. A `customMachLookups`, `customIoKits`, or
 `customPosixShm` block replaces the matching grant. `customMachRegisters`
 replaces the registration grant only for each scope (`global` or `local`) it
 sets: `{}` keeps both grants, so set both scopes to replace both.
@@ -620,14 +621,47 @@ MXC rejects a config when:
   `guiAccess` and `ui.injection: true`, or a Keychain helper such as
   `com.apple.trustd` with `keychainAccess: true`).
 
-To find the names an app needs, run it once with
-[`captureDenials`](#learning-mode-capturedenials) in `"allow"` mode. In that
-mode names the custom lists don't cover are allowed, so the app isn't blocked,
-while `deny` entries, `customPosixShm` list levels, and settings written in the
-config still apply. The report lists each
-name the lists don't grant, such as `mach-lookup:com.apple.CARenderServer` or
-`ipc-posix-shm-read-data:apple.shm.notification_center`. Add those names to the
-matching list.
+### Discovering what custom grants are needed
+
+Use [`captureDenials`](#learning-mode-capturedenials) in `"allow"` mode to learn what an app uses.
+
+1. Ensure the config `version` is at or above `1.1.0-alpha` and add empty custom blocks with
+   learning mode in `"allow"` mode. Remove `guiAccess` if it's set:
+
+   ```json
+   "seatbelt": {
+       "customMachLookups": {},
+       "customMachRegisters": { "global": {}, "local": {} },
+       "customIoKits": {},
+       "customPosixShm": {},
+       "captureDenials": { "mode": "allow", "outputPath": "~/mxc/denials.json" }
+   }
+   ```
+
+2. Run the app and use every feature you need.
+
+3. Copy each `resource` in the report into the matching list:
+
+   | Report entry | Add the name to |
+   |---|---|
+   | `mach-lookup:NAME` | `customMachLookups.allow` (drop any ` (xpc)` suffix) |
+   | `mach-register:NAME (per-pid)` | `customMachRegisters.local.allow` |
+   | `mach-register:NAME` | `customMachRegisters.global.allow` |
+   | `iokit-open-user-client:CLASS` | `customIoKits.allow` |
+   | `ipc-posix-shm-read-*:NAME` | `customPosixShm.read` |
+   | `ipc-posix-shm-write-data:NAME` | `customPosixShm.readWrite` |
+   | `ipc-posix-shm-write-create:NAME` | `customPosixShm.create` |
+   | `ipc-posix-shm-write-unlink:NAME` | `customPosixShm.own` |
+   | A file path | `readonlyPaths` or `readwritePaths` |
+
+   Leave out names a setting controls, such as the pasteboard
+   (`ui.clipboard`), Keychain servers (`keychainAccess`), and
+   `IOHIDLibUserClient` (`ui.injection`). MXC rejects them in an `allow` list;
+   change the setting instead if the app needs them.
+
+4. Set `captureDenials` to `"block"` mode and run the app again. If something
+   fails, add the newly reported names and repeat. Remove `captureDenials`
+   once the app works.
 
 ## Process cleanup
 
@@ -682,8 +716,7 @@ running without special privileges.
   normal exit, wait still returns the exit code and the failure is listed in
   the process warnings. After a timeout or kill, the call reports an error.
 - Programs that macOS starts on the workload's behalf, such as an app opened
-  with `open` when `guiAccess` is enabled, run outside the sandbox and are not
-  part of the run.
+  with `open`, run outside the sandbox and are not part of the run.
 
 ## Usage
 

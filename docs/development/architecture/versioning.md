@@ -394,6 +394,16 @@ instead, so the report shows what they would block.
 This exception applies within V1 and does not require a new versioned API
 surface.
 
+### Deprecation: Seatbelt `guiAccess`
+
+`seatbelt.guiAccess` is deprecated in `1.1.0-alpha`, which adds the custom
+Mach, IOKit, and shared memory lists that replace it. Its broad grants include
+system services that can make network requests for the sandbox. It stays accepted with
+unchanged behavior in every contract version, and each run that sets it returns
+a deprecation warning. Only `1.1.0-alpha` requests are told to use the custom
+lists. `0.9.0-alpha` and `1.0.0` requests, and typed V1 SDK requests, have no
+replacement, so the V1 SDK fields are not marked deprecated.
+
 ### Shipped vs Experimental
 
 Development features use their intended permanent top-level locations in the

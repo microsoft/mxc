@@ -285,19 +285,14 @@ that can be executed independently.
 
     "seatbelt": {                          // macOS Seatbelt settings (macOS only)
         "profileOverride": null,           // Optional raw TinyScheme profile (escape hatch)
-        "guiAccess": false,                // Allow GUI Mach services / IOKit for window-drawing apps
         "nestedPty": true,                 // Allow inner process to allocate its own pty (posix_openpt)
         "keychainAccess": false,           // Allow Keychain via securityd / trustd / cfprefsd / lsd.*
-        "extraMachLookups": [],            // Additional Mach service global-names the inner process may resolve.
-                                           // Deprecated in 1.1.0-alpha: use customMachLookups.allow
         "customMachLookups": {             // 1.1.0-alpha: Mach services the process may look up.
-                                           // Replaces guiAccess's lookup grant when present.
             "default": "deny",             // "deny" (default) or "allow" (grant all except deny)
             "allow": ["com.apple.fonts*"], // Exact names; a trailing * matches a prefix
             "deny": []                     // Always blocked, even with default "allow"
         },
         "customMachRegisters": {           // 1.1.0-alpha: Mach services the process may register.
-                                           // Replaces guiAccess's register grant per block present.
             "global": {                    // Names published through launchd
                 "default": "deny",         // "deny" (default) or "allow" (grant all except deny)
                 "allow": ["com.example.MyApp.*"], // Exact names; a trailing * matches a prefix
@@ -310,13 +305,11 @@ that can be executed independently.
             }
         },
         "customIoKits": {                  // 1.1.0-alpha: IOKit user-client classes the process may open.
-                                           // Replaces guiAccess's IOKit grant when present.
             "default": "deny",             // "deny" (default) or "allow" (grant all except deny)
             "allow": ["IOSurfaceRootUserClient"], // Class names; a trailing * matches a prefix
             "deny": []                     // Always blocked, even with default "allow"
         },
         "customPosixShm": {                // 1.1.0-alpha: POSIX shared memory names (max 31 bytes).
-                                           // Replaces guiAccess's shared memory grant when present.
             "default": "deny",             // "deny" (default), "read", "readWrite", "create", or "own"
             "read": [],                    // Only read. A trailing * matches a prefix
             "readWrite": [],               // Only read and write
@@ -336,7 +329,9 @@ that can be executed independently.
                                            // temp file. Actual path is printed on stderr.
             "retainEtl": false             // Keep the raw log as a .seatbelt.log and report its
                                            // path as etlPath
-        }
+        },
+        "guiAccess": false,                // Deprecated in 1.1.0-alpha. Grants broad access to mach services, IOKit user-clients, POSIX shared memory, and more, including system services that can make network requests for the sandbox. Replaced with the "custom" fields above.
+        "extraMachLookups": [],            // Deprecated in 1.1.0-alpha. Additional Mach service global-names the inner process may resolve. Replaced with customMachLookups.allow.
     },
 
     "telemetry": {                         // Telemetry (Windows only)

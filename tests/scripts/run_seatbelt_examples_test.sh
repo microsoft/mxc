@@ -65,4 +65,7 @@ run_example 24_mac_ui_disabled "PBCOPY_DENIED"
 expect_marker "24_mac_ui_disabled cannot read the pasteboard" "PBPASTE_DENIED"
 expect_absent "24_mac_ui_disabled gets nothing back from pbpaste" "sandbox_clip_test"
 
+run_example 26_mac_gui_access "GUI_WINDOW_OK"
+expect_absent "26_mac_gui_access uses custom lists, not deprecated guiAccess" "guiAccess is deprecated"
+
 summary "Seatbelt examples"

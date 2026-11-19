@@ -551,7 +551,11 @@ export interface SeatbeltConfig {
    * Optional override of the generated TinyScheme sandbox profile.
    */
   profileOverride?: string;
-  /** Allow GUI applications to access the macOS WindowServer and related services. */
+  /**
+   * Allow all Mach lookups and registrations, IOKit user clients, and POSIX
+   * shared memory, plus writes to the system temp folders. This includes
+   * system services that can make network requests for the sandbox.
+   */
   guiAccess?: boolean;
   /**
    * Allow the inner process to allocate its own pseudo-terminals via
