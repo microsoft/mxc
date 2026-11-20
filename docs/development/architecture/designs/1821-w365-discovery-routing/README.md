@@ -1,0 +1,142 @@
+# Feature design: W365 pool discovery and saved routing
+
+> **Audience:** MXC developers
+
+- **Status:** Proposed
+- **Issue:** [#1821](https://github.com/microsoft/mxc/issues/1821)
+- **Contributor:** W365 team (planned implementation).
+- **Implementation PRs:** Not started.
+
+This extends the [#1615 design](../1615-w365a-backend/README.md) only for discovery and saved nonsecret routing.
+All unchanged architecture, execution modes, backend availability, policy rejection and credentials follow that design.
+
+## Problem and scope
+
+Callers should discover an assigned pool and reuse a checkout from another process without resupplying service endpoints.
+
+- **New provision:** omit `poolId`, supply `userObjectId` and caller-owned credentials;
+  select the first usable assigned pool, save routing and return `w365:{poolId}:{sessionId}`.
+  The caller retains the ID and eventually deprovisions it.
+- **Fresh process:** pass that ID and current credentials to start, execute two
+  commands sharing guest state, then deprovision; no Graph call or endpoint settings.
+
+No token fallback changes, authentication providers/caches, token persistence, import, implicit rediscovery, daemon, pruning or hostname-record compatibility.
+
+## Proposed behavior
+
+Provision accepts an optional `w365Agents.provision.poolId`; explicit null, empty, malformed or nil GUIDs remain rejected.
+`userObjectId` remains required and non-nil under existing backend validation. An explicit pool is fetched directly and never replaced.
+Otherwise list assigned pools in service order; empty lists and exhausted candidates fail explicitly.
+
+Provision requires a caller-supplied `W365A_GRAPH_TOKEN`, separate from CP/DP credentials.
+`W365A_GRAPH_ENVIRONMENT` selects `public` (default when omitted) or `canary`; other values fail explicitly.
+Missing/invalid Graph credentials fail explicitly. Later lifecycle calls use saved routing and require neither Graph setting.
+MXC never acquires, refreshes or stores tokens.
+
+Use public Graph `/beta/me/cloudPcPools` or Canary `/testprodbeta_cpc_sh/me/cloudPcPools`.
+Within the selected base, fetch
+`/deviceManagement/virtualEndpoint/cloudPcPools/{id}` and require a matching ID.
+Require integer `sessionUsage.availableSessionsCount > 0`; skip zero/negative
+without checkout. Missing/malformed metadata fails. Read authoritative `poolUrl`
+from the matching pool resource, never endpoint variables or region reconstruction.
+
+Try another pool only after a definitive non-408 HTTP 4xx checkout rejection, with no allocation and `possiblySucceeded=false`.
+Never replay uncertain allocation.
+Validate checkout `computerUrl`, persist routing, then report success.
+
+## Execution and container lifecycle support
+
+Modes and call order remain as in [#1615](../1615-w365a-backend/README.md#execution-and-container-lifecycle-support).
+Provision saves routing; fresh-process start/exec/stop/deprovision load it without
+Graph or endpoint variables. Full URLs drive readiness/exec requests. Stop and
+deprovision retain CP authority and `/api/sessions/{id}?api-version=2.0`.
+No create-and-run execution or PTY support is added.
+
+## Backend applicability and availability
+
+Only `w365_agents` changes; supported hosts, authorization, probes and policy rejection remain
+[unchanged](../1615-w365a-backend/README.md#backend-applicability-and-availability).
+Graph access and private writable per-user storage are additional provisioning requirements, checked during the operation, not by a remote availability probe.
+Every other backend is unaffected and gains no discovery or routing-store dependency.
+
+## Contracts, APIs, and compatibility
+
+Only the development contract makes `poolId` optional; parsers preserve omission versus invalid input.
+The [API proposal](api.md) describes this caller-visible request-contract change, not a new typed SDK authoring API.
+Published contracts, public SDK signatures/types and opaque IDs do not change.
+Existing-ID operations now require a matching local routing record; old or cross-machine IDs fail explicitly, without import or implicit rediscovery.
+
+## Design and security
+
+Keep discovery, checkout and storage in existing W365 backend modules in `mxc-sdk`; no new crate or broad refactor.
+Preflight storage before discovery. Save versioned, bounded per-user records keyed by canonical `w365:{poolId}:{sessionId}`,
+containing the service-provided full CP URL and validated checkout `computerUrl`, never credentials or responses.
+
+Use locks, atomic writes, owner/link checks and exact identity/destination validation.
+Validate HTTPS destinations and reject embedded credentials, authentication query parameters and fragments.
+Different paths/queries are conflicting destinations.
+Missing, corrupt, foreign or conflicting records fail explicitly.
+Credentials remain caller-supplied for every operation and are never saved.
+Endpoint variables and reconstructed hostnames are rejected as alternatives: they cannot preserve authoritative routing across processes.
+
+## Resource ownership and failure recovery
+
+W365 owns the remote reservation; the caller retains release responsibility.
+The routing cache neither owns the reservation nor proves remote status/readiness.
+After allocation, invalid DP metadata must preserve the allocated ID and CP-only recovery routing for release.
+Persistence failure reports the allocated identity, CP destination and cleanup context, never success or a second checkout.
+If recovery routing cannot be saved, report that MXC cleanup cannot load it and direct service-operator reconciliation; do not fabricate a usable record.
+
+Timeout, cancellation, process exit or connectivity loss must not trigger replay.
+Retain recovery state after failed/uncertain release; release acceptance does not prove reset completion.
+Report both operation and cleanup failures with the ID.
+A subsequent explicit provision is independent; it neither cleans up nor overwrites the earlier reservation/record.
+Existing-ID retries require valid saved routing and service authorization; they do not infer success from local state.
+
+## Acceptance criteria and validation plan
+
+Extend `w365_lifecycle` (including `lifecycle_contract_and_recovery_fixture` and Windows `lifecycle_fresh_executor_fixture`),
+Node `w365-fixture.ts` and .NET `MxcLifecycleW365Tests.cs`.
+Use existing loopback TLS fixtures and isolated `test-support` builds on supported Windows/Linux/macOS hosts with OpenSSL.
+The [validation runbook](../../../build-and-test/ci-validation-infrastructure.md#offline-tls-fixtures)
+describes build/SDK jobs; `Validation.Tests.Scheduled.yml` reuses native build jobs.
+
+- Omitted/explicit pool: assert list order/direct fetch, null/invalid rejection,
+  no checkout for nonpositive capacity, and explicit errors for malformed metadata.
+- Definitive rejection versus timeout/uncertain allocation: assert permitted
+  failover only, and no second checkout after uncertainty or persistence failure.
+- Fresh-process lifecycle: assert saved full paths/queries are used, no Graph or
+  endpoint settings are needed, output/exit results are preserved and release uses API 2.0.
+- Invalid DP metadata, storage corruption/conflict, ownership/link violations and
+  failed release: assert allocated-ID recovery, explicit failures, retained recovery
+  state and independent subsequent provision without overwriting earlier state.
+
+No CI checks are removed; unchanged probes/policy/modes retain existing coverage.
+Offline fixtures cannot prove deployed Graph permissions or service compatibility; live validation needs separate authorization.
+No runtime validation was performed for this spec.
+
+## Delivery and documentation
+
+After approval: development-contract types/adapters and generated artifacts first, then backend discovery/storage with functional fixtures and existing CI gates.
+Update the canonical W365 guide and affected examples for routing/recovery.
+No contract publication, experimental authorization change or SDK signature work.
+See the [API proposal's validation and documentation plan](api.md#validation-and-documentation).
+The [original design and API proposal](../1615-w365a-backend/README.md) remain unchanged.
+
+## Open questions
+
+None.
+
+## Review checklist
+
+- [ ] The issue has maintainer-applied `feature-accepted`; scope and contributor are agreed.
+- [x] One or two meaningful usage examples, non-goals, defaults, and failure behavior are clear.
+- [x] Every backend is considered, with explicit capability checks and probe/availability behavior.
+- [x] Execution modes and container lifecycle support are explicit; exclusions are explained.
+- [x] Resource ownership, partial failures, failed cleanup, and subsequent container creation are addressed.
+- [x] Security, contract/API compatibility, and any breaking changes are addressed.
+- [x] A separate API proposal is linked when public APIs change.
+- [x] Acceptance criteria and the CI plan cover observable behavior.
+- [x] Delivery and documentation changes are scoped; material questions are resolved.
+- [x] Answers are concise; diagrams explain the design without repeating the text.
+- [ ] Maintainers have approved the spec and its status is Accepted before merge.
