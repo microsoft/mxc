@@ -65,6 +65,17 @@ The `"ui"` section is a sibling of `"processContainer"`, `"filesystem"`, `"netwo
 
 ## Field Reference
 
+### Desktop selection
+
+The development contract (`1.1.0-alpha`) accepts `process.desktop`, separate
+from the `ui` policy. It forwards an existing desktop name to `STARTUPINFOW.lpDesktop`
+in both BaseContainer and legacy AppContainer launches. The caller owns the
+desktop's lifetime and access permissions; MXC neither creates the desktop nor
+relaxes its ACL. This is a launch-time selection, not permission to switch
+desktops or disable UI restrictions. GUI workloads still need `ui.disable: false`.
+See [private desktops](../../schema.md#private-desktops-development-contract-only)
+for defaults, validation, and session limitations.
+
 ### `disable`
 
 | | |

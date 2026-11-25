@@ -144,11 +144,42 @@ pub fn validate_state_aware_network_policy_support(
         .map_err(|response| MxcError::policy_validation(response.error_message))
 }
 
+/// Reject invalid desktop names and backends that cannot honor desktop selection.
+pub fn validate_process_desktop(request: &ExecutionRequest) -> Result<(), ScriptResponse> {
+    if let Some(desktop) = &request.desktop {
+        if !cfg!(target_os = "windows")
+            || request.containment
+                != crate::mxc_common::models::ContainmentBackend::ProcessContainer
+        {
+            return Err(ScriptResponse::rejected(
+                "process.desktop is supported only by the Windows ProcessContainer backend",
+            ));
+        }
+        if desktop.trim().is_empty() || desktop.contains('\0') {
+            return Err(ScriptResponse::rejected(
+                "process.desktop must be non-empty and must not contain null bytes",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates non-backend-specific parts of the request (e.g. non-empty script).
 pub fn validate_common(request: &ExecutionRequest) -> Result<(), ScriptResponse> {
     if request.script_code.is_empty() {
         // SDK v2: rejected (policy_validation). See docs/development/plans/sdk-v2-error-codes.md.
         return Err(ScriptResponse::error("Script content must not be empty."));
+    }
+    validate_process_desktop(request)?;
+
+    if request.policy.enumerate_visible_services.is_some()
+        && (!cfg!(target_os = "windows")
+            || request.containment
+                != crate::mxc_common::models::ContainmentBackend::ProcessContainer)
+    {
+        return Err(ScriptResponse::rejected(
+            "processContainer.services is supported only by the native Windows ProcessContainer backend",
+        ));
     }
 
     if !request.policy.enumerate_paths.is_empty()
@@ -173,6 +204,8 @@ pub fn validate_exec_common(request: &ExecutionRequest) -> Result<(), MxcError> 
             "exec phase requires a non-empty process.commandLine",
         ));
     }
+    validate_process_desktop(request)
+        .map_err(|response| MxcError::policy_validation(response.error_message))?;
     Ok(())
 }
 
@@ -322,6 +355,33 @@ mod tests {
     }
 
     #[test]
+    fn process_desktop_validation_applies_to_direct_and_lifecycle_requests() {
+        let request = ExecutionRequest {
+            script_code: "example.exe".to_string(),
+            desktop: Some("PrivateDesktop".to_string()),
+            containment: crate::mxc_common::models::ContainmentBackend::Wslc,
+            ..Default::default()
+        };
+        let error = validate_common(&request).unwrap_err();
+        assert!(error.error_message.contains("process.desktop"));
+        let error = validate_exec_common(&request).unwrap_err();
+        assert_eq!(error.code, MxcErrorCode::PolicyValidation);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn process_desktop_validation_rejects_invalid_direct_names() {
+        for desktop in ["", " \t", "Private\0Hidden"] {
+            let request = ExecutionRequest {
+                script_code: "example.exe".to_string(),
+                desktop: Some(desktop.to_string()),
+                ..Default::default()
+            };
+            assert!(validate_common(&request).is_err());
+        }
+    }
+
+    #[test]
     fn enumerate_paths_reject_non_process_container_one_shot_backends() {
         for containment in [
             crate::mxc_common::models::ContainmentBackend::Bubblewrap,
@@ -345,6 +405,31 @@ mod tests {
                 "{containment:?}: {}",
                 error.error_message
             );
+        }
+    }
+
+    #[test]
+    fn services_policy_rejects_non_process_container_backends() {
+        for containment in [
+            crate::mxc_common::models::ContainmentBackend::Bubblewrap,
+            crate::mxc_common::models::ContainmentBackend::Lxc,
+            crate::mxc_common::models::ContainmentBackend::Wslc,
+            crate::mxc_common::models::ContainmentBackend::WindowsSandbox,
+        ] {
+            for enumerate_visible in [false, true] {
+                let request = ExecutionRequest {
+                    script_code: "echo hello".to_string(),
+                    containment: containment.clone(),
+                    policy: crate::mxc_common::models::ContainerPolicy {
+                        enumerate_visible_services: Some(enumerate_visible),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let error =
+                    validate_common(&request).expect_err("backend cannot ignore services policy");
+                assert!(error.error_message.contains("processContainer.services"));
+            }
         }
     }
 

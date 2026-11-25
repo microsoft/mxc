@@ -10,6 +10,39 @@ const MINIMAL_REQUEST_JSON: &str = r#"{
     }
 }"#;
 
+#[test]
+fn services_policy_preserves_optional_enumeration_setting() {
+    for (services, expected) in [
+        ("{}", None),
+        (r#"{"enumerateVisible":false}"#, Some(false)),
+        (r#"{"enumerateVisible":true}"#, Some(true)),
+    ] {
+        let json = format!(
+            r#"{{"version":"1.1.0-alpha","process":{{"commandLine":"echo hello"}},"processContainer":{{"services":{services}}}}}"#
+        );
+        let adapted = adapt(&json);
+        let services = adapted.process_container.unwrap().services.unwrap();
+        assert_eq!(services.enumerate_visible, expected);
+    }
+    assert!(adapt(MINIMAL_REQUEST_JSON).process_container.is_none());
+}
+
+#[test]
+fn services_policy_rejects_unknown_null_and_non_boolean_values() {
+    for services in [
+        "null",
+        r#"{"enumerateVisible":null}"#,
+        r#"{"enumerateVisible":"true"}"#,
+        r#"{"enumerateVisible":1}"#,
+        r#"{"enumerateVisible":true,"manage":true}"#,
+    ] {
+        let json = format!(
+            r#"{{"version":"1.1.0-alpha","process":{{"commandLine":"echo hello"}},"processContainer":{{"services":{services}}}}}"#
+        );
+        assert!(serde_json::from_str::<crate::mxc_contract::dev::OneShotRequest>(&json).is_err());
+    }
+}
+
 const PROCESS_CONTAINER_REQUEST_JSON: &str = r#"{
     "version": "1.1.0-alpha",
     "containerId": "container-id",

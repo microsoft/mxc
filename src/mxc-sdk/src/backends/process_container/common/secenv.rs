@@ -81,6 +81,7 @@ pub(crate) struct SecurityEnvironmentVersion {
 impl SecurityEnvironmentVersion {
     pub(crate) const V1_0: Self = Self { major: 1, minor: 0 };
     pub(crate) const V1_1: Self = Self { major: 1, minor: 1 };
+    pub(crate) const V1_3: Self = Self { major: 1, minor: 3 };
 }
 
 impl SecurityEnvironmentSupport {

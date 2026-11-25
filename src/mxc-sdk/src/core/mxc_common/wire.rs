@@ -84,6 +84,8 @@ pub struct Process {
     /// fallback; LXC/WSL use the container root; NanVix and Hyperlight reject a
     /// working directory outright. See `docs/schema.md` ("Working Directory").
     pub cwd: Option<String>,
+    /// Existing desktop selected for a Windows ProcessContainer launch.
+    pub desktop: Option<String>,
     /// Environment variables as `"KEY=VALUE"` strings.
     ///
     /// Omit the field to give the child the backend's default environment (on
@@ -146,6 +148,16 @@ pub struct ProcessContainer {
     pub filesystem: Option<ProcessContainerFilesystem>,
     /// ProcessContainer-specific network configuration.
     pub network: Option<ProcessContainerNetwork>,
+    /// Native Windows ProcessContainer service enumeration policy.
+    pub services: Option<ProcessContainerServices>,
+}
+
+/// Native Windows ProcessContainer service enumeration policy.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessContainerServices {
+    /// Whether to enumerate services visible to the sandbox.
+    pub enumerate_visible: Option<bool>,
 }
 
 /// ProcessContainer-specific filesystem configuration.

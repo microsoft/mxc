@@ -1454,7 +1454,7 @@ fn normalize_common_request_ir(
 
     // Process section: required for one-shot and state-aware exec; optional for
     // non-exec state-aware phases (require_process == false).
-    let (script_code, working_directory, script_timeout, env, inherit_default_env) =
+    let (script_code, working_directory, desktop, script_timeout, env, inherit_default_env) =
         match cfg.process {
             Some(process) => {
                 let script_code = match process.command_line {
@@ -1482,6 +1482,7 @@ fn normalize_common_request_ir(
                 (
                     script_code,
                     process.cwd.unwrap_or_default(),
+                    process.desktop,
                     process.timeout.unwrap_or(0),
                     process.env,
                     process.inherit_default_env.unwrap_or(false),
@@ -1492,7 +1493,7 @@ fn normalize_common_request_ir(
                     "'process' section is required".into(),
                 ));
             }
-            None => (String::new(), String::new(), 0, None, false),
+            None => (String::new(), String::new(), None, 0, None, false),
         };
 
     // Containment backend selection. The wire enum has already constrained the
@@ -1643,6 +1644,9 @@ fn normalize_common_request_ir(
         }
 
         process_container_network = ac.network;
+        if let Some(services) = ac.services {
+            policy.enumerate_visible_services = Some(services.enumerate_visible.unwrap_or(false));
+        }
     }
 
     // Filesystem section
@@ -1760,7 +1764,7 @@ fn normalize_common_request_ir(
         };
     }
 
-    Ok(ExecutionRequest {
+    let request = ExecutionRequest {
         source_contract: Some(source_contract),
         requested_sandbox_kind: Some(requested_sandbox_kind(cfg.containment.as_ref())),
         container_id,
@@ -1768,6 +1772,7 @@ fn normalize_common_request_ir(
         inherit_default_env,
         script_code,
         working_directory,
+        desktop,
         script_timeout,
         containment,
         lifecycle,
@@ -1783,7 +1788,10 @@ fn normalize_common_request_ir(
         microvm_memory_mib,
         experimental_enabled: false,
         dry_run: false,
-    })
+    };
+    crate::mxc_common::validator::validate_process_desktop(&request)
+        .map_err(|response| WxcError::ConfigParse(response.error_message))?;
+    Ok(request)
 }
 
 /// Normalize checked lifecycle input without retaining request JSON.
@@ -2284,6 +2292,80 @@ mod tests {
                     panic!("{version}: expected one-shot request")
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn process_desktop_preserves_development_selection_and_omission() {
+        for desktop in [
+            None,
+            Some("winsta0\\PrivateDesktop"),
+            Some("PrivateDesktop"),
+        ] {
+            let mut json = serde_json::json!({
+                "version": "1.1.0-alpha",
+                "containment": "processcontainer",
+                "process": {"commandLine": "example.exe"}
+            });
+            if let Some(desktop) = desktop {
+                json["process"]["desktop"] = desktop.into();
+            }
+            let MxcRequest::OneShot(request) = parse_exact_for_test(&json.to_string()).unwrap()
+            else {
+                panic!("expected one-shot request");
+            };
+            assert_eq!(request.desktop.as_deref(), desktop);
+        }
+    }
+
+    #[test]
+    fn process_desktop_rejects_published_contracts_and_unsupported_backends() {
+        for version in ["0.9.0-alpha", "1.0.0"] {
+            let json = serde_json::json!({
+                "version": version,
+                "process": {"commandLine": "example.exe", "desktop": "PrivateDesktop"}
+            });
+            let error = parse_exact_for_test(&json.to_string()).unwrap_err();
+            assert!(
+                error.message().contains("unknown field `desktop`"),
+                "{error:?}"
+            );
+        }
+        for containment in ["lxc", "wslc", "windows_sandbox", "isolation_session"] {
+            let json = serde_json::json!({
+                "version": "1.1.0-alpha",
+                "containment": containment,
+                "process": {"commandLine": "example.exe", "desktop": "PrivateDesktop"},
+                "network": {
+                    "egress": {"default": "allow"},
+                    "ingress": {"default": "allow", "hostLoopback": "allow"}
+                }
+            });
+            let error = parse_exact_for_test(&json.to_string()).unwrap_err();
+            assert!(error.message().contains("process.desktop"), "{error:?}");
+        }
+        let json = r#"{"version":"1.1.0-alpha","phase":"exec","sandboxId":"iso:example",
+            "process":{"commandLine":"example.exe","desktop":"PrivateDesktop"}}"#;
+        let error = parse_exact_for_test(json).unwrap_err();
+        assert!(error.message().contains("process.desktop"), "{error:?}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn process_desktop_rejects_invalid_names_and_types() {
+        for desktop in [
+            serde_json::json!(""),
+            serde_json::json!(" \t"),
+            serde_json::json!("Private\0Hidden"),
+            serde_json::Value::Null,
+            serde_json::json!(42),
+        ] {
+            let json = serde_json::json!({
+                "version": "1.1.0-alpha",
+                "process": {"commandLine": "example.exe", "desktop": desktop}
+            });
+            assert!(parse_exact_for_test(&json.to_string()).is_err(), "{json}");
         }
     }
 
@@ -4825,6 +4907,37 @@ mod tests {
         assert!(!message.contains('\u{1b}'), "got: {message}");
         assert!(!message.contains('\n'), "got: {message}");
         assert!(message.contains("Unsupported contract version"));
+    }
+
+    #[test]
+    fn services_policy_normalizes_without_exposing_capability() {
+        for (section, expected) in [
+            ("{}", None),
+            (r#"{"services":{}}"#, Some(false)),
+            (r#"{"services":{"enumerateVisible":false}}"#, Some(false)),
+            (r#"{"services":{"enumerateVisible":true}}"#, Some(true)),
+        ] {
+            let json = format!(
+                r#"{{"version":"1.1.0-alpha","process":{{"commandLine":"echo hi"}},"containment":"processcontainer","processContainer":{section}}}"#
+            );
+            let MxcRequest::OneShot(request) =
+                load_mxc_request_from_json(&json, &mut test_logger()).unwrap()
+            else {
+                panic!("expected one-shot request");
+            };
+            assert_eq!(request.policy.enumerate_visible_services, expected);
+            assert!(request.policy.capabilities.is_empty());
+        }
+    }
+
+    #[test]
+    fn services_policy_is_not_accepted_in_published_contracts() {
+        for version in ["0.9.0-alpha", "1.0.0"] {
+            let json = format!(
+                r#"{{"version":"{version}","process":{{"commandLine":"echo hi"}},"containment":"processcontainer","processContainer":{{"services":{{"enumerateVisible":true}}}}}}"#
+            );
+            assert!(load_mxc_request_from_json(&json, &mut test_logger()).is_err());
+        }
     }
 
     #[test]

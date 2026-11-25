@@ -37,6 +37,9 @@ pub struct Process {
     /// Optional working directory.
     #[serde(default)]
     pub cwd: OptionalField<String>,
+    /// Existing desktop for a Windows ProcessContainer launch, optionally qualified by window station.
+    #[serde(default)]
+    pub desktop: OptionalField<String>,
     /// Optional environment entries encoded as `KEY=VALUE` strings.
     ///
     /// Omitted gives the backend's default environment; supplied (including as
@@ -317,6 +320,19 @@ pub struct ProcessContainer {
     /// Optional ProcessContainer-specific network settings.
     #[serde(default)]
     pub network: OptionalField<ProcessContainerNetwork>,
+    /// Optional service enumeration policy for native Windows ProcessContainer.
+    #[serde(default)]
+    pub services: OptionalField<ProcessContainerServices>,
+}
+
+/// Native Windows ProcessContainer service enumeration policy.
+#[derive(Debug, serde::Deserialize)]
+#[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessContainerServices {
+    /// Allow enumeration of services visible to the sandbox. Omission defaults to false.
+    #[serde(default)]
+    pub enumerate_visible: OptionalField<bool>,
 }
 
 /// ProcessContainer-specific filesystem policy.

@@ -1244,6 +1244,10 @@
           "description": "Optional working directory.",
           "type": "string"
         },
+        "desktop": {
+          "description": "Existing desktop for a Windows ProcessContainer launch, optionally qualified by window station.",
+          "type": "string"
+        },
         "env": {
           "description": "Optional environment entries encoded as `KEY=VALUE` strings.\n\nOmitted gives the backend's default environment; supplied (including as an empty array) is used verbatim unless `inheritDefaultEnv` is set.",
           "items": {
@@ -1298,6 +1302,10 @@
           "$ref": "#/definitions/ProcessContainerNetwork",
           "description": "Optional ProcessContainer-specific network settings."
         },
+        "services": {
+          "$ref": "#/definitions/ProcessContainerServices",
+          "description": "Optional service enumeration policy for native Windows ProcessContainer."
+        },
         "ui": {
           "$ref": "#/definitions/ProcessContainerUi",
           "description": "Optional ProcessContainer-specific user-interface policy."
@@ -1330,6 +1338,17 @@
         "allowedProxyPeer": {
           "description": "Optional loopback peer the contained process may reach in addition to the configured runtime proxy. Requires `runtimeConfig.networkProxy`.",
           "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ProcessContainerServices": {
+      "additionalProperties": false,
+      "description": "Native Windows ProcessContainer service enumeration policy.",
+      "properties": {
+        "enumerateVisible": {
+          "description": "Allow enumeration of services visible to the sandbox. When omitted, BaseContainer defaults to true on hosts that support PSEC 1.3; set false to opt out.",
+          "type": "boolean"
         }
       },
       "type": "object"

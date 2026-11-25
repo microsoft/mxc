@@ -89,6 +89,68 @@ functions take NUL-terminated UTF-8 JSON strings. The schemas specify fields
 and values; backend validation checks whether the requested policy can run.
 For full lifecycle examples, see [container lifecycle JSON requests](#container-lifecycle-json-requests).
 
+### Private desktops (development contract only)
+
+Version `1.1.0-alpha` accepts optional `process.desktop` for Windows
+ProcessContainer launches:
+
+```json
+{
+    "version": "1.1.0-alpha",
+    "containment": "processcontainer",
+    "process": {
+        "commandLine": "example.exe",
+        "desktop": "winsta0\\MyPrivateDesktop"
+    },
+    "ui": { "disable": false }
+}
+```
+
+The value names an existing desktop, optionally qualified as
+`windowStation\desktop`. The caller creates and owns the desktop, keeps it alive
+while the workload uses it, and grants the sandbox token the required access.
+MXC does not create or switch desktops, change their permissions, or fall back
+to the default desktop when an explicit selection fails. Desktop initialization
+can fail after process creation; inspect the workload's exit code as well.
+
+Omission preserves existing behavior: BaseContainer uses the caller's desktop,
+while the legacy AppContainer runner selects `winsta0\default`. Empty,
+whitespace-only, and NUL-containing names are rejected. Other containment
+backends reject this setting. Desktop selection does not relax UI restrictions
+or the Win32k mitigation; GUI workloads also require `ui.disable: false`.
+Same-session launches are supported; the OS broker substitutes its default
+desktop when the caller impersonates a different Windows session.
+
+Published contracts and the high-level V1 SDKs do not yet expose this setting.
+
+### Service enumeration (development contract only)
+
+Version `1.1.0-alpha` supports native Windows ProcessContainer service enumeration:
+
+```json
+{
+    "version": "1.1.0-alpha",
+    "containment": "processcontainer",
+    "process": { "commandLine": "sc.exe query type= service state= all" },
+    "processContainer": {
+        "services": { "enumerateVisible": true }
+    }
+}
+```
+
+This requests enumeration of services visible to the sandbox; it does not grant
+service creation, configuration, or control. MXC sends the services policy to
+Windows using PSEC 1.3 rather than adding a caller-visible capability name.
+When `services` is omitted, BaseContainer defaults `enumerateVisible` to true on
+hosts that support PSEC 1.3, and keeps the OS default otherwise; set
+`enumerateVisible: false` to opt out. An empty services object or
+`enumerateVisible: false` adds no service-enumeration permission; it does not
+revoke permissions independently granted elsewhere.
+
+The policy requires native Windows ProcessContainer and PSEC 1.3. Unsupported
+hosts and AppContainer fallback tiers reject it rather than silently ignoring
+it. Published contracts and the high-level V1 SDKs do not expose this setting.
+
 ### Directional networking (supported contracts)
 
 Supported contracts from `0.9.0-alpha` use explicit egress and ingress policy

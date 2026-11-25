@@ -791,6 +791,9 @@ impl LearningModeCapability {
 pub struct ContainerPolicy {
     pub least_privilege_mode: bool,
     pub capabilities: Vec<String>,
+    /// Native PSEC services policy; None preserves the OS default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enumerate_visible_services: Option<bool>,
     pub readwrite_paths: Vec<String>,
     pub readonly_paths: Vec<String>,
     pub enumerate_paths: Vec<String>,
@@ -1103,6 +1106,8 @@ pub struct ExecutionRequest {
     pub inherit_default_env: bool,
     pub script_code: String,
     pub working_directory: String,
+    /// Existing desktop for Windows ProcessContainer; omission preserves the runner's default.
+    pub desktop: Option<String>,
     pub script_timeout: u32,
     /// Which containment backend to use. Default: ProcessContainer.
     pub containment: ContainmentBackend,

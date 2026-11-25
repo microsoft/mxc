@@ -262,6 +262,7 @@ pub(crate) enum BaseContainerRequestDecision {
     PolicyIncompatible,
     DeniedPathsUnsupported,
     EnumeratePathsUnsupported,
+    ServicesPolicyUnsupported,
     NativeCaptureUnavailable,
 }
 
@@ -464,6 +465,9 @@ impl BaseContainerRunner {
             version =
                 version.max(SecurityEnvironmentSupport::FileSystemEnumerate.required_version());
         }
+        if request.policy.enumerate_visible_services.is_some() {
+            version = version.max(SecurityEnvironmentVersion::V1_3);
+        }
 
         version
     }
@@ -524,6 +528,14 @@ impl BaseContainerRunner {
         }
         if !request.policy.denied_paths.is_empty() && !Self::supports_native_denied_paths() {
             return BaseContainerRequestDecision::DeniedPathsUnsupported;
+        }
+        if request.policy.enumerate_visible_services.is_some()
+            && !matches!(
+                secenv::supports_version(SecurityEnvironmentVersion::V1_3),
+                Ok(true)
+            )
+        {
+            return BaseContainerRequestDecision::ServicesPolicyUnsupported;
         }
 
         BaseContainerRequestDecision::Serviceable
@@ -671,6 +683,18 @@ impl BaseContainerRunner {
         );
 
         let psec_version = Self::supported_security_environment_version(request)?;
+
+        // Services enumeration is on by default for BaseContainer when the host supports PSEC 1.3;
+        // an explicit `processContainer.services.enumerateVisible` (true or false) always wins.
+        let psec_version = if request.policy.enumerate_visible_services.is_none()
+            && matches!(
+                secenv::supports_version(SecurityEnvironmentVersion::V1_3),
+                Ok(true)
+            ) {
+            psec_version.max(SecurityEnvironmentVersion::V1_3)
+        } else {
+            psec_version
+        };
 
         if let Some(addr) = request.policy.network_proxy.address.as_ref() {
             let _ = writeln!(logger, "effective proxy: {}", addr.to_url());
@@ -858,8 +882,12 @@ impl BaseContainerRunner {
 
         // STARTUPINFOW -- in pipe mode, pass parent handles via STARTF_USESTDHANDLES
         // so child output streams directly to the SDK caller.
+        let mut desktop_wide = request.desktop.as_deref().map(string_util::to_wide);
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: desktop_wide
+                .as_mut()
+                .map_or(PWSTR::null(), |desktop| PWSTR(desktop.as_mut_ptr())),
             dwFlags: if pipe_mode {
                 STARTF_USESTDHANDLES
             } else {
@@ -3461,6 +3489,91 @@ mod tests {
                 BaseContainerRunner::choose_min_required_psec_version_for_request(&request),
                 SecurityEnvironmentVersion::V1_0
             );
+        }
+    }
+
+    #[test]
+    fn services_policy_serializes_as_psec_v1_3_without_named_capability() {
+        for enumerate_visible in [None, Some(false), Some(true)] {
+            let mut request = ExecutionRequest::default();
+            request.policy.enumerate_visible_services = enumerate_visible;
+            request.policy.capabilities = vec!["registryRead".to_string()];
+            let version =
+                BaseContainerRunner::choose_min_required_psec_version_for_request(&request);
+            assert_eq!(
+                version,
+                if enumerate_visible.is_some() {
+                    SecurityEnvironmentVersion::V1_3
+                } else {
+                    SecurityEnvironmentVersion::V1_0
+                },
+            );
+            let bytes = build_psec_v1_security_environment_spec(&request, version, false);
+            let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
+            assert_eq!(
+                spec.services().map(|services| services.enumerate_visible()),
+                enumerate_visible
+            );
+            assert_eq!(spec.capabilities(), Some("registryRead"));
+
+            request.policy.enumerate_paths = vec!["C:\\tools".to_string()];
+            let version =
+                BaseContainerRunner::choose_min_required_psec_version_for_request(&request);
+            assert_eq!(
+                version,
+                if enumerate_visible.is_some() {
+                    SecurityEnvironmentVersion::V1_3
+                } else {
+                    SecurityEnvironmentVersion::V1_1
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn services_enumeration_defaults_on_at_psec_v1_3_unless_explicit() {
+        for (explicit, expected) in [(None, true), (Some(false), false), (Some(true), true)] {
+            let mut request = ExecutionRequest::default();
+            request.policy.enumerate_visible_services = explicit;
+            let bytes = build_psec_v1_security_environment_spec(
+                &request,
+                SecurityEnvironmentVersion::V1_3,
+                false,
+            );
+            let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
+            assert_eq!(
+                spec.services().map(|services| services.enumerate_visible()),
+                Some(expected)
+            );
+        }
+
+        let bytes = build_psec_v1_security_environment_spec(
+            &ExecutionRequest::default(),
+            SecurityEnvironmentVersion::V1_1,
+            false,
+        );
+        let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
+        assert!(spec.services().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "processContainer.services requires PSEC 1.3")]
+    fn services_policy_cannot_be_serialized_under_legacy_psec_version() {
+        let mut request = ExecutionRequest::default();
+        request.policy.enumerate_visible_services = Some(true);
+        build_psec_v1_security_environment_spec(&request, SecurityEnvironmentVersion::V1_1, false);
+    }
+
+    #[test]
+    fn services_policy_rejects_unavailable_basecontainer_instead_of_falling_back() {
+        let _guard = crate::process_container_common::test_env::BcUsableGuard::set(false);
+        for enumerate_visible in [false, true] {
+            let mut request = ExecutionRequest::default();
+            request.policy.enumerate_visible_services = Some(enumerate_visible);
+            assert!(matches!(
+                crate::process_container_common::fallback_detector::choose_backend_tier(&request),
+                Err(crate::process_container_common::fallback_detector::FallbackError::ServicesPolicyUnsupported)
+            ));
         }
     }
 

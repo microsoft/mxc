@@ -13,7 +13,7 @@ use crate::process_security_environment_spec::process_security_environment_layou
     FilterAction as PsecFilterAction, IpProtocol as PsecIpProtocol, IpSubnetT as PsecIpSubnetT,
     NetworkPolicyT as PsecNetworkPolicy, PortRuleT as PsecPortRuleT,
     ProcessSecurityEnvironmentT as PsecProcessSecurityEnvironment, ProxyInfoT as PsecProxyInfo,
-    SchemaVersionT,
+    SchemaVersionT, ServicesPolicyT as PsecServicesPolicy,
 };
 
 use crate::process_container_common::network_policy_helpers::{
@@ -37,6 +37,11 @@ pub(super) fn build_psec_v1_security_environment_spec(
         version.major, 1,
         "build_psec_v1_security_environment_spec only supports PSEC major version 1"
     );
+    assert!(
+        request.policy.enumerate_visible_services.is_none()
+            || version >= SecurityEnvironmentVersion::V1_3,
+        "processContainer.services requires PSEC 1.3"
+    );
     let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(1024);
     let capabilities = effective_capabilities(request, capture_network_decisions);
     let ui_restrictions = crate::process_container_common::job_object::to_job_object_uilimit_mask(
@@ -59,6 +64,11 @@ pub(super) fn build_psec_v1_security_environment_spec(
         fs_deny: non_empty_paths(&request.policy.denied_paths),
         fs_enumerate: non_empty_paths(&request.policy.enumerate_paths),
         network_policy: Some(Box::new(build_psec_v1_network_policy(&request.policy))),
+        services: request
+            .policy
+            .enumerate_visible_services
+            .or((version >= SecurityEnvironmentVersion::V1_3).then_some(true))
+            .map(|enumerate_visible| Box::new(PsecServicesPolicy { enumerate_visible })),
     };
     let spec = spec.pack(&mut builder);
     finish_process_security_environment_buffer(&mut builder, spec);

@@ -591,6 +591,10 @@ export interface Process {
    */
   cwd?: string;
   /**
+   * Existing desktop for a Windows ProcessContainer launch, optionally qualified by window station.
+   */
+  desktop?: string;
+  /**
    * Optional environment entries encoded as `KEY=VALUE` strings.
    *
    * Omitted gives the backend's default environment; supplied (including as an empty array) is used verbatim unless `inheritDefaultEnv` is set.
@@ -635,6 +639,10 @@ export interface ProcessContainer {
    */
   network?: ProcessContainerNetwork;
   /**
+   * Optional service enumeration policy for native Windows ProcessContainer.
+   */
+  services?: ProcessContainerServices;
+  /**
    * Optional ProcessContainer-specific user-interface policy.
    */
   ui?: ProcessContainerUi;
@@ -660,6 +668,16 @@ export interface ProcessContainerNetwork {
    * Optional loopback peer the contained process may reach in addition to the configured runtime proxy. Requires `runtimeConfig.networkProxy`.
    */
   allowedProxyPeer?: string;
+}
+
+/**
+ * Native Windows ProcessContainer service enumeration policy.
+ */
+export interface ProcessContainerServices {
+  /**
+   * Allow enumeration of services visible to the sandbox. Omission defaults to false.
+   */
+  enumerateVisible?: boolean;
 }
 
 /**
