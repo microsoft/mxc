@@ -19,4 +19,4 @@ pub use process_container::{
 #[doc(inline)]
 pub use seatbelt::SeatbeltConfig;
 #[doc(inline)]
-pub use wslc::WslcConfig;
+pub use wslc::{WslcConfig, WslcNamedVolume};

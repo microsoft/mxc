@@ -39,6 +39,28 @@ pub struct WslcConfig {
     /// Host → container TCP port forwards, as `(windows_port, container_port)`.
     /// Only TCP is supported (the WSLC runtime returns `E_NOTIMPL` for UDP).
     pub port_mappings: Vec<(u16, u16)>,
+    /// Durable volumes mounted into the container. Create-and-run only.
+    pub named_volumes: Vec<WslcNamedVolume>,
+}
+
+/// A durable volume in the store at `storage_path`, mounted into the container.
+///
+/// The volume is created the first time a run uses it, as an ext4 disk of up to
+/// 128 GiB that grows on use, and its contents survive the container. If
+/// `container_path` already has content in the image, Docker copies it into a
+/// new, empty volume. The store owns the volume: another store has a different
+/// volume of the same name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WslcNamedVolume {
+    /// Volume name: an ASCII letter or digit, then letters, digits, `_`, `.` or `-`.
+    pub name: String,
+    /// Absolute path inside the container.
+    pub container_path: String,
+    /// Mount the volume read-only.
+    pub read_only: bool,
+    /// `(uid, gid)` that owns the volume's root directory. Applied only when
+    /// the volume is created; `None` leaves it owned by root.
+    pub owner: Option<(u32, u32)>,
 }
 
 impl Default for WslcConfig {
@@ -51,6 +73,7 @@ impl Default for WslcConfig {
             gpu: false,
             storage_path: None,
             port_mappings: Vec::new(),
+            named_volumes: Vec::new(),
         }
     }
 }

@@ -924,6 +924,21 @@ pub struct WslcConfig {
     pub storage_path: Option<String>,
     /// Host↔container port mappings.
     pub port_mappings: Vec<PortMapping>,
+    /// Durable volumes in the session's store, created on first use.
+    /// Set only through the SDK; not part of any JSON contract.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub named_volumes: Vec<NamedVolume>,
+}
+
+/// A durable volume mounted into a WSLC container; see
+/// `crate::configs::WslcNamedVolume`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NamedVolume {
+    pub name: String,
+    pub container_path: String,
+    pub read_only: bool,
+    /// `(uid, gid)` of the volume's root directory, applied when it's created.
+    pub owner: Option<(u32, u32)>,
 }
 
 impl Default for WslcConfig {
@@ -937,6 +952,7 @@ impl Default for WslcConfig {
             gpu: false,
             storage_path: None,
             port_mappings: Vec::new(),
+            named_volumes: Vec::new(),
         }
     }
 }

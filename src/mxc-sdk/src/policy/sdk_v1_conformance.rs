@@ -349,6 +349,7 @@ impl ContainmentInput {
                 gpu,
                 storage_path,
                 port_mappings,
+                named_volumes: Vec::new(),
             }),
             Self::IsolationSession => Containment::IsolationSession,
         }

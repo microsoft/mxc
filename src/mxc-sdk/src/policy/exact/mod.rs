@@ -5,6 +5,7 @@ use std::num::NonZeroU16;
 
 use crate::mxc_common::config_parser::{load_one_shot_request_from_contract, ExactOneShotContract};
 use crate::mxc_common::logger::{Logger, Mode};
+use crate::mxc_common::models::NamedVolume;
 use crate::mxc_common::mxc_error::MxcError;
 
 use crate::configs::{LxcConfig, ProcessContainerConfig, SeatbeltConfig};
@@ -86,6 +87,20 @@ pub(super) fn build_request(
             MxcError::malformed_request(format!("failed to build request: {error}"))
         })?;
     inner.requested_sandbox_kind = Some(containment.telemetry_kind());
+    // Named volumes have no field in the frozen published contract, so they
+    // bypass it and go straight onto the runtime config.
+    if let (Containment::Wslc(wslc), Some(runtime)) = (containment, inner.wslc.as_mut()) {
+        runtime.named_volumes = wslc
+            .named_volumes
+            .iter()
+            .map(|v| NamedVolume {
+                name: v.name.clone(),
+                container_path: v.container_path.clone(),
+                read_only: v.read_only,
+                owner: v.owner,
+            })
+            .collect();
+    }
     Ok(PreparedContainerRequest { inner })
 }
 

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::mxc_common::logger::{Logger, Mode};
-use crate::mxc_common::models::{ExecutionRequest, ScriptResponse, WslcConfig};
+use crate::mxc_common::models::{ExecutionRequest, NamedVolume, ScriptResponse, WslcConfig};
 use crate::mxc_common::mxc_error::MxcError;
 use crate::mxc_common::process_util::InterruptiblePipeWriter;
 use crate::mxc_common::sandbox_process::{StdioMode, StreamCloser};
@@ -535,6 +535,8 @@ impl ScriptRunner for WSLContainerRunner {
         let network_mode = self.network_mode(request).map_err(as_wslc_rejection)?;
         policy::reject_proxy_credentials_in_argv(request).map_err(as_wslc_rejection)?;
         resolve_custom_proxy(&network_mode)?;
+        validate_named_volumes(&self.config.named_volumes)
+            .map_err(|msg| WslcError::Rejected(msg).into_response())?;
         Ok(())
     }
 
@@ -613,6 +615,84 @@ fn reject_unsupported_lifecycle(request: &ExecutionRequest) -> Result<(), Script
 }
 
 const GENERATED_SESSION_NAME_PREFIX: &str = "mxc-wslc-";
+
+/// A named volume's disk grows on use, up to this size.
+const NAMED_VOLUME_SIZE_BYTES: u64 = 128 << 30;
+
+/// Refuse named volumes WSLc or Docker would reject only once the session is up.
+fn validate_named_volumes(volumes: &[NamedVolume]) -> Result<(), String> {
+    let mut paths = std::collections::HashSet::new();
+    for volume in volumes {
+        let mut chars = volume.name.chars();
+        let valid_name = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !valid_name {
+            return Err(format!(
+                "WSLc: named volume {:?} is not a valid name. Use an ASCII letter or digit, \
+                 then letters, digits, '_', '.' or '-'.",
+                volume.name
+            ));
+        }
+        let path = &volume.container_path;
+        if !path.starts_with('/') || path.trim_end_matches('/').is_empty() || path.contains('\0') {
+            return Err(format!(
+                "WSLc: named volume {:?} needs an absolute container path other than /, not {path:?}.",
+                volume.name
+            ));
+        }
+        if !paths.insert(path.trim_end_matches('/')) {
+            return Err(format!(
+                "WSLc: more than one named volume is mounted at {path:?}."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Create each named volume the session's store doesn't have yet.
+///
+/// # Safety
+/// `session` must be a live session created from `sdk`.
+unsafe fn create_named_volumes(
+    sdk: &'static WslcSdk,
+    session: WslcSession,
+    volumes: &[NamedVolume],
+    logger: &mut Logger,
+) -> Result<(), ScriptResponse> {
+    const ALREADY_EXISTS: HRESULT = 0x800700B7_u32 as HRESULT;
+    for volume in volumes {
+        let name = format!("{}\0", volume.name);
+        let (flags, (uid, gid)) = match volume.owner {
+            Some(owner) => (WslcVhdRequirementsFlags::WSLC_VHD_REQ_FLAG_OWNER, owner),
+            None => (WslcVhdRequirementsFlags::WSLC_VHD_REQ_FLAG_NONE, (0, 0)),
+        };
+        let requirements = WslcVhdRequirements {
+            name: name.as_ptr() as PCSTR,
+            sizeBytes: NAMED_VOLUME_SIZE_BYTES,
+            type_: WslcVhdType::WSLC_VHD_TYPE_DYNAMIC,
+            flags,
+            uid,
+            gid,
+        };
+        let mut err_msg = CoTaskMemPWSTR::null();
+        let hr = sdk.WslcCreateSessionVhdVolume(session, &requirements, err_msg.as_mut_ptr());
+        match hr {
+            S_OK => {
+                let _ = writeln!(logger, "[WSLC] Named volume created: {}", volume.name);
+            }
+            ALREADY_EXISTS => {}
+            _ => {
+                let msg = err_msg.to_string_lossy();
+                return Err(sdk_error(
+                    &format!("WslcCreateSessionVhdVolume failed for {:?}", volume.name),
+                    hr,
+                    &msg,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Name the WSLc session a run gets, minting one when `containerId` is absent:
 /// WSLc refuses an empty name with `WSLC_E_INVALID_SESSION_NAME` (0x80040608).
@@ -924,6 +1004,9 @@ impl WSLContainerRunner {
         stdin: InitStdin,
     ) -> Result<StartedContainer, ScriptResponse> {
         self.validate_target_os()?;
+        // Backstop for a direct `execute` that skipped `validate_runner`.
+        validate_named_volumes(&self.config.named_volumes)
+            .map_err(|msg| WslcError::Rejected(msg).into_response())?;
         let _ = writeln!(logger, "{START_CONTAINER_BANNER}");
 
         // WSLc provision-time filesystem-policy gate (D6 normalization → D3
@@ -981,6 +1064,13 @@ impl WSLContainerRunner {
             }
             return Err(e.into_response());
         }
+
+        create_named_volumes(
+            sdk,
+            session_guard.as_raw(),
+            &self.config.named_volumes,
+            logger,
+        )?;
 
         let gateway = match &network_mode {
             policy::NetworkMode::Proxied(egress) => {
@@ -1156,6 +1246,48 @@ impl WSLContainerRunner {
             flags,
             logger,
         )?;
+
+        // These structs point into `named_volume_strings`; both must outlive
+        // `WslcCreateContainer` below.
+        let named_volume_strings: Vec<(Vec<u8>, Vec<u8>)> = self
+            .config
+            .named_volumes
+            .iter()
+            .map(|v| {
+                (
+                    format!("{}\0", v.name).into_bytes(),
+                    format!("{}\0", v.container_path).into_bytes(),
+                )
+            })
+            .collect();
+        let named_volumes: Vec<WslcContainerNamedVolume> = named_volume_strings
+            .iter()
+            .zip(&self.config.named_volumes)
+            .map(|((name, path), v)| WslcContainerNamedVolume {
+                name: name.as_ptr() as PCSTR,
+                containerPath: path.as_ptr() as PCSTR,
+                readOnly: if v.read_only { 1 } else { 0 },
+            })
+            .collect();
+        if !named_volumes.is_empty() {
+            let hr = sdk.WslcSetContainerSettingsNamedVolumes(
+                container_settings.raw_mut(),
+                named_volumes.as_ptr(),
+                named_volumes.len() as u32,
+            );
+            if hr != S_OK {
+                return Err(sdk_error(
+                    "WslcSetContainerSettingsNamedVolumes failed",
+                    hr,
+                    "",
+                ));
+            }
+            let _ = writeln!(
+                logger,
+                "[WSLC] {} named volume(s) configured",
+                named_volumes.len()
+            );
+        }
 
         let hr = sdk.WslcSetContainerSettingsInitProcess(
             container_settings.raw_mut(),
@@ -3409,5 +3541,51 @@ mod tests {
     #[test]
     fn minted_session_names_do_not_repeat() {
         assert_ne!(resolve_session_name(""), resolve_session_name(""));
+    }
+
+    #[test]
+    fn named_volumes_are_validated() {
+        let volume = |name: &str, path: &str| NamedVolume {
+            name: name.to_string(),
+            container_path: path.to_string(),
+            ..Default::default()
+        };
+        assert!(validate_named_volumes(&[
+            volume("node_modules", "/work/node_modules"),
+            volume("9.cache-x", "/cache"),
+        ])
+        .is_ok());
+        for bad in [
+            vec![volume("", "/a")],
+            vec![volume("-x", "/a")],
+            vec![volume("a/b", "/a")],
+            vec![volume("a b", "/a")],
+            vec![volume("a", "relative")],
+            vec![volume("a", "/")],
+            vec![volume("a", "/a\0b")],
+            vec![volume("a", "/a"), volume("b", "/a/")],
+        ] {
+            assert!(validate_named_volumes(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_runner_rejects_an_invalid_named_volume() {
+        let runner = WSLContainerRunner::new(&WslcConfig {
+            named_volumes: vec![NamedVolume {
+                name: "../x".to_string(),
+                container_path: "/x".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let request = ExecutionRequest {
+            containment: crate::mxc_common::models::ContainmentBackend::Wslc,
+            ..Default::default()
+        };
+        let response = runner
+            .validate_runner(&request)
+            .expect_err("an invalid volume name must be rejected");
+        assert!(response.error_message.contains("not a valid name"));
     }
 }
