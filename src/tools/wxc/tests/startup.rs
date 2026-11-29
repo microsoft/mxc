@@ -68,6 +68,10 @@ fn com_activation_imports_are_delayed() {
         );
     }
     assert!(delayed.iter().any(|name| name == "combase.dll"));
+    assert!(
+        !delayed.iter().any(|name| name == "ws2_32.dll"),
+        "Winsock must remain eagerly loaded for W365 executor execution"
+    );
     #[cfg(feature = "isolation_session")]
     assert!(
         delayed

@@ -35,6 +35,7 @@ fn main() {
 /// (shell32/ole32 also pull in user32/gdi32 and the win32k connection) even when unused.
 /// Delay-loaded, each binds on its first call. Kernel32, ntdll, advapi32 and
 /// commonly used API-sets stay static, as nearly every launch needs them.
+/// NOTE: The W365 executor crashes if Winsock (ws2_32.dll)is delay-loaded.
 const DELAY_LOADED_DLLS: &[&str] = &[
     "shell32.dll",
     "ole32.dll",
@@ -43,7 +44,6 @@ const DELAY_LOADED_DLLS: &[&str] = &[
     "tdh.dll",
     "secur32.dll",
     "crypt32.dll",
-    "ws2_32.dll",
     "userenv.dll",
     // A static WinRT activation API-set import would load combase before main.
     #[cfg(feature = "isolation_session")]
