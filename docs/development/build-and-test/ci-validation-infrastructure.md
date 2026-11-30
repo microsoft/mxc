@@ -250,6 +250,22 @@ The IsolationSession command-line suite also checks that piped and file stdin
 reach the workload when stdout is a console. A workload reads one line and
 returns a distinct exit code only if the line matches.
 
+The Rust suite's `relayed_pipe_and_file_stdin_reach_eof_with_redirected_stdout`
+test covers finite pipe/file stdin with stdout redirected to a file, through
+both the create-and-run and lifecycle `Relayed` engine paths used by the CLI.
+Child processes isolate these standard handles from the test runner. Each case
+requires all four sorted lines and normal exit before the 15-second request
+timeout. A separate 120-second watchdog bounds each child.
+
+The SDK writer-drop EOF test also runs, covering caller-owned stdin rather
+than the relay. Both tests share a direct `IsoSessionOps::BehaviorVersion()`
+check. Below version 2, they print `SKIPPED` and return before creating a
+sandbox; query errors fail.
+Rust reports an early return as `ok`, not `ignored`. The nightly invocation uses
+`--show-output` so the skip reason is visible; an `ok` result on an older host
+does not establish EOF coverage. See the
+[OS prerequisite](../architecture/backends/isolation-session/oneshot.md#os-api-dependency).
+
 The suite also runs `isolation_session_post_exit_output.json`. A child waits
 for the workload to exit, then writes numbered lines to stdout and stderr
 for about 30 seconds. The test requires every line, both final markers, and
@@ -270,6 +286,25 @@ LXC also runs prebuilt Rust regressions for startup cancellation, cleanup after
 failed startup, long-running workloads, existing static networking, and
 cancellation during address acquisition.  Each named regression must be
 discoverable, and missing prerequisites fail the job.
+
+Reservation activation coverage delays DHCP confirmation past three probes,
+requires eventual workload execution, and rejects persistent address or lease
+duration mismatches within the activation deadline. PR LXC E2E failures also
+upload the recent `lxc-net` and dnsmasq journals. While one reservation keeps
+receiving a wrong lease duration, the regression requires another container to
+reserve an address, run its workload, and release its reservation without
+waiting for the first reservation's activation deadline.
+
+The PR LXC workflow captures DHCP/ARP packets and samples published reservations,
+dnsmasq arguments and leases, container MAC/address settings, and host networking
+once per second during the Rust network suites. Packet capture uses two rotating
+5 MB files. A capability-suite failure triggers two parallel and two serial
+diagnostic reruns on the same runner, each with its own capture directory.
+The original failure remains a failed gate even if every diagnostic rerun passes.
+Address regressions still run after a capability-suite failure. Failure artifacts
+include these captures and the complete boot journal for `lxc-net` and dnsmasq.
+Manual workflow dispatch with `reproduce_dhcp=true` runs the diagnostic reruns
+and uploads their artifacts even when the initial tests pass.
 
 Bubblewrap's build and scheduled validation run
 `run_bwrap_capabilities_test.sh` as both root and an unprivileged user. The
