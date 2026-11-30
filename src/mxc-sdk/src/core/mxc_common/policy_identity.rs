@@ -328,7 +328,10 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         // The implicit default is serde-skipped but changes the granted policy;
         // emit it only when set so existing hashes are preserved.
         if policy.default_enumerate_visible_services {
-            policy_map.insert("default_enumerate_visible_services".into(), Value::Bool(true));
+            policy_map.insert(
+                "default_enumerate_visible_services".into(),
+                Value::Bool(true),
+            );
         }
     }
     root.insert("policy".into(), policy_value);

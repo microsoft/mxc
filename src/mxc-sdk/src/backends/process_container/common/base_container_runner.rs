@@ -3579,7 +3579,9 @@ mod tests {
         for enumerate_visible in [false, true] {
             let mut request = ExecutionRequest::default();
             request.policy.enumerate_visible_services = Some(enumerate_visible);
-            assert!(!BaseContainerRunner::can_backend_service_request(&request).can_service_request());
+            assert!(
+                !BaseContainerRunner::can_backend_service_request(&request).can_service_request()
+            );
         }
     }
 

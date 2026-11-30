@@ -4862,7 +4862,11 @@ mod tests {
     #[test]
     fn services_default_flag_is_set_only_for_dev_contract_processcontainer() {
         for (version, containment, expected) in [
-            ("1.1.0-alpha", "processcontainer", cfg!(target_os = "windows")),
+            (
+                "1.1.0-alpha",
+                "processcontainer",
+                cfg!(target_os = "windows"),
+            ),
             ("1.0.0", "processcontainer", false),
             ("0.9.0-alpha", "processcontainer", false),
             ("1.0.0", "process", false),
