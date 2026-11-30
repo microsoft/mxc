@@ -24,8 +24,9 @@ No token fallback changes, authentication providers/caches, token persistence, i
 
 ## Proposed behavior
 
-Provision accepts an optional `w365Agents.provision.poolId`; explicit null, empty, malformed or nil GUIDs remain rejected.
-`userObjectId` remains required and non-nil under existing backend validation. An explicit pool is fetched directly and never replaced.
+Provision accepts an optional `w365Agents.provision.poolId`; explicit null, empty and malformed GUIDs remain rejected.
+This proposal additionally rejects nil pool/user GUIDs and makes `userObjectId` required, including for `Local` sessions.
+These are intentional development-behavior changes, not existing validation. An explicit pool is fetched directly and never replaced.
 Otherwise list assigned pools in service order; empty lists and exhausted candidates fail explicitly.
 
 Provision requires a caller-supplied `W365A_GRAPH_TOKEN`, separate from CP/DP credentials.
@@ -64,6 +65,12 @@ Every other backend is unaffected and gains no discovery or routing-store depend
 Only the development contract makes `poolId` optional; parsers preserve omission versus invalid input.
 The [API proposal](api.md) describes this caller-visible request-contract change, not a new typed SDK authoring API.
 Published contracts, public SDK signatures/types and opaque IDs do not change.
+**Breaking development behavior:** explicit-pool requests that previously omitted `userObjectId`,
+including `Local` sessions, will now fail before discovery or checkout. Nil pool/user GUIDs that
+previously passed validation will also fail. Callers must supply a valid non-nil `userObjectId`
+and use a non-nil explicit pool ID or omit `poolId` for discovery.
+Approval of this proposal must explicitly accept these restrictions for the experimental
+`1.1.0-alpha` W365 flow; they are not a claim of backward-compatible validation.
 Existing-ID operations now require a matching local routing record; old or cross-machine IDs fail explicitly, without import or implicit rediscovery.
 
 ## Design and security
@@ -103,6 +110,9 @@ describes build/SDK jobs; `Validation.Tests.Scheduled.yml` reuses native build j
 
 - Omitted/explicit pool: assert list order/direct fetch, null/invalid rejection,
   no checkout for nonpositive capacity, and explicit errors for malformed metadata.
+- Replace existing omitted-`userObjectId` success cases, including `Local` sessions,
+  with rejection before Graph/checkout; assert nil pool/user GUID rejection and
+  successful explicit-pool/discovery requests with a valid non-nil user identity.
 - Definitive rejection versus timeout/uncertain allocation: assert permitted
   failover only, and no second checkout after uncertainty or persistence failure.
 - Fresh-process lifecycle: assert saved full paths/queries are used, no Graph or

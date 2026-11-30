@@ -59,8 +59,8 @@ see the [original declarations](../1615-w365a-backend/api.md#proposed-signatures
 | `w365Agents.provision.poolId` omitted | Discover assigned pools in service order under the feature design's selection rules. |
 | Valid explicit non-nil pool GUID | Fetch and target that pool only; never switch to another. |
 | Explicit null, empty or malformed pool GUID | Reject during contract parsing; null is not omission. |
-| Explicit nil pool GUID | Reject during backend validation, before discovery or checkout. |
-| `userObjectId` | Existing backend requirement remains: present, valid and non-nil. |
+| Explicit nil pool GUID | Newly rejected during backend validation, before discovery or checkout. |
+| `userObjectId` | Newly required, including for `Local` sessions; must be valid and non-nil. Missing/nil values fail backend validation before discovery or checkout. |
 
 No new results, SDK-specific behavior, discovery API or cancellation semantics.
 Existing errors remain Rust `Error`, .NET `MxcException` and Node `MxcError`.
@@ -75,6 +75,14 @@ The JSON input maps directly to `w365Agents.provision.poolId` in the mutable
 null is an explicit invalid value in every SDK. No typed SDK default is added.
 Published contracts, opaque IDs and unrelated behavior remain unchanged.
 
+**Breaking development behavior:** existing Dev JSON calls with an explicit pool
+and no `userObjectId` previously succeeded, including `Local` sessions; they will
+now fail. Nil pool/user GUID rejection is also new. Callers must add a valid non-nil
+`userObjectId` and replace a nil explicit pool GUID with a valid non-nil pool GUID
+or omit `poolId` for discovery. These intentional restrictions require explicit
+maintainer approval for the experimental `1.1.0-alpha` flow; unchanged SDK signatures
+do not imply unchanged request behavior.
+
 For runtime differences, see [saved-routing compatibility](README.md#contracts-apis-and-compatibility).
 Backend support and execution modes remain [as specified](README.md#execution-and-container-lifecycle-support).
 No authentication fallback/provider changes or endpoint overrides are proposed.
@@ -83,7 +91,9 @@ No authentication fallback/provider changes or endpoint overrides are proposed.
 
 Extend the [existing native/Node/.NET fixture plan](README.md#acceptance-criteria-and-validation-plan)
 to assert omitted-pool discovery, explicit-pool targeting and null/empty/malformed/nil
-rejection through Dev JSON APIs; missing/nil `userObjectId` must still fail before checkout.
+rejection through Dev JSON APIs. Update existing omitted-`userObjectId` success cases,
+including `Local`, to assert the newly required failure before Graph/checkout.
+Verify that adding a valid non-nil user identity allows both explicit-pool and discovery flows.
 Reuse existing error conversion and disposal coverage; no new declaration tests are needed.
 Update provision JSON in affected SDK examples and the canonical W365 guide.
 No versioned SDK signature/type reference changes are needed. Runtime validation is deferred to implementation.
