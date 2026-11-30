@@ -113,7 +113,7 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         // to the calling process's PFN itself, so MXC does no PFN detection of
         // its own; a non-empty id is used as-is.
         let (provisioned, _manager) =
-            manager::add_user(config.app_id.as_deref()).map_err(map_lifecycle_error)?;
+            manager::add_user(false, config.app_id.as_deref()).map_err(map_lifecycle_error)?;
 
         // `appId` rides inside the id so later phases can recover exactly what
         // the caller supplied at provision. Metadata deliberately does not echo
@@ -140,7 +140,8 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         _config: Option<()>,
     ) -> Result<StartResult<()>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
-        let manager = manager::open_manager(&agent_user_name).map_err(map_lifecycle_error)?;
+        let manager =
+            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
         manager.start_session().map_err(map_lifecycle_error)?;
         Ok(StartResult { metadata: None })
     }
@@ -152,7 +153,8 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         _config: Option<()>,
     ) -> Result<StopResult<()>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
-        let manager = manager::open_manager(&agent_user_name).map_err(map_lifecycle_error)?;
+        let manager =
+            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
         let stopped = manager.stop_session();
         log_sandbox_torn_down(
             &mut Logger::inherit_thread_diagnostic_sink(),
@@ -174,7 +176,8 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         _config: Option<()>,
     ) -> Result<DeprovisionResult<()>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
-        let manager = manager::open_manager(&agent_user_name).map_err(map_lifecycle_error)?;
+        let manager =
+            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
         let deprovisioned = manager.deprovision_agent_user();
         log_sandbox_torn_down(
             &mut Logger::inherit_thread_diagnostic_sink(),
@@ -303,7 +306,8 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         stdio: ExecStdio,
     ) -> Result<ExecHandle, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
-        let manager = manager::open_manager(&agent_user_name).map_err(map_lifecycle_error)?;
+        let manager =
+            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
 
         match stdio {
             ExecStdio::Relayed => {
@@ -359,7 +363,8 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         size: PtySize,
     ) -> Result<Box<dyn SandboxProcess>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
-        let manager = manager::open_manager(&agent_user_name).map_err(map_lifecycle_error)?;
+        let manager =
+            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
         spawn_existing_session_pty(manager, request, size)
     }
 }
