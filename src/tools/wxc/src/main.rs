@@ -972,12 +972,8 @@ fn main() {
     // `getPlatformSupport()` on every first call. It does not spawn a
     // sandbox.
     //
-    // It does activate WinRT: `isolation_session_available()` resolves the
-    // IsolationSession activation factory. That probe owns and releases its
-    // own COM apartment, so it neither needs nor disturbs the process-wide
-    // init below — this ordering is not a claim that the probe is COM-free.
-    //
-    // Run before COM initialization and console-handler installation.
+    // The IsolationSession probe can activate WinRT and manages its own COM
+    // apartment. Run before console-handler installation.
     if cli.probe {
         let request = if let Some(decoded) = decoded_config.as_ref() {
             // Parse using the existing pipeline but route logger output to
@@ -1023,19 +1019,7 @@ fn main() {
         return;
     }
 
-    // Initialize COM/WinRT for backends that use WinRT APIs (Isolation Session).
-    // COINIT_MULTITHREADED is benign for backends that don't use COM.
-    //
-    // SAFETY: `CoInitializeEx` is sound to call once at process start before
-    // any WinRT or COM activation. `pvReserved` must be `None` per the API
-    // contract. The return value is intentionally ignored — repeat-init
-    // outcomes (`S_FALSE`, `RPC_E_CHANGED_MODE`) are benign here.
-    let _ = unsafe {
-        windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_MULTITHREADED,
-        )
-    };
+    // Backend and shared Windows code initialize COM only where required.
 
     #[cfg(target_os = "windows")]
     if let Err(error) = install_executor_ctrl_handler() {
@@ -1146,8 +1130,7 @@ fn main() {
         }
     }
 
-    // --probe is handled at the top of `main` (before COM init) for
-    // SDK first-call latency. See note there.
+    // --probe is handled at the top of `main` for SDK first-call latency.
 
     // Initialize diagnostics before unpacking the input so lifecycle source
     // and decode failures use the same envelope contract as parser failures.

@@ -60,6 +60,8 @@ pub(crate) mod config_contract_adapters;
 #[cfg(target_os = "windows")]
 pub mod api_set;
 #[cfg(target_os = "windows")]
+pub(crate) mod com_apartment;
+#[cfg(target_os = "windows")]
 pub mod diagnostic;
 #[cfg(target_os = "windows")]
 pub mod filesystem_security;

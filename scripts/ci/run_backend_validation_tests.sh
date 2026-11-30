@@ -59,9 +59,14 @@ case "$backend" in
         MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1 bash "$test_script_root/run_bwrap_all_tests.sh"
 
         if ! sudo -n true 2>/dev/null; then
-            echo "Bubblewrap CI requires passwordless sudo for root capability" \
+            echo "Bubblewrap CI requires passwordless sudo for root identity, capability" \
                  "and inbound default-deny tests." >&2
             exit 2
+        fi
+        if ! sudo -n env LXC_EXEC="$release_directory/lxc-exec" \
+            bash "$test_script_root/run_bwrap_identity_rejection_test.sh"; then
+            echo "The Bubblewrap root identity rejection test failed or skipped." >&2
+            exit 1
         fi
         capability_log="$(mktemp)"
         if ! sudo -n env LXC_EXEC="$release_directory/lxc-exec" \
@@ -75,6 +80,26 @@ case "$backend" in
             exit 1
         fi
         rm -f "$capability_log"
+        for script in run_bwrap_dns_test.sh run_bwrap_resolver_isolation_test.sh \
+            run_bwrap_root_lifetime_test.sh; do
+            if ! sudo -n env LXC_EXEC="$release_directory/lxc-exec" \
+                bash "$test_script_root/$script"; then
+                echo "The Bubblewrap root test $script failed or skipped." >&2
+                exit 1
+            fi
+        done
+        for case in root_sdk_streaming_and_pty_use_mapped_identity \
+            root_backend_hostname_pin_uses_mapped_identity \
+            root_resolver_inputs_use_mapped_identity \
+            root_missing_denied_path_overlay_uses_mapped_identity \
+            root_launch_fails_closed_when_the_watchdog_cannot_open_the_sandbox \
+            root_launch_fails_closed_when_the_watchdog_cannot_signal_the_sandbox \
+            root_account_lookups_stop_at_the_validation_deadline; do
+            identity_test="backend_modules::bubblewrap::common::identity::tests::$case"
+            "$binary_directory/mxc-filesystem-probe-tests" --list --ignored --exact "$identity_test" \
+                | grep -Fx "$identity_test: test"
+            sudo -n "$binary_directory/mxc-filesystem-probe-tests" --ignored --exact "$identity_test"
+        done
 
         # A skip here means a prerequisite is missing on the runner, not that
         # the assertion passed. Translate it into an explicit failure so the
@@ -104,6 +129,7 @@ case "$backend" in
             wxc_e2e_tests_e2e_lxc_network_capability:failed_startup_waits_for_cleanup_after_one_minute \
             wxc_e2e_tests_e2e_lxc_network_capability:successful_startup_does_not_time_out_the_workload \
             wxc_e2e_tests_e2e_lxc_static_network:existing_containers_keep_their_static_network_configuration \
+            wxc_e2e_tests_e2e_lxc_static_network:address_reservation_retries_activation_without_accepting_mismatches \
             wxc_e2e_tests_e2e_lxc_static_network:ctrl_c_during_address_acquisition_removes_temporary_host_networking \
             streaming_lxc:streaming_lxc_delivers_termination_signals_despite_host_mask; do
             executable="$release_directory/${regression%%:*}"
