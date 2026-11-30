@@ -882,12 +882,8 @@ impl BaseContainerRunner {
 
         // STARTUPINFOW -- in pipe mode, pass parent handles via STARTF_USESTDHANDLES
         // so child output streams directly to the SDK caller.
-        let mut desktop_wide = request.desktop.as_deref().map(string_util::to_wide);
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: desktop_wide
-                .as_mut()
-                .map_or(PWSTR::null(), |desktop| PWSTR(desktop.as_mut_ptr())),
             dwFlags: if pipe_mode {
                 STARTF_USESTDHANDLES
             } else {

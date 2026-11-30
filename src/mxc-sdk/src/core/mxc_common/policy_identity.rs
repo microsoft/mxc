@@ -253,7 +253,6 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         requested_sandbox_kind: _excluded_requested_sandbox_kind,
         container_id,
         working_directory,
-        desktop,
         script_timeout,
         containment,
         lifecycle,
@@ -298,9 +297,6 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         Value::String(containment.wire_name().to_string()),
     );
     root.insert("containerId".into(), Value::String(container_id.clone()));
-    if let Some(desktop) = desktop {
-        root.insert("desktop".into(), Value::String(desktop.clone()));
-    }
     root.insert(
         "workingDirectory".into(),
         Value::String(working_directory.clone()),
@@ -601,19 +597,6 @@ mod tests {
         let enabled = policy_hash(&request);
         assert_ne!(baseline, disabled);
         assert_ne!(disabled, enabled);
-    }
-
-    #[test]
-    fn desktop_selection_changes_policy_identity_without_changing_omitted_projection() {
-        let mut request = request();
-        let baseline = policy_hash(&request);
-        assert!(policy_projection(&request).get("desktop").is_none());
-        request.desktop = Some("winsta0\\PrivateDesktop".to_string());
-        assert_ne!(baseline, policy_hash(&request));
-        assert_eq!(
-            policy_projection(&request)["desktop"],
-            "winsta0\\PrivateDesktop"
-        );
     }
 
     #[test]

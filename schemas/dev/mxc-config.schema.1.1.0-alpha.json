@@ -1244,10 +1244,6 @@
           "description": "Optional working directory.",
           "type": "string"
         },
-        "desktop": {
-          "description": "Existing desktop for a Windows ProcessContainer launch, optionally qualified by window station.",
-          "type": "string"
-        },
         "env": {
           "description": "Optional environment entries encoded as `KEY=VALUE` strings.\n\nOmitted gives the backend's default environment; supplied (including as an empty array) is used verbatim unless `inheritDefaultEnv` is set.",
           "items": {

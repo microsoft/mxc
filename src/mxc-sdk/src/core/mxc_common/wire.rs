@@ -84,8 +84,6 @@ pub struct Process {
     /// fallback; LXC/WSL use the container root; NanVix and Hyperlight reject a
     /// working directory outright. See `docs/schema.md` ("Working Directory").
     pub cwd: Option<String>,
-    /// Existing desktop selected for a Windows ProcessContainer launch.
-    pub desktop: Option<String>,
     /// Environment variables as `"KEY=VALUE"` strings.
     ///
     /// Omit the field to give the child the backend's default environment (on

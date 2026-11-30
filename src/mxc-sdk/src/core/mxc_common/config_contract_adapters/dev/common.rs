@@ -9,7 +9,6 @@ pub(super) fn convert_process(value: contract::Process) -> wire::Process {
     let contract::Process {
         command_line,
         cwd,
-        desktop,
         env,
         inherit_default_env,
         timeout,
@@ -17,7 +16,6 @@ pub(super) fn convert_process(value: contract::Process) -> wire::Process {
     wire::Process {
         command_line: Some(command_line.into_inner()),
         cwd: cwd.into_option(),
-        desktop: desktop.into_option(),
         env: env.into_option(),
         inherit_default_env: inherit_default_env.into_option(),
         timeout: timeout.into_option(),

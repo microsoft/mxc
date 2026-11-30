@@ -89,40 +89,6 @@ functions take NUL-terminated UTF-8 JSON strings. The schemas specify fields
 and values; backend validation checks whether the requested policy can run.
 For full lifecycle examples, see [container lifecycle JSON requests](#container-lifecycle-json-requests).
 
-### Private desktops (development contract only)
-
-Version `1.1.0-alpha` accepts optional `process.desktop` for Windows
-ProcessContainer launches:
-
-```json
-{
-    "version": "1.1.0-alpha",
-    "containment": "processcontainer",
-    "process": {
-        "commandLine": "example.exe",
-        "desktop": "winsta0\\MyPrivateDesktop"
-    },
-    "ui": { "disable": false }
-}
-```
-
-The value names an existing desktop, optionally qualified as
-`windowStation\desktop`. The caller creates and owns the desktop, keeps it alive
-while the workload uses it, and grants the sandbox token the required access.
-MXC does not create or switch desktops, change their permissions, or fall back
-to the default desktop when an explicit selection fails. Desktop initialization
-can fail after process creation; inspect the workload's exit code as well.
-
-Omission preserves existing behavior: BaseContainer uses the caller's desktop,
-while the legacy AppContainer runner selects `winsta0\default`. Empty,
-whitespace-only, and NUL-containing names are rejected. Other containment
-backends reject this setting. Desktop selection does not relax UI restrictions
-or the Win32k mitigation; GUI workloads also require `ui.disable: false`.
-Same-session launches are supported; the OS broker substitutes its default
-desktop when the caller impersonates a different Windows session.
-
-Published contracts and the high-level V1 SDKs do not yet expose this setting.
-
 ### Service enumeration (development contract only)
 
 Version `1.1.0-alpha` supports native Windows ProcessContainer service enumeration:

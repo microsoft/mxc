@@ -591,10 +591,6 @@ export interface Process {
    */
   cwd?: string;
   /**
-   * Existing desktop for a Windows ProcessContainer launch, optionally qualified by window station.
-   */
-  desktop?: string;
-  /**
    * Optional environment entries encoded as `KEY=VALUE` strings.
    *
    * Omitted gives the backend's default environment; supplied (including as an empty array) is used verbatim unless `inheritDefaultEnv` is set.
@@ -675,7 +671,7 @@ export interface ProcessContainerNetwork {
  */
 export interface ProcessContainerServices {
   /**
-   * Allow enumeration of services visible to the sandbox. Omission defaults to false.
+   * Allow enumeration of services visible to the sandbox. When omitted, BaseContainer defaults to true on hosts that support PSEC 1.3; set false to opt out.
    */
   enumerateVisible?: boolean;
 }

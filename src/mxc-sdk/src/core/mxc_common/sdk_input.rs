@@ -169,7 +169,6 @@ impl SdkStateAwareInput {
             process: self.process.map(|process| wire::Process {
                 command_line: Some(process.command_line),
                 cwd: process.cwd,
-                desktop: None,
                 env: process.env,
                 inherit_default_env: process.inherit_default_env,
                 timeout: process.timeout,

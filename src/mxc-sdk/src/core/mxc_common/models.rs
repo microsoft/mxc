@@ -1106,8 +1106,6 @@ pub struct ExecutionRequest {
     pub inherit_default_env: bool,
     pub script_code: String,
     pub working_directory: String,
-    /// Existing desktop for Windows ProcessContainer; omission preserves the runner's default.
-    pub desktop: Option<String>,
     pub script_timeout: u32,
     /// Which containment backend to use. Default: ProcessContainer.
     pub containment: ContainmentBackend,
