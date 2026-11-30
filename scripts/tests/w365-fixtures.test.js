@@ -218,10 +218,9 @@ test("Windows workspace suites preserve release features and run independently o
     /      - name: (Build|Build module lifetime regression fixture|Test)\r?\n        run: ([\s\S]*?)(?=\r?\n\r?\n|$)/g
   )].map(([, name, command]) => [name, command.replace(/\s+/g, " ").trim()]);
   assert.deepEqual(commands(tests), [
-    ["Build", 'cargo build --locked --release --target ${{ matrix.target }} --no-default-features --features "${{ matrix.features }}"'],
     ["Test", 'cargo test --locked --release --target ${{ matrix.target }} --no-default-features --features "${{ matrix.features }}"'],
   ]);
-  assert.doesNotMatch(tests, /cargo build[^\r\n]*--example/);
+  assert.doesNotMatch(tests, /cargo build/);
   assert.doesNotMatch(tests, /fixture-build-result|FIXTURE_RESULT|windows-module-lifetime-fixture/);
   const testPosition = tests.indexOf("      - name: Test\n");
   const fixturePosition = tests.indexOf("      - name: Require the fixture library and debug symbols\n");
