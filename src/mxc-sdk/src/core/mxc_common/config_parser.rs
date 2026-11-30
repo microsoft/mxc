@@ -1644,7 +1644,7 @@ fn normalize_common_request_ir(
 
         process_container_network = ac.network;
         if let Some(services) = ac.services {
-            policy.enumerate_visible_services = Some(services.enumerate_visible.unwrap_or(false));
+            policy.enumerate_visible_services = services.enumerate_visible;
         }
     }
 
@@ -4834,7 +4834,7 @@ mod tests {
     fn services_policy_normalizes_without_exposing_capability() {
         for (section, expected) in [
             ("{}", None),
-            (r#"{"services":{}}"#, Some(false)),
+            (r#"{"services":{}}"#, None),
             (r#"{"services":{"enumerateVisible":false}}"#, Some(false)),
             (r#"{"services":{"enumerateVisible":true}}"#, Some(true)),
         ] {
