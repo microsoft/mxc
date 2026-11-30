@@ -308,8 +308,9 @@ The v1.0 contract preserves the v0.9 request roots and canonical field/value
 spellings, but removes the legacy `appcontainer`, `appContainer`, and
 `macos_sandbox` aliases. They remain rejected throughout the v1 contract line.
 Features that exist only in mutable v1.1 development, including Windows Sandbox
-provision, Seatbelt `captureDenials`, and the `vm`, `microvm`, and `hyperlight`
-one-shot surfaces, are not accepted by v1.0.
+provision, Seatbelt `captureDenials`, `customMachLookups`,
+`customMachRegisters`, `customIoKits`, and `customPosixShm`, and the `vm`,
+`microvm`, and `hyperlight` one-shot surfaces, are not accepted by v1.0.
 
 ### Trust boundary vs schema defaults
 
@@ -368,6 +369,97 @@ with `policy_validation` before it creates a session or container. Omit the
 field or set it to `"linux"`.
 
 This fail-closed exception applies within V1 and does not require a new
+versioned API surface.
+
+### Servicing exception: Seatbelt settings take precedence over `guiAccess`
+
+In every contract version, Seatbelt settings now take precedence over
+`seatbelt.guiAccess`, whether they are written in the config or omitted and
+left at a denying default. Previously `guiAccess` silently overrode them; this
+change is intentional.
+
+- `nestedPty: false` blocks PTY creation. `nestedPty` defaults to `true`.
+- `keychainAccess: false` or an omitted `keychainAccess` blocks the Keychain
+  servers.
+- `ui.clipboard: "none"` or an omitted `ui.clipboard` blocks every
+  `com.apple.pasteboard.` server.
+- `readonlyPaths` and `deniedPaths` entries at or inside `/private/tmp` and
+  `/private/var/folders` apply. The same holds for `keychainAccess: true` and
+  its `~/Library/Keychains` and `/private/var/folders` grants. A read-only
+  parent folder doesn't block these grants.
+
+In `captureDenials` `"allow"` mode, omitted settings allow and report access
+instead, so the report shows what they would block.
+
+This exception applies within V1 and does not require a new versioned API
+surface.
+
+### Security-servicing exception: Bubblewrap root identity
+
+Bubblewrap root launches use administrator-reserved subordinate UID/GID
+ranges instead of exposing host root ownership to the workload. This applies
+to all supported contracts and SDK entrypoints, including V1. Root callers
+must provision the ranges and filesystem access for the mapped identity;
+missing or conflicting allocations reject startup. Unprivileged callers
+retain their existing identity behavior.
+
+For existing V1 root callers, workloads now run as sandbox UID/GID 1000
+without supplementary groups or capabilities, so commands that need root
+inside the sandbox fail. Root-only grants are rejected before launch, and
+files created through writable grants belong to the mapped host identity.
+Root launches also require Linux 5.3 or later, and root launches with private
+networking require slirp4netns to confine itself before it relays traffic.
+Before upgrading, reserve the ranges and give the mapped identity access to
+each granted path.
+
+This containment correction does not change request JSON or add SDK fields.
+See [Bubblewrap root callers](../../backends/bwrap/bubblewrap-backend.md#root-callers)
+for prerequisites and ownership semantics.
+
+### Security-servicing exception: WSLc lifecycle bridged networking
+
+Bridged WSLc container lifecycle sandboxes in one session shared WSLC's
+default `bridge` network, so a sandbox could connect to every other bridged
+sandbox in that session, including sandboxes other callers placed in the
+implicit session. Each bridged sandbox now joins a network of its own, so V1
+callers lose container-to-container traffic between sandboxes. A sandbox can
+still reach another sandbox's mapped ports through the session VM. Outbound
+access, DNS, and port mappings from Windows are unchanged. See
+[Bridged networking](../../backends/wslc/wslc-state-aware.md#bridged-networking).
+
+No V1 SDK can name a session, so every bridged sandbox a V1 caller creates
+shares the implicit session, and these limits apply to it:
+
+- A session holds at most 256 bridged sandboxes.
+- A sandbox can't reach hosts outside the session VM at addresses in its
+  session's sandbox networks, which are allocated from `10.231.0.0/16`.
+- Bridged sandboxes need WSL 3.0.5, MXC's documented minimum. On an older
+  runtime that ran them before, a bridged provision now fails with
+  `backend_unavailable`.
+
+This security-servicing exception applies within V1 and does not require a new
+versioned API surface. The daemon control protocol moved to version 12, so a
+client refuses a daemon that would still use the shared network.
+
+### Approved behavior change: WSLc bridged host loopback
+
+On WSL 3.0.5 or later, bridged WSLc containers reach TCP services on Windows
+`127.0.0.1` at `host.wslc.internal`, in create-and-run execution and container
+lifecycle operations. A container is bridged when `network.egress.default`,
+`network.ingress.default`, and `network.ingress.hostLoopback` are all `allow`
+and it has no egress rules. Before, those containers couldn't reach Windows
+loopback. Now they reach every TCP port on Windows `127.0.0.1`, including other
+sandboxes' mapped ports. See
+[Network configuration](../../backends/wslc/wsl-container-getting-started.md#network-configuration).
+
+On older WSL, MXC creates the session without host loopback, so a bridged
+create-and-run container behaves as before. Bridged container lifecycle
+sandboxes already need WSL 3.0.5; see the previous section. No other policy
+gains host loopback: an isolated container has no network, and a container
+behind the built-in proxy reaches Windows loopback only with
+`hostLoopback: "allow"`.
+
+This approved behavior change applies within V1 and does not require a new
 versioned API surface.
 
 ### Shipped vs Experimental

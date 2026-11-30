@@ -285,14 +285,53 @@ that can be executed independently.
 
     "seatbelt": {                          // macOS Seatbelt settings (macOS only)
         "profileOverride": null,           // Optional raw TinyScheme profile (escape hatch)
-        "guiAccess": false,                // Allow GUI Mach services / IOKit / pty for window-drawing apps
+        "guiAccess": false,                // Allow GUI Mach services / IOKit for window-drawing apps
         "nestedPty": true,                 // Allow inner process to allocate its own pty (posix_openpt)
         "keychainAccess": false,           // Allow Keychain via securityd / trustd / cfprefsd / lsd.*
-        "extraMachLookups": [],            // Additional Mach service global-names the inner process may resolve
+        "extraMachLookups": [],            // Additional Mach service global-names the inner process may resolve.
+                                           // Deprecated in 1.1.0-alpha: use customMachLookups.allow
+        "customMachLookups": {             // 1.1.0-alpha: Mach services the process may look up.
+                                           // Replaces guiAccess's lookup grant when present.
+            "default": "deny",             // "deny" (default) or "allow" (grant all except deny)
+            "allow": ["com.apple.fonts*"], // Exact names; a trailing * matches a prefix
+            "deny": []                     // Always blocked, even with default "allow"
+        },
+        "customMachRegisters": {           // 1.1.0-alpha: Mach services the process may register.
+                                           // Replaces guiAccess's register grant per block present.
+            "global": {                    // Names published through launchd
+                "default": "deny",         // "deny" (default) or "allow" (grant all except deny)
+                "allow": ["com.example.MyApp.*"], // Exact names; a trailing * matches a prefix
+                "deny": []                 // Always blocked, even with default "allow"
+            },
+            "local": {                     // Names visible only inside the process
+                "default": "deny",
+                "allow": [],
+                "deny": []
+            }
+        },
+        "customIoKits": {                  // 1.1.0-alpha: IOKit user-client classes the process may open.
+                                           // Replaces guiAccess's IOKit grant when present.
+            "default": "deny",             // "deny" (default) or "allow" (grant all except deny)
+            "allow": ["IOSurfaceRootUserClient"], // Class names; a trailing * matches a prefix
+            "deny": []                     // Always blocked, even with default "allow"
+        },
+        "customPosixShm": {                // 1.1.0-alpha: POSIX shared memory names (max 31 bytes).
+                                           // Replaces guiAccess's shared memory grant when present.
+            "default": "deny",             // "deny" (default), "read", "readWrite", "create", or "own"
+            "read": [],                    // Only read. A trailing * matches a prefix
+            "readWrite": [],               // Only read and write
+            "create": [],                  // Only read, write, and create
+            "own": ["/com.example.MyApp.*"], // Read, write, create, and delete
+            "deny": []                     // Always blocked
+        },
         "captureDenials": {                // 1.1.0-alpha: record what the sandbox blocked.
                                            // Not combinable with profileOverride.
-            "mode": "block",               // "block" (default) or "allow" (default-denied access is
-                                           // allowed and recorded; explicit denies still apply)
+            "mode": "block",               // "block" (default): blocked access is recorded.
+                                           // "allow": access that is usually blocked by a 
+                                           // "default" value or an omitted setting 
+                                           // (except hostLoopback) is allowed and recorded. 
+                                           // Everything else still blocks; see the
+                                           // Seatbelt guide's Learning mode section.
             "outputPath": "~/denials.json",// Absolute or ~/ path; parent dir must exist. Omit for a
                                            // temp file. Actual path is printed on stderr.
             "retainEtl": false             // Keep the raw log as a .seatbelt.log and report its
@@ -338,6 +377,25 @@ that can be executed independently.
 > to MXC and is not a declared JSON request or response field. See
 > [Container lifecycle architecture](development/architecture/container-lifecycle.md)
 > and [telemetry architecture](development/architecture/telemetry.md).
+
+### IsolationSession Command-Line Quoting
+
+IsolationSession normally runs `process.commandLine` as
+`cmd.exe /c <commandLine>`, without adding quotes around the command.
+When the command starts with `"` (after any leading spaces or tabs), `cmd`
+normally removes the first and last quotes; see `cmd /?` for the exceptions.
+
+For execution without a caller-controlled terminal, adding an extra pair of
+outer quotes is a workaround for this bug. A fix is planned for a future
+major release, when IsolationSession will add these quotes automatically.
+When upgrading to that release, remove the extra outer quotes added for this
+workaround; keep quotes required around program paths and arguments.
+
+Caller-controlled terminal operations (such as Rust's `v1::spawn_with_pty`)
+prepend startup commands, so the supplied command's opening quote is not
+subject to this removal. Do not add the workaround quotes for these
+operations; they can break otherwise valid commands. Ordinary execution
+through `wxc-exec` can still be affected even when attached to a console.
 
 ### Working Directory
 
@@ -416,6 +474,16 @@ The `filesystem` section defines path access policy shared across backends:
 | `readonlyPaths` | string[] | `[]` | Paths the process can read but not write. |
 | `deniedPaths` | string[] | `[]` | Paths the process cannot access at all. |
 
+On Linux, Bubblewrap and LXC reject entries in these lists that contain a `..`
+path segment before creating a sandbox. Supply a fully resolved path without
+`..`. MXC does not remove parent segments automatically because symbolic links
+can change where they lead. This restriction applies to policy paths, not to
+paths used by the contained command.
+
+For these two backends, `.` segments and repeated `/` separators do not change
+parent/child policy precedence. Backslashes are filename characters, not path
+separators.
+
 Backend support for filesystem policy is described in each backend guide; see
 the [NVX capability table](backends/nvx/nvx.md#supported-operations-and-policy)
 for MicroVM. Backend-specific sections, including
@@ -431,6 +499,14 @@ The ProcessContainer-only `processContainer.filesystem` section contains:
 On Windows, `deniedPaths` is enforced natively when PSEC advertises
 `PSE_SUPPORT_FS_DENY`; on a host without it, a request with `deniedPaths` is
 rejected before execution.
+
+ProcessContainer requires fully qualified Windows paths in `readwritePaths`,
+`readonlyPaths`, `deniedPaths`, and `processContainer.filesystem.enumeratePaths`.
+Use an absolute drive path such as `C:\workspace\secret.txt` or a fully
+qualified UNC path. Relative paths such as `secret.txt`, `C:secret.txt`, and
+`\secret.txt` are rejected before execution, including during dry-run
+validation. Policy paths are not resolved against `process.cwd` or the
+launcher's working directory.
 
 Windows BaseContainer can also receive access through Windows permissions granted
 to `ALL_APPLICATION_PACKAGES`. An applicable explicit `deniedPaths` rule takes
@@ -488,7 +564,10 @@ timeout therefore cannot unload code beneath a blocked worker. If that lifetime
 protection cannot be established, the probe fails without starting a worker.
 
 On Unix, delegation uses the real UID/GID; a root-running LXC executor still
-checks root's access, not a pre-elevation user's access. These deadlines bound
+checks root's access, not a pre-elevation user's access. Bubblewrap root
+launches additionally check grants against the workload's mapped host UID/GID
+with no supplementary groups; see [root callers](backends/bwrap/bubblewrap-backend.md#root-callers).
+These deadlines bound
 policy probes, not total sandbox startup, backend mount operations, or workload
 I/O if the filesystem becomes unavailable after validation.
 

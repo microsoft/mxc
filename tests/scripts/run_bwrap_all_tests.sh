@@ -17,13 +17,15 @@ SKIPS=""
 # unsatisfiable.
 strict_exempt() {
     case "$1" in
-    "Bubblewrap Inbound Deny") return 0 ;;
+    "Bubblewrap Inbound Deny" | "Bubblewrap Identity Rejection" | "Bubblewrap Root Lifetime") return 0 ;;
     *) return 1 ;;
     esac
 }
 
-# The symlink-alias regression tests, which CI must not lose.
+# Regression tests that CI must not lose.
 declare -A LAST_LINES=(
+    ["Bubblewrap Workload Capabilities"]="Bubblewrap capability test complete: isolated, firewall, proxy."
+    ["Bubblewrap User Namespaces"]="Bubblewrap user-namespace test complete."
     ["Bubblewrap Baseline Aliases"]="Bubblewrap baseline-alias test complete."
     ["Bubblewrap Grant Aliases"]="Bubblewrap grant-alias test complete."
 )
@@ -40,18 +42,9 @@ check_line_endings() {
 
 check_line_endings
 
-# Deliberately a non-root suite. Several tests assert that the sandbox drops
-# its capabilities, which only holds when the launcher is unprivileged: under
-# sudo, bwrap runs as real root, CAPBND stays full, and those tests fail for a
-# reason that has nothing to do with the code under test. Refusing up front is
-# far clearer than two misleading failures halfway through.
-#
-# Root-only suites are run directly rather than from here, so that the two
-# requirements never have to be satisfied by the same invocation.
 if [ "$(id -u)" -eq 0 ]; then
     echo "ERROR: run this suite as an unprivileged user, not root."
-    echo "       Tests here assert that the sandbox drops its capabilities,"
-    echo "       which cannot hold when the launcher is already root."
+    echo "       Filesystem permission checks must not inherit root access."
     echo "       Root-only tests are run individually, for example:"
     echo "         sudo bash $SCRIPT_DIR/run_bwrap_inbound_deny_test.sh"
     exit 1
@@ -99,12 +92,16 @@ run_test() {
 }
 
 run_test "Basic Bubblewrap" "$SCRIPT_DIR/run_bwrap_basic_test.sh"
+run_test "Bubblewrap Workload Capabilities" "$SCRIPT_DIR/run_bwrap_capabilities_test.sh"
+run_test "Bubblewrap Identity Rejection" "$SCRIPT_DIR/run_bwrap_identity_rejection_test.sh"
+run_test "Bubblewrap Root Lifetime" "$SCRIPT_DIR/run_bwrap_root_lifetime_test.sh"
 run_test "Bubblewrap cwd advisory" "$SCRIPT_DIR/run_bwrap_cwd_advisory_test.sh"
 run_test "Bubblewrap Environment" "$SCRIPT_DIR/run_bwrap_environment_test.sh"
 run_test "Bubblewrap Filesystem" "$SCRIPT_DIR/run_bwrap_filesystem_test.sh"
 run_test "Bubblewrap Read-Only Denial" "$SCRIPT_DIR/run_bwrap_readonly_denial_test.sh"
 run_test "Bubblewrap Version Gate" "$SCRIPT_DIR/run_bwrap_version_gate_test.sh"
 run_test "Bubblewrap Terminal Isolation" "$SCRIPT_DIR/run_bwrap_terminal_isolation_test.sh"
+run_test "Bubblewrap User Namespaces" "$SCRIPT_DIR/run_bwrap_user_namespace_test.sh"
 run_test "Bubblewrap Teardown" "$SCRIPT_DIR/run_bwrap_teardown_test.sh"
 run_test "Bubblewrap Provider Loss" "$SCRIPT_DIR/run_bwrap_provider_loss_test.sh"
 run_test "Bubblewrap Object Validation" "$SCRIPT_DIR/run_bwrap_filesystem_object_test.sh"

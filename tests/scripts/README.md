@@ -137,12 +137,23 @@ overrides are assigned only to child processes, never to the invoking shell.
 
 | Script | Description | Extra prerequisites |
 |--------|-------------|---------------------|
-| `run_bwrap_all_tests.sh` | All Bubblewrap tests | `lxc-exec`, `bwrap`, Python 3 for terminal isolation |
+| `run_bwrap_all_tests.sh` | All Bubblewrap tests | `lxc-exec`, `bwrap`, Python 3 |
+| `run_bwrap_capabilities_test.sh` | Workload capability removal, refusal when the capability drop is blocked, root UID/GID mapping and grant checks (including a root caller without `CAP_KILL`), the root network supervisor's user namespace, root slirp4netns confinement with the host mount table unchanged, read-only mount protection, firewall tamper resistance, and supervisor networking in all three modes; CI runs as both root and non-root | `lxc-exec`, Python 3, Bubblewrap network prerequisites, x86_64 or aarch64; root runs require reserved subordinate allocations and `setpriv` |
+| `run_bwrap_identity_rejection_test.sh` | Rejection of missing, malformed, unsafe, overlapping, and account-conflicting root allocations against fixed private account databases and a launching baseline, of failed or truncated `getent` results through a `PATH` shim, and of mixed real/effective UIDs and shifted or single-ID user namespaces | Root, `lxc-exec`, Python 3, Bubblewrap, util-linux, `getent`; does not modify host allocation files |
+| `run_bwrap_root_lifetime_test.sh` | No root workload process, including one left in the background, outlives a normal exit, a process timeout, `SIGTERM`/`SIGKILL` of `lxc-exec`, or `SIGKILL` of its process group, in isolated and firewall modes, with and without `CAP_KILL`; each case runs in its own PID namespace | Root, reserved subordinate allocations, `lxc-exec`, Python 3, `setpriv`, `unshare`, Bubblewrap network prerequisites |
 | `run_lxc_all_tests.sh` | All LXC tests | `lxc-exec`, LXC stack, root |
+| `run_lxc_host_network_rejection_test.sh` | Rejects `lxc.net.0.type = none` before startup | `lxc-exec`, LXC stack, root |
 | `run_seatbelt_all_tests.sh` | All Seatbelt tests; missing prerequisites are failures rather than skips | macOS, `mxc-exec-mac`, unprivileged user, backend prerequisites |
 
 Individual `run_bwrap_*.sh`, `run_lxc_*.sh`, and `run_seatbelt_*.sh` scripts
 run focused backend suites; the aggregate scripts above are what CI dispatches to.
+
+The Bubblewrap capability test still runs its isolated and proxy cases when
+no suitable host IPv4 address is available for the firewall fixture. It reports
+the firewall case as skipped and returns 77 after the remaining cases, or 1
+if any case fails. A complete run ends with
+`Bubblewrap capability test complete: isolated, firewall, proxy.`, and CI
+requires that exact line.
 
 Not every script runs in CI: several depend on local OS features such as
 Windows Sandbox, WHP, proxy setup, or stress-test duration. The ones CI does
@@ -184,6 +195,10 @@ capabilities or listeners fail the job rather than silently skipping cases.
 scripts\ci\run_backend_validation_tests.ps1 -Backend process `
     -BinaryDirectory <dir> -Architecture x64
 ```
+
+For `wslc`, the Node lifecycle and .NET suites run only with
+`-AllowMachineMutation`, because their cleanup stops every `wslcsession.exe` on
+the host, including WSLC sessions MXC did not start. CI passes it.
 
 ```bash
 scripts/ci/run_backend_validation_tests.sh bubblewrap <binary-directory>

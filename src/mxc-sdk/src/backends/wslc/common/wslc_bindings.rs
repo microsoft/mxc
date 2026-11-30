@@ -21,6 +21,7 @@
 //! - `ComApartment` and [`is_available`] — per-call COM apartment handling
 //!   and the host-capability probe behind `platform_support()`.
 
+pub(crate) use crate::mxc_common::com_apartment::ComApartment;
 pub use crate::wslc_common::wslcsdk_sys::*;
 
 /// COM success sentinel. Not declared in `wslcsdk.h`, so defined here.
@@ -49,6 +50,12 @@ pub const WSLC_E_NETWORK_NOT_FOUND: HRESULT = wslc_error(9);
 
 /// Administrative policy on this host forbids reaching the registry.
 pub const WSLC_E_REGISTRY_BLOCKED_BY_POLICY: HRESULT = wslc_error(13);
+
+/// Administrative policy on this host forbids adding container capabilities.
+pub const WSLC_E_CAPABILITY_ADDITIONS_DISABLED: HRESULT = wslc_error(20);
+
+/// The WSL runtime is older than a requested SDK feature.
+pub const WSLC_E_RUNTIME_UPDATE_NEEDED: HRESULT = wslc_error(21);
 
 // ---------------------------------------------------------------------------
 // Raw function-pointer types used by the RAII guards.
@@ -201,6 +208,8 @@ impl WslcSdk {
             WslcListSessionNetworks,
             WslcSetContainerSettingsNetworks,
             WslcSetContainerSettingsCapabilityDrops,
+            WslcSetContainerSettingsCapabilityAdditions,
+            WslcSetSessionSettingsHostLoopback,
             WslcSetContainerSettingsName,
             WslcOpenContainer,
             WslcGetContainerID,
@@ -277,64 +286,6 @@ impl WslcSdk {
         }
         let sdk = Self::load()?;
         Ok(SHARED_SDK.get_or_init(|| sdk))
-    }
-}
-
-/// `RPC_E_CHANGED_MODE`: `CoInitializeEx` returns this when COM is already
-/// initialized on the calling thread with a *different* apartment model. The
-/// existing initialization is reused and must **not** be balanced by our own
-/// `CoUninitialize`.
-const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
-
-/// RAII guard joining the multithreaded apartment on the **current** thread for
-/// the duration of a batch of WSLC SDK calls.
-///
-/// The SDK is entered under `COINIT_MULTITHREADED` (see
-/// `sdk_init::init_and_load_sdk`), but `CoInitializeEx` is per-thread,
-/// and the streaming handle is `Send` — so `wait`/`kill`/`Drop` can call the SDK
-/// from a thread that never initialized COM. Every such entry point takes one of
-/// these first, mirroring `process_container_common`'s `ComApartment`, so the calling
-/// thread always has an apartment while the SDK is on the stack.
-pub(crate) struct ComApartment {
-    /// Whether *this* guard performed the initialization it must balance with
-    /// `CoUninitialize`. `false` when the thread was already in a different
-    /// apartment model (`RPC_E_CHANGED_MODE`), which we reuse but do not own.
-    owns_init: bool,
-}
-
-impl ComApartment {
-    /// Join (or initialize) the multithreaded apartment for the current thread.
-    ///
-    /// `S_OK`/`S_FALSE` are both initializations this guard balances;
-    /// `RPC_E_CHANGED_MODE` reuses the thread's existing apartment without
-    /// taking ownership of its teardown. Every other `HRESULT` is a genuine
-    /// failure to establish *any* apartment — reported as an error rather than
-    /// swallowed, since the caller's soundness argument for using the SDK from
-    /// this thread depends on the apartment actually existing.
-    pub(crate) fn enter() -> Result<Self, String> {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-        // SAFETY: `CoInitializeEx` is always safe to call; the matching
-        // `CoUninitialize` runs in `Drop`, on this same thread, when we own it.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if hr.is_ok() {
-            Ok(Self { owns_init: true })
-        } else if hr.0 as u32 == RPC_E_CHANGED_MODE {
-            Ok(Self { owns_init: false })
-        } else {
-            Err(format!(
-                "CoInitializeEx(COINIT_MULTITHREADED) failed: 0x{:08X}",
-                hr.0 as u32
-            ))
-        }
-    }
-}
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        if self.owns_init {
-            // SAFETY: balances the `CoInitializeEx` in `enter` on the same thread.
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
-        }
     }
 }
 
@@ -654,5 +605,7 @@ mod tests {
         assert_eq!(WSLC_E_CONTAINER_NOT_FOUND as u32, 0x8004_0603);
         assert_eq!(WSLC_E_NETWORK_NOT_FOUND as u32, 0x8004_0609);
         assert_eq!(WSLC_E_REGISTRY_BLOCKED_BY_POLICY as u32, 0x8004_060D);
+        assert_eq!(WSLC_E_CAPABILITY_ADDITIONS_DISABLED as u32, 0x8004_0614);
+        assert_eq!(WSLC_E_RUNTIME_UPDATE_NEEDED as u32, 0x8004_0615);
     }
 }
