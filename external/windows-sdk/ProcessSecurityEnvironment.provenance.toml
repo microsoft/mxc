@@ -19,11 +19,6 @@ repository = "Windows OS (internal Azure DevOps)"
 # and the Windows build used for the MXC end-to-end validation.
 validated_windows_build = "10.0.26690.0"
 source_pull_request = 16528893
-# PSEC 1.3 services policy is developed with the matching OS topic branch.
-# The validated build and PR above describe the baseline, not this extension.
-services_policy_source_branch = "user/vsiliush/psec-services-enumeration"
-services_policy_base_revision = "79d20245ed0fd4343cbb76465d52a3d0cf5083fa"
-services_policy_validation = "OS parser tests passed; DLL link and token runtime validation remain blocked"
 # Azure DevOps PR 16307987 is the RELATED Learning Mode trace ABI change — it is
 # NOT the pull request that introduced or last modified this PSEC schema.
 # Recorded for traceability only; do not represent it as the schema's origin.
