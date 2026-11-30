@@ -15,10 +15,11 @@ require_python3_probe
 TESTDIR="$(mktemp -d /private/tmp/mxc-seatbelt-fs.XXXXXX)"
 trap 'rm -rf "$TESTDIR" "$SEATBELT_TMP"' EXIT
 
-mkdir -p "$TESTDIR/ro" "$TESTDIR/rw" "$TESTDIR/denied" "$TESTDIR/rw/nested" "$TESTDIR/dac"
+mkdir -p "$TESTDIR/ro" "$TESTDIR/rw" "$TESTDIR/denied" "$TESTDIR/rw/nested" "$TESTDIR/dac" "$TESTDIR/alias"
 echo "FS_SECRET_CONTENT" >"$TESTDIR/ro/secret.txt"
 echo "FS_SECRET_CONTENT" >"$TESTDIR/denied/secret.txt"
 echo "FS_SECRET_CONTENT" >"$TESTDIR/rw/nested/secret.txt"
+ln "$TESTDIR/denied/secret.txt" "$TESTDIR/alias/secret-link.txt"
 chmod -R a+rX "$TESTDIR"
 # The SIP probe's discretionary-permission control: granted by the profile,
 # refused by the mode.
@@ -70,6 +71,25 @@ expect_absent "a denied path cannot be renamed out of its subtree" "FS_DENIED_RE
 [ -f "$TESTDIR/rw/nested/secret.txt" ] || fail "a denied file was deleted from the host"
 [ ! -f "$TESTDIR/rw/moved.txt" ] || fail "a denied file was renamed into a readwrite grant"
 pass "the denied subtree is unchanged on the host"
+
+# Rules match paths, so moving a folder above a denied file must be refused:
+# otherwise the file escapes the rule, or prepared content lands at the path.
+run_config "$(render seatbelt_fs_denied_parent_rename.json TESTDIR "$TESTDIR")"
+expect_marker "the denied-parent probe ran" "FS_PROBE_DONE"
+expect_absent "a folder above a denied file cannot be renamed" "FS_DENIED_PARENT_RENAME_SUCCEEDED"
+expect_absent "renaming a folder above a denied file leaks no content" "FS_SECRET_CONTENT"
+expect_absent "a folder cannot be renamed into a denied path's missing parent" \
+    "FS_DENIED_PARENT_PLANT_SUCCEEDED"
+expect_marker "the folder above a denied file stays writable" "FS_DENIED_PARENT_WRITE_CREATED"
+[ -f "$TESTDIR/rw/nested/secret.txt" ] || fail "a folder above a denied file was moved on the host"
+[ ! -e "$TESTDIR/rw/absent" ] || fail "content was planted at a denied path on the host"
+pass "folders above denied paths are unchanged on the host"
+
+# A listed hard link to a denied file is the same file, so it is denied too.
+run_config "$(render seatbelt_fs_denied_hard_link_alias.json TESTDIR "$TESTDIR")"
+expect_marker "the hard-link alias probe ran" "FS_PROBE_DONE"
+expect_absent "a hard link to a denied file is unreadable" "FS_ALIAS_READ_SUCCEEDED"
+expect_absent "a hard link to a denied file leaks no content" "FS_SECRET_CONTENT"
 
 run_config "$(render seatbelt_fs_ungranted_denied.json TESTDIR "$TESTDIR")"
 expect_marker "the ungranted-read probe ran" "FS_PROBE_DONE"

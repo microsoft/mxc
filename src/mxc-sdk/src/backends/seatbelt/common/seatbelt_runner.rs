@@ -32,6 +32,7 @@ use crate::learning_mode_core::capture_output::{
     write_capture_denials_document,
 };
 use crate::learning_mode_core::capture_sibling_path;
+use crate::mxc_common::filesystem_object::FilesystemPolicyError;
 use crate::mxc_common::interruptible_reader::{wrap_pipe, InterruptibleReader, ReadCanceller};
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::models::{
@@ -193,6 +194,26 @@ impl SandboxBackend for SeatbeltScriptRunner {
         validate_common(request)?;
         self.validate(request)?;
 
+        // Profile rules match paths, so give every listed alias of one file
+        // (such as a hard link) the strictest intent before building them.
+        let normalized;
+        let request = match crate::mxc_common::filesystem_object::normalize_object_conflicts(
+            &request.policy,
+            logger,
+        ) {
+            Ok(Some(policy)) => {
+                normalized = ExecutionRequest {
+                    policy,
+                    ..request.clone()
+                };
+                &normalized
+            }
+            Ok(None) => request,
+            Err(FilesystemPolicyError::Policy(message)) => return Err(rejected_response(message)),
+            Err(FilesystemPolicyError::Host(message)) => {
+                return Err(launch_failed_response(message))
+            }
+        };
         // The caller manages the proxy. Scope the profile's reachability rule
         // to its address and inject HTTP_PROXY / HTTPS_PROXY. macOS has no
         // WinHTTP-style OS proxy policy,
