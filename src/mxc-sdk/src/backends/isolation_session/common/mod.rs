@@ -28,6 +28,8 @@ mod error;
 #[cfg(target_os = "windows")]
 mod manager;
 #[cfg(target_os = "windows")]
+mod manager_preview;
+#[cfg(target_os = "windows")]
 mod one_shot;
 #[cfg(target_os = "windows")]
 mod owned_thread;
