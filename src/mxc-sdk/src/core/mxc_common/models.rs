@@ -794,6 +794,10 @@ pub struct ContainerPolicy {
     /// Native PSEC services policy; None preserves the OS default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enumerate_visible_services: Option<bool>,
+    /// Request that BaseContainer enable service enumeration when the host supports it and
+    /// `enumerate_visible_services` is unset. Set only by contracts that can opt out.
+    #[serde(skip)]
+    pub default_enumerate_visible_services: bool,
     pub readwrite_paths: Vec<String>,
     pub readonly_paths: Vec<String>,
     pub enumerate_paths: Vec<String>,

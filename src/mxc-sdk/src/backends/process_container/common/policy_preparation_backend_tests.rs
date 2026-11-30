@@ -377,7 +377,8 @@ fn policy_preparation_preserves_contract_metadata_presence_and_inferred_cwd_in_s
             let spec =
                 psec::root_as_process_security_environment(state.specifications.last().unwrap())
                     .unwrap();
-            assert_eq!(spec.version().minor(), 3);
+            let expected_minor = if *version == "1.1.0-alpha" { 3 } else { 1 };
+            assert_eq!(spec.version().minor(), expected_minor);
             assert_eq!(
                 spec.fs_read_write().unwrap().iter().collect::<Vec<_>>(),
                 [unrelated.to_str().unwrap()]

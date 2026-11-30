@@ -67,7 +67,9 @@ pub(super) fn build_psec_v1_security_environment_spec(
         services: request
             .policy
             .enumerate_visible_services
-            .or((version >= SecurityEnvironmentVersion::V1_3).then_some(true))
+            .or((request.policy.default_enumerate_visible_services
+                && version >= SecurityEnvironmentVersion::V1_3)
+                .then_some(true))
             .map(|enumerate_visible| Box::new(PsecServicesPolicy { enumerate_visible })),
     };
     let spec = spec.pack(&mut builder);

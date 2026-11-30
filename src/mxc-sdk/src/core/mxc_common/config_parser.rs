@@ -1648,6 +1648,14 @@ fn normalize_common_request_ir(
         }
     }
 
+    // Only the development contract can express the setting, so only it gets the default.
+    if cfg!(target_os = "windows")
+        && matches!(source_contract, ContractVersion::V1_1_0Alpha)
+        && containment == ContainmentBackend::ProcessContainer
+    {
+        policy.default_enumerate_visible_services = true;
+    }
+
     // Filesystem section
     if let Some(fscfg) = cfg.filesystem {
         if let Some(v) = fscfg.denied_paths {
@@ -4848,6 +4856,29 @@ mod tests {
             };
             assert_eq!(request.policy.enumerate_visible_services, expected);
             assert!(request.policy.capabilities.is_empty());
+        }
+    }
+
+    #[test]
+    fn services_default_flag_is_set_only_for_dev_contract_processcontainer() {
+        for (version, containment, expected) in [
+            ("1.1.0-alpha", "processcontainer", cfg!(target_os = "windows")),
+            ("1.0.0", "processcontainer", false),
+            ("0.9.0-alpha", "processcontainer", false),
+            ("1.0.0", "process", false),
+        ] {
+            let json = format!(
+                r#"{{"version":"{version}","process":{{"commandLine":"echo hi"}},"containment":"{containment}"}}"#
+            );
+            let MxcRequest::OneShot(request) =
+                load_mxc_request_from_json(&json, &mut test_logger()).unwrap()
+            else {
+                panic!("expected one-shot request");
+            };
+            assert_eq!(
+                request.policy.default_enumerate_visible_services, expected,
+                "{version} {containment}"
+            );
         }
     }
 

@@ -686,9 +686,10 @@ impl BaseContainerRunner {
 
         let psec_version = Self::supported_security_environment_version(request)?;
 
-        // Services enumeration is on by default for BaseContainer when the host supports PSEC 1.3;
+        // Dev-contract requests default service enumeration on when the host supports PSEC 1.3;
         // an explicit `processContainer.services.enumerateVisible` (true or false) always wins.
         let psec_version = if request.policy.enumerate_visible_services.is_none()
+            && request.policy.default_enumerate_visible_services
             && matches!(
                 secenv::supports_version(SecurityEnvironmentVersion::V1_3),
                 Ok(true)
@@ -3529,9 +3530,16 @@ mod tests {
     }
 
     #[test]
-    fn services_enumeration_defaults_on_at_psec_v1_3_unless_explicit() {
-        for (explicit, expected) in [(None, true), (Some(false), false), (Some(true), true)] {
+    fn services_enumeration_defaults_on_at_psec_v1_3_only_when_requested() {
+        for (default_on, explicit, expected) in [
+            (true, None, Some(true)),
+            (true, Some(false), Some(false)),
+            (true, Some(true), Some(true)),
+            (false, None, None),
+            (false, Some(false), Some(false)),
+        ] {
             let mut request = ExecutionRequest::default();
+            request.policy.default_enumerate_visible_services = default_on;
             request.policy.enumerate_visible_services = explicit;
             let bytes = build_psec_v1_security_environment_spec(
                 &request,
@@ -3541,12 +3549,14 @@ mod tests {
             let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
             assert_eq!(
                 spec.services().map(|services| services.enumerate_visible()),
-                Some(expected)
+                expected
             );
         }
 
+        let mut request = ExecutionRequest::default();
+        request.policy.default_enumerate_visible_services = true;
         let bytes = build_psec_v1_security_environment_spec(
-            &ExecutionRequest::default(),
+            &request,
             SecurityEnvironmentVersion::V1_1,
             false,
         );
