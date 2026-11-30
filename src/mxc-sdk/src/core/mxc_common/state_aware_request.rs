@@ -222,6 +222,10 @@ impl ParsedStateAwareRequest {
         self.request.experimental_enabled = enabled;
     }
 
+    pub fn set_ga_isolation_session(&mut self, enabled: bool) {
+        self.request.ga_isolation_session = enabled;
+    }
+
     /// Set validation-only execution.
     pub fn set_dry_run(&mut self, dry_run: bool) {
         self.request.dry_run = dry_run;

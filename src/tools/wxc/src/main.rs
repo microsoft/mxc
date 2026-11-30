@@ -51,6 +51,11 @@ struct Cli {
     #[arg(long)]
     experimental: bool,
 
+    /// Use the experimental IsolationSession manager. Independent of --experimental;
+    /// has no effect on other backends or on --probe.
+    #[arg(long)]
+    ga_experimental: bool,
+
     /// Parse and validate config then exit without executing
     #[arg(long = "dry-run")]
     dry_run: bool,
@@ -1237,6 +1242,7 @@ fn main() {
             &mut logger,
         );
         parsed.set_experimental_enabled(cli.experimental);
+        parsed.set_ga_isolation_session(cli.ga_experimental);
         parsed.set_dry_run(cli.dry_run);
         run_state_aware_main(parsed, cli.dry_run, telemetry_active, &mut logger)
     }
@@ -1276,6 +1282,7 @@ fn main() {
 
     let mut request = request;
     request.experimental_enabled = cli.experimental;
+    request.ga_isolation_session = cli.ga_experimental;
     request.dry_run = cli.dry_run;
 
     // ── Telemetry init ──────────────────────────────────────────────

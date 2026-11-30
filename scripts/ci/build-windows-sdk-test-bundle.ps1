@@ -116,7 +116,7 @@ if (Test-Path -LiteralPath $OutputDirectory) {
 }
 $OutputDirectory = New-Directory $OutputDirectory
 
-$sdkPackage = @('-p', 'mxc-sdk', '--features', 'isolation_session')
+$sdkPackage = @('-p', 'mxc-sdk', '--features', 'isolation_session,test-support')
 if (-not $WxcExecPath) {
     $WxcExecPath = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'wxc', '--features', 'isolation_session')) 'wxc-exec'
 }
@@ -266,7 +266,7 @@ $manifest = [ordered]@{
     build_id       = $BuildId
     pipeline       = $Pipeline
     triplet        = $triple
-    features       = @('isolation_session', 'wslc', 'dotnetsdk', 'node-sdk-integration')
+    features       = @('isolation_session', 'test-support', 'wslc', 'dotnetsdk', 'node-sdk-integration')
 }
 if ($Architecture -eq 'x64') { $manifest['features'] += 'microvm' }
 if ($Package) {

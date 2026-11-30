@@ -15,6 +15,9 @@
     The executor must be a local-only debug build with test-support and
     isolation_session features.
 
+.PARAMETER GaExperimental
+    Run every executor command, including the lifecycle suite, with --ga-experimental.
+
 .PARAMETER CheckKeywords
     Requires a local-only debug test-support executor built with
     MXC_TELEMETRY_TEST_KEYWORDS=1. Checks actual Critical Data/Performance and
@@ -26,9 +29,11 @@ param(
     [string]$BinDir,
     [switch]$SkipClean,
     [switch]$IsolationSessionLifecycle,
-    [switch]$CheckKeywords
+    [switch]$CheckKeywords,
+    [switch]$GaExperimental
 )
 
+$managerArgs = @(if ($GaExperimental) { '--ga-experimental' })
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\TelemetryEtwAssertions.ps1')
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -75,7 +80,7 @@ function Get-TraceLoggingProviderGuid {
 }
 
 function Invoke-Status {
-    $output = & $wxcExe --telemetry-consent status
+    $output = & $wxcExe @managerArgs --telemetry-consent status
     if ($LASTEXITCODE -ne 0) { throw "Consent status failed with exit code $LASTEXITCODE" }
     return ($output | ConvertFrom-Json)
 }
@@ -83,7 +88,7 @@ function Invoke-Status {
 function Invoke-CanonicalGrant {
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $wxcExe
-    $start.Arguments = '--telemetry-consent request --telemetry-consent-locale en-US'
+    $start.Arguments = ($managerArgs + @('--telemetry-consent request --telemetry-consent-locale en-US')) -join ' '
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
@@ -169,7 +174,7 @@ function Invoke-TraceRequest {
 
     $requestFile = Join-Path $tempDir ("request-" + [guid]::NewGuid().ToString('N') + '.json')
     $Request | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $requestFile
-    $proc = Start-Process -FilePath $wxcExe -ArgumentList '--debug', "`"$requestFile`"" -PassThru -NoNewWindow
+    $proc = Start-Process -FilePath $wxcExe -ArgumentList ($managerArgs + @('--debug', "`"$requestFile`"")) -PassThru -NoNewWindow
     try {
         # Caching the handle keeps ExitCode readable after the process exits.
         $null = $proc.Handle
@@ -237,7 +242,7 @@ try {
         $manifestFile = Join-Path $tempDir 'lifecycle-invocations.json'
         $global:LASTEXITCODE = 0
         & (Join-Path $PSScriptRoot 'run_isolation_session_state_aware_tests.ps1') `
-            -WxcExePath $wxcExe -TelemetryResultsPath $manifestFile -TelemetryKeywords:$CheckKeywords
+            -WxcExePath $wxcExe -TelemetryResultsPath $manifestFile -TelemetryKeywords:$CheckKeywords -GaExperimental:$GaExperimental
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $manifestFile)) {
             throw 'IsolationSession lifecycle telemetry scenario did not complete.'
         }
@@ -256,7 +261,7 @@ try {
         )
     } else {
         $executionTimeoutSeconds = 60
-        $proc = Start-Process -FilePath $wxcExe -ArgumentList '--debug', $configFile -PassThru -NoNewWindow
+        $proc = Start-Process -FilePath $wxcExe -ArgumentList ($managerArgs + @('--debug', "`"$configFile`"")) -PassThru -NoNewWindow
         # Caching the handle keeps ExitCode readable after the process exits.
         $null = $proc.Handle
         if (-not $proc.WaitForExit($executionTimeoutSeconds * 1000)) {

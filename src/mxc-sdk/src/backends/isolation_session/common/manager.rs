@@ -31,6 +31,18 @@ use super::process_options::ProcessOptions;
 // The OS account name is lifecycle addressing data, not diagnostic identity.
 pub(super) const AGENT_IDENTITY_MARKER: &str = "isolation-session-agent";
 
+#[cfg(feature = "test-support")]
+pub(super) fn check_expected_manager(actual: &str) -> Result<(), IsolationSessionError> {
+    if let Some(expected) = std::env::var_os("MXC_TEST_EXPECT_ISOLATION_SESSION_MANAGER") {
+        if expected != actual {
+            return Err(lifecycle_err(format!(
+                "expected {expected:?} manager, activated {actual}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StdinHandleKind {
     Console,
