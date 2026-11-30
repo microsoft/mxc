@@ -325,6 +325,11 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         if let Some(Value::Object(cd)) = policy_map.get_mut("capture_denials") {
             cd.remove("output_path");
         }
+        // The implicit default is serde-skipped but changes the granted policy;
+        // emit it only when set so existing hashes are preserved.
+        if policy.default_enumerate_visible_services {
+            policy_map.insert("default_enumerate_visible_services".into(), Value::Bool(true));
+        }
     }
     root.insert("policy".into(), policy_value);
     root.insert("proxy".into(), proxy_projection(request));
@@ -597,6 +602,16 @@ mod tests {
         let enabled = policy_hash(&request);
         assert_ne!(baseline, disabled);
         assert_ne!(disabled, enabled);
+    }
+
+    #[test]
+    fn implicit_services_default_changes_identity_only_when_set() {
+        let mut request = request();
+        let baseline = policy_hash(&request);
+        request.policy.default_enumerate_visible_services = true;
+        assert_ne!(baseline, policy_hash(&request));
+        request.policy.default_enumerate_visible_services = false;
+        assert_eq!(baseline, policy_hash(&request));
     }
 
     #[test]
