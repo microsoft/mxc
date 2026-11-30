@@ -85,11 +85,6 @@ jobs:
             -Archive (Join-Path $env:RUNNER_TEMP 'windows-build\windows-build.tar.zst') `
             -Target '${{ matrix.target }}'
 
-      - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
-             --no-default-features
-             --features "${{ matrix.features }}"
-
       - name: Test
         run: cargo test --locked --release --target ${{ matrix.target }}
              --no-default-features

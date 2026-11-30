@@ -54,7 +54,8 @@ production, while the standalone fixture workflow retains the complete debug
 suite including fresh-executor cases.
 The workspace suites restore compiled external dependencies from a separate
 per-architecture cache before restoring the same-run production snapshot.
-This retains dependency variants used only by tests or minimal-feature checks
+They then run `cargo test` directly; Cargo builds any additional test targets.
+The cache retains dependency variants used only by tests or minimal-feature checks
 between runs, without changing their features, profiles, or test selection.
 Artifact validation uses its own compiled-dependency cache for filesystem
 probes, NVX staging, and the isolated debug executor. It restores before the
