@@ -294,13 +294,60 @@ test("the workspace consumer requires both its fixture DLL and PDB before the NV
   }
 });
 
+test("Windows telemetry starts alongside production and gates downstream validation", () => {
+  for (const entry of ["Build.yml", "Validation.Tests.Scheduled.yml"]) {
+    const text = readFileSync(join(root, ".github", "workflows", entry), "utf8");
+    const job = (name) => {
+      const match = text.match(new RegExp(
+        `^  ${name}:\\r?\\n((?:    [^\\r\\n]*(?:\\r?\\n|$))+)`, "m"));
+      assert.ok(match, `${entry} must run ${name}`);
+      return match[1];
+    };
+    const telemetry = job("windows-telemetry");
+    assert.match(telemetry, /needs: dependency-feed-check/);
+    assert.match(telemetry, /uses: \.\/\.github\/workflows\/Test\.Windows\.Telemetry\.Job\.yml/);
+    assert.match(job("windows"), /needs: windows-build/);
+    assert.doesNotMatch(job("windows"), /telemetry/);
+    const aggregate = job("windows-validation");
+    assert.match(aggregate, /needs: \[windows, windows-telemetry\]/);
+    assert.match(aggregate, /if: \$\{\{ always\(\) \}\}/);
+    assert.match(aggregate, /ARTIFACT_RESULT: \$\{\{ needs.windows.result \}\}/);
+    assert.match(aggregate, /TELEMETRY_RESULT: \$\{\{ needs.windows-telemetry.result \}\}/);
+    const script = aggregate.match(/        run: \|\r?\n([\s\S]*)$/);
+    assert.ok(script, `${entry} must check both results`);
+    for (const [artifact, telemetry] of [
+      ["success", "success"],
+      ...["failure", "cancelled", "skipped"].flatMap(result => [
+        [result, "success"], ["success", result],
+      ]),
+    ]) {
+      const result = spawnSync("pwsh", ["-NoLogo", "-NoProfile", "-Command",
+        script[1].replace(/^          /gm, "")], {
+        env: { ...process.env, ARTIFACT_RESULT: artifact, TELEMETRY_RESULT: telemetry },
+        encoding: "utf8", timeout: 30_000,
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status === 0, artifact === "success" && telemetry === "success",
+        `${entry}: artifacts=${artifact}, telemetry=${telemetry}\n${result.stdout}${result.stderr}`);
+    }
+    if (entry === "Build.yml") {
+      assert.match(job("package-npm-sdk"), /needs: \[package-lock-check, windows-validation, linux, macos\]/);
+    } else {
+      for (const name of ["test-nightly", "test-weekly"]) {
+        assert.match(job(name), /needs: \[windows-validation, linux, macos, windows-sdk-bundle\]/);
+        assert.match(job(name), /needs.windows-validation.result == 'success'/);
+      }
+    }
+  }
+});
+
 test("default release telemetry tests run once per architecture off the artifact path", () => {
-  const workflow = readFileSync(join(root, ".github", "workflows", "Build.Windows.Job.yml"), "utf8");
-  const [artifact, telemetry] = workflow.split("\n  telemetry-component-check:");
-  assert.ok(telemetry, "the native telemetry lanes must exist");
+  const artifact = readFileSync(join(root, ".github", "workflows", "Build.Windows.Job.yml"), "utf8");
+  const telemetry = readFileSync(join(root, ".github", "workflows", "Test.Windows.Telemetry.Job.yml"), "utf8");
   assert.doesNotMatch(artifact, /--lib mxc_common::telemetry::(?:consent|policy)/);
+  assert.doesNotMatch(telemetry, /download-artifact|windows-build-snapshot|needs:/);
   const step = telemetry.match(
-    /      - name: Test telemetry consent and policy in release mode\r?\n([\s\S]*?)(?=\r?\n  result:)/
+    /      - name: Test telemetry consent and policy in release mode\r?\n([\s\S]*)$/
   );
   assert.ok(step, "both default-feature release checks must remain required");
   assert.match(step[1], /working-directory: src/);
@@ -308,14 +355,14 @@ test("default release telemetry tests run once per architecture off the artifact
   for (const module of ["consent", "policy"]) {
     const command = "cargo test --locked --release --target " +
       "${{ matrix.target }} -p mxc-sdk --lib mxc_common::telemetry::" + module;
-    assert.equal(workflow.split(command).length - 1, 1, `${module} must run exactly once per matrix host`);
+    assert.equal(telemetry.split(command).length - 1, 1, `${module} must run exactly once per matrix host`);
   }
   assert.doesNotMatch(step[1], /--features|--all-features|--no-default-features/);
   assert.match(telemetry, /runner: windows-2025\r?\n +target: x86_64-pc-windows-msvc/);
   assert.match(telemetry, /runner: windows-11-arm\r?\n +target: aarch64-pc-windows-msvc/);
-  assert.match(workflow, /needs: \[build, telemetry-component-check\]\r?\n +if: \$\{\{ always\(\) \}\}/);
-  assert.match(workflow, /test "\$ARTIFACT_RESULT" = success/);
-  assert.match(workflow, /test "\$TELEMETRY_RESULT" = success/);
+  assert.match(telemetry, /run: \.\\scripts\\ci\\check-telemetry-component\.ps1/);
+  assert.match(telemetry, /workspaces: src -> target\/telemetry-component-check/);
+  assert.match(telemetry, /key: telemetry-component-\$\{\{ matrix.arch \}\}/);
 });
 
 test("Windows consumers retain compiled dependencies under separate test-variant cache keys", () => {

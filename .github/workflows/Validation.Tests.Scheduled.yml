@@ -35,6 +35,27 @@ jobs:
     needs: windows-build
     uses: ./.github/workflows/Build.Windows.Job.yml
 
+  windows-telemetry:
+    needs: dependency-feed-check
+    uses: ./.github/workflows/Test.Windows.Telemetry.Job.yml
+
+  windows-validation:
+    name: Windows validation
+    needs: [windows, windows-telemetry]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm artifact and telemetry validation passed
+        env:
+          ARTIFACT_RESULT: ${{ needs.windows.result }}
+          TELEMETRY_RESULT: ${{ needs.windows-telemetry.result }}
+        shell: pwsh
+        run: |
+          if ($env:ARTIFACT_RESULT -ne 'success' -or
+              $env:TELEMETRY_RESULT -ne 'success') {
+            throw "Windows validation failed: artifacts=$env:ARTIFACT_RESULT; telemetry=$env:TELEMETRY_RESULT"
+          }
+
   windows-workspace-tests:
     needs: windows-build
     if: ${{ always() && !cancelled() }}
@@ -61,9 +82,9 @@ jobs:
   # Runs even when the bundle failed; the ProcessContainer and IsolationSession
   # jobs then fail at their bundle download.
   test-nightly:
-    needs: [windows, linux, macos, windows-sdk-bundle]
+    needs: [windows-validation, linux, macos, windows-sdk-bundle]
     if: >-
-      ${{ !cancelled() && needs.windows.result == 'success' && needs.linux.result == 'success'
+      ${{ !cancelled() && needs.windows-validation.result == 'success' && needs.linux.result == 'success'
       && needs.macos.result == 'success'
       && (github.event_name == 'schedule' || inputs.plan == 'nightly') }}
     uses: ./.github/workflows/Validation.Tests.Matrix.Job.yml
@@ -71,9 +92,9 @@ jobs:
       plan: nightly
 
   test-weekly:
-    needs: [windows, linux, macos, windows-sdk-bundle]
+    needs: [windows-validation, linux, macos, windows-sdk-bundle]
     if: >-
-      ${{ !cancelled() && needs.windows.result == 'success' && needs.linux.result == 'success'
+      ${{ !cancelled() && needs.windows-validation.result == 'success' && needs.linux.result == 'success'
       && needs.macos.result == 'success'
       && ((github.event_name == 'schedule' && github.event.schedule == '0 8 * * 0') || inputs.plan == 'weekly') }}
     uses: ./.github/workflows/Validation.Tests.Matrix.Job.yml

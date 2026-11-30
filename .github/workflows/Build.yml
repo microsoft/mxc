@@ -46,6 +46,27 @@ jobs:
     needs: windows-build
     uses: ./.github/workflows/Build.Windows.Job.yml
 
+  windows-telemetry:
+    needs: dependency-feed-check
+    uses: ./.github/workflows/Test.Windows.Telemetry.Job.yml
+
+  windows-validation:
+    name: Windows validation
+    needs: [windows, windows-telemetry]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm artifact and telemetry validation passed
+        env:
+          ARTIFACT_RESULT: ${{ needs.windows.result }}
+          TELEMETRY_RESULT: ${{ needs.windows-telemetry.result }}
+        shell: pwsh
+        run: |
+          if ($env:ARTIFACT_RESULT -ne 'success' -or
+              $env:TELEMETRY_RESULT -ne 'success') {
+            throw "Windows validation failed: artifacts=$env:ARTIFACT_RESULT; telemetry=$env:TELEMETRY_RESULT"
+          }
+
   windows-workspace-tests:
     needs: windows-build
     if: ${{ always() && !cancelled() }}
@@ -81,7 +102,7 @@ jobs:
     uses: ./.github/workflows/SDK.Dotnet.Test.Job.yml
 
   package-npm-sdk:
-    needs: [package-lock-check, windows, linux, macos]
+    needs: [package-lock-check, windows-validation, linux, macos]
     uses: ./.github/workflows/Package.NpmSdk.Job.yml
 
   sdk-integration-tests:
