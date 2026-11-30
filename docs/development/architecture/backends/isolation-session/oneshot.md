@@ -111,7 +111,7 @@ invocations, without changing the manager's interface. See
 | `src/mxc-sdk/src/tools/mxc_common/models.rs` | Add `IsolationSession` to `ContainmentBackend` |
 | `src/mxc-sdk/src/tools/mxc_common/config_parser.rs` | Parse the `"isolation_session"` containment value |
 | `src/tools/wxc/Cargo.toml` | Add `isolation_session` Cargo feature |
-| `src/tools/wxc/src/main.rs` | Dispatch `IsolationSession`; call `CoInitializeEx(COINIT_MULTITHREADED)` at top of `main` (required for any WinRT activation, benign for other backends) |
+| `src/tools/wxc/src/main.rs` | Route `IsolationSession` requests through the engine; the backend establishes its COM apartment when needed |
 
 ## Configuration
 

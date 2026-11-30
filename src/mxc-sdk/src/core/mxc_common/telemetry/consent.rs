@@ -679,24 +679,115 @@ mod platform {
             FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
         };
 
-        // SAFETY: `FOLDERID_LocalAppData` is a valid, static, well-known GUID
-        // constant. The token argument is this process's own token, so the
-        // result is independent of any thread impersonation the host may have
-        // in effect (see `process_token`); it stays alive for the duration of
-        // the call because `token` is still in scope. The returned `PWSTR` is
-        // COM-allocated and is immediately wrapped in `CoTaskMemPWSTR`, whose
-        // `Drop` frees it via `CoTaskMemFree` exactly once.
+        resolve_known_folder_local_app_data_with(|token| {
+            // SAFETY: the folder ID is valid and `token` remains live for this
+            // call. The returned COM allocation is immediately wrapped below.
+            let pwstr = unsafe {
+                SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, Some(token))
+            }
+            .ok()?;
+            let owned = CoTaskMemPWSTR::new(pwstr.0);
+            let resolved = owned.to_string_lossy();
+            if resolved.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(resolved))
+            }
+        })
+    }
+
+    fn resolve_known_folder_local_app_data_with(
+        lookup: impl FnOnce(windows::Win32::Foundation::HANDLE) -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
         let token = process_token()?;
-        let pwstr = unsafe {
-            SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, Some(token.get()))
+        let _com = match crate::mxc_common::com_apartment::ComApartment::enter() {
+            Ok(com) => com,
+            Err(error) => {
+                report_consent_store_failure(format!(
+                    "initialize COM for known-folder lookup: {error}"
+                ));
+                return None;
+            }
+        };
+        lookup(token.get())
+    }
+
+    #[cfg(test)]
+    mod known_folder_tests {
+        use super::*;
+        use crate::mxc_common::string_util::CoTaskMemPWSTR;
+        use windows::Win32::System::Com::{
+            CoGetApartmentType, CoInitializeEx, CoUninitialize, APTTYPE, APTTYPEQUALIFIER,
+            APTTYPEQUALIFIER_NONE, APTTYPE_MTA, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+        };
+        use windows::Win32::UI::Shell::{
+            FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+        };
+
+        fn apartment() -> (APTTYPE, APTTYPEQUALIFIER) {
+            let mut apartment = APTTYPE::default();
+            let mut qualifier = APTTYPEQUALIFIER::default();
+            // SAFETY: both out-parameters point to writable locals.
+            unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) }
+                .expect("known-folder lookup must have an apartment");
+            (apartment, qualifier)
         }
-        .ok()?;
-        let owned = CoTaskMemPWSTR::new(pwstr.0);
-        let resolved = owned.to_string_lossy();
-        if resolved.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(resolved))
+
+        fn lookup_in(expected: (APTTYPE, APTTYPEQUALIFIER)) {
+            let path = resolve_known_folder_local_app_data_with(|token| {
+                assert_eq!(apartment(), expected);
+                // SAFETY: the folder ID is valid, `token` is live, and the
+                // returned allocation is owned by `CoTaskMemPWSTR`.
+                let path = unsafe {
+                    SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, Some(token))
+                }
+                .ok()?;
+                let path = CoTaskMemPWSTR::new(path.0).to_string_lossy();
+                Some(PathBuf::from(path))
+            });
+            assert!(path.is_some_and(|path| path.is_absolute()));
+        }
+
+        #[test]
+        fn known_folder_lookup_initializes_and_balances_a_fresh_thread() {
+            std::thread::spawn(|| {
+                lookup_in((APTTYPE_MTA, APTTYPEQUALIFIER_NONE));
+                // A fresh explicit initialization must succeed, not return
+                // S_FALSE, after the lookup has released its own reference.
+                let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                assert_eq!(hr.0, 0, "COM initialization was not balanced: {hr:?}");
+                unsafe { CoUninitialize() };
+            })
+            .join()
+            .unwrap();
+        }
+
+        #[test]
+        fn known_folder_lookup_preserves_an_existing_sta() {
+            std::thread::spawn(|| {
+                let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                assert!(hr.is_ok(), "initialize STA: {hr:?}");
+                let expected = apartment();
+                lookup_in(expected);
+                assert_eq!(apartment(), expected);
+                unsafe { CoUninitialize() };
+            })
+            .join()
+            .unwrap();
+        }
+
+        #[test]
+        fn known_folder_lookup_preserves_an_existing_mta() {
+            std::thread::spawn(|| {
+                let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                assert!(hr.is_ok(), "initialize MTA: {hr:?}");
+                let expected = (APTTYPE_MTA, APTTYPEQUALIFIER_NONE);
+                lookup_in(expected);
+                assert_eq!(apartment(), expected);
+                unsafe { CoUninitialize() };
+            })
+            .join()
+            .unwrap();
         }
     }
 
