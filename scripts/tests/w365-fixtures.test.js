@@ -23,6 +23,52 @@ const commonCases = [
   "execution::execution_upgrade_validation_fixture",
 ];
 
+function scalar(value) {
+  return value.replace(/[ \t]+#.*$/, "").trim().replace(/^(['"])(.*)\1$/, "$2");
+}
+
+function matrixEntries(text) {
+  const entries = [];
+  let entry, indent;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
+    const field = line.match(
+      /^([ \t]*)(-[ \t]+)?(arch|runner|target|features|name_label|os_label|node_version):[ \t]*(.*)$/
+    );
+    if (field?.[2]) {
+      entry = {};
+      indent = field[1].length;
+      entries.push(entry);
+    } else if (entry && line.search(/\S/) <= indent) {
+      entry = undefined;
+    }
+    if (entry && field) entry[field[3]] = scalar(field[4]);
+  }
+  return entries;
+}
+
+function matrixFixture(entries) {
+  return "strategy:\n  matrix:\n    include:\n" + [...entries].reverse().map(entry =>
+    Object.entries(entry).reverse().map(([key, value], index) =>
+      `${index === 0 ? "        - " : "          "}${key}: '${value}'`
+    ).join("\n")
+  ).join("\n\n") + "\n";
+}
+
+function assertWindowsLanes(workflows) {
+  for (const text of workflows) {
+    const lanes = matrixEntries(text).map(({ arch, runner, target, features }) => ({
+      arch, runner, target, features: [...new Set((features || "").split(/\s+/))].sort(),
+    })).sort((a, b) => a.arch.localeCompare(b.arch));
+    assert.deepEqual(lanes, [
+      { arch: "arm64", runner: "windows-11-arm", target: "aarch64-pc-windows-msvc",
+        features: ["isolation_session", "wslc"] },
+      { arch: "x64", runner: "windows-2025", target: "x86_64-pc-windows-msvc",
+        features: ["hyperlight", "isolation_session", "microvm", "wslc"] },
+    ]);
+  }
+}
+
 function fixtureStep() {
   const match = workflow.match(
     /      - name: Test W365 lifecycle and execution with trusted TLS fixtures\r?\n        run: \|\r?\n([\s\S]*?)\r?\n  result:/
@@ -126,9 +172,8 @@ ${fixtureStep().replaceAll("${{ matrix.target }}", target)}
 }
 
 test("native fixture coverage retains every build host and stays off artifact dependencies", () => {
-  const lanes = [...workflow.matchAll(/- runner: (\S+)\r?\n +target: (\S+)/g)]
-    .map(([, runner, target]) => [runner, target]);
-  assert.deepEqual(lanes, [
+  const lanes = matrixEntries(workflow).map(({ runner, target }) => [runner, target]);
+  assert.deepEqual(lanes.sort(), [
     ["windows-2025", "x86_64-pc-windows-msvc"],
     ["windows-11-arm", "aarch64-pc-windows-msvc"],
     ["ubuntu-24.04", "x86_64-unknown-linux-gnu"],
@@ -136,7 +181,7 @@ test("native fixture coverage retains every build host and stays off artifact de
     ["ubuntu-24.04-arm", "aarch64-unknown-linux-gnu"],
     ["ubuntu-26.04-arm", "aarch64-unknown-linux-gnu"],
     ["macos-15", "aarch64-apple-darwin"],
-  ]);
+  ].sort());
   for (const entry of ["Build.yml", "Validation.Tests.Scheduled.yml"]) {
     const text = readFileSync(join(root, ".github", "workflows", entry), "utf8");
     const caller = text.match(/^  w365-fixture-tests:\r?\n((?:    [^\r\n]*(?:\r?\n|$))+)/m);
@@ -201,12 +246,7 @@ test("Windows workspace suites preserve release features and run independently o
   const tests = readFileSync(join(root, ".github", "workflows", "Test.Windows.Job.yml"), "utf8");
   const builds = readFileSync(join(root, ".github", "workflows", "Build.Windows.Job.yml"), "utf8");
   const shared = readFileSync(join(root, ".github", "workflows", "Build.Windows.Shared.Job.yml"), "utf8");
-  const matrix = (text) => [...text.matchAll(
-    /- arch: (\S+)\r?\n +runner: (\S+)\r?\n +target: (\S+)\r?\n(?: +#.*\r?\n)* +features: ([^\r\n]+)/g
-  )].map(([, arch, runner, target, features]) => ({ arch, runner, target, features }));
-  assert.equal(matrix(tests).length, 2);
-  assert.deepEqual(matrix(tests), matrix(builds));
-  assert.deepEqual(matrix(tests), matrix(shared));
+  assertWindowsLanes([tests, builds, shared]);
   assert.match(tests, /MXC_W365_TEST_OPENSSL=\$openssl/);
   assert.match(shared, /Force hyperlight-host rebuild/);
   for (const consumer of [tests, builds]) {
@@ -222,9 +262,9 @@ test("Windows workspace suites preserve release features and run independently o
   ]);
   assert.doesNotMatch(tests, /cargo build/);
   assert.doesNotMatch(tests, /fixture-build-result|FIXTURE_RESULT|windows-module-lifetime-fixture/);
-  const testPosition = tests.indexOf("      - name: Test\n");
-  const fixturePosition = tests.indexOf("      - name: Require the fixture library and debug symbols\n");
-  const nvxPosition = tests.indexOf("      - name: Require NVX module lifetime regression\n");
+  const testPosition = tests.search(/^[ \t]*- name: Test[ \t]*\r?$/m);
+  const fixturePosition = tests.search(/^[ \t]*- name: Require the fixture library and debug symbols[ \t]*\r?$/m);
+  const nvxPosition = tests.search(/^[ \t]*- name: Require NVX module lifetime regression[ \t]*\r?$/m);
   assert.ok(testPosition >= 0 && fixturePosition > testPosition && nvxPosition > fixturePosition,
     "the full suite must build its own fixture before output checks and the minimal-feature NVX gate");
   assert.doesNotMatch(builds, /- name: Test\r?\n/);
@@ -243,6 +283,19 @@ test("Windows workspace suites preserve release features and run independently o
     assert.match(text, /windows-build:\r?\n +needs: dependency-feed-check\r?\n +uses: \.\/\.github\/workflows\/Build\.Windows\.Shared\.Job\.yml/);
     assert.doesNotMatch(text, /windows-fixture-build|Build\.Windows\.Fixtures\.Job\.yml/);
   }
+});
+
+test("Windows matrix coverage permits reformatting but rejects lost hosts or features", () => {
+  const text = readFileSync(join(root, ".github", "workflows", "Test.Windows.Job.yml"), "utf8");
+  const entries = matrixEntries(text);
+  const reformatted = entries.map(entry => ({
+    ...entry, features: entry.features.split(/\s+/).reverse().join(" "),
+  }));
+  assertWindowsLanes([matrixFixture(reformatted).replace(/\n/g, "\r\n")]);
+  assert.throws(() => assertWindowsLanes([matrixFixture(entries.slice(1))]));
+  assert.throws(() => assertWindowsLanes([matrixFixture(entries.map(entry => ({
+    ...entry, features: entry.features.replace(/\bmicrovm\b/, ""),
+  })))]));
 });
 
 test("Windows workspace gates reject a failed production build even with artifacts from an earlier attempt", () => {
@@ -365,24 +418,49 @@ test("default release telemetry tests run once per architecture off the artifact
   assert.match(telemetry, /key: telemetry-component-\$\{\{ matrix.arch \}\}/);
 });
 
-test("Windows consumers retain compiled dependencies under separate test-variant cache keys", () => {
-  for (const [file, field, key] of [
-    ["Test.Windows.Job.yml", "shared-key", "windows-tests-${{ matrix.target }}-v2-test"],
-    ["Build.Windows.Job.yml", "key", "windows-validation-${{ matrix.target }}-v1"],
-  ]) {
-    const workflow = readFileSync(join(root, ".github", "workflows", file), "utf8");
+function assertConsumerCaches(workspace, artifact) {
+  const keys = [];
+  for (const [workflow, field] of [[workspace, "shared-key"], [artifact, "key"]]) {
     const cache = workflow.match(
       /      - uses: Swatinem\/rust-cache@[^\r\n]+\r?\n([\s\S]*?)(?=\r?\n      - name:)/
     );
-    assert.ok(cache, file);
-    assert.match(cache[1], /workspaces: src -> target/);
-    assert.ok(cache[1].includes(`${field}: ${key}`), file);
-    assert.match(cache[1], /cache-targets: true/);
-    assert.match(cache[1], /cache-on-failure: false/);
-    assert.doesNotMatch(cache[1], /cache-(?:all|workspace)-crates: true/);
+    assert.ok(cache, "the consumer dependency cache must exist");
+    const value = (name) => {
+      const match = cache[1].match(new RegExp(`^[ \\t]*${name}:[ \\t]*(.*)$`, "m"));
+      assert.ok(match, `${name} must be configured`);
+      return scalar(match[1]);
+    };
+    assert.equal(value("workspaces").replace(/\s+/g, ""), "src->target");
+    const key = value(field).replace(/\$\{\{\s*matrix\.target\s*\}\}/g, "${{ matrix.target }}");
+    assert.ok(key.includes("${{ matrix.target }}"), "cache identity must distinguish target architectures");
+    keys.push(key);
+    assert.equal(value("cache-targets"), "true");
+    assert.equal(value("cache-on-failure"), "false");
+    assert.doesNotMatch(cache[1], /cache-(?:all|workspace)-crates:\s*['"]?true/);
     assert.ok(workflow.indexOf("Restore shared Windows build") > workflow.indexOf(cache[0]),
-      `${file}: restore compatible production outputs after the consumer dependency cache`);
+      "restore compatible production outputs after the consumer dependency cache");
   }
+  assert.notEqual(keys[0], keys[1], "workspace and artifact dependency caches must stay separate");
+}
+
+test("Windows consumers retain compiled dependencies under separate test-variant cache keys", () => {
+  assertConsumerCaches(
+    readFileSync(join(root, ".github", "workflows", "Test.Windows.Job.yml"), "utf8"),
+    readFileSync(join(root, ".github", "workflows", "Build.Windows.Job.yml"), "utf8"));
+});
+
+test("consumer cache checks allow namespace changes but reject shared or unscoped identities", () => {
+  const workspace = readFileSync(join(root, ".github", "workflows", "Test.Windows.Job.yml"), "utf8");
+  const artifact = readFileSync(join(root, ".github", "workflows", "Build.Windows.Job.yml"), "utf8");
+  const key = (text, field, value) => text.replace(
+    new RegExp(`(^[ \\t]*${field}:)[^\\r\\n]*`, "m"), `$1 '${value}'`);
+  const renamed = key(workspace, "shared-key", "workspace-${{matrix.target}}-v99");
+  assertConsumerCaches(renamed, key(artifact, "key", "artifact-${{ matrix.target }}-v42"));
+  assert.throws(() => assertConsumerCaches(renamed,
+    key(artifact, "key", "workspace-${{ matrix.target }}-v99")));
+  assert.throws(() => assertConsumerCaches(key(workspace, "shared-key", "all-targets"), artifact));
+  assert.throws(() => assertConsumerCaches(workspace.replace("cache-targets: true", "cache-targets: false"),
+    artifact));
 });
 
 test("cached Windows producers regenerate Hyperlight assets after restore and before build", () => {
@@ -412,6 +490,36 @@ test("shared Windows snapshots transfer compressed data and its bound metadata w
   }
 });
 
+function assertNodeHosts(integration) {
+  const lanes = matrixEntries(integration).map(({ os_label, runner, node_version }) => {
+    const version = node_version?.match(/^v?(\d+)(?:\.\d+){0,2}$/);
+    assert.ok(version, `unsupported Node version: ${node_version}`);
+    return [os_label, runner, Number(version[1])];
+  });
+  assert.deepEqual(lanes.sort(), [
+    ["windows", "windows-latest", 24],
+    ["windows", "windows-latest", 26],
+    ["linux", "ubuntu-24.04", 24],
+    ["linux", "ubuntu-26.04", 24],
+    ["macos", "macos-26", 24],
+  ].sort());
+}
+
+test("Node host coverage tolerates patch updates and harmless matrix formatting", () => {
+  const integration = readFileSync(join(root, ".github", "workflows", "SDK.Integration.Test.Job.yml"), "utf8");
+  const entries = matrixEntries(integration);
+  const updated = entries.map((entry, index) => ({
+    ...entry, name_label: `host label ${index}`,
+    node_version: `${entry.node_version.split(".")[0]}.99.1`,
+  }));
+  assertNodeHosts(matrixFixture(updated).replace(/\n/g, "\r\n"));
+  assert.throws(() => assertNodeHosts(matrixFixture(entries.filter(entry =>
+    !entry.node_version.startsWith("26")))));
+  assert.throws(() => assertNodeHosts(matrixFixture(entries.map(entry => ({
+    ...entry, runner: entry.runner === "ubuntu-26.04" ? "ubuntu-24.04" : entry.runner,
+  })))));
+});
+
 test("Windows Node versions share one early native fixture build without changing Unix hosts", () => {
   const build = readFileSync(join(root, ".github", "workflows", "Build.yml"), "utf8");
   const producer = readFileSync(join(root, ".github", "workflows", "W365.Node.Fixture.Build.Job.yml"), "utf8");
@@ -432,16 +540,7 @@ test("Windows Node versions share one early native fixture build without changin
   assert.match(integration, /name: Download the shared Windows native fixture\r?\n +if: matrix.os_label == 'windows'/);
   assert.match(integration, /run-w365-node-fixture.ps1 -NativeDirectory/);
   assert.match(integration, /name: Test W365 Dev JSON with an isolated native TLS fixture\r?\n +if: matrix.os_label != 'windows'/);
-  const lanes = [...integration.matchAll(
-    /- name_label: (\S+)\r?\n +os_label: (\S+)\r?\n +runner: (\S+)\r?\n +node_version: (\S+)/g
-  )].map(([, name, os, runner, node]) => [name, os, runner, node]);
-  assert.deepEqual(lanes, [
-    ["windows-node24", "windows", "windows-latest", "24.21.0"],
-    ["windows-node26", "windows", "windows-latest", "26.8.0"],
-    ["linux-ubuntu24.04", "linux", "ubuntu-24.04", "24"],
-    ["linux-ubuntu26.04", "linux", "ubuntu-26.04", "24"],
-    ["macos", "macos", "macos-26", "24"],
-  ]);
+  assertNodeHosts(integration);
 });
 
 function runNodeFixture(mode) {
