@@ -23,6 +23,61 @@ public class MxcProcessTests
     private static bool HostCanSpawn =>
         Environment.GetEnvironmentVariable("MXC_E2E_PSEC_CAPABLE_HOST") == "1";
 
+    [Fact]
+    public async Task CaptureDenials_ReturnsTypedVerboseDiagnosticsWhileReadStaysDenied()
+    {
+        Assert.SkipUnless(HostCanSpawn, "requires a ProcessContainer capture host");
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Skip("requires Windows ProcessContainer capture");
+            return;
+        }
+        Assert.True(MxcContainer.Probe().Probes.NativeCaptureAvailable,
+            "native ProcessContainer capture is required");
+        var workspace = new DirectoryInfo(Path.Combine(AppContext.BaseDirectory,
+            $"capture-diagnostics-{Guid.NewGuid():N}"));
+        try
+        {
+            using var caller = WindowsIdentity.GetCurrent();
+            var owner = caller.User ?? throw new InvalidOperationException("The caller has no Windows user SID.");
+            var access = new DirectorySecurity();
+            access.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            access.AddAccessRule(new FileSystemAccessRule(
+                owner, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            workspace.Create(access);
+            var secret = Path.Combine(workspace.FullName, "private.txt");
+            File.WriteAllText(secret, "MXC_CAPTURE_PRIVATE_CONTENT");
+            var result = await MxcContainer.RunAsync(new ContainerRequest($"cmd.exe /d /c type \"{secret}\"")
+            {
+                Containment = new Containment.ProcessContainer
+                {
+                    CaptureDenials = new() { OutputPath = Path.Combine(workspace.FullName, "denials.json") },
+                },
+                WorkingDirectory = Environment.SystemDirectory,
+                TimeoutMs = 30_000,
+            }, cancellationToken: TestContext.Current.CancellationToken);
+            Assert.False(result.TimedOut);
+            Assert.Equal(1, result.ExitCode);
+            Assert.DoesNotContain("MXC_CAPTURE_PRIVATE_CONTENT", result.Stdout);
+            Assert.Null(result.OutputMetadata?.CaptureDenialsError);
+            var capture = Assert.IsType<CaptureDenialsResult>(result.OutputMetadata?.CaptureDenials);
+            var verbose = Path.ChangeExtension(capture.OutputPath, ".verbose.json");
+            var document = MxcDiagnostics.ParseVerboseLoggingDocument(
+                await File.ReadAllTextAsync(verbose, TestContext.Current.CancellationToken));
+            Assert.Contains(document.Signatures, group => group.Count > 0 &&
+                group.Signature.Reason == VerboseLoggingOutcomeReason.Actionable &&
+                group.Signature.AccessType == AccessType.Read &&
+                group.Signature.ResourceType == Microsoft.Mxc.Sdk.V1.ResourceType.File);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace.FullName))
+                Directory.Delete(workspace.FullName, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData("1.0.0", false)]
     [InlineData("1.1.0-alpha", false)]

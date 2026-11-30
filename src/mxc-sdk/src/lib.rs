@@ -203,6 +203,7 @@ pub use core_modules::process_security_environment_spec;
 
 mod configs;
 mod dev;
+mod diagnostics;
 mod options;
 mod policy;
 mod sandbox;
@@ -226,6 +227,11 @@ use sandbox::{ExecutionResult, MxcProcess};
 /// schema version.
 ///
 pub mod v1 {
+    /// Typed readers for verbose capture artifacts.
+    pub mod diagnostics {
+        pub use crate::diagnostics::*;
+    }
+
     /// Caller-authored exact-JSON execution and lifecycle operations.
     pub mod dev {
         pub use crate::dev::*;
@@ -552,6 +558,11 @@ mod lifecycle_thread_context {
 pub mod __ffi {
     use super::*;
     use crate::sandbox::WaitResult;
+    /// Parse verbose artifacts and encode exact counters for language bindings.
+    pub fn parse_verbose_logging_document_json(json: &str) -> Result<String, Error> {
+        crate::diagnostics::parse_transport_json(json)
+    }
+
     /// Decode bounded preparation input, rather than a terminal stored report.
     pub fn decode_policy_failures_json(json: &str) -> Result<v1::dev::PolicyFailures, Error> {
         v1::dev::PolicyFailures::parse(json)

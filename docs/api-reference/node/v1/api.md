@@ -5,7 +5,25 @@
 Public entrypoint: `@microsoft/mxc-sdk/v1`. [Types](types.md) | [Overview](README.md)
 
 Signatures describe the typed consumer API and omit implementation bodies.
-Callers do not supply JSON or a schema version.
+Execution operations take typed requests; callers do not select a schema version.
+The diagnostics reader accepts verbose capture artifact JSON separately.
+
+## `@microsoft/mxc-sdk/v1::parseVerboseLoggingDocument`
+
+```typescript
+export function parseVerboseLoggingDocument(json: string): VerboseLoggingDocument;
+```
+
+Synchronously parse a complete verbose artifact of version 3, 4, 5, or 6
+through the matching native library into [typed diagnostics](types.md#capture-diagnostics).
+Unsupported versions, fields, vocabulary, malformed JSON, trailing data,
+literal NUL, and invalid Unicode throw `MxcError` with code `malformed_request`.
+Non-string input throws `TypeError`. An unavailable or incompatible native
+library or invalid native result produces `backend_error`. Parsing performs
+no file I/O, backend probing, capture, or redaction and does not require a
+capture-capable host. Runtime constants can be imported without native loading.
+Results own their data, need no disposal, and use exact `bigint` counts, which
+cannot be passed directly to ordinary `JSON.stringify`.
 
 ## Choosing a launch operation
 

@@ -64,6 +64,34 @@ Use `MxcContainer.Run` / `RunAsync` for captured output.
 Cancelling `RunAsync` stops awaiting the result; native execution continues
 until completion or the request timeout.
 
+## Read capture diagnostics
+
+Read the verbose sibling of a successful capture's actual `OutputPath`
+(`denials.<run-id>.json` -> `denials.<run-id>.verbose.json`), then parse it:
+
+```csharp
+using Microsoft.Mxc.Sdk.V1;
+
+var json = File.ReadAllText("denials.example.verbose.json");
+var document = MxcDiagnostics.ParseVerboseLoggingDocument(json);
+foreach (var group in document.Signatures)
+{
+    if (group.Signature.Reason == VerboseLoggingOutcomeReason.SchemaUnavailable)
+        Console.WriteLine($"Schema unavailable: {group.Count} occurrences");
+}
+```
+
+The synchronous reader supports artifact versions 3-6, preserves `ulong`
+counts and optional fields, and returns immutable SDK-owned objects. It uses
+the matching native library but needs no backend or capture support on the
+current host. Enum values can be used without loading that library.
+Unsupported versions, fields, and vocabulary throw `MxcException` with
+`ErrorCode.MalformedRequest`; missing or incompatible native libraries produce
+`ErrorCode.BackendError`. Null input throws `ArgumentNullException`.
+Parsing performs no file I/O, probing, or redaction. See the
+[diagnostics types](https://github.com/microsoft/mxc/blob/main/docs/api-reference/dotnet/v1/types.md#capture-diagnostics)
+and [capture guide](https://github.com/microsoft/mxc/blob/main/docs/learning-mode.md#verbose-logging-event-signatures).
+
 ## Spawn with streaming output
 
 ```csharp

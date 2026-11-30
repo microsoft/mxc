@@ -5,11 +5,26 @@
 Public entrypoint: `mxc_sdk::v1`. [Types](types.md) | [Overview](README.md)
 
 Signatures describe the typed consumer API and omit implementation bodies.
-Callers do not supply JSON or a schema version.
+Execution operations take typed requests; callers do not select a schema version.
+The diagnostics reader accepts verbose capture artifact JSON separately.
 The separate [V1.Dev exact-JSON API](https://github.com/microsoft/mxc/blob/main/docs/api-reference/rust/v1/dev.md)
 accepts caller-authored requests
 for create-and-run execution and container lifecycle operations.
 Attached execution in an existing container is not exposed by the V1 SDK.
+
+## `mxc_sdk::v1::diagnostics::parse_verbose_logging_document`
+
+```rust
+pub fn parse_verbose_logging_document(json: &str) -> Result<VerboseLoggingDocument, Error>;
+```
+
+Parse a complete verbose capture artifact of version 3, 4, 5, or 6 into
+[owned typed diagnostics](types.md#capture-diagnostics). Unsupported versions,
+fields, vocabulary, malformed JSON, and trailing data return
+`ErrorCode::MalformedRequest`. The error includes a line and column without
+echoing caller-supplied values. Parsing performs no file I/O, backend probing,
+capture, or redaction; it does not require a capture-capable host.
+Results retain exact `u64` counts and need no disposal.
 
 ## Choosing a launch operation
 
