@@ -291,6 +291,8 @@ impl BaseContainerRequestDecision {
                 "Windows ProcessContainer requires native PSEC enumeration-only access support for this request",
             Self::NativeCaptureUnavailable =>
                 "Windows ProcessContainer requires native Learning Mode capture support for this request",
+            Self::ServicesPolicyUnsupported =>
+                "Windows ProcessContainer requires PSEC 1.3 service enumeration support for processContainer.services",
         };
         Some(message.to_owned())
     }
@@ -3562,14 +3564,12 @@ mod tests {
 
     #[test]
     fn services_policy_rejects_unavailable_basecontainer_instead_of_falling_back() {
-        let _guard = crate::process_container_common::test_env::BcUsableGuard::set(false);
+        let _guard =
+            crate::process_container_common::test_env::CaptureCapabilityGuard::set(false, false);
         for enumerate_visible in [false, true] {
             let mut request = ExecutionRequest::default();
             request.policy.enumerate_visible_services = Some(enumerate_visible);
-            assert!(matches!(
-                crate::process_container_common::fallback_detector::choose_backend_tier(&request),
-                Err(crate::process_container_common::fallback_detector::FallbackError::ServicesPolicyUnsupported)
-            ));
+            assert!(!BaseContainerRunner::can_backend_service_request(&request).can_service_request());
         }
     }
 
