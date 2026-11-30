@@ -201,14 +201,12 @@ test("Windows workspace suites preserve release features and run independently o
   const tests = readFileSync(join(root, ".github", "workflows", "Test.Windows.Job.yml"), "utf8");
   const builds = readFileSync(join(root, ".github", "workflows", "Build.Windows.Job.yml"), "utf8");
   const shared = readFileSync(join(root, ".github", "workflows", "Build.Windows.Shared.Job.yml"), "utf8");
-  const fixtures = readFileSync(join(root, ".github", "workflows", "Build.Windows.Fixtures.Job.yml"), "utf8");
   const matrix = (text) => [...text.matchAll(
     /- arch: (\S+)\r?\n +runner: (\S+)\r?\n +target: (\S+)\r?\n(?: +#.*\r?\n)* +features: ([^\r\n]+)/g
   )].map(([, arch, runner, target, features]) => ({ arch, runner, target, features }));
   assert.equal(matrix(tests).length, 2);
   assert.deepEqual(matrix(tests), matrix(builds));
   assert.deepEqual(matrix(tests), matrix(shared));
-  assert.deepEqual(matrix(tests), matrix(fixtures));
   assert.match(tests, /MXC_W365_TEST_OPENSSL=\$openssl/);
   assert.match(shared, /Force hyperlight-host rebuild/);
   for (const consumer of [tests, builds]) {
@@ -223,23 +221,13 @@ test("Windows workspace suites preserve release features and run independently o
     ["Build", 'cargo build --locked --release --target ${{ matrix.target }} --no-default-features --features "${{ matrix.features }}"'],
     ["Test", 'cargo test --locked --release --target ${{ matrix.target }} --no-default-features --features "${{ matrix.features }}"'],
   ]);
-  assert.deepEqual(commands(fixtures), [
-    ["Build module lifetime regression fixture", 'cargo build --locked --release --target ${{ matrix.target }} -p mxc-sdk --example module_lifetime_fixture --no-default-features --features "${{ matrix.features }}"'],
-  ]);
   assert.doesNotMatch(tests, /cargo build[^\r\n]*--example/);
-  assert.match(tests, /name: windows-module-lifetime-fixture-\$\{\{ matrix.target \}\}/);
-  assert.match(tests, /path: src\/target\/\$\{\{ matrix.target \}\}\/release\/examples/);
-  assert.match(fixtures, /module_lifetime_fixture\.dll/);
-  assert.match(fixtures, /module_lifetime_fixture\.pdb/);
-  assert.match(fixtures, /if-no-files-found: error/);
-  assert.match(fixtures, /if: steps.fixture-cache.outputs.cache-hit != 'true'/);
-  const consumerNamespace = tests.match(/shared-key: ([^\r\n]+)/);
-  const seedNamespace = fixtures.match(/shared-key: ([^\r\n]+)/);
-  assert.ok(consumerNamespace, "workspace consumers must declare the complete shared cache namespace");
-  assert.ok(seedNamespace);
-  assert.equal(seedNamespace[1], consumerNamespace[1],
-    "the fixture seed must address the exact workspace cache namespace");
-  assert.match(fixtures, /shared-key: windows-tests-\$\{\{ matrix.target \}\}-v2-test\r?\n +save-if: false/);
+  assert.doesNotMatch(tests, /fixture-build-result|FIXTURE_RESULT|windows-module-lifetime-fixture/);
+  const testPosition = tests.indexOf("      - name: Test\n");
+  const fixturePosition = tests.indexOf("      - name: Require the fixture library and debug symbols\n");
+  const nvxPosition = tests.indexOf("      - name: Require NVX module lifetime regression\n");
+  assert.ok(testPosition >= 0 && fixturePosition > testPosition && nvxPosition > fixturePosition,
+    "the full suite must build its own fixture before output checks and the minimal-feature NVX gate");
   assert.doesNotMatch(builds, /- name: Test\r?\n/);
   assert.match(tests, /needs: test\r?\n +if: \$\{\{ always\(\) \}\}/);
   assert.match(tests, /TEST_RESULT: \$\{\{ needs.test.result \}\}/);
@@ -248,48 +236,40 @@ test("Windows workspace suites preserve release features and run independently o
     const text = readFileSync(join(root, ".github", "workflows", entry), "utf8");
     const caller = text.match(/^  windows-workspace-tests:\r?\n((?:    [^\r\n]*(?:\r?\n|$))+)/m);
     assert.ok(caller, `${entry} must run both Windows workspace suites`);
-    assert.match(caller[1], /needs: \[windows-build, windows-fixture-build\]/);
+    assert.match(caller[1], /needs: windows-build/);
     assert.match(caller[1], /if: \$\{\{ always\(\) && !cancelled\(\) \}\}/);
     assert.match(caller[1], /uses: \.\/\.github\/workflows\/Test\.Windows\.Job\.yml/);
     assert.match(caller[1], /production-build-result: \$\{\{ needs.windows-build.result \}\}/);
-    assert.match(caller[1], /fixture-build-result: \$\{\{ needs.windows-fixture-build.result \}\}/);
     assert.doesNotMatch(text, /needs:[^\r\n]*windows-workspace-tests/);
     assert.match(text, /windows-build:\r?\n +needs: dependency-feed-check\r?\n +uses: \.\/\.github\/workflows\/Build\.Windows\.Shared\.Job\.yml/);
-    assert.match(text, /windows-fixture-build:\r?\n +needs: dependency-feed-check\r?\n +uses: \.\/\.github\/workflows\/Build\.Windows\.Fixtures\.Job\.yml/);
+    assert.doesNotMatch(text, /windows-fixture-build|Build\.Windows\.Fixtures\.Job\.yml/);
   }
 });
 
-test("Windows workspace gates reject failed producers even when artifacts from an earlier attempt exist", () => {
+test("Windows workspace gates reject a failed production build even with artifacts from an earlier attempt", () => {
   const workflow = readFileSync(join(root, ".github", "workflows", "Test.Windows.Job.yml"), "utf8");
   const step = workflow.match(
-    /      - name: Require production and fixture builds to succeed[\s\S]*?        run: \|\r?\n([\s\S]*?)(?=\r?\n      - uses:)/
+    /      - name: Require the production build to succeed[\s\S]*?        run: \|\r?\n([\s\S]*?)(?=\r?\n      - uses:)/
   );
   assert.ok(step);
   assert.match(workflow, /PRODUCTION_RESULT: \$\{\{ inputs.production-build-result \}\}/);
-  assert.match(workflow, /FIXTURE_RESULT: \$\{\{ inputs.fixture-build-result \}\}/);
-  const cases = [
-    ["success", "success"],
-    ...["failure", "cancelled", "skipped"].flatMap(result => [
-      [result, "success"], ["success", result],
-    ]),
-  ];
-  for (const [production, fixture] of cases) {
+  for (const production of ["success", "failure", "cancelled", "skipped"]) {
     const result = spawnSync("pwsh", ["-NoLogo", "-NoProfile", "-Command", step[1].replace(/^          /gm, "")], {
-      env: { ...process.env, PRODUCTION_RESULT: production, FIXTURE_RESULT: fixture },
+      env: { ...process.env, PRODUCTION_RESULT: production },
       encoding: "utf8",
       timeout: 30_000,
     });
     assert.ifError(result.error);
-    const success = production === "success" && fixture === "success";
+    const success = production === "success";
     assert.equal(result.status === 0, success, result.stdout + result.stderr);
     if (!success) {
-      assert.match(stripVTControlCharacters(result.stderr), /Windows workspace prerequisites did not succeed:/);
+      assert.match(stripVTControlCharacters(result.stderr), /Windows production build did not succeed:/);
     }
   }
 });
 
-test("the early fixture producer requires both the DLL and its PDB before uploading", () => {
-  const workflow = readFileSync(join(root, ".github", "workflows", "Build.Windows.Fixtures.Job.yml"), "utf8");
+test("the workspace consumer requires both its fixture DLL and PDB before the NVX gate", () => {
+  const workflow = readFileSync(join(root, ".github", "workflows", "Test.Windows.Job.yml"), "utf8");
   const step = workflow.match(
     /      - name: Require the fixture library and debug symbols[\s\S]*?        run: \|\r?\n([\s\S]*?)(?=\r?\n      - name:)/
   );
@@ -362,7 +342,6 @@ test("Windows consumers retain compiled dependencies under separate test-variant
 test("cached Windows producers regenerate Hyperlight assets after restore and before build", () => {
   for (const [file, buildName] of [
     ["Build.Windows.Shared.Job.yml", "Build"],
-    ["Build.Windows.Fixtures.Job.yml", "Build module lifetime regression fixture"],
   ]) {
     const workflow = readFileSync(join(root, ".github", "workflows", file), "utf8");
     const cleanup = workflow.match(

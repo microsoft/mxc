@@ -31,15 +31,11 @@ instructions](ci-validation-infrastructure.md#offline-tls-fixtures).
 Windows release workspace suites run independently through
 `Test.Windows.Job.yml` on native x64 and ARM64 hosts. `Build.Windows.Shared.Job.yml`
 first builds the production executor and sidecars once per architecture.
-Alongside it, `Build.Windows.Fixtures.Job.yml` runs the existing standalone
-module-lifetime example build with the same release profile, features, hosts
-and linker. Workspace lanes download its same-run DLL and PDB instead of
-repeating that build after production finishes. The fixture producer uses a
-dedicated dependency cache, seeded read-only from the existing workspace-test
-cache when cold. Both the consumer and the read-only seed use the complete
-shared namespace `windows-tests-<target>-v2-test`, preserving the existing
-cache identity independently of the job name.
-The x64 production and fixture producers regenerate `hyperlight-host`
+The workspace suites build the module-lifetime example through their
+unfiltered `cargo test` invocation and require its DLL and PDB before the
+subsequent minimal-feature NVX gate. The workspace dependency cache uses
+the shared namespace `windows-tests-<target>-v2-test`.
+The x64 production build regenerates `hyperlight-host`
 surrogate assets after cache restoration and before building. Those generated
 files are absent from dependency caches, so restoring compiled metadata alone
 is insufficient.
@@ -64,9 +60,9 @@ checking the existing files, without replacing Git references or configuration.
 Make `windows-build / Shared Windows build` a required status check when
 rolling out shared compilation, so failed producers block merging even when
 their consumers cannot start.
-Each workspace lane checks that both producers succeeded, downloads the
-module-lifetime example, and runs the full unfiltered workspace tests with
-its existing release features. Failed, skipped or cancelled producer results
+Each workspace lane checks that production succeeded and runs the full
+unfiltered workspace tests with its existing release features.
+Failed, skipped or cancelled production results
 fail the workspace aggregate even if an earlier run attempt left artifacts.
 Cargo's normal example compilation in that full suite is unchanged, as is the
 minimal-feature NVX gate that runs afterward. The suites
@@ -142,7 +138,7 @@ the worker can finish. Removing the probe's module pin must fail this regression
 It runs in a subprocess so an unload
 regression cannot crash the test runner. The full native Cargo test suites also
 run this test in the independent Windows workspace suites and the macOS build.
-Windows builds the standalone fixture in its early producer; macOS builds it
+Windows builds the fixture as part of its full workspace suite; macOS builds it
 before its suite. Both Linux
 matrix lanes explicitly build the fixture and run the test in their release
 profile with the lane's target.
