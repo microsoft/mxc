@@ -2,7 +2,7 @@
 
 > **Audience:** MXC developers
 
-- **Issue:** Not filed; maintainer scope acceptance is pending.
+- **Issue:** [#1874](https://github.com/microsoft/mxc/issues/1874); maintainer scope acceptance is pending.
 - **Feature design spec:** [README.md](README.md), status Proposed.
 
 Add a synchronous verbose-document reader and typed results to supported V1

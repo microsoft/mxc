@@ -3,7 +3,7 @@
 > **Audience:** MXC developers
 
 - **Status:** Proposed
-- **Issue:** Not filed; maintainer scope acceptance is pending.
+- **Issue:** [#1874](https://github.com/microsoft/mxc/issues/1874); maintainer scope acceptance is pending.
 - **Contributor:** Not assigned.
 - **Implementation PRs:** Not started.
 
@@ -13,9 +13,8 @@ do not change capture, artifact formats, or existing SDK results.
 Declarations and caller examples are in the [API proposal](api.md).
 
 This is a draft for discussion, not an accepted implementation commitment.
-After a tracking issue exists, rename this folder to
-`<issue-number>-typed-capture-diagnostics` and update links before submitting
-the design for approval under the [feature process](../../../guides/authoring-a-new-feature.md).
+Maintainer scope acceptance and design/API approval remain pending under the
+[feature process](../../../guides/authoring-a-new-feature.md).
 
 ## Problem and scope
 
