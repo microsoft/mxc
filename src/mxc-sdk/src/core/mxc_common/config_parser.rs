@@ -1723,11 +1723,6 @@ fn normalize_common_request_ir(
         microvm_image: cfg.microvm.map(|config| config.image),
         microvm_memory_mib,
         experimental_enabled: false,
-        #[cfg(not(feature = "test-support"))]
-        ga_isolation_session: false,
-        #[cfg(feature = "test-support")]
-        ga_isolation_session: std::env::var_os("MXC_TEST_ISOLATION_SESSION_GA").as_deref()
-            == Some(std::ffi::OsStr::new("1")),
         dry_run: false,
     })
 }

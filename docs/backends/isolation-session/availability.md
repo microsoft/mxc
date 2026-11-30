@@ -42,16 +42,6 @@ The request probe reports the same answer: `isolation_session_available` in
 Rust, `IsolationSessionAvailable` in .NET, and `isolationSessionAvailable` in
 Node and in `wxc-exec --probe` output.
 
-## Selecting the experimental manager
-
-`wxc-exec.exe` uses the preview IsolationSession manager by default. Pass
-`--ga-experimental` to use the experimental manager for that invocation.
-Both managers currently use the preview IsoSession APIs and have
-the same host requirements. To exercise the experimental manager throughout
-a container lifecycle, pass the flag on each command, including cleanup.
-It neither requires nor implies `--experimental`, and it has no effect on
-other backends or on `--probe`.
-
 ## When creating an isolation session fails
 
 When a Windows call fails, the error names the call and, when Windows supplies

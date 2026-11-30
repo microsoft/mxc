@@ -246,23 +246,6 @@ Before the Node lifecycle and .NET suites, the dispatcher stops every
 session left by an earlier suite cannot hold its store. CI passes
 `-AllowMachineMutation` to allow this; without it, both suites are skipped.
 
-Every scheduled `isolation-session` job runs the same binaries and suites twice:
-first with the preview manager, then with the experimental general availability
-(GA) manager. Both passes run even if a suite fails in the first pass. Each pass
-checks the set of local accounts before and after the suites. The uploaded
-`mxc-test-temp/preview` and `mxc-test-temp/ga` directories contain separate
-validation logs, SDK test results, and lifecycle telemetry traces.
-
-The GA pass adds `--ga-experimental` to every executor invocation, including
-probes and the telemetry test executor. The in-process Rust, .NET, Node, and
-apartment tests use native payloads built with `mxc-sdk/test-support`. These
-tests and the telemetry executor check `MXC_TEST_EXPECT_ISOLATION_SESSION_MANAGER`
-(`preview` or `ga`) when constructing the manager. Only the in-process tests
-and their children receive `MXC_TEST_ISOLATION_SESSION_GA=1` in the GA pass.
-A missing command-line flag therefore fails the GA lifecycle telemetry test
-rather than selecting GA through the environment. Both passes require the same
-tests and use the same skip checks.
-
 The IsolationSession command-line suite also checks that piped and file stdin
 reach the workload when stdout is a console. A workload reads one line and
 returns a distinct exit code only if the line matches.

@@ -41,8 +41,6 @@ use super::process_options::{
 /// Activates the in-proc IsolationSession runtime factory and returns the
 /// instance.
 fn check_service_available_and_activate() -> Result<IsoSessionOps, IsolationSessionError> {
-    #[cfg(feature = "test-support")]
-    super::manager::check_expected_manager("ga")?;
     match IsoSessionOps::new() {
         Ok(ops) => Ok(ops),
         // The HRESULT→error mapping lives in `activation_error` so it stays

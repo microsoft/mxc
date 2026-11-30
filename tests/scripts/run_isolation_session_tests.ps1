@@ -49,9 +49,6 @@
     Path to wxc-exec.exe. Default probes target-specific then default
     release dirs relative to the repo root.
 
-.PARAMETER GaExperimental
-    Run every executor command with --ga-experimental.
-
 .PARAMETER ConfigDir
     Path to the tests/configs directory. Defaults to ..\configs.
 
@@ -62,11 +59,9 @@
 
 param(
     [string]$WxcExePath,
-    [string]$ConfigDir,
-    [switch]$GaExperimental
+    [string]$ConfigDir
 )
 
-$managerArgs = @(if ($GaExperimental) { '--ga-experimental' })
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
@@ -120,7 +115,6 @@ Write-Host "`nIsolationSession E2E Tests" -ForegroundColor Cyan
 Write-Host "==========================" -ForegroundColor Cyan
 Write-Host "Binary: $WxcExec" -ForegroundColor Gray
 Write-Host "Configs: $ConfigDir`n" -ForegroundColor Gray
-$cmdExecutor = (@("`"$WxcExec`"") + $managerArgs) -join ' '
 
 # ---------------- Backend-availability probe ----------------
 #
@@ -161,7 +155,7 @@ function Get-IsolationSessionProbe {
         # relax it for the duration of the call — the same idiom used around
         # the wxc-exec invocation in Run-IsolationSessionTest below.
         $ErrorActionPreference = "Continue"
-        $stdout = (& $Exe @managerArgs --probe 2>$errFile) | Out-String
+        $stdout = (& $Exe --probe 2>$errFile) | Out-String
         $exitCode = $LASTEXITCODE
         $stderr = (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
     } catch {
@@ -273,7 +267,7 @@ function Run-IsolationSessionTest {
         # stdout. Without --debug, one-shot keeps Logger in Mode::Buffer
         # and never flushes the buffer, so the agent name is lost and
         # leaks cannot be correlated to a specific test.
-        $output = & $WxcExec @managerArgs --debug @configArgs 2>&1 | Out-String
+        $output = & $WxcExec --debug @configArgs 2>&1 | Out-String
         $exitCode = $LASTEXITCODE
         $ErrorActionPreference = $prevPref
     } catch {
@@ -376,7 +370,7 @@ function Run-StdinRoutingTest {
 
         # cmd supplies either a real pipe or a file handle. Do not redirect stdout:
         # that would bypass the console-output routing regression.
-        $invocation = '{0} "{1}" 2>"{2}"' -f $cmdExecutor, $requestPath, $stderrPath
+        $invocation = '"{0}" "{1}" 2>"{2}"' -f $WxcExec, $requestPath, $stderrPath
         $command = if ($InputKind -eq 'pipe') {
             'type "{0}" | {1}' -f $inputPath, $invocation
         } else {
@@ -607,7 +601,7 @@ function Start-HeldSession {
     $pipeName = "mxc-concurrent-$PID-$Label"
     $stdin = New-Object System.IO.Pipes.NamedPipeServerStream($pipeName, [System.IO.Pipes.PipeDirection]::Out, 1,
         [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous, 0, 4096)
-    $command = '/d /s /c "{0} --debug "{1}" 0<"\\.\pipe\{2}" 1>"{3}" 2>"{4}""' -f $cmdExecutor, $config, $pipeName, $stdout, $stderr
+    $command = '/d /s /c ""{0}" --debug "{1}" 0<"\\.\pipe\{2}" 1>"{3}" 2>"{4}""' -f $WxcExec, $config, $pipeName, $stdout, $stderr
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $process = Start-Process -FilePath $env:ComSpec -ArgumentList $command -WindowStyle Hidden -PassThru
     $connecting = $stdin.BeginWaitForConnection($null, $null)
@@ -854,7 +848,7 @@ if (-not (Test-Path $streamingConfig)) {
     # echoes the command line, and that echo contains line_1/2/3 itself, which
     # would satisfy both the early-read and the ordering checks without any
     # streaming happening.
-    $streamingCmd = '/d /s /c "{0} "{1}" 1>"{2}" 2>"{3}""' -f $cmdExecutor, $streamingConfig, $streamingStdout, $streamingStderr
+    $streamingCmd = "/c $WxcExec $streamingConfig 1>$streamingStdout 2>$streamingStderr"
     $streamingProc = Start-Process -FilePath cmd.exe -ArgumentList $streamingCmd `
         -WindowStyle Hidden -PassThru
 
@@ -973,7 +967,7 @@ exit 42
         }
         $stdout = Join-Path $root 'stdout.txt'
         $stderr = Join-Path $root 'stderr.txt'
-        $command = '/d /s /c "{0} "{1}" 1>"{2}" 2>"{3}""' -f $cmdExecutor, $config, $stdout, $stderr
+        $command = '/d /s /c ""{0}" "{1}" 1>"{2}" 2>"{3}""' -f $WxcExec, $config, $stdout, $stderr
         $process = Start-Process -FilePath $env:ComSpec -ArgumentList $command `
             -WindowStyle Hidden -PassThru
         if (-not $process.WaitForExit(120000)) {

@@ -130,11 +130,10 @@ function Invoke-ProcessContainerTests {
 # stderr is read apart from stdout: wxc-exec can report host cleanup there
 # before the probe's JSON.
 function Get-IsolationSessionProbe {
-    param([string[]]$ManagerArgs)
     $errFile = [System.IO.Path]::GetTempFileName()
     $ErrorActionPreference = 'Continue'
     try {
-        $stdout = (& $wxc @ManagerArgs --probe 2>$errFile) | Out-String
+        $stdout = (& $wxc --probe 2>$errFile) | Out-String
         $exitCode = $LASTEXITCODE
         $stderr = Get-Content -LiteralPath $errFile -Raw
     }
@@ -171,11 +170,11 @@ function Invoke-LoggedNative {
 }
 
 function Invoke-ScriptSuite {
-    param([Parameter(Mandatory)][string]$Name, [switch]$GaExperimental)
+    param([Parameter(Mandatory)][string]$Name)
 
     $skipped = $null
     $global:LASTEXITCODE = 0
-    & (Join-Path $testScriptRoot $Name) -WxcExePath $wxc -GaExperimental:$GaExperimental 6>&1 | ForEach-Object {
+    & (Join-Path $testScriptRoot $Name) -WxcExePath $wxc 6>&1 | ForEach-Object {
         if ($_.MessageData -is [System.Management.Automation.HostInformationMessage]) {
             if ($_.MessageData.Message -match '^SKIPPED:') { $skipped = $_.MessageData.Message }
             Write-Host $_.MessageData.Message -NoNewline:$_.MessageData.NoNewLine
@@ -475,9 +474,6 @@ function Invoke-WslcSuites {
 }
 
 function Invoke-IsolationSessionSuites {
-    param([Parameter(Mandatory)][ValidateSet('preview', 'ga')][string]$Manager)
-
-    $ga = $Manager -eq 'ga'
     $bundle = Join-Path $binaryDirectoryPath 'windows-sdk-bundle'
     $inProcTests = Join-Path $bundle 'inproc\mxc-sdk-isolation-session-tests.exe'
     $helperTests = Join-Path $bundle 'inproc\mxc-sdk-helpers-tests.exe'
@@ -486,7 +482,7 @@ function Invoke-IsolationSessionSuites {
         Assert-File -Path $file
     }
 
-    $probe = Get-IsolationSessionProbe -ManagerArgs @(if ($ga) { '--ga-experimental' })
+    $probe = Get-IsolationSessionProbe
     if ($probe.Status -eq 'unavailable') {
         throw 'wxc-exec --probe reports isolationSessionAvailable=false.'
     }
@@ -494,25 +490,19 @@ function Invoke-IsolationSessionSuites {
         throw "Could not determine whether isolation sessions are available: $($probe.Detail)"
     }
 
+    $env:MXC_ISO_TESTS_REQUIRED = '1'
+    Remove-Item Env:MXC_SKIP_OS_BUILD_DEPENDENT_TESTS -ErrorAction SilentlyContinue
+
     $suites = [ordered]@{
-        'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' -GaExperimental:$ga }
-        'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' -GaExperimental:$ga }
+        'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' }
+        'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' }
         'lifecycle telemetry' = {
             $telemetryBin = Join-Path $binaryDirectoryPath 'telemetry-test'
             Assert-File -Path (Join-Path $telemetryBin 'wxc-exec.exe')
-            try {
-                # Assert what the flag selected; do not enable the SDK selector.
-                $env:MXC_TEST_EXPECT_ISOLATION_SESSION_MANAGER = $Manager
-                Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_telemetry_etw_smoke_test.ps1') `
-                    -Arguments @{ BinDir = $telemetryBin; IsolationSessionLifecycle = $true; CheckKeywords = $true; SkipClean = $true; GaExperimental = $ga } |
-                    Out-Host
-            }
-            finally {
-                Remove-Item Env:MXC_TEST_EXPECT_ISOLATION_SESSION_MANAGER -ErrorAction SilentlyContinue
-            }
+            Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_telemetry_etw_smoke_test.ps1') `
+                -Arguments @{ BinDir = $telemetryBin; IsolationSessionLifecycle = $true; CheckKeywords = $true; SkipClean = $true } |
+                Out-Host
         }
-    }
-    $sdkSuites = [ordered]@{
         'Node' = {
             Invoke-NodeIntegrationSuite -Bundle $bundle -Name 'isolation-session' -TestFile 'isolation-session-state-aware.test.js' `
                 -RequiredTests @('V1.Dev preserves lifecycle responses, captured exec, pipes, PTY, and caller ownership',
@@ -552,22 +542,9 @@ function Invoke-IsolationSessionSuites {
         }
     }
 
-    $suites['in-process tests'] = {
-        # Test processes (including Rust's self-spawned stdin tests) inherit these;
-        # the release and telemetry executors above must rely on the flag alone.
-        try {
-            $env:MXC_TEST_EXPECT_ISOLATION_SESSION_MANAGER = $Manager
-            if ($ga) { $env:MXC_TEST_ISOLATION_SESSION_GA = '1' }
-            Invoke-NamedSuites -Backend "isolation-session/$Manager SDK" -Suites $sdkSuites
-        }
-        finally {
-            Remove-Item Env:MXC_TEST_ISOLATION_SESSION_GA, Env:MXC_TEST_EXPECT_ISOLATION_SESSION_MANAGER -ErrorAction SilentlyContinue
-        }
-    }
-
     # Account names stay in memory; they must not reach the log.
     $accountsBefore = @((Get-LocalUser).Name)
-    Invoke-NamedSuites -Backend "isolation-session/$Manager" -Suites $suites -Finally {
+    Invoke-NamedSuites -Backend 'isolation-session' -Suites $suites -Finally {
         param($results)
         $accountsAfter = @((Get-LocalUser).Name)
         $added = @($accountsAfter | Where-Object { $accountsBefore -notcontains $_ }).Count
@@ -578,39 +555,6 @@ function Invoke-IsolationSessionSuites {
             $results['local accounts'] = ''
         }
     }
-}
-
-function Invoke-IsolationSessionModes {
-    $saved = @{}
-    foreach ($key in 'TEMP', 'TMP', 'MXC_FFI_DIR', 'MXC_ISO_TESTS_REQUIRED', 'MXC_SKIP_OS_BUILD_DEPENDENT_TESTS',
-                     'MXC_TEST_ISOLATION_SESSION_GA', 'MXC_TEST_EXPECT_ISOLATION_SESSION_MANAGER') {
-        $saved[$key] = [Environment]::GetEnvironmentVariable($key)
-    }
-    $root = if ($TempDirectory) { $TempDirectory } else { Join-Path $env:TEMP "mxc-isolation-session-$PID" }
-    $failures = @()
-    try {
-        $env:MXC_ISO_TESTS_REQUIRED = '1'
-        Remove-Item Env:MXC_SKIP_OS_BUILD_DEPENDENT_TESTS, Env:MXC_FFI_DIR,
-            Env:MXC_TEST_ISOLATION_SESSION_GA, Env:MXC_TEST_EXPECT_ISOLATION_SESSION_MANAGER -ErrorAction SilentlyContinue
-        foreach ($manager in 'preview', 'ga') {
-            $directory = (New-Item -ItemType Directory -Force -Path (Join-Path $root $manager)).FullName
-            $env:TEMP = $env:TMP = $directory
-            $log = Join-Path $directory 'validation.log'
-            try {
-                Write-Host "Running IsolationSession $manager validation; results: $directory"
-                Invoke-IsolationSessionSuites -Manager $manager *>&1 | Tee-Object -FilePath $log | Out-Host
-            }
-            catch {
-                $failure = "${manager}: $($_.Exception.Message)"
-                $failure | Tee-Object -FilePath $log -Append | Out-Host
-                $failures += $failure
-            }
-        }
-    }
-    finally {
-        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
-    }
-    if ($failures) { throw ($failures -join [Environment]::NewLine) }
 }
 
 function Invoke-MicroVmTests {
@@ -698,12 +642,12 @@ function Invoke-MicroVmTests {
     }
 }
 
-if ($Backend -ne 'isolation-session') { Redirect-Temp }
+Redirect-Temp
 
 switch ($Backend) {
     'process' { Invoke-ProcessContainerTests }
     'isolation-session' {
-        Invoke-IsolationSessionModes
+        Invoke-IsolationSessionSuites
     }
     'windows-sandbox' {
         Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_windows_sandbox_one_shot_tests.ps1') -Arguments @{

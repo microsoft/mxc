@@ -42,9 +42,6 @@
     Explicitly disables request opt-in to prove Required collection ignores it.
     Records each request's contract for descriptor-keyword assertions.
 
-.PARAMETER GaExperimental
-    Run every executor command with --ga-experimental.
-
 .EXAMPLE
     .\run_isolation_session_state_aware_tests.ps1
     .\run_isolation_session_state_aware_tests.ps1 -WxcExePath C:\test\wxc-exec.exe -ConfigDir C:\test\tests\configs
@@ -54,11 +51,9 @@ param(
     [string]$WxcExePath,
     [string]$ConfigDir,
     [string]$TelemetryResultsPath,
-    [switch]$TelemetryKeywords,
-    [switch]$GaExperimental
+    [switch]$TelemetryKeywords
 )
 
-$managerArgs = @(if ($GaExperimental) { '--ga-experimental' })
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if ($TelemetryResultsPath -and
@@ -134,7 +129,7 @@ function Get-IsolationSessionProbe {
         # relax it for the duration of the call — the same idiom used around
         # the wxc-exec invocation in Run-IsolationSessionTest below.
         $ErrorActionPreference = "Continue"
-        $stdout = (& $Exe @managerArgs --probe 2>$errFile) | Out-String
+        $stdout = (& $Exe --probe 2>$errFile) | Out-String
         $exitCode = $LASTEXITCODE
         $stderr = (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
     } catch {
@@ -298,7 +293,7 @@ function Invoke-StateAware {
     $invocation = ConvertTo-StateAwareInvocation `
         -Request $Request -ConfigFile $ConfigFile -SandboxId $SandboxId
 
-    $argList = $managerArgs + @('--operation', $invocation.Operation)
+    $argList = @('--operation', $invocation.Operation)
     if ($invocation.Operation -ne 'provision') {
         $argList += @('--container-id', $invocation.SandboxId)
     }
@@ -374,7 +369,7 @@ function Start-StateAwareAsync {
     $invocation = ConvertTo-StateAwareInvocation `
         -Request $Request -ConfigFile $ConfigFile -SandboxId $SandboxId
 
-    $argList = $managerArgs + @('--operation', $invocation.Operation)
+    $argList = @('--operation', $invocation.Operation)
     if ($invocation.Operation -ne 'provision') {
         $argList += @('--container-id', $invocation.SandboxId)
     }
