@@ -148,7 +148,9 @@ sandboxes have no network at all.
 - **Cleanup.** `deprovision`, an exec quarantine, and daemon shutdown delete
   the network after the container. If `deprovision` or a quarantine can't
   delete the network, the sandbox stays and accepts only `deprovision`, which
-  retries the network and fails with `backend_error` until it succeeds. Before
+  retries the network and fails with `backend_error` until it succeeds. Such a
+  sandbox doesn't keep the daemon running; if it idles out, its shutdown tries
+  the network once more. Before
   creating a network, the daemon records it in
   `%LOCALAPPDATA%\Microsoft\MXC\wslc\stores\<store fingerprint>\<key>.network.json`,
   or under `%TEMP%` when `LOCALAPPDATA` isn't set. A network it can't delete

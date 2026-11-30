@@ -3256,9 +3256,14 @@ impl Worker {
     ///
     /// Drives the idle watchdog, which shuts the daemon down only at zero. A
     /// parked provision has no container yet, so counting it keeps the daemon
-    /// alive for the client still waiting on its pull or built-in proxy.
+    /// alive for the client still waiting on its pull or built-in proxy. A
+    /// sandbox whose container is deleted is not counted: shutdown retries its
+    /// network, so a client that never deprovisions again cannot pin the VM.
     fn live_container_count(&self) -> usize {
-        self.containers.values().filter(|e| !e.retired).count()
+        self.containers
+            .values()
+            .filter(|e| !e.retired && !e.container_deleted)
+            .count()
             + self.pending.len()
             + self
                 .gateway_starts
@@ -7218,6 +7223,11 @@ mod tests {
                 "{error}"
             );
             assert!(deleted_networks().is_empty());
+            assert_eq!(
+                worker.live_container_count(),
+                0,
+                "a sandbox left only for a network retry must not keep the daemon alive"
+            );
 
             for refused in [
                 worker.start(StartConfig { sandbox_id: id() }).err(),

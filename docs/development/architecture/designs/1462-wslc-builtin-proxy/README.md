@@ -642,7 +642,8 @@ probes used direct TCP connections, ignoring the proxy variables.
 - **Daemon:** `ContainerEntry` tracks the controller and networks.
   Deprovision, exec quarantine and `Worker::shutdown` delete them after the
   workload. If deprovision or quarantine can't delete them, the entry stays,
-  with its workload marked deleted, until a later deprovision deletes them. A
+  with its workload marked deleted, until a later deprovision or shutdown
+  deletes them; it doesn't count toward the idle watchdog. A
   resource it can't delete stays recorded, and the next session on that store
   deletes it when it boots.
 
