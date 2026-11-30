@@ -404,6 +404,53 @@ a deprecation warning. Only `1.1.0-alpha` requests are told to use the custom
 lists. `0.9.0-alpha` and `1.0.0` requests, and typed V1 SDK requests, have no
 replacement, so the V1 SDK fields are not marked deprecated.
 
+### Security-servicing exception: Bubblewrap root identity
+
+Bubblewrap root launches use administrator-reserved subordinate UID/GID
+ranges instead of exposing host root ownership to the workload. This applies
+to all supported contracts and SDK entrypoints, including V1. Root callers
+must provision the ranges and filesystem access for the mapped identity;
+missing or conflicting allocations reject startup. Unprivileged callers
+retain their existing identity behavior.
+
+For existing V1 root callers, workloads now run as sandbox UID/GID 1000
+without supplementary groups or capabilities, so commands that need root
+inside the sandbox fail. Root-only grants are rejected before launch, and
+files created through writable grants belong to the mapped host identity.
+Root launches also require Linux 5.3 or later, and root launches with private
+networking require slirp4netns to confine itself before it relays traffic.
+Before upgrading, reserve the ranges and give the mapped identity access to
+each granted path.
+
+This containment correction does not change request JSON or add SDK fields.
+See [Bubblewrap root callers](../../backends/bwrap/bubblewrap-backend.md#root-callers)
+for prerequisites and ownership semantics.
+
+### Security-servicing exception: WSLc lifecycle bridged networking
+
+Bridged WSLc container lifecycle sandboxes in one session shared WSLC's
+default `bridge` network, so a sandbox could connect to every other bridged
+sandbox in that session, including sandboxes other callers placed in the
+implicit session. Each bridged sandbox now joins a network of its own, so V1
+callers lose container-to-container traffic between sandboxes. A sandbox can
+still reach another sandbox's mapped ports through the session VM. Outbound
+access, DNS, and port mappings from Windows are unchanged. See
+[Bridged networking](../../backends/wslc/wslc-state-aware.md#bridged-networking).
+
+No V1 SDK can name a session, so every bridged sandbox a V1 caller creates
+shares the implicit session, and these limits apply to it:
+
+- A session holds at most 256 bridged sandboxes.
+- A sandbox can't reach hosts outside the session VM at addresses in its
+  session's sandbox networks, which are allocated from `10.231.0.0/16`.
+- Bridged sandboxes need WSL 3.0.5, MXC's documented minimum. On an older
+  runtime that ran them before, a bridged provision now fails with
+  `backend_unavailable`.
+
+This security-servicing exception applies within V1 and does not require a new
+versioned API surface. The daemon control protocol moved to version 12, so a
+client refuses a daemon that would still use the shared network.
+
 ### Shipped vs Experimental
 
 Development features use their intended permanent top-level locations in the
