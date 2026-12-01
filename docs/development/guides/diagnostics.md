@@ -142,8 +142,9 @@ ETL location.
 
 Streaming SDK callers must complete the process with `wait` or
 `wait_with_output`. Abandoning the process without a terminal wait discards the
-internal trace. Retained ETL can contain sensitive paths and identifiers; MXC
-deletes it after seven days, when a later capture starts.
+internal trace. Retained ETL can contain sensitive paths and identifiers. To
+save disk space, MXC deletes a retained `capture.etl` that is 7 or more days old
+when a later capture starts; move it to a different location to keep it longer.
 
 The checked-in
 [`tests/examples/29_capture_denials.json`](../../../tests/examples/29_capture_denials.json)
