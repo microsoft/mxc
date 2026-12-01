@@ -86,3 +86,22 @@ lists compact.
 For reviews, use the [MXC review skill](.github/skills/mxc-code-review/SKILL.md).
 Focus on high- and medium-severity defects and consolidate findings into one
 review, rather than creating extra review rounds for nits or optional cleanup.
+
+
+<!-- github-knowledge-base-start -->
+## Knowledge Base
+
+### Purpose
+
+This repository uses the Knowledge Base at [https://github.com/microsoft/mxc](https://github.com/microsoft/mxc) on branch `main`.
+
+### Required behavior
+
+1. Before changing code, read `docs/index.md` from that branch.
+2. Use the index to open only the knowledge files relevant to the task.
+3. If the index is unavailable, stop and report that the Knowledge Base could not be loaded.
+
+### Source of truth
+
+Generated knowledge tracks the code. When the knowledge and code disagree, trust the code.
+<!-- github-knowledge-base-end -->
