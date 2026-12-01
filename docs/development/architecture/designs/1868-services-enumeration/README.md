@@ -18,11 +18,9 @@ development contract (`1.1.0-alpha`).
 
 Sandboxed workloads on native Windows ProcessContainer cannot list services
 (`sc.exe query`, `Get-Service`, service-aware build and test tools). Windows
-gates that behind a service-enumeration capability. Granting it by name
-through a general capability list would make the capability name a public
-Windows contract that must be documented and approved, and would expose an OS
-implementation detail in every request. A dedicated PSEC field keeps the
-caller-facing request stable while the OS owns the capability mapping.
+gates that behind a service-enumeration capability. A dedicated PSEC field
+keeps the caller-facing request stable and avoids exposing an OS implementation
+detail in every request, while the OS owns the capability mapping.
 
 Two usage scenarios:
 
