@@ -90,11 +90,6 @@ Azure private-feed Cargo requests retry transient network failures up to six
 times. Compiler and test failures are not retried; persistent network failures
 still fail the job.
 
-`node --test scripts/tests/azure-pipeline.test.js scripts/tests/azure-native-fixtures.test.js`
-checks scheduling, required validation dependencies, fixture reuse, and failure
-handling without running backends. GitHub's repository-consistency job runs
-these regressions.
-
 ## Moving parts
 
 | File | Role |
