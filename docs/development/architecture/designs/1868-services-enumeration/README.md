@@ -122,9 +122,9 @@ sequenceDiagram
     participant C as Caller (1.1.0-alpha request)
     participant M as MXC
     participant W as Windows (CreateProcessSecurityEnvironment)
-    C->>M: processContainer.services?
-    M->>M: validate backend; resolve default from PSEC 1.3 support
-    M->>W: PSEC 1.3 with services.enumerateVisible
+    C->>M: processContainer services (optional)
+    M->>M: validate backend, resolve default from PSEC 1.3 support
+    M->>W: PSEC 1.3 request with services enumerateVisible
     W->>W: map to service-enumeration capability on token
     W-->>M: security environment
     M-->>C: process runs
