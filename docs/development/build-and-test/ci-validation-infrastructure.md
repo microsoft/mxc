@@ -56,45 +56,6 @@ establish live-service compatibility. See the
 [W365 backend guide](../../backends/w365agents/w365agents-backend.md#offline-functional-fixtures)
 for coverage, local commands and prerequisites.
 
-### Azure official and PR builds
-
-The shared `.azure-pipelines/templates/1ES.Build.Stages.yml` starts production
-builds, native Rust tests, native fixtures, lint, and .NET pipeline validation
-independently. Native suites keep their platform-specific package, feature,
-contract, and lifecycle coverage. Each job runs its Cargo commands sequentially;
-independent agents supply the parallelism rather than concurrent builds on
-the same 2-vCPU, 8-GB host.
-
-The native fixture jobs run the W365 fixtures on Windows/Linux x64 and macOS
-arm64 independently of package and SDK stages. Separate build-only jobs produce
-the Node `test-support` libraries without waiting for fixture execution. Node
-integration jobs download those libraries, including both Windows Node versions,
-instead of building Rust themselves.
-`run-w365-node-fixture.ps1 -NativeDirectory <directory>` requires the supplied
-library; omitting the parameter retains the local build path.
-The debug-only .NET test library has its own independent build stage, required
-only by the managed tests. None of these test libraries replace shipping binaries.
-
-Npm and NuGet packaging, .NET SDK builds, and SDK tests require successful
-executable builds, package-lock checks, crate packaging, .NET pipeline validation,
-and lint. Node integration tests additionally require the npm package and their
-native test libraries. Rust and W365 fixture suites are not prerequisites for
-these stages, but failures still fail the overall pipeline run.
-Signing, notarization, SBOM, and 1ES security checks remain enabled. Production
-builds, native tests, and SDK test-library producers compile independently;
-this trades additional agent work for less serial waiting. Measure both elapsed
-time and total job time when evaluating a run, including queue delays.
-
-Build and SDK artifacts are declared in `templateContext.outputs`, letting
-1ES scope security checks to the published files. macOS uses 1ES's supported
-output-analysis path without injecting no-output Guardian post-analysis.
-The NuGet job verifies both package variants, then signs and verifies all four
-SDK/runtime packages in one ESRP session before staging the release payloads.
-
-Azure private-feed Cargo requests retry transient network failures up to six
-times. Compiler and test failures are not retried; persistent network failures
-still fail the job.
-
 ## Moving parts
 
 | File | Role |
@@ -394,8 +355,6 @@ restoring LXC.
 The helper reuses valid root allocations or selects free 65,536-ID blocks from
 the host's `SUB_UID_MIN/MAX` and `SUB_GID_MIN/MAX` pools in `/etc/login.defs`,
 excluding existing allocations, account UIDs, primary GIDs, and group GIDs.
-Omitted pool settings use shadow's defaults: minimum 100,000 and maximum
-600,100,000 (inclusive). Explicit invalid settings still fail setup.
 An unsafe existing root allocation or exhausted pool fails setup.
 The helper backs up both files before writing either one. Each of these jobs
 restores the original contents, metadata, and file absence in an `always()`
