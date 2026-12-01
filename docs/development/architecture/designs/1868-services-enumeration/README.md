@@ -137,11 +137,6 @@ sequenceDiagram
   that implements the capability can be disabled, and Windows then fails the
   request closed rather than ignoring it.
 - No refactor or new crate.
-- **Alternatives:**
-  - Add a public named capability the user lists. Rejected: makes a Windows
-    capability a documented public contract and requires separate OS approval.
-  - Always grant it implicitly with no field. Rejected: cannot be opted out and
-    would change published-contract and V1 SDK behavior.
 
 ## Resource ownership and failure recovery
 
