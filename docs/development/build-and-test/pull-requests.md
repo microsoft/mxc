@@ -140,6 +140,9 @@ in the checkout. Test-only private type imports must resolve from the installed
 package, matching the runtime helpers. The isolated check prevents local
 checkout build output from hiding missing package imports.
 
+The Windows Node SDK integration jobs run Node.js 24.21.0 and 26.13.0 in
+both GitHub Actions and Azure Pipelines.
+
 ### Linux LXC dispatch coverage
 
 The primary Linux build runs pinned LXC discovery, engine dispatch, exact-JSON
