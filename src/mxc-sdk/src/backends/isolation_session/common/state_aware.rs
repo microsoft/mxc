@@ -25,7 +25,7 @@ use crate::mxc_common::validator::{
 use windows::Win32::Foundation::HANDLE;
 
 use super::error::map_lifecycle_error;
-use super::manager::{log_sandbox_torn_down, IsolationSessionManager, TeardownOutcome};
+use super::manager::{self, log_sandbox_torn_down, TeardownOutcome};
 use super::policy::{
     reject_unhonorable_environment, validate_post_provision_policy, validate_provision_policy,
 };
@@ -112,8 +112,8 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         // isolation-session client resolves the default (an empty or absent id)
         // to the calling process's PFN itself, so MXC does no PFN detection of
         // its own; a non-empty id is used as-is.
-        let (provisioned, _manager) = IsolationSessionManager::add_user(config.app_id.as_deref())
-            .map_err(map_lifecycle_error)?;
+        let (provisioned, _manager) =
+            manager::add_user(false, config.app_id.as_deref()).map_err(map_lifecycle_error)?;
 
         // `appId` rides inside the id so later phases can recover exactly what
         // the caller supplied at provision. Metadata deliberately does not echo
@@ -142,7 +142,7 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
     ) -> Result<StartResult<()>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
         let manager =
-            IsolationSessionManager::new(&agent_user_name).map_err(map_lifecycle_error)?;
+            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
         manager.start_session().map_err(map_lifecycle_error)?;
         Ok(StartResult { metadata: None })
     }
@@ -155,7 +155,7 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
     ) -> Result<StopResult<()>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
         let manager =
-            IsolationSessionManager::new(&agent_user_name).map_err(map_lifecycle_error)?;
+            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
         let stopped = manager.stop_session();
         log_sandbox_torn_down(
             &mut Logger::inherit_thread_diagnostic_sink(),
@@ -178,7 +178,7 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
     ) -> Result<DeprovisionResult<()>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
         let manager =
-            IsolationSessionManager::new(&agent_user_name).map_err(map_lifecycle_error)?;
+            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
         let deprovisioned = manager.deprovision_agent_user();
         log_sandbox_torn_down(
             &mut Logger::inherit_thread_diagnostic_sink(),
@@ -308,7 +308,7 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
     ) -> Result<ExecHandle, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
         let manager =
-            IsolationSessionManager::new(&agent_user_name).map_err(map_lifecycle_error)?;
+            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
 
         match stdio {
             ExecStdio::Relayed => {
@@ -365,7 +365,7 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
     ) -> Result<Box<dyn SandboxProcess>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
         let manager =
-            IsolationSessionManager::new(&agent_user_name).map_err(map_lifecycle_error)?;
+            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
         spawn_existing_session_pty(manager, request, size)
     }
 }

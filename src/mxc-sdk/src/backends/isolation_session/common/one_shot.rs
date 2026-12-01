@@ -14,7 +14,7 @@ use crate::mxc_common::script_runner::ScriptRunner;
 use crate::mxc_common::state_aware_backend::ExecOutcome;
 use crate::mxc_common::validator::{validate_network_policy_support, NetworkPolicySupport};
 
-use super::manager::{log_sandbox_torn_down, IsolationSessionManager, TeardownOutcome};
+use super::manager::{self, log_sandbox_torn_down, TeardownOutcome};
 use super::policy::{reject_unhonorable_environment, validate_provision_policy};
 use super::process_options::build_process_options;
 use super::IsolationSessionRunner;
@@ -99,7 +99,7 @@ impl ScriptRunner for IsolationSessionRunner {
         // `appId`. Passing `None` selects the default registration, which the
         // in-proc client resolves to the calling process's PFN when packaged
         // (or leaves empty when unpackaged).
-        let manager = match IsolationSessionManager::add_user(None) {
+        let manager = match manager::add_user(false, None) {
             Ok((_provisioned, manager)) => {
                 let _ = writeln!(logger, "Isolation Session: agent user provisioned");
                 manager
