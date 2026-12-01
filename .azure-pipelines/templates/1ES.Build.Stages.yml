@@ -82,6 +82,19 @@ stages:
   - template: Native.Fixtures.Job.yml
     parameters:
       isOfficialBuild: ${{ parameters.isOfficialBuild }}
+
+- stage: Build_Node_Test_Support
+  displayName: 'Build Node Test Support'
+  dependsOn: []
+  jobs:
+  - template: Node.Native.Test.Build.Job.yml
+    parameters:
+      isOfficialBuild: ${{ parameters.isOfficialBuild }}
+
+- stage: Build_DotNet_Test_Support
+  displayName: 'Build .NET Test Support'
+  dependsOn: []
+  jobs:
   - template: DotNet.Native.Test.Build.Job.yml
     parameters:
       isOfficialBuild: ${{ parameters.isOfficialBuild }}
@@ -96,9 +109,10 @@ stages:
   displayName: 'Package MXC'
   dependsOn:
   - Build_Binaries
-  - Rust_Tests
-  - Native_Fixtures
   - Validate_Package_Locks
+  - Package_Crates
+  - Validate_DotNet_Pipeline
+  - Lint
   jobs:
   - template: Package.NpmSdk.Job.yml
     parameters:
@@ -129,10 +143,10 @@ stages:
   displayName: 'Build .NET SDK'
   dependsOn:
   - Build_Binaries
-  - Rust_Tests
-  - Native_Fixtures
   - Validate_Package_Locks
+  - Package_Crates
   - Validate_DotNet_Pipeline
+  - Lint
   jobs:
   - template: DotNet.Build.Job.yml
     parameters:
@@ -149,7 +163,12 @@ stages:
 
 - stage: Node_SDK_Unit_Tests
   displayName: 'Node SDK Unit Tests'
-  dependsOn: Validate_Package_Locks
+  dependsOn:
+  - Build_Binaries
+  - Validate_Package_Locks
+  - Package_Crates
+  - Validate_DotNet_Pipeline
+  - Lint
   jobs:
   - template: SDK.Unit.Test.Job.yml
     parameters:
@@ -159,8 +178,7 @@ stages:
   displayName: 'Node SDK Integration Tests'
   dependsOn:
   - Package_MXC
-  - Native_Fixtures
-  - Validate_Package_Locks
+  - Build_Node_Test_Support
   jobs:
   - template: SDK.Integration.Test.Job.yml
     parameters:
@@ -170,8 +188,10 @@ stages:
   displayName: '.NET SDK Tests'
   dependsOn:
   - Build_Binaries
-  - Native_Fixtures
   - Validate_Package_Locks
+  - Package_Crates
   - Validate_DotNet_Pipeline
+  - Lint
+  - Build_DotNet_Test_Support
   jobs:
   - template: DotNet.Test.Job.yml

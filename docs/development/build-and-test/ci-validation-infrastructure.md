@@ -66,19 +66,24 @@ independent agents supply the parallelism rather than concurrent builds on
 the same 2-vCPU, 8-GB host.
 
 The native fixture jobs run the W365 fixtures on Windows/Linux x64 and macOS
-arm64, then reuse their isolated release compilation to produce the Node
-`test-support` library. Node integration jobs download that library, including
-both Windows Node versions, instead of building Rust themselves.
+arm64 independently of package and SDK stages. Separate build-only jobs produce
+the Node `test-support` libraries without waiting for fixture execution. Node
+integration jobs download those libraries, including both Windows Node versions,
+instead of building Rust themselves.
 `run-w365-node-fixture.ps1 -NativeDirectory <directory>` requires the supplied
 library; omitting the parameter retains the local build path.
-The debug-only .NET test library is built separately and consumed by the
-managed tests. None of these test libraries replace shipping binaries.
+The debug-only .NET test library has its own independent build stage, required
+only by the managed tests. None of these test libraries replace shipping binaries.
 
-Npm and NuGet packaging require successful native builds, native tests, native
-fixtures, and package-lock checks. Signing, notarization, SBOM, and 1ES security
-checks remain enabled. Native test jobs compile independently of production
-jobs; this trades additional agent work for less serial waiting. Measure both
-elapsed time and total job time when evaluating a run, including queue delays.
+Npm and NuGet packaging, .NET SDK builds, and SDK tests require successful
+executable builds, package-lock checks, crate packaging, .NET pipeline validation,
+and lint. Node integration tests additionally require the npm package and their
+native test libraries. Rust and W365 fixture suites are not prerequisites for
+these stages, but failures still fail the overall pipeline run.
+Signing, notarization, SBOM, and 1ES security checks remain enabled. Production
+builds, native tests, and SDK test-library producers compile independently;
+this trades additional agent work for less serial waiting. Measure both elapsed
+time and total job time when evaluating a run, including queue delays.
 
 Build and SDK artifacts are declared in `templateContext.outputs`, letting
 1ES scope security checks to the published files. macOS uses 1ES's supported

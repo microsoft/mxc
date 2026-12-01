@@ -44,14 +44,9 @@ jobs:
       configTomlPath: $(Build.SourcesDirectory)/.cargo/config.toml
       # Never share feature-enabled fixture outputs with shipping builds.
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)/src/target/w365-fixture
-      fixtureOutputDirectory: $(Build.SourcesDirectory)/out/node-fixture
 
-    templateContext:
-      outputs:
-      - output: pipelineArtifact
-        targetPath: $(fixtureOutputDirectory)
-        artifactName: mxc-node-fixture-${{ target.os }}
-      ${{ if eq(parameters.isOfficialBuild, true) }}:
+    ${{ if eq(parameters.isOfficialBuild, true) }}:
+      templateContext:
         rust:
           rustToolchain:
             toolchainFeed: https://microsoft.pkgs.visualstudio.com/Dart/_packaging/Mxc-Azure-Feed/nuget/v3/index.json
@@ -98,24 +93,3 @@ jobs:
         parameters:
           os: ${{ target.os }}
           targetTriple: $(targetTriple)
-
-      - pwsh: |
-          $ErrorActionPreference = 'Stop'
-          $release = Join-Path '$(CARGO_TARGET_DIR)' '$(targetTriple)/release'
-          $library = if ($IsWindows) { 'mxc_ffi.dll' } elseif ($IsMacOS) { 'libmxc_ffi.dylib' } else { 'libmxc_ffi.so' }
-          $nativeLibrary = Join-Path $release $library
-          if (-not (Test-Path -LiteralPath $nativeLibrary -PathType Leaf)) {
-            throw "W365 fixture native library is missing: $nativeLibrary"
-          }
-          $output = '$(fixtureOutputDirectory)'
-          New-Item -ItemType Directory -Force -Path $output | Out-Null
-          Copy-Item -LiteralPath $nativeLibrary -Destination $output
-          # Default W365 builds need no WSLC runtime. Keep generated runtime
-          # files together if the build stages them; never copy shipping/NVX files.
-          foreach ($name in @('wslcsdk.dll', 'mxc-wslc-gateway.tar')) {
-            $runtime = Join-Path $release $name
-            if (Test-Path -LiteralPath $runtime -PathType Leaf) {
-              Copy-Item -LiteralPath $runtime -Destination $output
-            }
-          }
-        displayName: Stage Node fixture native library and runtime files

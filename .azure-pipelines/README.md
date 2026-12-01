@@ -22,12 +22,16 @@ retries still fail the job.
 - Native production builds, native Rust tests, and W365 fixtures run on separate
   agents in parallel. Each agent runs Cargo commands sequentially; parallelism
   comes from independent jobs rather than competing builds on a 2-vCPU host.
-  Packaging still requires successful native builds, tests, and fixtures.
-- Each W365 fixture job shares its isolated release compilation with a
-  `test-support` native library for Node integration tests. Both Windows Node
-  versions download the same native fixture; integration jobs do not compile
-  Rust. These artifacts are not included in shipping packages. The .NET
-  debug-only native test library has its own independent build job.
+  Rust and W365 suite failures fail the overall run without blocking SDK builds,
+  packaging, or other SDK tests.
+- Packaging and SDK stages require executable builds, package-lock checks, crate
+  packaging, .NET pipeline validation, and lint. Node integration tests also
+  require the npm package and their native test libraries.
+- Dedicated jobs build the Node `test-support` native libraries independently
+  of W365 fixture execution. Both Windows Node versions download the same
+  native library; integration jobs do not compile Rust. The .NET debug-only
+  native test library has its own build stage, required only by .NET SDK tests.
+  These test libraries are not included in shipping packages.
 - Build and SDK artifacts use `templateContext.outputs`, so 1ES runs
   artifact-scoped security checks before uploading them. Production outputs
   retain signing and SBOM requirements; macOS follows the supported 1ES

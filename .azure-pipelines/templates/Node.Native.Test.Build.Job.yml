@@ -1,0 +1,95 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+parameters:
+- name: isOfficialBuild
+  type: boolean
+- name: targets
+  type: object
+  default:
+    - os: windows
+      triplet: x86_64-pc-windows-msvc
+    - os: linux
+      triplet: x86_64-unknown-linux-gnu
+    - os: macos
+      triplet: aarch64-apple-darwin
+
+jobs:
+- ${{ each target in parameters.targets }}:
+  - job: build_node_test_native_${{ target.os }}
+    displayName: Build Node test-support native library (${{ target.os }})
+    timeoutInMinutes: 240
+    pool:
+      ${{ if eq(target.os, 'macos') }}:
+        name: Azure Pipelines
+        vmImage: macOS-15-arm64
+        os: macOS
+      ${{ else }}:
+        name: Azure-Pipelines-1ESPT-ExDShared
+        image: ${{ iif(eq(target.os, 'windows'), 'windows-latest', 'ubuntu-latest') }}
+        os: ${{ target.os }}
+    variables:
+      targetTriple: ${{ target.triplet }}
+      workingDirectory: $(Build.SourcesDirectory)/src
+      configTomlPath: $(Build.SourcesDirectory)/.cargo/config.toml
+      ${{ if eq(target.os, 'windows') }}:
+        CARGO_TARGET_DIR: c:/t/node-test-support
+      ${{ else }}:
+        CARGO_TARGET_DIR: $(Agent.TempDirectory)/node-test-support
+      fixtureOutputDirectory: $(Build.SourcesDirectory)/out/node-fixture
+    templateContext:
+      outputs:
+      - output: pipelineArtifact
+        targetPath: $(fixtureOutputDirectory)
+        artifactName: mxc-node-fixture-${{ target.os }}
+      ${{ if eq(parameters.isOfficialBuild, true) }}:
+        rust:
+          rustToolchain:
+            toolchainFeed: https://microsoft.pkgs.visualstudio.com/Dart/_packaging/Mxc-Azure-Feed/nuget/v3/index.json
+            version: 'ms-prod-1.93'
+            additionalTargets: $(targetTriple)
+          workingDirectory: $(workingDirectory)
+          authenticateOptions:
+            configFile: $(configTomlPath)
+          installOptions:
+            configFile: $(configTomlPath)
+          cacheOptions:
+            enabled: false
+            enableTargetCache: false
+          ${{ if eq(target.os, 'macos') }}:
+            setupOptions:
+              setupPython: true
+              pythonArtifactFeeds: Dart/Mxc-Azure-Feed
+    steps:
+    - checkout: self
+    - ${{ if eq(target.os, 'linux') }}:
+      - script: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+        displayName: Install Linux TLS build dependencies
+    - template: Rust.Setup.Steps.yml@self
+      parameters:
+        isOfficialBuild: ${{ parameters.isOfficialBuild }}
+        targetTriple: $(targetTriple)
+    - script: cargo build --locked --release --target $(targetTriple) -p mxc_ffi --features test-support
+      displayName: Build Node fixture native library
+      workingDirectory: $(workingDirectory)
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        $release = Join-Path '$(CARGO_TARGET_DIR)' '$(targetTriple)/release'
+        $library = if ($IsWindows) { 'mxc_ffi.dll' } elseif ($IsMacOS) { 'libmxc_ffi.dylib' } else { 'libmxc_ffi.so' }
+        $nativeLibrary = Join-Path $release $library
+        if (-not (Test-Path -LiteralPath $nativeLibrary -PathType Leaf)) {
+          throw "Node fixture native library is missing: $nativeLibrary"
+        }
+        $output = '$(fixtureOutputDirectory)'
+        New-Item -ItemType Directory -Force -Path $output | Out-Null
+        Copy-Item -LiteralPath $nativeLibrary -Destination $output
+        foreach ($name in @('wslcsdk.dll', 'mxc-wslc-gateway.tar')) {
+          $runtime = Join-Path $release $name
+          if (Test-Path -LiteralPath $runtime -PathType Leaf) {
+            Copy-Item -LiteralPath $runtime -Destination $output
+          }
+        }
+      displayName: Stage Node fixture native library and runtime files
