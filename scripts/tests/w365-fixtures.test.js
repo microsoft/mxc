@@ -394,6 +394,40 @@ test("Windows telemetry starts alongside production and gates downstream validat
   }
 });
 
+test("the validation runbook dispatches the canonical workflow with a supported plan", () => {
+  const document = readFileSync(join(root, "docs", "development", "build-and-test",
+    "ci-validation-infrastructure.md"), "utf8");
+  const section = document.match(
+    /## Testing Your Changes to the Validation Infrastructure\r?\n([\s\S]*?)(?=\r?\n## )/);
+  assert.ok(section);
+  const example = section[1].match(/```powershell\r?\n([\s\S]*?)```/);
+  assert.ok(example, "dispatch the existing workflow rather than copying its job graph");
+  const result = spawnSync("pwsh", ["-NoLogo", "-NoProfile", "-Command", `
+$ErrorActionPreference = 'Stop'
+function gh { ConvertTo-Json -Compress -InputObject @($args) }
+${example[1]}
+`], { encoding: "utf8", timeout: 30_000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const args = JSON.parse(result.stdout);
+  assert.deepEqual(args.slice(0, 3), ["workflow", "run", "Validation.Tests.Scheduled.yml"]);
+  const value = flag => {
+    const index = args.indexOf(flag);
+    assert.ok(index >= 0 && args[index + 1] && !args[index + 1].startsWith("-"), flag);
+    return args[index + 1];
+  };
+  assert.equal(value("--repo"), "microsoft/mxc");
+  value("--ref");
+  const plan = value("-f").match(/^plan=(.+)$/);
+  assert.ok(plan);
+  const scheduled = readFileSync(join(root, ".github", "workflows", args[2]), "utf8");
+  const dispatch = scheduled.match(/  workflow_dispatch:\r?\n([\s\S]*?)(?=^\S)/m);
+  assert.ok(dispatch);
+  const choices = [...dispatch[1].matchAll(/^[ \t]*-[ \t]+([a-z0-9-]+)[ \t]*\r?$/gm)]
+    .map(match => match[1]);
+  assert.ok(choices.includes(plan[1]), `unsupported dispatch plan: ${plan[1]}`);
+});
+
 test("default release telemetry tests run once per architecture off the artifact path", () => {
   const artifact = readFileSync(join(root, ".github", "workflows", "Build.Windows.Job.yml"), "utf8");
   const telemetry = readFileSync(join(root, ".github", "workflows", "Test.Windows.Telemetry.Job.yml"), "utf8");
