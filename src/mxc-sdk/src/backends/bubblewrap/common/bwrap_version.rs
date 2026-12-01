@@ -1016,84 +1016,81 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const PROBE_FIXTURE_TIMEOUT: Duration = Duration::from_secs(2);
+
+    #[cfg(unix)]
+    fn run_probe_fixture(script: &str, pid_file: &Path) -> Result<ProbeOutput, BwrapUnavailable> {
+        // Execute an existing binary so parallel spawns cannot race a fixture file's writer.
+        run_version_command_with_timeout(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                script,
+                "probe-fixture",
+                pid_file.to_str().expect("UTF-8 probe PID file path"),
+            ],
+            PROBE_FIXTURE_TIMEOUT,
+        )
+    }
+
+    #[cfg(unix)]
     #[test]
     fn subprocess_probe_times_out_and_terminates_the_child() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("bwrap");
-        std::fs::write(&script, "#!/bin/sh\nwhile true; do :; done\n").unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
-
-        let error =
-            run_version_command_with_timeout(&script, &["--version"], Duration::from_millis(250))
-                .unwrap_err();
-        assert!(matches!(
-            error,
-            BwrapUnavailable::ProbeFailed {
-                status: None,
-                detail,
-            } if detail.contains("timed out after 250ms")
-        ));
+        let dir = tempfile::tempdir().expect("create probe fixture directory");
+        let pid_file = dir.path().join("child.pid");
+        let error = run_probe_fixture(
+            r#"printf '%s\n' "$$" > "$1"; exec /bin/sleep 30"#,
+            &pid_file,
+        )
+        .expect_err("the running probe must time out");
+        assert_eq!(error, probe_timeout(PROBE_FIXTURE_TIMEOUT));
+        assert!(pid_file.is_file(), "the timed-out probe never started");
+        #[cfg(target_os = "linux")]
+        assert_probe_process_terminated(&pid_file);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn subprocess_probe_terminates_a_descendant_holding_the_pipes_open() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("bwrap");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\n(while true; do :; done) &\necho 'bubblewrap 0.5.0'\nexit 0\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
+        let dir = tempfile::tempdir().expect("create probe fixture directory");
+        let pid_file = dir.path().join("descendant.pid");
 
         let started = Instant::now();
-        let output =
-            run_version_command_with_timeout(&script, &["--version"], Duration::from_millis(30))
-                .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(1));
+        let output = run_probe_fixture(
+            r#"/bin/sleep 30 &
+printf '%s\n' "$!" > "$1"
+printf 'bubblewrap 0.5.0\n'"#,
+            &pid_file,
+        )
+        .expect("the version probe must finish without waiting for its descendant");
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(check_probe_output(output), Ok(MIN_BWRAP_VERSION));
+        assert_probe_process_terminated(&pid_file);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn subprocess_probe_terminates_a_descendant_with_closed_pipes() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("bwrap");
+        let dir = tempfile::tempdir().expect("create probe fixture directory");
         let pid_file = dir.path().join("descendant.pid");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\n(while true; do :; done) >/dev/null 2>&1 &\necho \"$!\" > \"$1\"\necho 'bubblewrap 0.5.0'\nexit 0\n",
+        let output = run_probe_fixture(
+            r#"/bin/sleep 30 >/dev/null 2>&1 &
+printf '%s\n' "$!" > "$1"
+printf 'bubblewrap 0.5.0\n'"#,
+            &pid_file,
         )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
-
-        let pid_file_arg = pid_file.to_string_lossy();
-        let output = run_version_command_with_timeout(
-            &script,
-            &[pid_file_arg.as_ref()],
-            Duration::from_secs(1),
-        )
-        .unwrap();
+        .expect("the version probe must finish without waiting for its descendant");
         assert_eq!(check_probe_output(output), Ok(MIN_BWRAP_VERSION));
+        assert_probe_process_terminated(&pid_file);
+    }
 
+    #[cfg(target_os = "linux")]
+    fn assert_probe_process_terminated(pid_file: &Path) {
         let pid: u32 = std::fs::read_to_string(pid_file)
-            .unwrap()
+            .expect("the probe must record the process PID")
             .trim()
             .parse()
-            .unwrap();
+            .expect("valid probe process PID");
         let poll_deadline = Instant::now() + Duration::from_secs(1);
         let terminated = loop {
             let terminated = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -1103,14 +1100,14 @@ mod tests {
                         == Some('Z')
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-                Err(err) => panic!("failed to inspect probe descendant {pid}: {err}"),
+                Err(err) => panic!("failed to inspect probe process {pid}: {err}"),
             };
             if terminated || Instant::now() >= poll_deadline {
                 break terminated;
             }
             thread::sleep(Duration::from_millis(10));
         };
-        assert!(terminated, "probe descendant {pid} is still running");
+        assert!(terminated, "probe process {pid} is still running");
     }
 
     #[test]
