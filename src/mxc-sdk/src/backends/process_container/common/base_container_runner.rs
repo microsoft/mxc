@@ -2120,17 +2120,24 @@ fn remove_expired_retained_captures(retained_root: &Path) {
         Err(error) => return warn(retained_root.path(), &error),
     };
     for entry in entries.flatten() {
-        let etl = entry.path().join("capture.etl");
-        let expired = entry.file_type().is_ok_and(|file_type| file_type.is_dir())
-            && std::fs::symlink_metadata(&etl)
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE);
+        let Ok(run) = crate::mxc_common::filesystem_security::lock_owner_only_directory_path(
+            &entry.path(),
+            &[],
+            0,
+        ) else {
+            continue;
+        };
+        let etl = run.path().join("capture.etl");
+        let expired = std::fs::symlink_metadata(&etl)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE);
         if expired {
-            if let Err(error) = std::fs::remove_file(&etl) {
-                warn(&etl, &error);
+            match std::fs::remove_file(&etl) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => warn(&etl, &error),
+                _ => {}
             }
         }
     }
