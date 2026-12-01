@@ -269,8 +269,8 @@ that can be executed independently.
                                            // path in output metadata. Defaults to false.
                                            // Retention requires a terminal wait; abandoning the
                                            // process handle deletes the internal trace.
-                                           // Retained ETLs 7 or more days old are deleted when
-                                           // a later capture starts; move them to keep them.
+                                           // Retained ETLs 7 or more days old may be deleted when
+                                           // any later capture starts; move them to keep them.
                                            // Requires compatible native PSEC capture support.
         }
                                            // Omit outputPath for a managed JSON output file.

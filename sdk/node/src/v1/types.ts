@@ -179,7 +179,11 @@ export interface ProcessContainerConfig {
     mode?: 'block' | 'allow';
     /** Optional destination for the generated denial report. */
     outputPath?: string;
-    /** Preserve the captured ETL trace after analysis. */
+    /**
+     * Preserve the captured ETL trace after analysis. A retained trace 7 or more days old may be
+     * deleted when any later ProcessContainer capture starts, including one without `retainEtl`;
+     * move it elsewhere to keep it longer.
+     */
     retainEtl?: boolean;
   };
   /** BaseProcess-specific UI settings (Windows only) */
