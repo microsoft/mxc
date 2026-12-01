@@ -827,6 +827,22 @@ if ($facts.nativeCaptureAvailable) {
     if ("$($allowResult.Stderr)`n$($allowResult.Log)" -notmatch 'SECURITY WARNING.*permissiveLearningMode') {
         throw 'Permissive capture did not emit the security warning end to end.'
     }
+    $retainedRoot = Join-Path $ScratchRoot 'localappdata\Microsoft\MXC\capture-denials\retained'
+    $expiredEtl = Join-Path $retainedRoot 'expired\capture.etl'
+    New-Item -ItemType Directory -Path (Split-Path $expiredEtl -Parent) -Force | Out-Null
+    Set-Content -LiteralPath $expiredEtl -Value 'etl'
+    (Get-Item -LiteralPath $expiredEtl).LastWriteTime = (Get-Date).AddDays(-8)
+    $retainCapture = New-PolicyRequest -Mode 'denial'
+    $retainCapture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'retain-capture.json'); retainEtl = $true }
+    $retainResult = Invoke-PolicyCase -Name 'retained-capture-expires-week-old-etl' -Request $retainCapture `
+        -Environment @{ LOCALAPPDATA = (Join-Path $ScratchRoot 'localappdata') } -PassThru
+    $retainPointer = @($retainResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
+        ForEach-Object { $_ | ConvertFrom-Json })
+    if ((Test-Path -LiteralPath (Split-Path $expiredEtl -Parent)) -or $retainPointer.Count -ne 1 -or
+        -not $retainPointer[0].etlPath.StartsWith("$retainedRoot\") -or
+        -not (Test-Path -LiteralPath $retainPointer[0].etlPath -PathType Leaf)) {
+        throw 'Retained capture did not delete the week-old ETL and keep the new one.'
+    }
 } else {
     $capture = New-PolicyRequest -Mode 'denial'
     $capture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'capture.json') }

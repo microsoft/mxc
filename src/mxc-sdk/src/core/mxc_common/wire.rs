@@ -197,8 +197,9 @@ pub struct CaptureDenials {
     /// Retention requires a terminal wait; abandoning the process handle
     /// deletes the internal trace. If post-seal analysis fails, the failure and
     /// retained path are exposed through `captureDenialsError` output metadata.
-    /// Retained traces can contain sensitive resource paths and identifiers;
-    /// callers are responsible for deleting them.
+    /// Retained traces can contain sensitive resource paths and identifiers.
+    /// MXC deletes retained traces older than seven days when a later capture
+    /// starts; callers can delete them sooner.
     pub retain_etl: Option<bool>,
 }
 
