@@ -28,10 +28,15 @@ retries still fail the job.
   versions download the same native fixture; integration jobs do not compile
   Rust. These artifacts are not included in shipping packages. The .NET
   debug-only native test library has its own independent build job.
+- Build and SDK artifacts use `templateContext.outputs`, so 1ES runs
+  artifact-scoped security checks before uploading them. Production outputs
+  retain signing and SBOM requirements; macOS follows the supported 1ES
+  output-analysis path rather than no-output Guardian post-analysis.
 - The shared build stages assemble the managed and native .NET SDK binaries
   into two `Microsoft.Mxc.Sdk` NuGet packages in both official and unofficial
   builds. Official builds sign the managed and native binaries before packaging,
-  then sign and verify each package through ESRP with CP-401405. The NuGet.org
+  then sign and verify all NuGet variants in one ESRP session with CP-401405
+  before staging either release payload. The NuGet.org
   payload keeps the project version; the internal-test payload includes the
   unique Azure Pipelines build ID in its prerelease version so repeated
   publications do not collide.

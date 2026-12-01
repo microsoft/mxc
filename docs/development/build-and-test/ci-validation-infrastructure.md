@@ -80,6 +80,12 @@ checks remain enabled. Native test jobs compile independently of production
 jobs; this trades additional agent work for less serial waiting. Measure both
 elapsed time and total job time when evaluating a run, including queue delays.
 
+Build and SDK artifacts are declared in `templateContext.outputs`, letting
+1ES scope security checks to the published files. macOS uses 1ES's supported
+output-analysis path without injecting no-output Guardian post-analysis.
+The NuGet job verifies both package variants, then signs and verifies all four
+SDK/runtime packages in one ESRP session before staging the release payloads.
+
 Azure private-feed Cargo requests retry transient network failures up to six
 times. Compiler and test failures are not retried; persistent network failures
 still fail the job.

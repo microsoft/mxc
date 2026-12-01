@@ -46,8 +46,12 @@ jobs:
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)/src/target/w365-fixture
       fixtureOutputDirectory: $(Build.SourcesDirectory)/out/node-fixture
 
-    ${{ if eq(parameters.isOfficialBuild, true) }}:
-      templateContext:
+    templateContext:
+      outputs:
+      - output: pipelineArtifact
+        targetPath: $(fixtureOutputDirectory)
+        artifactName: mxc-node-fixture-${{ target.os }}
+      ${{ if eq(parameters.isOfficialBuild, true) }}:
         rust:
           rustToolchain:
             toolchainFeed: https://microsoft.pkgs.visualstudio.com/Dart/_packaging/Mxc-Azure-Feed/nuget/v3/index.json
@@ -115,9 +119,3 @@ jobs:
             }
           }
         displayName: Stage Node fixture native library and runtime files
-
-      - task: 1ES.PublishPipelineArtifact@1
-        displayName: Publish Node fixture native library
-        inputs:
-          path: $(fixtureOutputDirectory)
-          artifactName: mxc-node-fixture-${{ target.os }}

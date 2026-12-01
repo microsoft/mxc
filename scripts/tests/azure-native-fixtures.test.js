@@ -85,7 +85,7 @@ test("native jobs use isolated native targets and official/private or unofficial
     assert.match(jobs, new RegExp(`os: ${os}\\s+arch: ${arch}\\s+triplet: ${triplet}`));
   }
   assert.match(jobs, /CARGO_TARGET_DIR: \$\(Build\.SourcesDirectory\)\/src\/target\/w365-fixture/);
-  assert.match(jobs, /templateContext:\s+rust:\s+rustToolchain:\s+toolchainFeed: .*Mxc-Azure-Feed.*\s+version: 'ms-prod-1\.93'/);
+  assert.match(jobs, /if eq\(parameters\.isOfficialBuild, true\).*:\s+rust:\s+rustToolchain:\s+toolchainFeed: .*Mxc-Azure-Feed.*\s+version: 'ms-prod-1\.93'/);
   assert.match(jobs, /authenticateOptions:\s+configFile: \$\(configTomlPath\)/);
   assert.match(jobs, /installOptions:\s+configFile: \$\(configTomlPath\)/);
   assert.match(jobs, /cacheOptions:\s+enabled: false\s+enableTargetCache: false/);
@@ -93,7 +93,7 @@ test("native jobs use isolated native targets and official/private or unofficial
   assert.match(setup, /Cargo\.Setup\.Private\.yml@self\s+parameters:\s+authenticate: false\s+- task: 1ES\.Build\.Rust\.Setup@1/);
   assert.match(setup, /if eq\(parameters\.useVirtualRestore, false\)[\s\S]*cargo fetch --locked --target/);
   assert.match(setup, /- \$\{\{ else \}\}:\s+- template: Rust\.Toolchain\.Public\.yml@self[\s\S]+Cargo\.Setup\.Public\.yml@self/);
-  assert.match(jobs, /task: 1ES\.PublishPipelineArtifact@1/);
+  assert.match(jobs, /templateContext:\s+outputs:\s+- output: pipelineArtifact/);
   assert.match(jobs, /artifactName: mxc-node-fixture-\$\{\{ target\.os \}\}/);
   assert.doesNotMatch(jobs, /EsrpCodeSigning|Rust\.Build\.Steps|signPattern/);
   assert.doesNotMatch(steps, /--no-default-features|--features "(?:hyperlight|microvm)|--features wslc/);

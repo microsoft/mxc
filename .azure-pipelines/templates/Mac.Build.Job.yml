@@ -37,8 +37,12 @@ jobs:
     workingDirectory: $(Build.SourcesDirectory)/src
     configTomlPath: $(Build.SourcesDirectory)/.cargo/config.toml
 
-  ${{ if eq(parameters.isOfficialBuild, true) }}:
-    templateContext:
+  templateContext:
+    outputs:
+    - output: pipelineArtifact
+      targetPath: $(outputDirectory)/$(targetTriple)
+      artifactName: $(artifactBaseName)
+    ${{ if eq(parameters.isOfficialBuild, true) }}:
       rust:
         rustToolchain:
           toolchainFeed: https://microsoft.pkgs.visualstudio.com/Dart/_packaging/Mxc-Azure-Feed/nuget/v3/index.json
@@ -174,9 +178,3 @@ jobs:
         sourceFolder: $(targetTripleDir)
         contents: 'mxc-exec-mac.dSYM/**'
         targetFolder: $(outputDirectory)/$(targetTriple)/symbols
-
-    - task: 1ES.PublishPipelineArtifact@1
-      displayName: Publish
-      inputs:
-        path: '$(outputDirectory)/$(targetTriple)'
-        artifactName: $(artifactBaseName)

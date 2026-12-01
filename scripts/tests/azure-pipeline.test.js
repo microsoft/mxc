@@ -74,8 +74,45 @@ test("shipping jobs never compile test-support or run native suites", () => {
     assert.doesNotMatch(source, /cargo test|--features[^\n]*test-support|dotnet-test-support/);
     assert.doesNotMatch(source, /enableTest: 'true'/);
     assert.match(source, /EsrpCodeSigning@6/);
-    assert.match(source, /1ES\.PublishPipelineArtifact@1/);
+    assert.match(source, /templateContext:\s+outputs:\s+- output: pipelineArtifact/);
   }
+});
+
+test("production artifacts use output-scoped SDL without a no-output Guardian fallback", () => {
+  for (const file of [
+    "Mac.Build.Job.yml", "Rust.Build.Job.yml", "Native.Fixtures.Job.yml",
+    "DotNet.Native.Test.Build.Job.yml", "DotNet.Build.Job.yml",
+    "Package.NpmSdk.Job.yml", "Mxc.Binary.Packaging.Job.yml",
+  ]) {
+    const source = read(templates + file);
+    assert.match(source, /templateContext:\s+outputs:\s+- output: pipelineArtifact/);
+    assert.match(source, /targetPath: \$\([^\n]+\)/);
+    assert.match(source, /artifactName: \S+/);
+    assert.doesNotMatch(source, /1ES\.PublishPipelineArtifact@1|isProduction:\s*false/);
+  }
+  const mac = read(`${templates}Mac.Build.Job.yml`);
+  assert.match(mac, /template: Rust\.Build\.Steps\.Official\.yml@self/);
+  assert.match(mac, /toolchainFeed:[^\n]+Mxc-Azure-Feed/);
+  assert.match(mac, /displayName: 'Sign macOS binary \(ESRP\)'/);
+  assert.match(mac, /displayName: 'Notarize macOS binary \(ESRP\)'/);
+});
+
+test("NuGet variants share one signing session before either release payload is staged", () => {
+  const source = read(`${templates}DotNet.Build.Job.yml`);
+  const loops = [...source.matchAll(/^  - \$\{\{ each package in parameters\.nugetPackageVariants \}\}:/gm)];
+  assert.equal(loops.length, 2);
+  const packing = source.slice(loops[0].index, source.indexOf("  - ${{ if eq(parameters.isOfficialBuild, true) }}:", loops[0].index));
+  assert.match(packing, /Verify \$\{\{ package\.displayName \}\} NVX runtime package/);
+  assert.match(packing, /Verify \$\{\{ package\.displayName \}\} package contents/);
+  const signing = source.slice(loops[0].index + packing.length, loops[1].index);
+  assert.match(signing, /^    - task: EsrpCodeSigning@6/m);
+  assert.equal([...signing.matchAll(/EsrpCodeSigning@6/g)].length, 1);
+  assert.match(signing, /Pattern: Microsoft\.Mxc\.Sdk\*\.nupkg/);
+  assert.match(signing, /"KeyCode": "CP-401405"/);
+  assert.match(signing, /"OperationCode": "NuGetSign"/);
+  assert.match(signing, /"OperationCode": "NuGetVerify"/);
+  assert.match(source.slice(loops[1].index), /Stage \$\{\{ package\.displayName \}\} package for release/);
+  assert.match(source, /Unstaged \.nupkg files remain/);
 });
 
 test("native suite jobs preserve platform, production features, and contract coverage", () => {
