@@ -33,6 +33,7 @@ stages:
 
 - stage: Build_Binaries
   displayName: 'Build Executables'
+  dependsOn: []
   jobs:
 
     - template: Rust.Build.Job.yml
@@ -66,6 +67,25 @@ stages:
         isOfficialBuild: ${{ parameters.isOfficialBuild }}
         ESRPInfo: ${{ parameters.ESRPInfo }}
 
+- stage: Rust_Tests
+  displayName: 'Rust Tests'
+  dependsOn: []
+  jobs:
+  - template: Rust.Test.Job.yml
+    parameters:
+      isOfficialBuild: ${{ parameters.isOfficialBuild }}
+
+- stage: Native_Fixtures
+  displayName: 'Native Fixtures'
+  dependsOn: []
+  jobs:
+  - template: Native.Fixtures.Job.yml
+    parameters:
+      isOfficialBuild: ${{ parameters.isOfficialBuild }}
+  - template: DotNet.Native.Test.Build.Job.yml
+    parameters:
+      isOfficialBuild: ${{ parameters.isOfficialBuild }}
+
 - stage: Validate_DotNet_Pipeline
   displayName: 'Validate .NET Pipeline'
   dependsOn: []
@@ -76,6 +96,8 @@ stages:
   displayName: 'Package MXC'
   dependsOn:
   - Build_Binaries
+  - Rust_Tests
+  - Native_Fixtures
   - Validate_Package_Locks
   jobs:
   - template: Package.NpmSdk.Job.yml
@@ -107,6 +129,8 @@ stages:
   displayName: 'Build .NET SDK'
   dependsOn:
   - Build_Binaries
+  - Rust_Tests
+  - Native_Fixtures
   - Validate_Package_Locks
   - Validate_DotNet_Pipeline
   jobs:
@@ -135,6 +159,7 @@ stages:
   displayName: 'Node SDK Integration Tests'
   dependsOn:
   - Package_MXC
+  - Native_Fixtures
   - Validate_Package_Locks
   jobs:
   - template: SDK.Integration.Test.Job.yml
@@ -145,6 +170,7 @@ stages:
   displayName: '.NET SDK Tests'
   dependsOn:
   - Build_Binaries
+  - Native_Fixtures
   - Validate_Package_Locks
   - Validate_DotNet_Pipeline
   jobs:

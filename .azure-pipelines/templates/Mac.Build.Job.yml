@@ -78,42 +78,6 @@ jobs:
           cargoArgs: -p mxc_darwin -p mxc-sdk -p unix_test_proxy -p mxc_ffi
           enableTest: 'false'
 
-    # mxc_pty was not part of this macOS lane before it was consolidated into
-    # mxc-sdk. Keep those host-sensitive unit tests out of this build while
-    # retaining the rest of the package tests.
-    - script: |
-        set -euo pipefail
-        cargo test --locked --release --target $(targetTriple) \
-          -p mxc_darwin -p mxc-sdk -p unix_test_proxy -p mxc_ffi -- \
-          --skip 'core_modules::mxc_pty::tests::'
-      displayName: Test
-      workingDirectory: $(workingDirectory)
-
-    - script: |
-        set -euo pipefail
-        cargo test --locked --release --target $(targetTriple) -p mxc-sdk -p mxc_ffi --lib state_aware
-        cargo test --locked --release --target $(targetTriple) -p mxc-sdk --test state_aware
-      displayName: Test state-aware SDK boundaries
-      workingDirectory: $(workingDirectory)
-
-    # W365 loopback TLS fixtures need test-support overrides. Use a separate
-    # target directory to keep those overrides out of shipping artifacts.
-    - script: |
-        set -euo pipefail
-        fixture_target="$(Agent.TempDirectory)/w365-fixture"
-        cargo build --locked --release --target $(targetTriple) -p mxc-sdk --example w365_execution --features test-support --target-dir "$fixture_target"
-        tests="$(cargo test --locked --release --target $(targetTriple) -p mxc-sdk --test w365_lifecycle --features test-support --target-dir "$fixture_target" -- --list)"
-        for name in lifecycle_contract_and_recovery_fixture transport_deadlines_fixture \
-          readiness_contract_fixture execution::native_execution_streams_fixture \
-          execution::native_execution_backpressure_fixture \
-          execution::native_execution_failure_and_disposal_fixture \
-          execution::execution_upgrade_validation_fixture execution::execution_host_output_fixture; do
-          grep -Fxq "$name: test" <<< "$tests"
-        done
-        cargo test --locked --release --target $(targetTriple) -p mxc-sdk --test w365_lifecycle --features test-support --target-dir "$fixture_target" -- --include-ignored
-      displayName: Test W365 lifecycle and execution fixtures
-      workingDirectory: $(workingDirectory)
-
     # --- macOS Code Signing + Notarization (official builds only) ---
     # ESRP handles the full signing flow using Microsoft's Developer ID
     # certificate (CP-401337-Apple). No local cert or codesign needed.

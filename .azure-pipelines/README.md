@@ -13,10 +13,21 @@ and `npmjs` directly so they can iterate quickly.
 Production CI pipelines use an Azure Artifacts feed (CFS) to source dependencies
 from crates.io and npmjs, helping ensure secure and vetted consumption of third‑party packages.
 (Microsoft engineers can consult the internal "Central Feed Services" documentation for setup details; external readers can treat the centralized feed as a Microsoft-internal Azure Artifacts mirror of the public registries.)
+Official Cargo downloads retry transient network failures six times; exhausted
+retries still fail the job.
 
 ### Production Build and Release pipelines
 - The ADO pipeline is the official build pipeline that signs the binaries and
   drives public releases. It runs on merge to `main` and on a nightly schedule.
+- Native production builds, native Rust tests, and W365 fixtures run on separate
+  agents in parallel. Each agent runs Cargo commands sequentially; parallelism
+  comes from independent jobs rather than competing builds on a 2-vCPU host.
+  Packaging still requires successful native builds, tests, and fixtures.
+- Each W365 fixture job shares its isolated release compilation with a
+  `test-support` native library for Node integration tests. Both Windows Node
+  versions download the same native fixture; integration jobs do not compile
+  Rust. These artifacts are not included in shipping packages. The .NET
+  debug-only native test library has its own independent build job.
 - The shared build stages assemble the managed and native .NET SDK binaries
   into two `Microsoft.Mxc.Sdk` NuGet packages in both official and unofficial
   builds. Official builds sign the managed and native binaries before packaging,

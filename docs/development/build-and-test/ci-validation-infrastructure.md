@@ -56,6 +56,39 @@ establish live-service compatibility. See the
 [W365 backend guide](../../backends/w365agents/w365agents-backend.md#offline-functional-fixtures)
 for coverage, local commands and prerequisites.
 
+### Azure official and PR builds
+
+The shared `.azure-pipelines/templates/1ES.Build.Stages.yml` starts production
+builds, native Rust tests, native fixtures, lint, and .NET pipeline validation
+independently. Native suites keep their platform-specific package, feature,
+contract, and lifecycle coverage. Each job runs its Cargo commands sequentially;
+independent agents supply the parallelism rather than concurrent builds on
+the same 2-vCPU, 8-GB host.
+
+The native fixture jobs run the W365 fixtures on Windows/Linux x64 and macOS
+arm64, then reuse their isolated release compilation to produce the Node
+`test-support` library. Node integration jobs download that library, including
+both Windows Node versions, instead of building Rust themselves.
+`run-w365-node-fixture.ps1 -NativeDirectory <directory>` requires the supplied
+library; omitting the parameter retains the local build path.
+The debug-only .NET test library is built separately and consumed by the
+managed tests. None of these test libraries replace shipping binaries.
+
+Npm and NuGet packaging require successful native builds, native tests, native
+fixtures, and package-lock checks. Signing, notarization, SBOM, and 1ES security
+checks remain enabled. Native test jobs compile independently of production
+jobs; this trades additional agent work for less serial waiting. Measure both
+elapsed time and total job time when evaluating a run, including queue delays.
+
+Azure private-feed Cargo requests retry transient network failures up to six
+times. Compiler and test failures are not retried; persistent network failures
+still fail the job.
+
+`node --test scripts/tests/azure-pipeline.test.js scripts/tests/azure-native-fixtures.test.js`
+checks scheduling, required validation dependencies, fixture reuse, and failure
+handling without running backends. GitHub's repository-consistency job runs
+these regressions.
+
 ## Moving parts
 
 | File | Role |
@@ -355,6 +388,8 @@ restoring LXC.
 The helper reuses valid root allocations or selects free 65,536-ID blocks from
 the host's `SUB_UID_MIN/MAX` and `SUB_GID_MIN/MAX` pools in `/etc/login.defs`,
 excluding existing allocations, account UIDs, primary GIDs, and group GIDs.
+Omitted pool settings use shadow's defaults: minimum 100,000 and maximum
+600,100,000 (inclusive). Explicit invalid settings still fail setup.
 An unsafe existing root allocation or exhausted pool fails setup.
 The helper backs up both files before writing either one. Each of these jobs
 restores the original contents, metadata, and file absence in an `always()`
