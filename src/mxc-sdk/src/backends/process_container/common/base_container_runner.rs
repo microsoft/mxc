@@ -2098,17 +2098,25 @@ fn managed_capture_output_path(retain_etl: bool) -> Result<ManagedCapturePath, S
 }
 
 fn remove_expired_retained_captures(retained_root: &Path) {
-    let Ok(entries) = std::fs::read_dir(retained_root) else {
+    let Ok(retained_root) = crate::mxc_common::filesystem_security::lock_owner_only_directory_path(
+        retained_root,
+        &[],
+        0,
+    ) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(retained_root.path()) else {
         return;
     };
     for entry in entries.flatten() {
         let directory = entry.path();
-        let expired = std::fs::metadata(directory.join("capture.etl"))
-            .or_else(|_| entry.metadata())
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE);
+        let expired = entry.file_type().is_ok_and(|file_type| file_type.is_dir())
+            && std::fs::symlink_metadata(directory.join("capture.etl"))
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE);
         if expired {
             let _ = std::fs::remove_dir_all(directory);
         }
@@ -2530,6 +2538,36 @@ mod tests {
 
         assert!(!expired.exists());
         assert!(fresh.join("capture.etl").is_file());
+    }
+
+    #[test]
+    fn expired_capture_cleanup_does_not_follow_a_junctioned_store() {
+        let parent = tempfile::tempdir().expect("temp parent");
+        let outside = parent.path().join("outside");
+        let etl = outside.join("1234_expired").join("capture.etl");
+        std::fs::create_dir_all(etl.parent().unwrap()).expect("outside run directory");
+        std::fs::write(&etl, b"fake etl").expect("seed ETL");
+        std::fs::File::options()
+            .write(true)
+            .open(&etl)
+            .expect("open ETL")
+            .set_modified(std::time::SystemTime::now() - RETAINED_CAPTURE_MAX_AGE)
+            .expect("age ETL");
+        let retained_root = parent.path().join("retained");
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&retained_root)
+            .arg(&outside)
+            .output()
+            .expect("run mklink");
+        assert!(
+            output.status.success(),
+            "junction fixture failed: {output:?}"
+        );
+
+        remove_expired_retained_captures(&retained_root);
+
+        assert!(etl.is_file());
     }
 
     #[test]
