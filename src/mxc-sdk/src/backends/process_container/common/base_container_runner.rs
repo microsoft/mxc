@@ -2098,27 +2098,40 @@ fn managed_capture_output_path(retain_etl: bool) -> Result<ManagedCapturePath, S
 }
 
 fn remove_expired_retained_captures(retained_root: &Path) {
-    let Ok(retained_root) = crate::mxc_common::filesystem_security::lock_owner_only_directory_path(
+    if let Ok(false) = retained_root.try_exists() {
+        return;
+    }
+    let warn = |path: &Path, error: &dyn std::fmt::Display| {
+        write_stderr_line_best_effort(format_args!(
+            "captureDenials could not expire retained ETLs at {}: {error}",
+            path.display()
+        ));
+    };
+    let retained_root = match crate::mxc_common::filesystem_security::lock_owner_only_directory_path(
         retained_root,
         &[],
         0,
-    ) else {
-        return;
+    ) {
+        Ok(root) => root,
+        Err(error) => return warn(retained_root, &error),
     };
-    let Ok(entries) = std::fs::read_dir(retained_root.path()) else {
-        return;
+    let entries = match std::fs::read_dir(retained_root.path()) {
+        Ok(entries) => entries,
+        Err(error) => return warn(retained_root.path(), &error),
     };
     for entry in entries.flatten() {
-        let directory = entry.path();
+        let etl = entry.path().join("capture.etl");
         let expired = entry.file_type().is_ok_and(|file_type| file_type.is_dir())
-            && std::fs::symlink_metadata(directory.join("capture.etl"))
+            && std::fs::symlink_metadata(&etl)
                 .ok()
                 .filter(std::fs::Metadata::is_file)
                 .and_then(|metadata| metadata.modified().ok())
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE);
         if expired {
-            let _ = std::fs::remove_dir_all(directory);
+            if let Err(error) = std::fs::remove_file(&etl) {
+                warn(&etl, &error);
+            }
         }
     }
 }
@@ -2514,60 +2527,73 @@ mod tests {
         );
     }
 
+    fn seed_aged_etl(etl: &Path, days: u64) {
+        std::fs::create_dir_all(etl.parent().unwrap()).expect("run directory");
+        std::fs::write(etl, b"fake etl").expect("seed ETL");
+        std::fs::File::options()
+            .write(true)
+            .open(etl)
+            .expect("open ETL")
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60),
+            )
+            .expect("age ETL");
+    }
+
     #[test]
     fn expired_retained_captures_are_removed() {
         let retained_root = tempfile::tempdir().expect("retained root");
-        let expired = retained_root.path().join("1234_expired");
-        let fresh = retained_root.path().join("1234_fresh");
-        for directory in [&expired, &fresh] {
-            std::fs::create_dir(directory).expect("run directory");
-            std::fs::write(directory.join("capture.etl"), b"fake etl").expect("seed ETL");
-        }
-        std::fs::File::options()
-            .write(true)
-            .open(expired.join("capture.etl"))
-            .expect("open expired ETL")
-            .set_modified(
-                std::time::SystemTime::now()
-                    - RETAINED_CAPTURE_MAX_AGE
-                    - std::time::Duration::from_secs(60),
-            )
-            .expect("age expired ETL");
+        let expired = retained_root
+            .path()
+            .join("1234_expired")
+            .join("capture.etl");
+        let kept = retained_root.path().join("1234_kept").join("capture.etl");
+        seed_aged_etl(&expired, 8);
+        seed_aged_etl(&kept, 6);
+        let report = expired.with_file_name("denials.json");
+        std::fs::write(&report, b"{}").expect("seed report");
 
         remove_expired_retained_captures(retained_root.path());
 
         assert!(!expired.exists());
-        assert!(fresh.join("capture.etl").is_file());
+        assert!(report.is_file());
+        assert_eq!(std::fs::read(kept).expect("read kept ETL"), b"fake etl");
     }
 
     #[test]
-    fn expired_capture_cleanup_does_not_follow_a_junctioned_store() {
+    fn expired_capture_cleanup_does_not_follow_junctions() {
         let parent = tempfile::tempdir().expect("temp parent");
         let outside = parent.path().join("outside");
-        let etl = outside.join("1234_expired").join("capture.etl");
-        std::fs::create_dir_all(etl.parent().unwrap()).expect("outside run directory");
-        std::fs::write(&etl, b"fake etl").expect("seed ETL");
-        std::fs::File::options()
-            .write(true)
-            .open(&etl)
-            .expect("open ETL")
-            .set_modified(std::time::SystemTime::now() - RETAINED_CAPTURE_MAX_AGE)
-            .expect("age ETL");
+        let outside_etl = outside.join("1234_expired").join("capture.etl");
+        seed_aged_etl(&outside_etl, 30);
+        let junction = |link: &Path, target: &Path| {
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("run mklink");
+            assert!(
+                output.status.success(),
+                "junction fixture failed: {output:?}"
+            );
+        };
         let retained_root = parent.path().join("retained");
-        let output = std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(&retained_root)
-            .arg(&outside)
-            .output()
-            .expect("run mklink");
-        assert!(
-            output.status.success(),
-            "junction fixture failed: {output:?}"
+        let real_etl = retained_root.join("1234_real").join("capture.etl");
+        seed_aged_etl(&real_etl, 30);
+        junction(
+            &retained_root.join("1234_junction"),
+            &outside.join("1234_expired"),
         );
+        junction(&real_etl.with_file_name("nested"), &outside);
+        let junctioned_root = parent.path().join("junctioned");
+        junction(&junctioned_root, &outside);
 
         remove_expired_retained_captures(&retained_root);
+        remove_expired_retained_captures(&junctioned_root);
 
-        assert!(etl.is_file());
+        assert!(!real_etl.exists());
+        assert!(outside_etl.is_file());
     }
 
     #[test]

@@ -794,6 +794,8 @@ foreach ($atomCase in @(
     }
 }
 
+$realLocalAppData = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path $ScratchRoot 'localappdata') -Force).FullName
 if ($facts.nativeCaptureAvailable) {
     $capture = New-PolicyRequest -Mode 'denial'
     $capture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'capture.json') }
@@ -827,21 +829,35 @@ if ($facts.nativeCaptureAvailable) {
     if ("$($allowResult.Stderr)`n$($allowResult.Log)" -notmatch 'SECURITY WARNING.*permissiveLearningMode') {
         throw 'Permissive capture did not emit the security warning end to end.'
     }
-    $retainedRoot = Join-Path $ScratchRoot 'localappdata\Microsoft\MXC\capture-denials\retained'
-    $expiredEtl = Join-Path $retainedRoot 'expired\capture.etl'
-    New-Item -ItemType Directory -Path (Split-Path $expiredEtl -Parent) -Force | Out-Null
-    Set-Content -LiteralPath $expiredEtl -Value 'etl'
-    (Get-Item -LiteralPath $expiredEtl).LastWriteTime = (Get-Date).AddDays(-8)
+    $retainedRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\MXC\capture-denials\retained'
+    $expiredEtl, $report, $lockedEtl, $sentinel = 'expired\capture.etl', 'expired\denials.json',
+        'locked\capture.etl', 'no-etl\sentinel.txt' | ForEach-Object { Join-Path $retainedRoot $_ }
+    foreach ($path in $expiredEtl, $report, $lockedEtl, $sentinel) {
+        (New-Item -ItemType File -Path $path -Value 'keep' -Force).LastWriteTime = (Get-Date).AddDays(-8)
+    }
+    (Get-Item -LiteralPath (Split-Path $sentinel -Parent)).LastWriteTime = (Get-Date).AddDays(-8)
+    $lock = [IO.File]::Open($lockedEtl, 'Open', 'Read', 'Read')
+    try {
+        $expiry = New-PolicyRequest -Mode 'denial'
+        $expiry.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'expiry-capture.json') }
+        $expiryResult = Invoke-PolicyCase -Name 'retained-capture-expires-week-old-etl' -Request $expiry -PassThru
+    } finally { $lock.Dispose() }
+    $expiryPointer = @($expiryResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
+        ForEach-Object { $_ | ConvertFrom-Json })
+    if ((Test-Path -LiteralPath $expiredEtl) -or $expiryPointer.Count -ne 1 -or $expiryPointer[0].etlPath -or
+        @($report, $lockedEtl, $sentinel | Where-Object { (Get-Content -LiteralPath $_ -Raw -ErrorAction SilentlyContinue) -cne 'keep' }).Count -or
+        $expiryResult.Stderr -notmatch 'could not expire retained ETLs at .*locked\\capture\.etl' -or
+        -not (Test-Path -LiteralPath $expiryPointer[0].outputPath -PathType Leaf)) {
+        throw 'Capture did not expire only the unlocked week-old ETL.'
+    }
     $retainCapture = New-PolicyRequest -Mode 'denial'
     $retainCapture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'retain-capture.json'); retainEtl = $true }
-    $retainResult = Invoke-PolicyCase -Name 'retained-capture-expires-week-old-etl' -Request $retainCapture `
-        -Environment @{ LOCALAPPDATA = (Join-Path $ScratchRoot 'localappdata') } -PassThru
+    $retainResult = Invoke-PolicyCase -Name 'retained-capture-keeps-new-etl' -Request $retainCapture -PassThru
     $retainPointer = @($retainResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
         ForEach-Object { $_ | ConvertFrom-Json })
-    if ((Test-Path -LiteralPath (Split-Path $expiredEtl -Parent)) -or $retainPointer.Count -ne 1 -or
-        -not $retainPointer[0].etlPath.StartsWith("$retainedRoot\") -or
+    if ($retainPointer.Count -ne 1 -or -not $retainPointer[0].etlPath.StartsWith("$retainedRoot\") -or
         -not (Test-Path -LiteralPath $retainPointer[0].etlPath -PathType Leaf)) {
-        throw 'Retained capture did not delete the week-old ETL and keep the new one.'
+        throw 'Retained capture did not keep its new ETL in the retained store.'
     }
 } else {
     $capture = New-PolicyRequest -Mode 'denial'
@@ -852,6 +868,7 @@ if ($facts.nativeCaptureAvailable) {
 $global:LASTEXITCODE = 0
 & (Join-Path $PSScriptRoot 'run_processcontainer_contract_tests.ps1') -BinDir $BinDir
 if ($LASTEXITCODE -ne 0) { throw "Native CLI contract suite exited $LASTEXITCODE." }
+$env:LOCALAPPDATA = $realLocalAppData
 $regression = Join-Path (Split-Path -Parent $PSScriptRoot) 'regression_tests\test_cases\Invoke-Issue694-GetFinalPathNameByHandle.ps1'
 $global:LASTEXITCODE = 0
 & $regression -WxcExec $WxcExec -WorkDirectory (Join-Path $ScratchRoot 'issue-694') -ProbeExe $FinalPathProbe
