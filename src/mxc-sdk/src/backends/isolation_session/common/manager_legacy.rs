@@ -54,7 +54,7 @@ const ZERO_WINDOW_ID: WindowId = WindowId { Value: 0 };
 
 /// Manages the isolation session lifecycle. Methods map 1:1 to the granular
 /// API steps.
-pub(super) struct IsolationSessionManagerPreview {
+pub(super) struct IsolationSessionManagerLegacy {
     /// The OS-assigned agent user name returned by `add_user`. Used as the
     /// `agentUserName` argument to every subsequent lifecycle op.
     agent_user_name: HSTRING,
@@ -70,7 +70,7 @@ pub(super) struct IsolationSessionManagerPreview {
     _mta: MtaReference,
 }
 
-impl IsolationSessionManagerPreview {
+impl IsolationSessionManagerLegacy {
     /// Pegs a manager to an existing OS-assigned agent user name (the value
     /// returned by `add_user`). Activates the service factory once and
     /// reuses it for the manager's lifetime.
@@ -267,7 +267,7 @@ impl IsolationSessionManagerPreview {
     }
 }
 
-impl IsolationSessionManager for IsolationSessionManagerPreview {
+impl IsolationSessionManager for IsolationSessionManagerLegacy {
     /// Start an interactive process whose ConPTY handles remain caller-driven.
     fn pty_process(
         &self,

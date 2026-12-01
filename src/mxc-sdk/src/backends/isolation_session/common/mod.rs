@@ -28,9 +28,9 @@ mod error;
 #[cfg(target_os = "windows")]
 mod manager;
 #[cfg(target_os = "windows")]
-mod manager_ga;
+mod manager_legacy;
 #[cfg(target_os = "windows")]
-mod manager_preview;
+mod manager_new;
 #[cfg(target_os = "windows")]
 mod one_shot;
 #[cfg(target_os = "windows")]

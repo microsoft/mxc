@@ -19,8 +19,8 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 
 use super::console_relay::{create_console_relay_thread, ConsoleRelayParams};
 use super::error::{lifecycle_err, op, transport_err, IsolationSessionError};
-use super::manager_ga::IsolationSessionManagerGa;
-use super::manager_preview::IsolationSessionManagerPreview;
+use super::manager_legacy::IsolationSessionManagerLegacy;
+use super::manager_new::IsolationSessionManagerNew;
 use super::pipe_relay::{
     create_relay_thread_with_stdin_closer, create_relay_thread_with_stop, duplicate_handle,
     PipeRelayWithStopParams, StdinCloser,
@@ -193,27 +193,27 @@ pub(super) trait IsolationSessionManager: Send {
 }
 
 pub(super) fn open_manager(
-    ga: bool,
+    use_new: bool,
     agent_user_name: &str,
 ) -> Result<Box<dyn IsolationSessionManager>, IsolationSessionError> {
-    if ga {
-        Ok(Box::new(IsolationSessionManagerGa::new(agent_user_name)?))
+    if use_new {
+        Ok(Box::new(IsolationSessionManagerNew::new(agent_user_name)?))
     } else {
-        Ok(Box::new(IsolationSessionManagerPreview::new(
+        Ok(Box::new(IsolationSessionManagerLegacy::new(
             agent_user_name,
         )?))
     }
 }
 
 pub(super) fn add_user(
-    ga: bool,
+    use_new: bool,
     app_id: Option<&str>,
 ) -> Result<(ProvisionedUser, Box<dyn IsolationSessionManager>), IsolationSessionError> {
-    if ga {
-        let (user, manager) = IsolationSessionManagerGa::add_user(app_id)?;
+    if use_new {
+        let (user, manager) = IsolationSessionManagerNew::add_user(app_id)?;
         Ok((user, Box::new(manager)))
     } else {
-        let (user, manager) = IsolationSessionManagerPreview::add_user(app_id)?;
+        let (user, manager) = IsolationSessionManagerLegacy::add_user(app_id)?;
         Ok((user, Box::new(manager)))
     }
 }
