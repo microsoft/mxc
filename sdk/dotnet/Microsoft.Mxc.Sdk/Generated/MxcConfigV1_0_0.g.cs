@@ -971,7 +971,7 @@ internal sealed class Seatbelt
     public List<string>? ExtraMachLookups { get; set; }
 
     /// <summary>
-    /// Whether GUI application access is allowed.
+    /// Allows all Mach lookups and registrations, IOKit user clients, and POSIX shared memory, plus writes to the system temp folders. This includes system services that can make network requests for the sandbox.
     /// </summary>
     [JsonPropertyName("guiAccess")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
