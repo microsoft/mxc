@@ -41,6 +41,8 @@ jobs:
       targetTriple: ${{ item.triplet }}
       workingDirectory: $(Build.SourcesDirectory)/${{ item.directory }}
       configTomlPath: $(Build.SourcesDirectory)/.cargo/config.toml
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
       ${{ if eq(item.os, 'windows') }}:
         CARGO_TARGET_DIR: c:/t/tests
       ${{ else }}:

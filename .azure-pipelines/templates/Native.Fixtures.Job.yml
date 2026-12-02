@@ -42,6 +42,8 @@ jobs:
       targetTriple: ${{ target.triplet }}
       workingDirectory: $(Build.SourcesDirectory)/src
       configTomlPath: $(Build.SourcesDirectory)/.cargo/config.toml
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
       # Never share feature-enabled fixture outputs with shipping builds.
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)/src/target/w365-fixture
 
