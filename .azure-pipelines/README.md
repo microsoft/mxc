@@ -38,6 +38,10 @@ from crates.io and npmjs, helping ensure secure and vetted consumption of thirdâ
 - `1ES.Release.Nuget.yml` publishes the signed .NET SDK and optional NVX runtime
   packages to the internal `Mxc-Azure-Feed` by default, or to NuGet.org through
   ESRP. Both packages are selected by default.
+  Select a completed official build with result `succeeded` from the same
+  commit as the release run. For NuGet.org, queue the release against a
+  version tag (`refs/tags/v*`, for example `v1.2.3`); internal-feed releases
+  do not require a tag.
   If a release partially succeeds, select only the unpublished package when
   retrying. Use the same build artifact and version for both packages: the NVX
   runtime depends on the matching SDK, and the pipeline cannot check an
@@ -46,6 +50,9 @@ from crates.io and npmjs, helping ensure secure and vetted consumption of thirdâ
   validation without publishing.
 - `1ES.Release.Npm.yml` publishes the signed SDK and optional NVX runtime npm
   packages through ESRP. Both are selected by default.
+  Queue the release against a version tag (`refs/tags/v*`, for example
+  `v1.2.3`) and select a completed official build with result `succeeded`
+  from the same commit as that tag.
   When retrying a partial release, select only the unpublished package from
   the same build and version.
 

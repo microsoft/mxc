@@ -134,6 +134,7 @@ jobs:
                 sudo cp -a "$file" "$backup_dir/$(basename "$file")"
               fi
             done
+            sudo stat -c '%a' /var/lib/lxc > "$backup_dir/lxc-directory-mode"
             touch "$backup_dir/complete"
 
             for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
@@ -151,6 +152,8 @@ jobs:
               exit 1
             fi
 
+            # Mapped container root needs traversal, not directory listing.
+            sudo chmod o+x /var/lib/lxc
             sudo touch /etc/lxc/default.conf
 
             # Remove active mappings before adding the test-only UID/GID range.
@@ -181,6 +184,7 @@ jobs:
                   sudo rm -f "$file" || status=1
                 fi
               done
+              sudo chmod "$(cat "$backup_dir/lxc-directory-mode")" /var/lib/lxc || status=1
               exit "$status"
             fi
           condition: always()
