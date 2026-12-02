@@ -28,9 +28,9 @@ Two usage scenarios:
    state= all` with `processContainer.services.enumerateVisible: true`. The
    command lists the services visible to the sandbox and exits 0. It cannot
    create, reconfigure, start, or stop services.
-2. **Opt out of the default.** A development-contract request that does not
-   need service visibility sets `enumerateVisible: false` (or omits it where
-   the default does not apply). The token carries no service-enumeration
+2. **Keep service enumeration disabled.** A development-contract request that
+   does not need service visibility omits `services`, supplies `services: {}`,
+   or sets `enumerateVisible: false`. The token carries no service-enumeration
    capability, and service queries are denied as before.
 
 Non-goals: service creation, configuration, or control; per-service filtering;
@@ -47,10 +47,10 @@ by another request field.
   serialization) and request validation. Execution, stdio, PTY, probe, and
   lifecycle operations are otherwise unchanged.
 - **Defaults:**
-  - `services` omitted: on a BaseContainer host that supports PSEC 1.3,
-    `enumerateVisible` defaults to `true`; on older hosts nothing is sent and
-    the OS default applies.
-  - `services: {}` (empty object): treated as omitted, so the same default.
+  - `services` omitted: nothing is sent; no service-enumeration permission
+    is added, regardless of host version.
+  - `services: {}` (empty object): no permission is added, but section
+    presence is preserved and requires PSEC 1.3.
   - `enumerateVisible: true` / `false`: used as written.
 - `false` and the empty object add no permission. They do not revoke a
   permission granted independently elsewhere in the request.
@@ -58,10 +58,12 @@ by another request field.
   - Any explicit `services` on a host without PSEC 1.3.
   - Any `services` on a backend other than native Windows ProcessContainer
     (including AppContainer fallback tiers and non-Windows backends).
-  - `null` or non-boolean values (schema validation).
+  - `null` or non-boolean `enumerateVisible` values (schema validation).
 - Published contracts (`0.9.0-alpha`, `1.0.0`) and V1 SDK callers cannot
-  express `services`. They keep PSEC 1.1 and get no implicit grant.
-- Deferred: functional Windows CI coverage (see validation plan).
+  express `services`. They preserve existing PSEC version-selection rules
+  (starting at 1.0 and increasing for requested features) and get no grant
+  from this setting.
+- Backend delivery requires the functional Windows CI coverage below.
 
 ## Execution and container lifecycle support
 
@@ -72,7 +74,7 @@ created, so it applies uniformly:
 | --- | --- |
 | Run-to-completion, buffered output | Yes |
 | Live stdio streaming | Yes (policy is independent of stdio) |
-| Interactive PTY | Yes (policy is independent of PTY) |
+| Interactive PTY | Unsupported by ProcessContainer; unchanged by this feature |
 | Existing container execution | Not applicable: ProcessContainer has no persistent container; each run creates its own security environment |
 
 ProcessContainer has no provision/start/stop/deprovision lifecycle state, so
@@ -88,8 +90,8 @@ there is no lifecycle persistence to describe. Create-and-run is the only path.
 | WSLC, Windows Sandbox | No: capability is for the native Windows token | Validator rejects any `services` | Request rejected |
 
 - A host can run ProcessContainer but lack PSEC 1.3. That is detected by the
-  PSEC version query; explicit `services` is then rejected and the implicit
-  default is skipped.
+  PSEC version query; explicit `services`, including an empty object, is then
+  rejected. Omission does not require PSEC 1.3.
 - No experimental backend is added and no backend's experimental status changes.
 
 ## Contracts, APIs, and compatibility
@@ -101,11 +103,14 @@ there is no lifecycle persistence to describe. Create-and-run is the only path.
 - **Public APIs change:** No. The V1 Rust, .NET, and Node SDKs do not expose
   the field, so no `api.md` is needed. Exposing it publicly is a separate
   spec once the field is promoted to a published contract.
-- **Compatibility:** No change for published contracts or V1 SDK callers.
-  Development-contract callers see a new default grant on PSEC 1.3 hosts; this
-  is why the default is scoped to the development contract.
-- **Policy identity:** the implicit default is included in `mxc.PolicyHash`
-  only when set, so existing hashes are unchanged.
+- **Compatibility:** No change for published contracts, V1 SDK callers, or
+  development-contract requests that omit `services`. Host upgrades do not
+  implicitly grant enumeration.
+- **Policy identity:** hash the caller's optional services policy before
+  backend construction in both create-and-run execution paths (`run.rs` and
+  `dispatch.rs`). There is no host-resolved default to hash. Explicit `true`
+  must differ from omitted, empty, and false policies; requests that omit
+  `services` retain their existing hashes on older and PSEC 1.3 hosts.
 
 ## Design and security
 
@@ -113,7 +118,7 @@ there is no lifecycle persistence to describe. Create-and-run is the only path.
   - Contract types, adapter, and generated schema carry the field.
   - The request model holds an optional internal setting.
   - The validator and fallback detector reject unsupported backends and tiers.
-  - The BaseContainer runner decides the default from the PSEC version query.
+  - The BaseContainer runner requires PSEC 1.3 for a present services section.
   - The PSEC serializer emits `services` and bumps the minor version to 1.3.
 - Flow:
 
@@ -123,8 +128,8 @@ sequenceDiagram
     participant M as MXC
     participant W as Windows (CreateProcessSecurityEnvironment)
     C->>M: processContainer services (optional)
-    M->>M: validate backend, resolve default from PSEC 1.3 support
-    M->>W: PSEC 1.3 request with services enumerateVisible
+    M->>M: validate backend and PSEC support for explicit services
+    M->>W: PSEC request with optional services policy
     W->>W: map to service-enumeration capability on token
     W-->>M: security environment
     M-->>C: process runs
@@ -132,8 +137,8 @@ sequenceDiagram
 
 - **Isolation and permissions change:** Yes. The sandbox may enumerate
   services visible to it. Enforcement is by Windows via the token capability.
-  The default-on behavior widens what dev-contract sandboxes can see; it is
-  limited to the development contract and opt-out is explicit. The OS feature
+  Only explicit `enumerateVisible: true` adds this permission, and the setting
+  is limited to the development contract. The OS feature
   that implements the capability can be disabled, and Windows then fails the
   request closed rather than ignoring it.
 - No refactor or new crate.
@@ -155,40 +160,45 @@ one.
   - `enumerateVisible: true` yields a token with the service-enumeration
     capability and a working `sc.exe query`.
   - `false` and the empty object add no capability.
-  - Omitted `services` on a PSEC 1.3 host in the dev contract yields the
-    capability; on an older host it yields none and succeeds.
-  - Published-contract and V1 SDK requests are PSEC 1.1 with no grant.
+  - Omitted `services` adds no capability on any host and preserves existing
+    version selection.
+  - Published-contract and V1 SDK requests preserve existing PSEC version
+    selection and receive no grant from this setting.
   - Explicit `services` is rejected on an older host, on non-ProcessContainer
     backends, and in AppContainer fallback tiers.
 - **Existing tests (Rust unit, run by `cargo test -p mxc-sdk --lib`):** schema
-  and parser mapping, default scoping per contract version, host gating,
-  validator rejection across backends, and policy hash.
+  and parser mapping, section presence, host gating through an injected
+  version query (including fallback rejection), validator rejection across
+  backends, and policy hash.
 - **Proposed functional tests (Windows CI, PSEC 1.3 host):** run a command with
-  `enumerateVisible` true, false, and omitted, and assert service listing
-  succeeds only for the first and third; assert service control (for example
-  `sc.exe stop`) is denied in all cases; assert explicit `services` fails on a
-  PSEC 1.1 host. These are to be added to the Windows ProcessContainer suite
-  in the scheduled Windows pipeline; they are not yet implemented.
-- **Cannot be tested today:** PSEC 1.3 behavior on hosts whose OS build lacks
-  the field (needs a PSEC 1.2 host in CI).
+  `enumerateVisible` true, false, omitted, and an empty services object, and
+  assert service listing succeeds only for explicit true. Check published
+  requests remain non-granting and service-management access is denied even
+  with enumeration enabled. On older hosts, every present services section
+  must fail before the workload executes. Add these scenarios to
+  `run_processcontainer_policy_tests.ps1`, reached through
+  `Invoke-ProcessContainerTests` in scheduled Windows backend validation, in
+  the same PR that delivers backend behavior.
+- **Required host matrix:** a PSEC 1.3-enabled Windows host for positive and
+  negative enforcement; an older host for explicit-policy rejection; and a
+  host with the OS enumeration feature disabled for creation-failure coverage.
+  A skipped or unavailable host scenario is not evidence that it passed.
 - No CI checks are removed or replaced.
 
 ## Delivery and documentation
 
 1. OS change (PSEC 1.3 `services` field, Windows OS PR 17662109), shipped in a
    Windows build.
-2. Request contract and native ProcessContainer behavior (#1868). No separate
+2. Request contract and native ProcessContainer behavior (#1868), including
+   scheduled functional Windows coverage as a delivery gate. No separate
    backend PR is needed because the field is ProcessContainer-specific.
-3. Functional Windows CI coverage (follow-up).
 4. Public SDK exposure and contract publication: not planned; separate spec.
 
-Docs: `docs/schema.md` documents the field, defaults, and limits (included in
-#1868). No API reference or example changes.
+Docs: `docs/schema.md` and `docs/containment-policy/dev/policy.md` document the
+field, opt-in behavior, and limits (included in #1868). No API reference changes.
 
 ## Open questions
 
-- Should the dev-contract default stay on, or become opt-in before promotion
-  to a published contract? (Owner: maintainers.)
 - Which Windows build and CI host will provide PSEC 1.3 for functional tests?
   (Owner: @beervoley with the OS team.)
 - Confirm the issue number for this folder name.
