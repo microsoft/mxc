@@ -65,6 +65,8 @@ extends:
 
         displayName: Publish npm packages
         steps:
+        - template: templates/Release.Validate.Source.Build.Steps.yml@self
+
         - task: PowerShell@2
           displayName: Select npm packages
           inputs:

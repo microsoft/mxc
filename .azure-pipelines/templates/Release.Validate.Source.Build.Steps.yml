@@ -1,0 +1,27 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+steps:
+- task: PowerShell@2
+  displayName: Require successful source build
+  inputs:
+    targetType: inline
+    script: |
+      $ErrorActionPreference = 'Stop'
+      Set-StrictMode -Version Latest
+      if (-not $env:SYSTEM_ACCESSTOKEN) { throw 'The source-build check requires System.AccessToken.' }
+      $uri = "$($env:SYSTEM_COLLECTIONURI)$($env:SOURCE_PROJECT_ID)/_apis/build/builds/$($env:SOURCE_BUILD_ID)?api-version=7.1"
+      $build = Invoke-RestMethod -Uri $uri -Method Get -TimeoutSec 30 `
+          -Headers @{ Authorization = "Bearer $env:SYSTEM_ACCESSTOKEN" }
+      if ($build.id -ne [int]$env:SOURCE_BUILD_ID -or $build.definition.id -ne [int]$env:SOURCE_PIPELINE_ID) {
+          throw 'The source-build response does not match the selected pipeline run.'
+      }
+      if ($build.status -ne 'completed' -or $build.result -ne 'succeeded') {
+          throw "Source build $($build.id) must complete successfully before release. Check its Rust, fixture, and SDK validation results."
+      }
+      Write-Host "Source build $($build.id) completed successfully."
+  env:
+    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+    SOURCE_PROJECT_ID: $(resources.pipeline.MXC.projectID)
+    SOURCE_BUILD_ID: $(resources.pipeline.MXC.runID)
+    SOURCE_PIPELINE_ID: $(resources.pipeline.MXC.pipelineID)

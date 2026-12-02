@@ -54,7 +54,76 @@ function Assert-Failure {
     throw "Expected package selection to fail: $Expected"
 }
 
+function Test-SourceBuildGate {
+    $azure = Join-Path $PSScriptRoot '..\..\.azure-pipelines'
+    $template = Get-Content -LiteralPath (Join-Path $azure 'templates\Release.Validate.Source.Build.Steps.yml') -Raw
+    $body = [regex]::Match($template, '(?m)^    script: \|\r?\n((?:      [^\r\n]*\r?\n)+)')
+    if (-not $body.Success) { throw 'Source-build validation script is missing.' }
+    $gate = [scriptblock]::Create(($body.Groups[1].Value -replace '(?m)^      ', ''))
+    foreach ($name in 'Npm', 'Nuget') {
+        $pipeline = Get-Content -LiteralPath (Join-Path $azure "1ES.Release.$name.yml") -Raw
+        $gateIndex = $pipeline.IndexOf('- template: templates/Release.Validate.Source.Build.Steps.yml@self')
+        $selectionIndex = $pipeline.IndexOf('displayName: Select ')
+        if ($gateIndex -lt 0 -or $selectionIndex -le $gateIndex) {
+            throw "$name releases must check the selected build before selecting or publishing packages."
+        }
+    }
+
+    $environment = @{
+        SYSTEM_ACCESSTOKEN = 'fixture-token'
+        SYSTEM_COLLECTIONURI = 'https://dev.azure.com/fixture/'
+        SOURCE_PROJECT_ID = 'fixture-project'
+        SOURCE_BUILD_ID = '42'
+        SOURCE_PIPELINE_ID = '7'
+    }
+    $previous = @{}
+    function Invoke-RestMethod {
+        param($Uri, $Method, $TimeoutSec, $Headers)
+        if ($Uri -ne 'https://dev.azure.com/fixture/fixture-project/_apis/build/builds/42?api-version=7.1' -or
+            $Method -ne 'Get' -or $TimeoutSec -ne 30 -or $Headers.Authorization -ne 'Bearer fixture-token') {
+            throw 'Unexpected source-build lookup.'
+        }
+        if ($response -is [string]) { throw $response }
+        return $response
+    }
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+        }
+        foreach ($case in @(
+            @{ Status = 'completed'; Result = 'succeeded'; Error = $null }
+            @{ Status = 'completed'; Result = 'failed'; Error = 'must complete successfully' }
+            @{ Status = 'completed'; Result = 'partiallySucceeded'; Error = 'must complete successfully' }
+            @{ Status = 'completed'; Result = 'canceled'; Error = 'must complete successfully' }
+            @{ Status = 'inProgress'; Result = $null; Error = 'must complete successfully' }
+            @{ Status = 'notStarted'; Result = $null; Error = 'must complete successfully' }
+            @{ Status = 'wrong-build'; Result = 'succeeded'; Error = 'does not match' }
+            @{ Status = 'lookup-failed'; Result = $null; Error = 'fixture: build lookup failed' }
+        )) {
+            $response = @{ id = 42; definition = @{ id = 7 }; status = $case.Status }
+            if ($case.Result) { $response.result = $case.Result }
+            if ($case.Status -eq 'wrong-build') { $response.definition.id = 8 }
+            if ($case.Status -eq 'lookup-failed') { $response = 'fixture: build lookup failed' }
+            $failure = $null
+            try { & $gate 6>&1 | Out-Null } catch { $failure = $_ }
+            if ($case.Error) {
+                if (-not $failure -or $failure.Exception.Message -notmatch $case.Error) {
+                    throw "Source-build gate did not reject $($case.Status)/$($case.Result) as expected: $failure"
+                }
+            } elseif ($failure) {
+                throw $failure
+            }
+        }
+    } finally {
+        foreach ($name in $previous.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+        }
+    }
+}
+
 try {
+    Test-SourceBuildGate
     $artifact = Join-Path $root 'artifact'
     New-Item -ItemType Directory -Path $artifact | Out-Null
     Copy-Item -LiteralPath $selector -Destination $artifact

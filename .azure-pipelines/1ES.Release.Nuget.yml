@@ -82,6 +82,8 @@ extends:
             targetPath: '$(Pipeline.Workspace)/packages'
 
         steps:
+        - template: templates/Release.Validate.Source.Build.Steps.yml@self
+
         - task: PowerShell@2
           displayName: Select NuGet packages
           inputs:
