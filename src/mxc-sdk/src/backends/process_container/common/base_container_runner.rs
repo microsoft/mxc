@@ -2119,22 +2119,28 @@ fn remove_expired_retained_captures(retained_root: &Path) {
         Ok(entries) => entries,
         Err(error) => return warn(retained_root.path(), &error),
     };
+    let expired = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE)
+    };
     for entry in entries.flatten() {
-        let Ok(run) = crate::mxc_common::filesystem_security::lock_owner_only_directory_path(
-            &entry.path(),
-            &[],
-            0,
-        ) else {
+        let run = entry.path();
+        if !expired(&run.join("capture.etl")) {
+            if expired(&run) {
+                let _ = std::fs::remove_dir(&run);
+            }
+            continue;
+        }
+        let Ok(run) =
+            crate::mxc_common::filesystem_security::lock_owner_only_directory_path(&run, &[], 0)
+        else {
             continue;
         };
         let etl = run.path().join("capture.etl");
-        let expired = std::fs::symlink_metadata(&etl)
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE);
-        if expired {
+        if expired(&etl) {
             match std::fs::remove_file(&etl) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => warn(&etl, &error),
                 _ => {}
@@ -2534,17 +2540,23 @@ mod tests {
         );
     }
 
-    fn seed_aged_etl(etl: &Path, days: u64) {
-        std::fs::create_dir_all(etl.parent().unwrap()).expect("run directory");
-        std::fs::write(etl, b"fake etl").expect("seed ETL");
-        std::fs::File::options()
-            .write(true)
-            .open(etl)
-            .expect("open ETL")
+    fn set_age(path: &Path, days: u64) {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .access_mode(windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES.0)
+            .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+            .expect("open for timestamp")
             .set_modified(
                 std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60),
             )
-            .expect("age ETL");
+            .expect("set age");
+    }
+
+    fn seed_aged_etl(etl: &Path, days: u64) {
+        std::fs::create_dir_all(etl.parent().unwrap()).expect("run directory");
+        std::fs::write(etl, b"fake etl").expect("seed ETL");
+        set_age(etl, days);
     }
 
     #[test]
@@ -2559,11 +2571,15 @@ mod tests {
         seed_aged_etl(&kept, 6);
         let report = expired.with_file_name("denials.json");
         std::fs::write(&report, b"{}").expect("seed report");
+        let empty = retained_root.path().join("1234_empty");
+        std::fs::create_dir(&empty).expect("empty run directory");
+        set_age(&empty, 8);
 
         remove_expired_retained_captures(retained_root.path());
 
         assert!(!expired.exists());
         assert!(report.is_file());
+        assert!(!empty.exists());
         assert_eq!(std::fs::read(kept).expect("read kept ETL"), b"fake etl");
     }
 

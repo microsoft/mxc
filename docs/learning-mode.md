@@ -605,9 +605,10 @@ the ETL and exposes its path through `captureDenialsError`.
 ETL traces can contain sensitive resource paths and identifiers, and they use
 disk space. When any ProcessContainer capture starts, including one without
 `retainEtl`, MXC tries to delete each `capture.etl` under
-`capture-denials\retained` that is 7 or more days old. To keep a trace longer,
-move it to a different location. Cleanup is best effort: if MXC can't delete a
-trace, it prints a warning and the capture continues. A trace reported through
+`capture-denials\retained` that is 7 or more days old, and removes run folders
+that have been empty for 7 or more days. To keep a trace longer, move it to a
+different location. Cleanup is best effort: if MXC can't delete a trace, it
+prints a warning and the capture continues. A trace reported through
 `captureDenialsError` that wasn't moved into `retained` isn't deleted
 automatically. You can also delete a trace and its per-run directory sooner when
 you no longer need it.
