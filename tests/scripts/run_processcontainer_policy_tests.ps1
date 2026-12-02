@@ -861,6 +861,17 @@ if ($facts.nativeCaptureAvailable) {
         -not (Test-Path -LiteralPath $retainPointer[0].etlPath -PathType Leaf)) {
         throw 'Retained capture did not keep its new ETL in the retained store.'
     }
+    $outputRun = Join-Path $retainedRoot 'output-run'
+    (New-Item -ItemType Directory -Path $outputRun -Force).LastWriteTime = (Get-Date).AddDays(-8)
+    $outputCapture = New-PolicyRequest -Mode 'denial'
+    $outputCapture.processContainer.captureDenials = @{ outputPath = (Join-Path $outputRun 'report.json') }
+    $outputResult = Invoke-PolicyCase -Name 'capture-output-in-expired-empty-run' -Request $outputCapture -PassThru
+    $outputPointer = @($outputResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
+        ForEach-Object { $_ | ConvertFrom-Json })
+    if ($outputPointer.Count -ne 1 -or (Split-Path $outputPointer[0].outputPath -Parent) -cne $outputRun -or
+        @(Get-ChildItem -LiteralPath $outputRun -Filter 'report.*.json' -ErrorAction SilentlyContinue).Count -ne 2) {
+        throw 'Capture did not write its JSON deliverables into an expired empty run folder.'
+    }
 } else {
     $capture = New-PolicyRequest -Mode 'denial'
     $capture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'capture.json') }
