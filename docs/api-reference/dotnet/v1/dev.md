@@ -82,6 +82,16 @@ Captured existing-container execution closes unused stdin automatically.
 With live execution, close any stdin stream you take when the workload needs EOF.
 A descendant holding an output pipe open can delay captured execution
 completion after a workload timeout.
+
+For MicroVM execution in an existing container, `RunInContainerJson` and
+`RunInContainerJsonAsync` do not enforce the 64 MiB combined stdout and stderr
+capture limit. They buffer both streams in the calling process, so large output
+can exhaust its memory. To limit potentially large or untrusted output, use
+`SpawnInContainerJson` or `SpawnInContainerJsonAsync`, consume stdout and stderr
+concurrently, and track their combined byte count. Request termination with
+`MxcProcess.Kill()` if the application-defined limit is exceeded. Dispose the
+process and stop and deprovision the caller-owned container when finished.
+
 ## Policy preparation and caller-owned observations
 
 `PreparePolicyJson(json, failures, options)` validates untrusted creation-policy
