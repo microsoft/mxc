@@ -39,7 +39,7 @@ fn remove_capability(capability: &str) -> PolicyFailures {
 }
 
 #[test]
-fn services_policy_requires_v1_3_before_creation_or_fallback() {
+fn services_policy_requires_v1_3_before_creation() {
     unsafe extern "system" fn older_version(
         _: u32,
         available: *mut u8,
@@ -113,7 +113,7 @@ fn services_policy_requires_v1_3_before_creation_or_fallback() {
                     let error =
                         crate::v1::dev::spawn_json(&request.to_string(), Default::default())
                             .err()
-                            .expect("unsupported services cannot fall back");
+                            .expect("unsupported services must reject before creation");
                     if !least_privilege {
                         assert!(error.to_string().contains("PSEC 1.3"), "{error}");
                     }

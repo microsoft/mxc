@@ -113,11 +113,12 @@ preserves existing behavior on every host. An empty services object or
 revoke permissions independently granted elsewhere.
 
 The policy requires native Windows ProcessContainer and PSEC 1.3. Unsupported
-hosts and AppContainer fallback tiers reject any present services section,
-including `{}` and explicit false, rather than silently ignoring it. Omission
-does not require PSEC 1.3. Published contracts and the high-level V1 SDKs do not
-expose this setting or receive an implicit grant; their existing PSEC
-version-selection rules are unchanged.
+hosts and other backends reject any present services section, including `{}`
+and explicit false, rather than silently ignoring it. ProcessContainer is
+native-only: if native PSEC is unavailable, the request is rejected before
+container creation. Omitting `services` does not require PSEC 1.3. Published
+contracts and the high-level V1 SDKs do not expose this setting or receive an
+implicit grant; their existing PSEC version-selection rules are unchanged.
 
 ### Directional networking (supported contracts)
 

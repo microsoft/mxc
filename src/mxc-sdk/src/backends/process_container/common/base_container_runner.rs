@@ -3548,7 +3548,7 @@ mod tests {
     }
 
     #[test]
-    fn services_policy_rejects_unavailable_basecontainer_instead_of_falling_back() {
+    fn services_policy_rejects_unavailable_basecontainer() {
         let _guard =
             crate::process_container_common::test_env::CaptureCapabilityGuard::set(false, false);
         for enumerate_visible in [None, Some(false), Some(true)] {
