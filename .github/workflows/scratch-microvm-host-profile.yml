@@ -11,11 +11,20 @@ permissions:
 jobs:
   compare:
     runs-on: 1es-mxc-e2e-windows-25h2-pro-x64
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Prepare PowerShell 7
+        timeout-minutes: 20
+        shell: powershell
+        run: |
+          # The process backend runs shared tooling setup without requiring build artifacts.
+          & ./scripts/ci/prepare-windows-host.ps1 `
+            -Backend process -BinaryDirectory $env:GITHUB_WORKSPACE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Compare host CPU profiles
         shell: pwsh

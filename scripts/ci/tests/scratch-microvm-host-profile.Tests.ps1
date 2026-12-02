@@ -72,3 +72,17 @@ exit 0
         $errorMessage | Should Match 'timed out'
     }
 }
+
+Describe 'MicroVM host-profile workflow' {
+    It 'bootstraps PowerShell 7 before running the probe' {
+        $workflow = Get-Content -Raw (Join-Path $PSScriptRoot '..\..\..\.github\workflows\scratch-microvm-host-profile.yml')
+        $bootstrap = $workflow.IndexOf('- name: Prepare PowerShell 7')
+        $probeStep = $workflow.IndexOf('- name: Compare host CPU profiles')
+        ($bootstrap -ge 0 -and $bootstrap -lt $probeStep) | Should Be $true
+        $bootstrapStep = $workflow.Substring($bootstrap, $probeStep - $bootstrap)
+        $bootstrapStep | Should Match 'shell:\s*powershell'
+        $bootstrapStep | Should Match 'prepare-windows-host\.ps1'
+        $bootstrapStep | Should Match '-Backend\s+process'
+        $bootstrapStep | Should Match '\$LASTEXITCODE'
+    }
+}
