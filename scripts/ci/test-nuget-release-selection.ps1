@@ -62,7 +62,7 @@ function Test-SourceBuildGate {
     $gate = [scriptblock]::Create(($body.Groups[1].Value -replace '(?m)^      ', ''))
     foreach ($name in 'Npm', 'Nuget') {
         $pipeline = Get-Content -LiteralPath (Join-Path $azure "1ES.Release.$name.yml") -Raw
-        $gateIndex = $pipeline.IndexOf('- template: templates/Release.Validate.Source.Build.Steps.yml@self')
+        $gateIndex = $pipeline.IndexOf('- template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self')
         $selectionIndex = $pipeline.IndexOf('displayName: Select ')
         if ($gateIndex -lt 0 -or $selectionIndex -le $gateIndex) {
             throw "$name releases must check the selected build before selecting or publishing packages."
