@@ -20,6 +20,7 @@ use crate::mxc_common::filesystem_symlink::resolve_through_symlinks;
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::models::{ContainerPolicy, ProxyAddress, ProxyHostPin};
 use crate::mxc_common::sandbox_process::group_kill;
+use crate::mxc_common::termination_signals;
 use nix::errno::Errno;
 use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
 use nix::sys::socket::{socket, AddressFamily, SockFlag, SockType};
@@ -842,6 +843,9 @@ impl ProxyNetworkNamespace {
         } else {
             "no"
         };
+        // The supervisor's TERM/INT trap, which stops slirp4netns, can only
+        // run if those signals are not left blocked by the watchdog.
+        termination_signals::unblock_in_child(&mut command);
         command
             .args(["-c", SUPERVISOR_SCRIPT, "mxc-bwrap-proxy-supervisor"])
             .arg(state_dir.path())
