@@ -459,7 +459,7 @@ fn extern_spawn_json_reaches_the_lxc_backend() {
 }
 
 #[test]
-fn lifecycle_capture_rejects_bad_inputs_and_frees_details() {
+fn lifecycle_buffered_execution_rejects_bad_inputs_and_frees_details() {
     use mxc_ffi::mxc_exec_state_aware_capture_json;
     let mut handle = ptr::null_mut();
     let mut detail: MxcErrorDetail = unsafe { std::mem::zeroed() };
