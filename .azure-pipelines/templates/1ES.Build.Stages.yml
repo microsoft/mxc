@@ -14,6 +14,31 @@ parameters:
     type: boolean
     default: false
 
+  - name: nodeTestPlatforms
+    type: object
+    default:
+      - os: windows
+        triplet: x86_64-pc-windows-msvc
+        targets:
+          - name: windows_node24
+            os: windows
+            nodeVersion: '24.21.0'
+          - name: windows_node26
+            os: windows
+            nodeVersion: '26.8.0'
+      - os: linux
+        triplet: x86_64-unknown-linux-gnu
+        targets:
+          - name: linux
+            os: linux
+            nodeVersion: '24.x'
+      - os: macos
+        triplet: aarch64-apple-darwin
+        targets:
+          - name: macos
+            os: macos
+            nodeVersion: '24.x'
+
   - name: ESRPInfo
     type: object
     default:
@@ -83,13 +108,17 @@ stages:
     parameters:
       isOfficialBuild: ${{ parameters.isOfficialBuild }}
 
-- stage: Build_Node_Test_Support
-  displayName: 'Build Node Test Support'
-  dependsOn: []
-  jobs:
-  - template: Node.Native.Test.Build.Job.yml
-    parameters:
-      isOfficialBuild: ${{ parameters.isOfficialBuild }}
+- ${{ each platform in parameters.nodeTestPlatforms }}:
+  - stage: Build_Node_Test_Support_${{ platform.os }}
+    displayName: 'Build Node Test Support (${{ platform.os }})'
+    dependsOn: []
+    jobs:
+    - template: Node.Native.Test.Build.Job.yml
+      parameters:
+        isOfficialBuild: ${{ parameters.isOfficialBuild }}
+        targets:
+          - os: ${{ platform.os }}
+            triplet: ${{ platform.triplet }}
 
 - stage: Build_DotNet_Test_Support
   displayName: 'Build .NET Test Support'
@@ -110,9 +139,6 @@ stages:
   dependsOn:
   - Build_Binaries
   - Validate_Package_Locks
-  - Package_Crates
-  - Validate_DotNet_Pipeline
-  - Lint
   jobs:
   - template: Package.NpmSdk.Job.yml
     parameters:
@@ -144,9 +170,7 @@ stages:
   dependsOn:
   - Build_Binaries
   - Validate_Package_Locks
-  - Package_Crates
   - Validate_DotNet_Pipeline
-  - Lint
   jobs:
   - template: DotNet.Build.Job.yml
     parameters:
@@ -163,35 +187,30 @@ stages:
 
 - stage: Node_SDK_Unit_Tests
   displayName: 'Node SDK Unit Tests'
-  dependsOn:
-  - Build_Binaries
-  - Validate_Package_Locks
-  - Package_Crates
-  - Validate_DotNet_Pipeline
-  - Lint
+  dependsOn: Validate_Package_Locks
   jobs:
   - template: SDK.Unit.Test.Job.yml
     parameters:
       debug: ${{ parameters.debug }}
 
-- stage: Node_SDK_Integration_Tests
-  displayName: 'Node SDK Integration Tests'
-  dependsOn:
-  - Package_MXC
-  - Build_Node_Test_Support
-  jobs:
-  - template: SDK.Integration.Test.Job.yml
-    parameters:
-      debug: ${{ parameters.debug }}
+- ${{ each platform in parameters.nodeTestPlatforms }}:
+  - stage: Node_SDK_Integration_Tests_${{ platform.os }}
+    displayName: 'Node SDK Integration Tests (${{ platform.os }})'
+    dependsOn:
+    - Package_MXC
+    - Build_Node_Test_Support_${{ platform.os }}
+    jobs:
+    - template: SDK.Integration.Test.Job.yml
+      parameters:
+        debug: ${{ parameters.debug }}
+        targets: ${{ platform.targets }}
 
 - stage: DotNet_SDK_Tests
   displayName: '.NET SDK Tests'
   dependsOn:
   - Build_Binaries
   - Validate_Package_Locks
-  - Package_Crates
   - Validate_DotNet_Pipeline
-  - Lint
   - Build_DotNet_Test_Support
   jobs:
   - template: DotNet.Test.Job.yml

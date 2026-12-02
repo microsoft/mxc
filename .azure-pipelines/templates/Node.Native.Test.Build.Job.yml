@@ -72,14 +72,14 @@ jobs:
       parameters:
         isOfficialBuild: ${{ parameters.isOfficialBuild }}
         targetTriple: $(targetTriple)
-    - script: cargo build --locked --release --target $(targetTriple) -p mxc_ffi --features test-support
+    - script: cargo build --locked --target $(targetTriple) -p mxc_ffi --features test-support
       displayName: Build Node fixture native library
       workingDirectory: $(workingDirectory)
     - pwsh: |
         $ErrorActionPreference = 'Stop'
-        $release = Join-Path '$(CARGO_TARGET_DIR)' '$(targetTriple)/release'
+        $nativeOutput = Join-Path '$(CARGO_TARGET_DIR)' '$(targetTriple)/debug'
         $library = if ($IsWindows) { 'mxc_ffi.dll' } elseif ($IsMacOS) { 'libmxc_ffi.dylib' } else { 'libmxc_ffi.so' }
-        $nativeLibrary = Join-Path $release $library
+        $nativeLibrary = Join-Path $nativeOutput $library
         if (-not (Test-Path -LiteralPath $nativeLibrary -PathType Leaf)) {
           throw "Node fixture native library is missing: $nativeLibrary"
         }
@@ -87,7 +87,7 @@ jobs:
         New-Item -ItemType Directory -Force -Path $output | Out-Null
         Copy-Item -LiteralPath $nativeLibrary -Destination $output
         foreach ($name in @('wslcsdk.dll', 'mxc-wslc-gateway.tar')) {
-          $runtime = Join-Path $release $name
+          $runtime = Join-Path $nativeOutput $name
           if (Test-Path -LiteralPath $runtime -PathType Leaf) {
             Copy-Item -LiteralPath $runtime -Destination $output
           }
