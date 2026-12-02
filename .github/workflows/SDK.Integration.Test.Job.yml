@@ -125,7 +125,7 @@ jobs:
       - name: Install bubblewrap + LXC stack (Linux only, cached)
         if: matrix.os_label == 'linux'
         continue-on-error: true
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        uses: awalsh128/cache-apt-pkgs-action@009d70260b0f2e115cfa77447f8bd04c8e797064 # v2.0.0
         with:
           packages: bubblewrap lxc uidmap dnsmasq-base iptables bridge-utils
           version: 1.5-${{ matrix.runner }}
