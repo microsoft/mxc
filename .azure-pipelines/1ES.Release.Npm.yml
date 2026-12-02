@@ -66,6 +66,8 @@ extends:
         displayName: Publish npm packages
         steps:
         - template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self
+          parameters:
+            requireReleaseTag: true
 
         - task: PowerShell@2
           displayName: Select npm packages

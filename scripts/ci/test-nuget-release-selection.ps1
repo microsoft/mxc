@@ -75,6 +75,9 @@ function Test-SourceBuildGate {
         SOURCE_PROJECT_ID = 'fixture-project'
         SOURCE_BUILD_ID = '42'
         SOURCE_PIPELINE_ID = '7'
+        RELEASE_SOURCE_COMMIT = '0123456789abcdef0123456789abcdef01234567'
+        RELEASE_SOURCE_REF = 'refs/tags/v1.2.3'
+        REQUIRE_RELEASE_TAG = 'True'
     }
     $previous = @{}
     function Invoke-RestMethod {
@@ -100,8 +103,32 @@ function Test-SourceBuildGate {
             @{ Status = 'notStarted'; Result = $null; Error = 'must complete successfully' }
             @{ Status = 'wrong-build'; Result = 'succeeded'; Error = 'does not match' }
             @{ Status = 'lookup-failed'; Result = $null; Error = 'fixture: build lookup failed' }
+            @{ Status = 'completed'; Result = 'succeeded'; SourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'; Error = 'does not match release commit' }
+            @{ Status = 'completed'; Result = 'succeeded'; SourceCommit = ''; Error = 'does not match release commit' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_COMMIT = '' }; Error = 'valid Build.SourceVersion' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_COMMIT = '$(Build.SourceVersion)' }; Error = 'valid Build.SourceVersion' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ REQUIRE_RELEASE_TAG = '' }; Error = 'boolean release tag policy' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main' }; Error = 'requires refs/tags/v' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/tags/test' }; Error = 'requires refs/tags/v' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/tags/v' }; Error = 'requires refs/tags/v' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = ''; REQUIRE_RELEASE_TAG = 'True' }; Error = 'requires refs/tags/v' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main'; REQUIRE_RELEASE_TAG = 'False' }; Error = $null }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main'; REQUIRE_RELEASE_TAG = 'False' }; SourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'; Error = 'does not match release commit' }
         )) {
-            $response = @{ id = 42; definition = @{ id = 7 }; status = $case.Status }
+            foreach ($name in $environment.Keys) {
+                $value = $environment[$name]
+                if ($case.ContainsKey('Environment') -and $case.Environment.ContainsKey($name)) {
+                    $value = $case.Environment[$name]
+                }
+                [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+            }
+            $response = @{
+                id = 42
+                definition = @{ id = 7 }
+                status = $case.Status
+                sourceVersion = $environment.RELEASE_SOURCE_COMMIT
+            }
+            if ($case.ContainsKey('SourceCommit')) { $response.sourceVersion = $case.SourceCommit }
             if ($case.Result) { $response.result = $case.Result }
             if ($case.Status -eq 'wrong-build') { $response.definition.id = 8 }
             if ($case.Status -eq 'lookup-failed') { $response = 'fixture: build lookup failed' }
@@ -109,7 +136,7 @@ function Test-SourceBuildGate {
             try { & $gate 6>&1 | Out-Null } catch { $failure = $_ }
             if ($case.Error) {
                 if (-not $failure -or $failure.Exception.Message -notmatch $case.Error) {
-                    throw "Source-build gate did not reject $($case.Status)/$($case.Result) as expected: $failure"
+                    throw "Source-build gate did not reject $($case.Status)/$($case.Result) with '$($case.Error)': $failure"
                 }
             } elseif ($failure) {
                 throw $failure
@@ -118,6 +145,24 @@ function Test-SourceBuildGate {
     } finally {
         foreach ($name in $previous.Keys) {
             [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+        }
+    }
+    foreach ($required in @(
+        'RELEASE_SOURCE_COMMIT: $(Build.SourceVersion)'
+        'RELEASE_SOURCE_REF: $(Build.SourceBranch)'
+        'REQUIRE_RELEASE_TAG: ${{ parameters.requireReleaseTag }}'
+    )) {
+        if (-not $template.Contains($required)) { throw "Source-build gate is missing: $required" }
+    }
+    foreach ($setting in @(
+        @{ Pipeline = 'Npm'; Value = 'true' }
+        @{ Pipeline = 'Nuget'; Value = "`${{ eq(parameters.publishTarget, 'NuGet.org') }}" }
+    )) {
+        $pipeline = Get-Content -LiteralPath (Join-Path $azure "1ES.Release.$($setting.Pipeline).yml") -Raw
+        $expected = '        - template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self' +
+            '\r?\n          parameters:\r?\n            requireReleaseTag: ' + [regex]::Escape($setting.Value)
+        if ($pipeline -notmatch $expected) {
+            throw "$($setting.Pipeline) must configure the public release tag requirement."
         }
     }
 }

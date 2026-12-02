@@ -1,14 +1,28 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 
+parameters:
+- name: requireReleaseTag
+  type: boolean
+  default: true
+
 steps:
 - task: PowerShell@2
-  displayName: Require successful source build
+  displayName: Validate source build for release
   inputs:
     targetType: inline
     script: |
       $ErrorActionPreference = 'Stop'
       Set-StrictMode -Version Latest
+      if ($env:RELEASE_SOURCE_COMMIT -notmatch '\A[0-9a-f]{40}\z') {
+          throw 'The source-build check requires a valid Build.SourceVersion commit SHA.'
+      }
+      if ($env:REQUIRE_RELEASE_TAG -notin @('true', 'false')) {
+          throw 'The source-build check requires a boolean release tag policy.'
+      }
+      if ($env:REQUIRE_RELEASE_TAG -eq 'true' -and $env:RELEASE_SOURCE_REF -cnotlike 'refs/tags/v?*') {
+          throw "Public publication requires refs/tags/v*; queued ref was '$($env:RELEASE_SOURCE_REF)'. Select a version tag."
+      }
       if (-not $env:SYSTEM_ACCESSTOKEN) { throw 'The source-build check requires System.AccessToken.' }
       $uri = "$($env:SYSTEM_COLLECTIONURI)$($env:SOURCE_PROJECT_ID)/_apis/build/builds/$($env:SOURCE_BUILD_ID)?api-version=7.1"
       $build = Invoke-RestMethod -Uri $uri -Method Get -TimeoutSec 30 `
@@ -19,9 +33,15 @@ steps:
       if ($build.status -ne 'completed' -or $build.result -ne 'succeeded') {
           throw "Source build $($build.id) must complete successfully before release. Check its Rust, fixture, and SDK validation results."
       }
-      Write-Host "Source build $($build.id) completed successfully."
+      if ($build.sourceVersion -ne $env:RELEASE_SOURCE_COMMIT) {
+          throw "Source build $($build.id) commit '$($build.sourceVersion)' does not match release commit '$($env:RELEASE_SOURCE_COMMIT)'. Select a build from the release commit."
+      }
+      Write-Host "Source build $($build.id) completed successfully at release commit $($build.sourceVersion)."
   env:
     SYSTEM_ACCESSTOKEN: $(System.AccessToken)
     SOURCE_PROJECT_ID: $(resources.pipeline.MXC.projectID)
     SOURCE_BUILD_ID: $(resources.pipeline.MXC.runID)
     SOURCE_PIPELINE_ID: $(resources.pipeline.MXC.pipelineID)
+    RELEASE_SOURCE_COMMIT: $(Build.SourceVersion)
+    RELEASE_SOURCE_REF: $(Build.SourceBranch)
+    REQUIRE_RELEASE_TAG: ${{ parameters.requireReleaseTag }}
