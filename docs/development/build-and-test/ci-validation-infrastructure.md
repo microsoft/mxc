@@ -229,6 +229,20 @@ injection, system parameters, display-settings validation, and desktop control,
 alongside the existing handle and atom isolation cases. Inconclusive host
 operations are reported as skips, not passing policy assertions.
 
+Service-enumeration cases preserve published-contract behavior and check
+omitted, empty, false, and true development policies. The published native
+access probe requests enumeration and service-management handles without
+changing a service; management-rights host controls on PSEC 1.3 require elevation
+and BITS.
+PSEC 1.3 hosts must allow listing only for explicit true and deny management
+in every sandbox. Older hosts must reject every present services section
+before workload execution. Run the policy script with `-ServicesFeatureDisabled`
+on a PSEC 1.3 host with the OS enumeration feature disabled to require creation
+failure for explicit true. Scheduled hosts without PSEC 1.3 report the positive
+enforcement case as not exercised; backend delivery still requires a successful
+run on a PSEC 1.3-enabled host.
+Use `-ServicesOnly` to run just these cases during local validation.
+
 `tests/scripts/run_processcontainer_workload_tests.ps1` restores the application
 workloads for manual native-PSEC use only. It is not included in this matrix or
 called by the native policy suite.

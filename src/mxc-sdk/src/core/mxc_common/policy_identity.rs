@@ -325,14 +325,6 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         if let Some(Value::Object(cd)) = policy_map.get_mut("capture_denials") {
             cd.remove("output_path");
         }
-        // The implicit default is serde-skipped but changes the granted policy;
-        // emit it only when set so existing hashes are preserved.
-        if policy.default_enumerate_visible_services {
-            policy_map.insert(
-                "default_enumerate_visible_services".into(),
-                Value::Bool(true),
-            );
-        }
     }
     root.insert("policy".into(), policy_value);
     root.insert("proxy".into(), proxy_projection(request));
@@ -597,24 +589,43 @@ mod tests {
         let mut request = request();
         let baseline = policy_hash(&request);
         assert!(policy_projection(&request)["policy"]
-            .get("enumerate_visible_services")
+            .get("services")
             .is_none());
-        request.policy.enumerate_visible_services = Some(false);
+        request.policy.services = Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+            enumerate_visible: None,
+        });
+        let empty = policy_hash(&request);
+        request.policy.services.as_mut().unwrap().enumerate_visible = Some(false);
         let disabled = policy_hash(&request);
-        request.policy.enumerate_visible_services = Some(true);
+        request.policy.services.as_mut().unwrap().enumerate_visible = Some(true);
         let enabled = policy_hash(&request);
         assert_ne!(baseline, disabled);
+        assert_ne!(baseline, enabled);
+        assert_ne!(empty, enabled);
         assert_ne!(disabled, enabled);
     }
 
     #[test]
-    fn implicit_services_default_changes_identity_only_when_set() {
-        let mut request = request();
-        let baseline = policy_hash(&request);
-        request.policy.default_enumerate_visible_services = true;
-        assert_ne!(baseline, policy_hash(&request));
-        request.policy.default_enumerate_visible_services = false;
-        assert_eq!(baseline, policy_hash(&request));
+    fn services_omission_preserves_identity_across_contracts() {
+        let mut hashes = Vec::new();
+        for version in ["0.9.0-alpha", "1.0.0", "1.1.0-alpha"] {
+            let json = format!(
+                r#"{{"version":"{version}","containment":"processcontainer","process":{{"commandLine":"echo hi"}}}}"#
+            );
+            let crate::mxc_common::state_aware_request::MxcRequest::OneShot(request) =
+                crate::mxc_common::config_parser::load_mxc_request_from_json(
+                    &json,
+                    &mut crate::mxc_common::logger::Logger::new(
+                        crate::mxc_common::logger::Mode::Buffer,
+                    ),
+                )
+                .unwrap()
+            else {
+                panic!("expected create-and-run request")
+            };
+            hashes.push(policy_hash(&request));
+        }
+        assert!(hashes.windows(2).all(|pair| pair[0] == pair[1]));
     }
 
     #[test]

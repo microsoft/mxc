@@ -17,8 +17,9 @@
 repository = "Windows OS (internal Azure DevOps)"
 # The PSEC schema is a Windows OS containment contract. Record the source change
 # and the Windows build used for the MXC end-to-end validation.
+# Baseline validation only; service enumeration still requires a PSEC 1.3 host.
 validated_windows_build = "10.0.26690.0"
-source_pull_request = 16528893
+source_pull_request = 17662109
 # Azure DevOps PR 16307987 is the RELATED Learning Mode trace ABI change — it is
 # NOT the pull request that introduced or last modified this PSEC schema.
 # Recorded for traceability only; do not represent it as the schema's origin.

@@ -671,7 +671,7 @@ export interface ProcessContainerNetwork {
  */
 export interface ProcessContainerServices {
   /**
-   * Allow enumeration of services visible to the sandbox. When omitted, BaseContainer defaults to true on hosts that support PSEC 1.3; set false to opt out.
+   * Allow enumeration of services visible to the sandbox. Only explicit true adds permission; omitted and false do not.
    */
   enumerateVisible?: boolean;
 }

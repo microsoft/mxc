@@ -31,6 +31,9 @@ fn services_policy_preserves_optional_enumeration_setting() {
 fn services_policy_rejects_unknown_null_and_non_boolean_values() {
     for services in [
         "null",
+        "[]",
+        "[true]",
+        "[false]",
         r#"{"enumerateVisible":null}"#,
         r#"{"enumerateVisible":"true"}"#,
         r#"{"enumerateVisible":1}"#,
@@ -40,6 +43,15 @@ fn services_policy_rejects_unknown_null_and_non_boolean_values() {
             r#"{{"version":"1.1.0-alpha","process":{{"commandLine":"echo hello"}},"processContainer":{{"services":{services}}}}}"#
         );
         assert!(serde_json::from_str::<crate::mxc_contract::dev::OneShotRequest>(&json).is_err());
+        assert!(
+            crate::mxc_common::config_parser::load_mxc_request_from_json(
+                &json,
+                &mut crate::mxc_common::logger::Logger::new(
+                    crate::mxc_common::logger::Mode::Buffer
+                ),
+            )
+            .is_err()
+        );
     }
 }
 

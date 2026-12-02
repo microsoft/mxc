@@ -38,8 +38,7 @@ pub(super) fn build_psec_v1_security_environment_spec(
         "build_psec_v1_security_environment_spec only supports PSEC major version 1"
     );
     assert!(
-        request.policy.enumerate_visible_services.is_none()
-            || version >= SecurityEnvironmentVersion::V1_3,
+        request.policy.services.is_none() || version >= SecurityEnvironmentVersion::V1_3,
         "processContainer.services requires PSEC 1.3"
     );
     let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(1024);
@@ -64,13 +63,11 @@ pub(super) fn build_psec_v1_security_environment_spec(
         fs_deny: non_empty_paths(&request.policy.denied_paths),
         fs_enumerate: non_empty_paths(&request.policy.enumerate_paths),
         network_policy: Some(Box::new(build_psec_v1_network_policy(&request.policy))),
-        services: request
-            .policy
-            .enumerate_visible_services
-            .or((request.policy.default_enumerate_visible_services
-                && version >= SecurityEnvironmentVersion::V1_3)
-                .then_some(true))
-            .map(|enumerate_visible| Box::new(PsecServicesPolicy { enumerate_visible })),
+        services: request.policy.services.as_ref().map(|services| {
+            Box::new(PsecServicesPolicy {
+                enumerate_visible: services.enumerate_visible.unwrap_or(false),
+            })
+        }),
     };
     let spec = spec.pack(&mut builder);
     finish_process_security_environment_buffer(&mut builder, spec);

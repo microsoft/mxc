@@ -5,7 +5,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$BinDir,
-    [string]$FinalPathProbe
+    [string]$FinalPathProbe,
+    [switch]$ServicesFeatureDisabled,
+    [switch]$ServicesOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,6 +49,26 @@ public static class MxcPolicyLearningMode {
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private delegate bool IsSourceOptionSupported(int option);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int IsVersionSupported(uint major, out byte available, out uint minor);
+
+    public static bool SupportsServices() {
+        if (!NativeLibrary.TryLoad("processmodel.dll", typeof(MxcPolicyLearningMode).Assembly,
+                DllImportSearchPath.System32, out IntPtr module)) {
+            throw new InvalidOperationException("Could not load processmodel.dll from System32.");
+        }
+        try {
+            if (!NativeLibrary.TryGetExport(module, "IsProcessSecurityEnvironmentVersionSupported", out IntPtr query)) {
+                return false;
+            }
+            int result = Marshal.GetDelegateForFunctionPointer<IsVersionSupported>(query)(1, out byte available, out uint minor);
+            Marshal.ThrowExceptionForHR(result);
+            return available != 0 && minor >= 3;
+        } finally {
+            NativeLibrary.Free(module);
+        }
+    }
 
     public static bool[] Probe() {
         if (!NativeLibrary.TryLoad("processmodel.dll", typeof(MxcPolicyLearningMode).Assembly,
@@ -114,7 +136,8 @@ function Invoke-PolicyCase {
         [switch]$Timeout,
         [switch]$ObserveSecurity,
         [scriptblock]$ValidateResult,
-        [switch]$PassThru
+        [switch]$PassThru,
+        [switch]$Experimental
     )
     if ($ObserveSecurity) {
         if ($Reject -or $Observe) { throw 'Live SDDL observation requires its own coordinated workload.' }
@@ -155,8 +178,10 @@ function Invoke-PolicyCase {
     $verified = $true
     try {
         $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        $executorArguments = @($path)
+        if ($Experimental) { $executorArguments += '--experimental' }
         $result = Invoke-NativeProcessContainer -WxcExec $WxcExec -ScratchRoot $ScratchRoot `
-            -Name $Name -Arguments @($path) -Observe $Observe -Environment $Environment -WorkingDirectory $WorkingDirectory
+            -Name $Name -Arguments $executorArguments -Observe $Observe -Environment $Environment -WorkingDirectory $WorkingDirectory
         $elapsed.Stop()
         if (-not $Reject -and $result.Log -notmatch '"tier":"base-container"') {
             throw "$Name did not report native ProcessContainer execution."
@@ -198,6 +223,57 @@ function Invoke-PolicyCase {
         Write-Host "SKIPPED: $Name"
     }
     if ($PassThru) { return $result }
+}
+
+$servicesSupported = [MxcPolicyLearningMode]::SupportsServices()
+$invalidServices = New-PolicyRequest -Mode 'services'
+$invalidServices.version = '1.1.0-alpha'
+$invalidServices.processContainer.services = @($true)
+Invoke-PolicyCase -Name 'services-positional-array' -Request $invalidServices -Experimental `
+    -Reject -RejectionMessage 'a settings object'
+if ($ServicesFeatureDisabled -and -not $servicesSupported) {
+    throw 'Disabled-feature validation requires a host advertising PSEC 1.3.'
+}
+$hostServiceRights = @(& $UiProbe SERVICES)
+if ($LASTEXITCODE -ne 0 -or $hostServiceRights -notcontains 'SERVICES_ENUMERATE=ALLOW' -or
+    ($servicesSupported -and ($hostServiceRights -join "`n") -cne (@(
+    'SERVICES_ENUMERATE=ALLOW', 'SERVICES_CREATE=ALLOW', 'SERVICES_CONFIG=ALLOW',
+    'SERVICES_START=ALLOW', 'SERVICES_STOP=ALLOW') -join "`n"))) {
+    throw "Host service-access positive control failed; run elevated with BITS installed: $hostServiceRights"
+}
+foreach ($version in @('0.9.0-alpha', '1.0.0', '1.1.0-alpha')) {
+    $request = New-PolicyRequest -Mode 'services' -ProbeArguments @('0')
+    $request.version = $version
+    $request.filesystem.readonlyPaths += (Split-Path $UiProbe -Parent)
+    $request.process.commandLine += ' -UiProbe "' + $UiProbe + '"'
+    Invoke-PolicyCase -Name "services-omitted-$version" -Request $request -Experimental:($version -eq '1.1.0-alpha')
+}
+foreach ($case in @(
+    @{ Name = 'empty'; Policy = @{}; Enabled = $false },
+    @{ Name = 'false'; Policy = @{ enumerateVisible = $false }; Enabled = $false },
+    @{ Name = 'true'; Policy = @{ enumerateVisible = $true }; Enabled = $true }
+)) {
+    $request = New-PolicyRequest -Mode 'services' -ProbeArguments @("$([int]$case.Enabled)")
+    $request.version = '1.1.0-alpha'
+    $request.filesystem.readonlyPaths += (Split-Path $UiProbe -Parent)
+    $request.process.commandLine += ' -UiProbe "' + $UiProbe + '"'
+    $request.processContainer.services = $case.Policy
+    if (-not $servicesSupported) {
+        Invoke-PolicyCase -Name "services-$($case.Name)-unsupported" -Request $request -Experimental `
+            -Reject -RejectionMessage 'Windows ProcessContainer requires PSEC 1.3 service enumeration support for processContainer.services'
+    } elseif ($ServicesFeatureDisabled -and $case.Enabled) {
+        Invoke-PolicyCase -Name 'services-disabled-os-feature' -Request $request -Experimental `
+            -Reject -RejectionMessage 'CreateProcessSecurityEnvironment'
+    } else {
+        Invoke-PolicyCase -Name "services-$($case.Name)" -Request $request -Experimental
+    }
+}
+if (-not $servicesSupported) {
+    Write-Host 'NOT EXERCISED: positive services-enumeration enforcement requires a PSEC 1.3 host.'
+}
+if ($ServicesOnly) {
+    Write-Host "PASSED: $Passed native services policy cases"
+    return
 }
 
 $filesystemArguments = @("$([int]$facts.baseContainerSupportsDenyPaths)")

@@ -5,7 +5,9 @@ use super::*;
 use crate::mxc_common::filesystem_canonical::{canonicalize_path, PathCanonical};
 use crate::mxc_common::logger::{Logger, Mode};
 use crate::mxc_common::sandbox_process::{SandboxBackend, StdioMode};
-use crate::process_container_common::base_container_runner::BaseContainerRunner;
+use crate::process_container_common::base_container_runner::{
+    BaseContainerRequestDecision, BaseContainerRunner,
+};
 use crate::process_container_common::test_env::PolicyCapabilityGuard;
 use crate::process_security_environment_spec::process_security_environment_layout as psec;
 use crate::v1::dev::{PolicyChangeOperation, PolicyFailureDetail as D, PolicyFailureResult as R};
@@ -34,6 +36,98 @@ fn remove_capability(capability: &str) -> PolicyFailures {
         resource: Some(capability.to_string()),
         ..Default::default()
     })
+}
+
+#[test]
+fn services_policy_requires_v1_3_before_creation_or_fallback() {
+    unsafe extern "system" fn older_version(
+        _: u32,
+        available: *mut u8,
+        minor: *mut u32,
+    ) -> HRESULT {
+        // SAFETY: the injected version query receives valid output storage.
+        unsafe {
+            *available = 1;
+            *minor = 2;
+        }
+        S_OK
+    }
+
+    let _host = PolicyCapabilityGuard::set(true, true, true);
+    for (query, supported) in [
+        (None, false),
+        (
+            Some(older_version as PfnIsProcessSecurityEnvironmentVersionSupported),
+            false,
+        ),
+        (
+            Some(version as PfnIsProcessSecurityEnvironmentVersionSupported),
+            true,
+        ),
+    ] {
+        let mut api = reset();
+        api.version_support = query;
+        let _scope = ApiScope(INJECTED_API.with(|slot| slot.replace(Some(api))));
+        for services in [
+            json!({}),
+            json!({"enumerateVisible": false}),
+            json!({"enumerateVisible": true}),
+        ] {
+            let request_json = json!({
+                "version": "1.1.0-alpha", "containment": "processcontainer",
+                "process": { "commandLine": "cmd.exe /d /c echo mxc-policy-child" },
+                "processContainer": { "services": services },
+            })
+            .to_string();
+            let request = parsed_request(&request_json);
+            let decision = BaseContainerRunner::can_backend_service_request(&request);
+            if supported {
+                assert!(decision.can_service_request());
+                let prepared = prepare_candidate(&request_json, &PolicyFailures::default());
+                let candidate = parsed_request(&prepared.request_json);
+                let expected_spec = crate::process_container_common::base_container_helpers::build_psec_v1_security_environment_spec(
+                    &candidate, SecurityEnvironmentVersion::V1_3, false,
+                );
+                execute_accepted_candidate(&prepared.request_json);
+                STATE.with(|state| {
+                    let state = state.borrow();
+                    assert_eq!(state.specifications.last().unwrap(), &expected_spec);
+                    let spec = psec::root_as_process_security_environment(
+                        state.specifications.last().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(spec.version().minor(), 3);
+                    assert_eq!(
+                        spec.services().unwrap().enumerate_visible(),
+                        services["enumerateVisible"].as_bool().unwrap_or(false)
+                    );
+                });
+            } else {
+                assert!(matches!(
+                    decision,
+                    BaseContainerRequestDecision::ServicesPolicyUnsupported
+                ));
+                for least_privilege in [false, true] {
+                    let mut request: Value = serde_json::from_str(&request_json).unwrap();
+                    request["processContainer"]["leastPrivilege"] = json!(least_privilege);
+                    let error =
+                        crate::v1::dev::spawn_json(&request.to_string(), Default::default())
+                            .err()
+                            .expect("unsupported services cannot fall back");
+                    if !least_privilege {
+                        assert!(error.to_string().contains("PSEC 1.3"), "{error}");
+                    }
+                }
+                STATE.with(|state| {
+                    assert!(!state
+                        .borrow()
+                        .calls
+                        .iter()
+                        .any(|call| matches!(*call, "create" | "launch")))
+                });
+            }
+        }
+    }
 }
 
 fn execute_accepted_candidate(json: &str) {
@@ -377,8 +471,8 @@ fn policy_preparation_preserves_contract_metadata_presence_and_inferred_cwd_in_s
             let spec =
                 psec::root_as_process_security_environment(state.specifications.last().unwrap())
                     .unwrap();
-            let expected_minor = if *version == "1.1.0-alpha" { 3 } else { 1 };
-            assert_eq!(spec.version().minor(), expected_minor);
+            assert_eq!(spec.version().minor(), 1);
+            assert!(spec.services().is_none());
             assert_eq!(
                 spec.fs_read_write().unwrap().iter().collect::<Vec<_>>(),
                 [unrelated.to_str().unwrap()]

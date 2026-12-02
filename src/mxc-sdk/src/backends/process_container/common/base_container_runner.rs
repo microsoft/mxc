@@ -467,7 +467,7 @@ impl BaseContainerRunner {
             version =
                 version.max(SecurityEnvironmentSupport::FileSystemEnumerate.required_version());
         }
-        if request.policy.enumerate_visible_services.is_some() {
+        if request.policy.services.is_some() {
             version = version.max(SecurityEnvironmentVersion::V1_3);
         }
 
@@ -485,7 +485,9 @@ impl BaseContainerRunner {
             // SDK v2: unavailable (backend_unavailable). See docs/development/plans/sdk-v2-error-codes.md.
             return ScriptResponse::rejected(PSEC_BASELINE_UNSUPPORTED_MSG);
         }
-        ScriptResponse::rejected(if !request.policy.enumerate_paths.is_empty() {
+        ScriptResponse::rejected(if request.policy.services.is_some() {
+            "Windows ProcessContainer requires PSEC 1.3 service enumeration support for processContainer.services"
+        } else if !request.policy.enumerate_paths.is_empty() {
             PSEC_ENUMERATE_PATHS_UNSUPPORTED_MSG
         } else {
             "the required Process Security Environment schema version is not supported"
@@ -531,7 +533,7 @@ impl BaseContainerRunner {
         if !request.policy.denied_paths.is_empty() && !Self::supports_native_denied_paths() {
             return BaseContainerRequestDecision::DeniedPathsUnsupported;
         }
-        if request.policy.enumerate_visible_services.is_some()
+        if request.policy.services.is_some()
             && !matches!(
                 secenv::supports_version(SecurityEnvironmentVersion::V1_3),
                 Ok(true)
@@ -685,19 +687,6 @@ impl BaseContainerRunner {
         );
 
         let psec_version = Self::supported_security_environment_version(request)?;
-
-        // Dev-contract requests default service enumeration on when the host supports PSEC 1.3;
-        // an explicit `processContainer.services.enumerateVisible` (true or false) always wins.
-        let psec_version = if request.policy.enumerate_visible_services.is_none()
-            && request.policy.default_enumerate_visible_services
-            && matches!(
-                secenv::supports_version(SecurityEnvironmentVersion::V1_3),
-                Ok(true)
-            ) {
-            psec_version.max(SecurityEnvironmentVersion::V1_3)
-        } else {
-            psec_version
-        };
 
         if let Some(addr) = request.policy.network_proxy.address.as_ref() {
             let _ = writeln!(logger, "effective proxy: {}", addr.to_url());
@@ -3493,15 +3482,17 @@ mod tests {
 
     #[test]
     fn services_policy_serializes_as_psec_v1_3_without_named_capability() {
-        for enumerate_visible in [None, Some(false), Some(true)] {
+        for services in [None, Some(None), Some(Some(false)), Some(Some(true))] {
             let mut request = ExecutionRequest::default();
-            request.policy.enumerate_visible_services = enumerate_visible;
+            request.policy.services = services.map(|enumerate_visible| {
+                crate::mxc_common::models::ProcessContainerServicesPolicy { enumerate_visible }
+            });
             request.policy.capabilities = vec!["registryRead".to_string()];
             let version =
                 BaseContainerRunner::choose_min_required_psec_version_for_request(&request);
             assert_eq!(
                 version,
-                if enumerate_visible.is_some() {
+                if services.is_some() {
                     SecurityEnvironmentVersion::V1_3
                 } else {
                     SecurityEnvironmentVersion::V1_0
@@ -3511,7 +3502,7 @@ mod tests {
             let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
             assert_eq!(
                 spec.services().map(|services| services.enumerate_visible()),
-                enumerate_visible
+                services.map(|value| value.unwrap_or(false))
             );
             assert_eq!(spec.capabilities(), Some("registryRead"));
 
@@ -3520,7 +3511,7 @@ mod tests {
                 BaseContainerRunner::choose_min_required_psec_version_for_request(&request);
             assert_eq!(
                 version,
-                if enumerate_visible.is_some() {
+                if services.is_some() {
                     SecurityEnvironmentVersion::V1_3
                 } else {
                     SecurityEnvironmentVersion::V1_1
@@ -3530,45 +3521,29 @@ mod tests {
     }
 
     #[test]
-    fn services_enumeration_defaults_on_at_psec_v1_3_only_when_requested() {
-        for (default_on, explicit, expected) in [
-            (true, None, Some(true)),
-            (true, Some(false), Some(false)),
-            (true, Some(true), Some(true)),
-            (false, None, None),
-            (false, Some(false), Some(false)),
+    fn services_omission_never_grants_enumeration_on_newer_hosts() {
+        for version in [
+            SecurityEnvironmentVersion::V1_0,
+            SecurityEnvironmentVersion::V1_1,
+            SecurityEnvironmentVersion::V1_3,
         ] {
-            let mut request = ExecutionRequest::default();
-            request.policy.default_enumerate_visible_services = default_on;
-            request.policy.enumerate_visible_services = explicit;
             let bytes = build_psec_v1_security_environment_spec(
-                &request,
-                SecurityEnvironmentVersion::V1_3,
+                &ExecutionRequest::default(),
+                version,
                 false,
             );
             let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
-            assert_eq!(
-                spec.services().map(|services| services.enumerate_visible()),
-                expected
-            );
+            assert!(spec.services().is_none());
         }
-
-        let mut request = ExecutionRequest::default();
-        request.policy.default_enumerate_visible_services = true;
-        let bytes = build_psec_v1_security_environment_spec(
-            &request,
-            SecurityEnvironmentVersion::V1_1,
-            false,
-        );
-        let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
-        assert!(spec.services().is_none());
     }
 
     #[test]
     #[should_panic(expected = "processContainer.services requires PSEC 1.3")]
     fn services_policy_cannot_be_serialized_under_legacy_psec_version() {
         let mut request = ExecutionRequest::default();
-        request.policy.enumerate_visible_services = Some(true);
+        request.policy.services = Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+            enumerate_visible: Some(true),
+        });
         build_psec_v1_security_environment_spec(&request, SecurityEnvironmentVersion::V1_1, false);
     }
 
@@ -3576,9 +3551,12 @@ mod tests {
     fn services_policy_rejects_unavailable_basecontainer_instead_of_falling_back() {
         let _guard =
             crate::process_container_common::test_env::CaptureCapabilityGuard::set(false, false);
-        for enumerate_visible in [false, true] {
+        for enumerate_visible in [None, Some(false), Some(true)] {
             let mut request = ExecutionRequest::default();
-            request.policy.enumerate_visible_services = Some(enumerate_visible);
+            request.policy.services =
+                Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+                    enumerate_visible,
+                });
             assert!(
                 !BaseContainerRunner::can_backend_service_request(&request).can_service_request()
             );

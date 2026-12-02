@@ -151,7 +151,7 @@ pub fn validate_common(request: &ExecutionRequest) -> Result<(), ScriptResponse>
         return Err(ScriptResponse::error("Script content must not be empty."));
     }
 
-    if request.policy.enumerate_visible_services.is_some()
+    if request.policy.services.is_some()
         && (!cfg!(target_os = "windows")
             || request.containment
                 != crate::mxc_common::models::ContainmentBackend::ProcessContainer)
@@ -366,12 +366,14 @@ mod tests {
             crate::mxc_common::models::ContainmentBackend::Wslc,
             crate::mxc_common::models::ContainmentBackend::WindowsSandbox,
         ] {
-            for enumerate_visible in [false, true] {
+            for enumerate_visible in [None, Some(false), Some(true)] {
                 let request = ExecutionRequest {
                     script_code: "echo hello".to_string(),
                     containment: containment.clone(),
                     policy: crate::mxc_common::models::ContainerPolicy {
-                        enumerate_visible_services: Some(enumerate_visible),
+                        services: Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+                            enumerate_visible,
+                        }),
                         ..Default::default()
                     },
                     ..Default::default()

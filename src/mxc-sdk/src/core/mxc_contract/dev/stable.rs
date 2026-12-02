@@ -318,7 +318,7 @@ pub struct ProcessContainer {
     #[serde(default)]
     pub network: OptionalField<ProcessContainerNetwork>,
     /// Optional service enumeration policy for native Windows ProcessContainer.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
     pub services: OptionalField<ProcessContainerServices>,
 }
 
@@ -327,7 +327,7 @@ pub struct ProcessContainer {
 #[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProcessContainerServices {
-    /// Allow enumeration of services visible to the sandbox. When omitted, BaseContainer defaults to true on hosts that support PSEC 1.3; set false to opt out.
+    /// Allow enumeration of services visible to the sandbox. Only explicit true adds permission; omitted and false do not.
     #[serde(default)]
     pub enumerate_visible: OptionalField<bool>,
 }

@@ -1643,17 +1643,12 @@ fn normalize_common_request_ir(
         }
 
         process_container_network = ac.network;
-        if let Some(services) = ac.services {
-            policy.enumerate_visible_services = services.enumerate_visible;
-        }
-    }
-
-    // Only the development contract can express the setting, so only it gets the default.
-    if cfg!(target_os = "windows")
-        && matches!(source_contract, ContractVersion::V1_1_0Alpha)
-        && containment == ContainmentBackend::ProcessContainer
-    {
-        policy.default_enumerate_visible_services = true;
+        policy.services =
+            ac.services.map(
+                |services| crate::mxc_common::models::ProcessContainerServicesPolicy {
+                    enumerate_visible: services.enumerate_visible,
+                },
+            );
     }
 
     // Filesystem section
@@ -4842,9 +4837,15 @@ mod tests {
     fn services_policy_normalizes_without_exposing_capability() {
         for (section, expected) in [
             ("{}", None),
-            (r#"{"services":{}}"#, None),
-            (r#"{"services":{"enumerateVisible":false}}"#, Some(false)),
-            (r#"{"services":{"enumerateVisible":true}}"#, Some(true)),
+            (r#"{"services":{}}"#, Some(None)),
+            (
+                r#"{"services":{"enumerateVisible":false}}"#,
+                Some(Some(false)),
+            ),
+            (
+                r#"{"services":{"enumerateVisible":true}}"#,
+                Some(Some(true)),
+            ),
         ] {
             let json = format!(
                 r#"{{"version":"1.1.0-alpha","process":{{"commandLine":"echo hi"}},"containment":"processcontainer","processContainer":{section}}}"#
@@ -4854,22 +4855,25 @@ mod tests {
             else {
                 panic!("expected one-shot request");
             };
-            assert_eq!(request.policy.enumerate_visible_services, expected);
+            assert_eq!(
+                request
+                    .policy
+                    .services
+                    .as_ref()
+                    .map(|services| services.enumerate_visible),
+                expected
+            );
             assert!(request.policy.capabilities.is_empty());
         }
     }
 
     #[test]
-    fn services_default_flag_is_set_only_for_dev_contract_processcontainer() {
-        for (version, containment, expected) in [
-            (
-                "1.1.0-alpha",
-                "processcontainer",
-                cfg!(target_os = "windows"),
-            ),
-            ("1.0.0", "processcontainer", false),
-            ("0.9.0-alpha", "processcontainer", false),
-            ("1.0.0", "process", false),
+    fn services_omission_is_preserved_in_all_contracts() {
+        for (version, containment) in [
+            ("1.1.0-alpha", "processcontainer"),
+            ("1.0.0", "processcontainer"),
+            ("0.9.0-alpha", "processcontainer"),
+            ("1.0.0", "process"),
         ] {
             let json = format!(
                 r#"{{"version":"{version}","process":{{"commandLine":"echo hi"}},"containment":"{containment}"}}"#
@@ -4879,10 +4883,7 @@ mod tests {
             else {
                 panic!("expected one-shot request");
             };
-            assert_eq!(
-                request.policy.default_enumerate_visible_services, expected,
-                "{version} {containment}"
-            );
+            assert!(request.policy.services.is_none(), "{version} {containment}");
         }
     }
 

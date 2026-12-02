@@ -107,15 +107,17 @@ Version `1.1.0-alpha` supports native Windows ProcessContainer service enumerati
 This requests enumeration of services visible to the sandbox; it does not grant
 service creation, configuration, or control. MXC sends the services policy to
 Windows using PSEC 1.3 rather than adding a caller-visible capability name.
-When `services` is omitted, BaseContainer defaults `enumerateVisible` to true on
-hosts that support PSEC 1.3, and keeps the OS default otherwise; set
-`enumerateVisible: false` to opt out. An empty services object or
+Only explicit `enumerateVisible: true` adds this permission. Omitting `services`
+preserves existing behavior on every host. An empty services object or
 `enumerateVisible: false` adds no service-enumeration permission; it does not
 revoke permissions independently granted elsewhere.
 
 The policy requires native Windows ProcessContainer and PSEC 1.3. Unsupported
-hosts and AppContainer fallback tiers reject it rather than silently ignoring
-it. Published contracts and the high-level V1 SDKs do not expose this setting.
+hosts and AppContainer fallback tiers reject any present services section,
+including `{}` and explicit false, rather than silently ignoring it. Omission
+does not require PSEC 1.3. Published contracts and the high-level V1 SDKs do not
+expose this setting or receive an implicit grant; their existing PSEC
+version-selection rules are unchanged.
 
 ### Directional networking (supported contracts)
 
