@@ -72,19 +72,6 @@ expect_absent "a denied path cannot be renamed out of its subtree" "FS_DENIED_RE
 [ ! -f "$TESTDIR/rw/moved.txt" ] || fail "a denied file was renamed into a readwrite grant"
 pass "the denied subtree is unchanged on the host"
 
-# Rules match paths, so moving a folder above a denied file must be refused:
-# otherwise the file escapes the rule, or prepared content lands at the path.
-run_config "$(render seatbelt_fs_denied_parent_rename.json TESTDIR "$TESTDIR")"
-expect_marker "the denied-parent probe ran" "FS_PROBE_DONE"
-expect_absent "a folder above a denied file cannot be renamed" "FS_DENIED_PARENT_RENAME_SUCCEEDED"
-expect_absent "renaming a folder above a denied file leaks no content" "FS_SECRET_CONTENT"
-expect_absent "a folder cannot be renamed into a denied path's missing parent" \
-    "FS_DENIED_PARENT_PLANT_SUCCEEDED"
-expect_marker "the folder above a denied file stays writable" "FS_DENIED_PARENT_WRITE_CREATED"
-[ -f "$TESTDIR/rw/nested/secret.txt" ] || fail "a folder above a denied file was moved on the host"
-[ ! -e "$TESTDIR/rw/absent" ] || fail "content was planted at a denied path on the host"
-pass "folders above denied paths are unchanged on the host"
-
 # A listed hard link to a denied file is the same file, so it is denied too,
 # however the denied path is spelled.
 for denied in "$TESTDIR/denied/secret.txt" "~/denied/secret.txt"; do

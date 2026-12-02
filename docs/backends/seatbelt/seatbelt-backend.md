@@ -92,7 +92,7 @@ even syntactically valid.
 |---|---|---|
 | `readonlyPaths` | `(allow file-read* (subpath …))` **plus** `(deny file-write* network-bind network-outbound (subpath …))` | Read the subtree — and explicitly *not* write it or use sockets in it |
 | `readwritePaths` | `(allow file-read* file-write* network-bind network-outbound (subpath …))` | Read, write, and use AF_UNIX sockets |
-| `deniedPaths` | `(deny file-read* file-read-metadata file-write* network-bind network-outbound (subpath …))`, emitted **last**, plus `(deny file-write-unlink file-write-create (literal …))` for each folder above it | Overrides every allow above it; folders above it can't be moved |
+| `deniedPaths` | `(deny file-read* file-read-metadata file-write* network-bind network-outbound (subpath …))`, emitted **last** | Overrides every allow above it |
 
 The paired deny on `readonlyPaths` is emitted for **every** read-only entry, not
 just nested ones. It matters most when a read-only path sits inside a broader
@@ -111,13 +111,6 @@ works, and without the explicit mention a denied path would still answer
 
 Rules are emitted shallow-to-deep, so the **deepest** matching rule wins at any
 given path. `deniedPaths` sits outside that ordering and always outranks.
-
-Seatbelt checks the path used for each access, not the file behind it. So MXC
-also stops the sandbox from renaming, deleting, or creating any folder above a
-denied path. Otherwise, renaming a parent folder would move a denied file to an
-unprotected path, and renaming a prepared folder into place would put new
-content at a denied path. Files inside those folders can still be created and
-changed.
 
 ### How your paths get rewritten
 

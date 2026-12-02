@@ -439,39 +439,7 @@ fn write_filesystem_deny(out: &mut String, paths: &ResolvedPaths) {
             "deny file-read* file-read-metadata file-write* network-bind network-outbound",
             &paths.denied,
         );
-
-        // Seatbelt checks paths, not files: renaming a folder above a denied path
-        // would move the file out from under the rule or plant content at it.
-        let ancestors = denied_path_ancestors(&paths.denied);
-        if !ancestors.is_empty() {
-            out.push_str(";; --- policy.deniedPaths: folders above them cannot be moved ---\n");
-            out.push_str("(deny file-write-unlink file-write-create\n");
-            for ancestor in &ancestors {
-                let _ = writeln!(out, "    (literal {})", quote_scheme(ancestor));
-            }
-            out.push_str(")\n");
-        }
     }
-}
-
-/// Every folder above a denied path, sorted, excluding `/` and folders a
-/// denied subtree already covers.
-fn denied_path_ancestors(denied: &[String]) -> Vec<String> {
-    let mut ancestors = std::collections::BTreeSet::new();
-    for path in denied {
-        for ancestor in Path::new(path).ancestors().skip(1) {
-            if ancestor.parent().is_none() {
-                continue;
-            }
-            if denied.iter().any(|d| ancestor.starts_with(d)) {
-                continue;
-            }
-            if let Some(ancestor) = ancestor.to_str() {
-                ancestors.insert(ancestor.to_string());
-            }
-        }
-    }
-    ancestors.into_iter().collect()
 }
 
 /// Emit a single `(<ops> (subpath …)…)` rule over already-resolved paths.
@@ -1276,52 +1244,6 @@ mod tests {
             "deny rules must come after allow rules so they win on last-match"
         );
         assert!(p.contains("(subpath \"/private/tmp/secret\")"));
-    }
-
-    #[test]
-    fn folders_above_denied_paths_cannot_be_moved() {
-        let mut r = req();
-        r.policy.readwrite_paths = vec!["/private/tmp/work".into()];
-        r.policy.denied_paths = vec![
-            "/private/tmp/work/a/secret".into(),
-            "/private/tmp/work/a/b/key".into(),
-            "/private/tmp/work/c".into(),
-            "/private/tmp/work/c/d/inner".into(),
-        ];
-        let p = build_profile(&r).unwrap();
-        let rule_start = p
-            .find("(deny file-write-unlink file-write-create\n")
-            .unwrap();
-        let rule = &p[rule_start..rule_start + p[rule_start..].find("\n)\n").unwrap()];
-        let locked: Vec<&str> = rule
-            .lines()
-            .skip(1)
-            .map(|line| {
-                line.trim()
-                    .trim_start_matches("(literal \"")
-                    .trim_end_matches("\")")
-            })
-            .collect();
-        // `c` is already a denied subtree, so nothing at or below it is repeated.
-        assert_eq!(
-            locked,
-            [
-                "/private",
-                "/private/tmp",
-                "/private/tmp/work",
-                "/private/tmp/work/a",
-                "/private/tmp/work/a/b",
-            ]
-        );
-        assert!(rule_start > p.find("(allow file-read* file-write*").unwrap());
-    }
-
-    #[test]
-    fn denied_root_locks_no_folders() {
-        let mut r = req();
-        r.policy.denied_paths = vec!["/".into()];
-        let p = build_profile(&r).unwrap();
-        assert!(!p.contains("file-write-unlink"));
     }
 
     #[test]
