@@ -46,6 +46,7 @@ use crate::mxc_common::sandbox_process::{
 use crate::mxc_common::validator::{
     validate_common, validate_network_policy_support, NetworkPolicySupport,
 };
+use crate::mxc_contract::ContractVersion;
 use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 
 #[cfg(test)]
@@ -192,6 +193,14 @@ impl SandboxBackend for SeatbeltScriptRunner {
         let caller_stdio = crate::mxc_common::sandbox_process::open_caller_stdio();
         validate_common(request)?;
         self.validate(request)?;
+
+        if request
+            .seatbelt
+            .as_ref()
+            .is_some_and(|config| config.gui_access)
+        {
+            logger.warning_line(&gui_access_warning(request.source_contract));
+        }
 
         // The caller manages the proxy. Scope the profile's reachability rule
         // to its address and inject HTTP_PROXY / HTTPS_PROXY. macOS has no
@@ -516,6 +525,24 @@ const TRACE_SUFFIX: &str = "seatbelt.log";
 const ALLOW_MODE_WARNING: &str = "Seatbelt captureDenials mode 'allow' ran the workload without \
      enforcing default-denied operations, including blocks from settings the config leaves out \
      (such as keychainAccess or ui.clipboard); denials.json lists what would have been blocked";
+
+const GUI_ACCESS_WARNING: &str = "Seatbelt guiAccess is deprecated: it allows all Mach lookups \
+     and registrations, IOKit user clients, and POSIX shared memory, plus write access to \
+     /private/tmp and /private/var/folders. This includes system services that can make \
+     network requests for the sandbox.";
+
+const GUI_ACCESS_REPLACEMENT: &str = "Replace it with customMachLookups, customMachRegisters, \
+     customIoKits, and customPosixShm; see \"Custom Mach, IOKit, and shared memory lists\" in \
+     docs/backends/seatbelt/seatbelt-backend.md";
+
+/// Suggests the custom lists only to requests whose contract has them.
+fn gui_access_warning(contract: Option<ContractVersion>) -> String {
+    if contract >= Some(ContractVersion::V1_1_0Alpha) {
+        format!("{GUI_ACCESS_WARNING} {GUI_ACCESS_REPLACEMENT}")
+    } else {
+        GUI_ACCESS_WARNING.to_string()
+    }
+}
 
 /// A running Seatbelt-sandboxed process: the child plus, for the pipes path,
 /// its parent-side pipe ends. See [`SandboxProcess`] for the contract.
@@ -1952,6 +1979,53 @@ os.close(fd)
         std::io::Read::read_to_string(&mut process.take_stdout().unwrap(), &mut stdout).unwrap();
         assert_eq!(process.wait().unwrap(), 0);
         assert_eq!(stdout, "ran\n");
+    }
+
+    #[test]
+    fn gui_access_warns_and_suggests_custom_lists_only_where_they_exist() {
+        let with_replacement = format!("{GUI_ACCESS_WARNING} {GUI_ACCESS_REPLACEMENT}");
+        let cases = [
+            (false, Some(ContractVersion::V1_1_0Alpha), None),
+            (true, None, Some(GUI_ACCESS_WARNING.to_string())),
+            (
+                true,
+                Some(ContractVersion::V1_0_0),
+                Some(GUI_ACCESS_WARNING.to_string()),
+            ),
+            (
+                true,
+                Some(ContractVersion::V1_1_0Alpha),
+                Some(with_replacement),
+            ),
+        ];
+        for (gui_access, contract, expected) in cases {
+            let mut request = base_request();
+            request.script_code = "true".to_string();
+            request.policy.ui.disable = !gui_access;
+            request.seatbelt.as_mut().unwrap().gui_access = gui_access;
+            request.source_contract = contract;
+            let stdio = if gui_access {
+                StdioMode::Inherit
+            } else {
+                StdioMode::Pipes
+            };
+            let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
+            let mut process = SeatbeltScriptRunner::new()
+                .spawn(&request, &mut logger, stdio)
+                .expect("spawn");
+            assert_eq!(process.wait().unwrap(), 0);
+            let gui_warnings: Vec<_> = logger
+                .warnings()
+                .iter()
+                .filter(|warning| warning.starts_with(GUI_ACCESS_WARNING))
+                .cloned()
+                .collect();
+            assert_eq!(
+                gui_warnings,
+                Vec::from_iter(expected),
+                "{gui_access} {contract:?}"
+            );
+        }
     }
 
     /// Allow mode lets the read through, still lists it, and reports the

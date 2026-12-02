@@ -32,9 +32,21 @@ extract() { sed -n "/^${BEGIN}\$/,/^${END}\$/p" <<<"$1" | sed '1d;$d'; }
 run_config "$(render seatbelt_gui_access_off.json)"
 expect_ok "without guiAccess the user name cannot be resolved" "$(id -u)"
 expect_absent "without guiAccess opendirectoryd is unreachable" "$(id -un)"
+expect_absent "without guiAccess there is no deprecation warning" "guiAccess is deprecated"
 
 run_config "$(render seatbelt_gui_access_on.json)"
 expect_ok "guiAccess grants blanket Mach lookup" "$(id -un)"
+expect_marker "guiAccess warns that it is deprecated" \
+    '{"warning":{"message":"Seatbelt guiAccess is deprecated'
+expect_absent "1.0.0 has no custom lists to suggest" "Replace it with customMachLookups"
+
+# Only 1.1.0-alpha has the custom lists that replace guiAccess.
+CFG="$(render seatbelt_gui_access_on.json)"
+edit_config "$CFG" 'config["version"] = "1.1.0-alpha"'
+run_config "$CFG"
+expect_ok "1.1.0-alpha guiAccess grants blanket Mach lookup" "$(id -un)"
+expect_marker "1.1.0-alpha guiAccess suggests the custom lists" \
+    "for the sandbox. Replace it with customMachLookups"
 
 # --- customMachLookups replaces the blanket lookup grant ----------------------
 

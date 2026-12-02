@@ -208,6 +208,7 @@ mod tests {
     use std::io::{self, Read, Write};
     use std::net::TcpStream;
     use std::sync::mpsc;
+    use std::time::Instant;
 
     fn relay_to(proxy_address: SocketAddr) -> (LoopbackRelay, SocketAddr) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -249,15 +250,68 @@ mod tests {
 
     #[test]
     fn a_connection_over_the_limit_is_closed() {
-        let unanswered = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let (relay, address) = relay_to(unanswered.local_addr().unwrap());
+        let timeout = Duration::from_secs(5);
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind proxy listener");
+        proxy
+            .set_nonblocking(true)
+            .expect("configure proxy listener");
+        let (relay, address) = relay_to(proxy.local_addr().expect("proxy address"));
 
-        let _held: Vec<TcpStream> = (0..MAX_RELAYED_CONNECTIONS)
-            .map(|_| TcpStream::connect(address).unwrap())
+        let mut clients: Vec<_> = (0..MAX_RELAYED_CONNECTIONS)
+            .map(|_| TcpStream::connect_timeout(&address, timeout).expect("connect to relay"))
             .collect();
-        let mut over = TcpStream::connect(address).unwrap();
-        over.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        assert!(matches!(over.read(&mut [0; 1]), Ok(0)));
+
+        // A client connect can complete before the relay has forwarded it.
+        // Confirm that both ends of every admitted connection are open.
+        let deadline = Instant::now() + timeout;
+        let mut forwarded = Vec::with_capacity(clients.len());
+        while forwarded.len() < clients.len() {
+            match proxy.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_write_timeout(Some(timeout))
+                        .expect("set proxy write timeout");
+                    stream
+                        .write_all(b"+")
+                        .expect("acknowledge relay connection");
+                    forwarded.push(stream);
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!(
+                    "proxy accepted {}/{} connections: {err}",
+                    forwarded.len(),
+                    clients.len()
+                ),
+            }
+        }
+        for client in &mut clients {
+            client
+                .set_read_timeout(Some(timeout))
+                .expect("set admitted client read timeout");
+            let mut ack = [0];
+            client
+                .read_exact(&mut ack)
+                .expect("each admitted client must receive its proxy acknowledgement");
+            assert_eq!(&ack, b"+");
+        }
+
+        let mut over =
+            TcpStream::connect_timeout(&address, timeout).expect("connect excess client");
+        over.set_read_timeout(Some(timeout))
+            .expect("set excess client read timeout");
+        let rejected = over.read(&mut [0; 1]);
+        assert!(
+            matches!(&rejected, Ok(0))
+                || matches!(&rejected, Err(err) if err.kind() == ErrorKind::ConnectionReset),
+            "expected the excess connection to close, got {rejected:?}"
+        );
+        let upstream = proxy.accept();
+        assert!(
+            matches!(&upstream, Err(err) if err.kind() == ErrorKind::WouldBlock),
+            "expected no excess connection at the proxy, got {upstream:?}"
+        );
 
         stop_within_five_seconds(relay);
     }

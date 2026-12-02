@@ -690,6 +690,52 @@ read_pointer "the allow-mode custom-list run writes a report"
 expect_listed "allow mode lists the Core Animation lookup to grant" other "$GUI_MACH" unknown
 expect_listed "allow mode lists the IOSurface driver to grant" other "$GUI_IOKIT" unknown
 
+# Replacing guiAccess: learn the names in allow mode without guiAccess,
+# copy them into the custom lists, then enforce them in block mode.
+CFG="$(render seatbelt_capture_denials_gui_app_custom_allow.json TESTDIR "$TESTDIR" OUTPUT "$TESTDIR/out/gui_learn.json")"
+edit_config "$CFG" 'del config["seatbelt"]["guiAccess"]'
+run_config "$CFG"
+expect_ok "allow mode runs the GUI app without guiAccess" "GUI_WINDOW_OK"
+read_pointer "the learning run without guiAccess writes a report"
+/usr/bin/python3 - "$CFG" "$REPORT" "$TESTDIR/out/gui_enforce.json" <<'EOF' || fail "could not build custom lists from $REPORT"
+import json, re, sys
+path, report, output = sys.argv[1:]
+config = json.load(open(path))
+seatbelt = config["seatbelt"]
+# Settings control these names, so MXC rejects them in an allow list.
+controlled = re.compile(r"com\.apple\.(pasteboard\.|securityd|SecurityServer$)|IOHIDLibUserClient$")
+shm_levels = ["read", "readWrite", "create", "own"]
+shm_level_of = {"read-data": 0, "read-metadata": 0, "write-data": 1, "write-create": 2, "write-unlink": 3}
+shm = {}
+for denial in json.load(open(report))["denials"]:
+    operation, _, name = denial["resource"].partition(":")
+    per_pid = name.endswith(" (per-pid)")
+    name = re.sub(r" \((xpc|per-pid)\)$", "", name)
+    if controlled.match(name):
+        continue
+    if operation == "mach-lookup":
+        seatbelt["customMachLookups"].setdefault("allow", []).append(name)
+    elif operation == "mach-register":
+        block = seatbelt["customMachRegisters"]["local" if per_pid else "global"]
+        block.setdefault("allow", []).append(name)
+    elif operation == "iokit-open-user-client":
+        seatbelt["customIoKits"].setdefault("allow", []).append(name)
+    elif operation.startswith("ipc-posix-shm-"):
+        level = shm_level_of[operation[len("ipc-posix-shm-"):]]
+        shm[name] = max(level, shm.get(name, 0))
+for name, level in shm.items():
+    seatbelt["customPosixShm"].setdefault(shm_levels[level], []).append(name)
+seatbelt["captureDenials"] = {"mode": "block", "outputPath": output}
+json.dump(config, open(path, "w"))
+EOF
+run_config "$CFG"
+expect_ok "the learned custom lists run the GUI app without guiAccess" "GUI_WINDOW_OK"
+read_pointer "the enforced run writes a report"
+for resource in "$GUI_MACH" "$GUI_IOKIT"; do
+    grep -qF "\"$resource\"" "$REPORT" && fail "a learned name is still denied: $resource" "$(cat "$REPORT")"
+done
+pass "the learned custom lists grant what guiAccess did"
+
 # Shared memory names start with "/" but are not paths, so the verbose report
 # keeps them for customPosixShm. Only a `default` grant is reported, and `own`
 # lets the workload delete its region.
