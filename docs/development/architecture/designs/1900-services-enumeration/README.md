@@ -57,7 +57,9 @@ by another request field.
 - **Unsupported requests are rejected, not ignored:**
   - Any explicit `services` on a host without PSEC 1.3.
   - Any `services` on a backend other than native Windows ProcessContainer
-    (including AppContainer fallback tiers and non-Windows backends).
+    (including non-Windows backends).
+  - Any ProcessContainer request when native PSEC is unavailable;
+    ProcessContainer is native-only.
   - `null` or non-boolean `enumerateVisible` values (schema validation).
 - Published contracts (`0.9.0-alpha`, `1.0.0`) and V1 SDK callers cannot
   express `services`. They preserve existing PSEC version-selection rules
@@ -84,8 +86,8 @@ there is no lifecycle persistence to describe. Create-and-run is the only path.
 
 | Backend | Planned support | Required host features and how they are checked | What the probe/availability API reports |
 | --- | --- | --- | --- |
-| Native Windows ProcessContainer (BaseContainer) | Yes | PSEC 1.3 support, checked through the same PSEC version-support query used for other PSEC fields | Existing availability result; a request carrying `services` on an older host fails with an actionable error naming `processContainer.services` and PSEC 1.3 |
-| ProcessContainer AppContainer fallback tiers | No: cannot enforce the field | Fallback detector refuses to fall back when `services` is set | Request rejected rather than downgraded |
+| Native Windows ProcessContainer (BaseContainer) | Yes | Native PSEC availability; any present `services` section also requires PSEC 1.3, checked through the existing version-support query | Native PSEC unavailability rejects the request before creation; an unsupported `services` section fails with an actionable error naming `processContainer.services` and PSEC 1.3 |
+| AppContainer fallback tiers | Not applicable: ProcessContainer is native-only | Not applicable | Not applicable |
 | Bubblewrap, LXC | No: Windows capability | Validator rejects any `services` | Request rejected |
 | WSLC, Windows Sandbox | No: capability is for the native Windows token | Validator rejects any `services` | Request rejected |
 
@@ -117,8 +119,9 @@ there is no lifecycle persistence to describe. Create-and-run is the only path.
 - Components:
   - Contract types, adapter, and generated schema carry the field.
   - The request model holds an optional internal setting.
-  - The validator and fallback detector reject unsupported backends and tiers.
-  - The BaseContainer runner requires PSEC 1.3 for a present services section.
+  - The validator rejects services policy on unsupported backends.
+  - The BaseContainer runner rejects unavailable native PSEC and requires
+    PSEC 1.3 for a present services section.
   - The PSEC serializer emits `services` and bumps the minor version to 1.3.
 - Flow:
 
@@ -164,12 +167,13 @@ one.
     version selection.
   - Published-contract and V1 SDK requests preserve existing PSEC version
     selection and receive no grant from this setting.
-  - Explicit `services` is rejected on an older host, on non-ProcessContainer
-    backends, and in AppContainer fallback tiers.
+  - Explicit `services` is rejected on an older host or on non-ProcessContainer
+    backends. If native PSEC is unavailable, ProcessContainer rejects the
+    request before creation, whether or not `services` is present.
 - **Existing tests (Rust unit, run by `cargo test -p mxc-sdk --lib`):** schema
   and parser mapping, section presence, host gating through an injected
-  version query (including fallback rejection), validator rejection across
-  backends, and policy hash.
+  version query, rejection when native PSEC is unavailable, validator rejection
+  across backends, and policy hash.
 - **Proposed functional tests (Windows CI, PSEC 1.3 host):** run a command with
   `enumerateVisible` true, false, omitted, and an empty services object, and
   assert service listing succeeds only for explicit true. Check published
