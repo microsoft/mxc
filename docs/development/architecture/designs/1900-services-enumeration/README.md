@@ -3,7 +3,7 @@
 > **Audience:** MXC developers
 
 - **Status:** Proposed
-- **Issue:** To be filed; this folder is named for implementation PR [#1868](https://github.com/microsoft/mxc/pull/1868) until an issue number exists. Rename the folder to the issue number.
+- **Issue:** [#1900](https://github.com/microsoft/mxc/issues/1900). Maintainer scope acceptance is pending.
 - **Contributor:** @beervoley
 - **Implementation PRs:** [#1868](https://github.com/microsoft/mxc/pull/1868) (request contract and native ProcessContainer behavior). Related OS change: Windows OS PR 17662109 (adds the PSEC 1.3 `services` field).
 
@@ -192,7 +192,7 @@ one.
 2. Request contract and native ProcessContainer behavior (#1868), including
    scheduled functional Windows coverage as a delivery gate. No separate
    backend PR is needed because the field is ProcessContainer-specific.
-4. Public SDK exposure and contract publication: not planned; separate spec.
+3. Public SDK exposure and contract publication: not planned; separate spec.
 
 Docs: `docs/schema.md` and `docs/containment-policy/dev/policy.md` document the
 field, opt-in behavior, and limits (included in #1868). No API reference changes.
@@ -201,7 +201,6 @@ field, opt-in behavior, and limits (included in #1868). No API reference changes
 
 - Which Windows build and CI host will provide PSEC 1.3 for functional tests?
   (Owner: @beervoley with the OS team.)
-- Confirm the issue number for this folder name.
 
 ## Review checklist
 
