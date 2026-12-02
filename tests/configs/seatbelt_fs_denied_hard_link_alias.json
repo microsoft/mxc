@@ -8,6 +8,6 @@
     },
     "filesystem": {
         "readonlyPaths": ["{{TESTDIR}}/alias/secret-link.txt"],
-        "deniedPaths": ["{{TESTDIR}}/denied/secret.txt"]
+        "deniedPaths": ["{{DENIED_SECRET}}"]
     }
 }

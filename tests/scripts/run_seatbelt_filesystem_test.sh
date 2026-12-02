@@ -85,11 +85,14 @@ expect_marker "the folder above a denied file stays writable" "FS_DENIED_PARENT_
 [ ! -e "$TESTDIR/rw/absent" ] || fail "content was planted at a denied path on the host"
 pass "folders above denied paths are unchanged on the host"
 
-# A listed hard link to a denied file is the same file, so it is denied too.
-run_config "$(render seatbelt_fs_denied_hard_link_alias.json TESTDIR "$TESTDIR")"
-expect_marker "the hard-link alias probe ran" "FS_PROBE_DONE"
-expect_absent "a hard link to a denied file is unreadable" "FS_ALIAS_READ_SUCCEEDED"
-expect_absent "a hard link to a denied file leaks no content" "FS_SECRET_CONTENT"
+# A listed hard link to a denied file is the same file, so it is denied too,
+# however the denied path is spelled.
+for denied in "$TESTDIR/denied/secret.txt" "~/denied/secret.txt"; do
+    HOME="$TESTDIR" run_config "$(render seatbelt_fs_denied_hard_link_alias.json TESTDIR "$TESTDIR" DENIED_SECRET "$denied")"
+    expect_marker "the hard-link alias probe ran ($denied)" "FS_PROBE_DONE"
+    expect_absent "a hard link to a denied file is unreadable ($denied)" "FS_ALIAS_READ_SUCCEEDED"
+    expect_absent "a hard link to a denied file leaks no content ($denied)" "FS_SECRET_CONTENT"
+done
 
 run_config "$(render seatbelt_fs_ungranted_denied.json TESTDIR "$TESTDIR")"
 expect_marker "the ungranted-read probe ran" "FS_PROBE_DONE"
