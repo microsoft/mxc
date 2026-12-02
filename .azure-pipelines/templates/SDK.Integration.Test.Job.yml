@@ -111,6 +111,14 @@ jobs:
 
         - script: |
             set -euo pipefail
+            sudo apparmor_parser -rT /etc/apparmor.d/lxc-containers
+            sudo systemctl daemon-reload
+            sudo systemctl start lxc-net
+            sudo systemctl is-active --quiet lxc-net
+          displayName: Start LXC services
+
+        - script: |
+            set -euo pipefail
             sudo -n env TF_BUILD="$TF_BUILD" \
               python3 scripts/ci/bwrap-root-ids.py setup --disposable-ci-host \
               --backup-directory "$(Agent.TempDirectory)/mxc-bwrap-root-ids"
