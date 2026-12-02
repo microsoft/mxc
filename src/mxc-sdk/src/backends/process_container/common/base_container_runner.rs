@@ -706,9 +706,7 @@ impl BaseContainerRunner {
         //     provided, else a managed per-run temp `.json` file.
         let mut managed_capture = capture_denials
             .as_ref()
-            .map(|config| {
-                managed_capture_output_path(config.retain_etl, config.output_path.as_deref())
-            })
+            .map(|config| managed_capture_output_path(config.retain_etl))
             .transpose()?;
         let capture_output_path = capture_denials
             .as_ref()
@@ -2063,10 +2061,7 @@ impl Drop for ManagedCapturePath {
     }
 }
 
-fn managed_capture_output_path(
-    retain_etl: bool,
-    output_path: Option<&str>,
-) -> Result<ManagedCapturePath, ScriptResponse> {
+fn managed_capture_output_path(retain_etl: bool) -> Result<ManagedCapturePath, ScriptResponse> {
     let capture_root = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| {
@@ -2083,7 +2078,6 @@ fn managed_capture_output_path(
     if let Some(root) = &capture_root {
         remove_expired_retained_captures(
             &root.join(crate::process_container_common::capture_output::RETAINED_CAPTURE_DIR_NAME),
-            output_path.and_then(|path| Path::new(path).parent()),
         );
     }
 
@@ -2103,7 +2097,7 @@ fn managed_capture_output_path(
     managed_capture_output_path_in(&root.join("working"), "", true)
 }
 
-fn remove_expired_retained_captures(retained_root: &Path, output_parent: Option<&Path>) {
+fn remove_expired_retained_captures(retained_root: &Path) {
     if let Ok(false) = retained_root.try_exists() {
         return;
     }
@@ -2132,13 +2126,9 @@ fn remove_expired_retained_captures(retained_root: &Path, output_parent: Option<
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE)
     };
-    let output_parent = output_parent.and_then(|path| std::fs::canonicalize(path).ok());
     for entry in entries.flatten() {
         let run = entry.path();
         if !expired(&run.join("capture.etl")) {
-            if expired(&run) && std::fs::canonicalize(&run).ok() != output_parent {
-                let _ = std::fs::remove_dir(&run);
-            }
             continue;
         }
         let Ok(run) =
@@ -2578,19 +2568,19 @@ mod tests {
         seed_aged_etl(&kept, 6);
         let report = expired.with_file_name("denials.json");
         std::fs::write(&report, b"{}").expect("seed report");
+        let lone = retained_root.path().join("1234_lone").join("capture.etl");
+        seed_aged_etl(&lone, 8);
         let empty = retained_root.path().join("1234_empty");
-        let output_parent = retained_root.path().join("1234_output");
-        for directory in [&empty, &output_parent] {
-            std::fs::create_dir(directory).expect("empty run directory");
-            set_age(directory, 8);
-        }
+        std::fs::create_dir(&empty).expect("empty run directory");
+        set_age(&empty, 8);
 
-        remove_expired_retained_captures(retained_root.path(), Some(&output_parent));
+        remove_expired_retained_captures(retained_root.path());
 
         assert!(!expired.exists());
         assert!(report.is_file());
-        assert!(!empty.exists());
-        assert!(output_parent.is_dir());
+        assert!(!lone.exists());
+        assert!(lone.parent().unwrap().is_dir());
+        assert!(empty.is_dir());
         assert_eq!(std::fs::read(kept).expect("read kept ETL"), b"fake etl");
     }
 
@@ -2623,8 +2613,8 @@ mod tests {
         let junctioned_root = parent.path().join("junctioned");
         junction(&junctioned_root, &outside);
 
-        remove_expired_retained_captures(&retained_root, None);
-        remove_expired_retained_captures(&junctioned_root, None);
+        remove_expired_retained_captures(&retained_root);
+        remove_expired_retained_captures(&junctioned_root);
 
         assert!(!real_etl.exists());
         assert!(outside_etl.is_file());

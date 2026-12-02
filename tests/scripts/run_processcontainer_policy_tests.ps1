@@ -846,11 +846,11 @@ if ($facts.nativeCaptureAvailable) {
     } finally { $lock.Dispose() }
     $expiryPointer = @($expiryResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
         ForEach-Object { $_ | ConvertFrom-Json })
-    if ((Test-Path -LiteralPath $expiredEtl) -or (Test-Path -LiteralPath $emptyRun) -or $expiryPointer.Count -ne 1 -or $expiryPointer[0].etlPath -or
+    if ((Test-Path -LiteralPath $expiredEtl) -or -not (Test-Path -LiteralPath $emptyRun -PathType Container) -or $expiryPointer.Count -ne 1 -or $expiryPointer[0].etlPath -or
         @($report, $lockedEtl, $sentinel | Where-Object { (Get-Content -LiteralPath $_ -Raw -ErrorAction SilentlyContinue) -cne 'keep' }).Count -or
         $expiryResult.Stderr -notmatch 'could not expire retained ETLs at .*locked\\capture\.etl' -or
         -not (Test-Path -LiteralPath $expiryPointer[0].outputPath -PathType Leaf)) {
-        throw 'Capture did not expire only the unlocked week-old ETL and empty run folder.'
+        throw 'Capture did not expire only the unlocked week-old ETL.'
     }
     $retainCapture = New-PolicyRequest -Mode 'denial'
     $retainCapture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'retain-capture.json'); retainEtl = $true }
