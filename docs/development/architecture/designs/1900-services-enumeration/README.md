@@ -11,8 +11,8 @@ Add `processContainer.services.enumerateVisible` to the development request
 contract. MXC sends it to Windows as the PSEC 1.3 `services` field. Windows
 turns that field into the service-enumeration capability on the sandbox token.
 Callers state the intent; they do not name a Windows capability.
-No public SDK API changes: the setting is reachable only through the
-development contract (`1.1.0-alpha`).
+No SDK signatures change: the setting is reachable through the development
+contract (`1.1.0-alpha`), including the existing V1.Dev JSON APIs.
 
 ## Problem and scope
 
@@ -34,7 +34,7 @@ Two usage scenarios:
    capability, and service queries are denied as before.
 
 Non-goals: service creation, configuration, or control; per-service filtering;
-exposing the setting through published contracts or the high-level V1 SDKs;
+exposing the setting through published contracts or typed V1 request inputs;
 non-Windows or non-ProcessContainer backends; revoking a capability granted
 by another request field.
 
@@ -44,8 +44,9 @@ by another request field.
   in a `1.1.0-alpha` request. **Result:** the sandbox token does or does not
   carry service enumeration.
 - **Changed operations:** ProcessContainer sandbox creation (PSEC
-  serialization) and request validation. Execution, stdio, PTY, probe, and
-  lifecycle operations are otherwise unchanged.
+  serialization), request validation, and request-aware compatibility
+  probing. Execution, stdio, PTY, host-only probing, and lifecycle operations
+  are otherwise unchanged.
 - **Defaults:**
   - `services` omitted: nothing is sent; no service-enumeration permission
     is added, regardless of host version.
@@ -61,10 +62,11 @@ by another request field.
   - Any ProcessContainer request when native PSEC is unavailable;
     ProcessContainer is native-only.
   - `null` or non-boolean `enumerateVisible` values (schema validation).
-- Published contracts (`0.9.0-alpha`, `1.0.0`) and V1 SDK callers cannot
-  express `services`. They preserve existing PSEC version-selection rules
-  (starting at 1.0 and increasing for requested features) and get no grant
-  from this setting.
+- Published contracts (`0.9.0-alpha`, `1.0.0`) and typed V1 request inputs
+  cannot express `services`. They preserve existing PSEC version-selection
+  rules (starting at 1.0 and increasing for requested features) and get no
+  grant from this setting. V1.Dev JSON callers can submit the development
+  contract and receive the same services behavior as the CLI.
 - Backend delivery requires the functional Windows CI coverage below.
 
 ## Execution and container lifecycle support
@@ -86,14 +88,26 @@ there is no lifecycle persistence to describe. Create-and-run is the only path.
 
 | Backend | Planned support | Required host features and how they are checked | What the probe/availability API reports |
 | --- | --- | --- | --- |
-| Native Windows ProcessContainer (BaseContainer) | Yes | Native PSEC availability; any present `services` section also requires PSEC 1.3, checked through the existing version-support query | Native PSEC unavailability rejects the request before creation; an unsupported `services` section fails with an actionable error naming `processContainer.services` and PSEC 1.3 |
+| Native Windows ProcessContainer (BaseContainer) | Yes | Native PSEC availability; any present `services` section also requires PSEC 1.3, checked through the existing version-support query in the shared request serviceability decision | A request-aware probe returns no tier and an actionable error naming `processContainer.services` and PSEC 1.3 when services are unsupported; host facts remain available. Native PSEC unavailability also rejects the request before creation |
 | AppContainer fallback tiers | Not applicable: ProcessContainer is native-only | Not applicable | Not applicable |
 | Bubblewrap, LXC | No: Windows capability | Validator rejects any `services` | Request rejected |
 | WSLC, Windows Sandbox | No: capability is for the native Windows token | Validator rejects any `services` | Request rejected |
 
 - A host can run ProcessContainer but lack PSEC 1.3. That is detected by the
   PSEC version query; explicit `services`, including an empty object, is then
-  rejected. Omission does not require PSEC 1.3.
+  rejected by both request-aware probing and creation eligibility. Omission
+  does not require PSEC 1.3.
+- `wxc-exec --probe <config>` parses the supplied request and uses the same
+  serviceability decision as launch. An unsupported services request returns
+  an error and exits nonzero without creating a security environment or
+  executing the workload. Bare `--probe` checks generic availability, not
+  compatibility with a services request; its output can still report
+  `base-container` on a pre-1.3 host.
+- A successful request-aware probe establishes version compatibility, not OS
+  approval of creation. Launch rechecks compatibility, and Windows can still reject
+  creation because the OS enumeration feature is disabled or administrative
+  policy refuses the request. The probe does not create a test environment
+  to discover those creation-time failures.
 - No experimental backend is added and no backend's experimental status changes.
 
 ## Contracts, APIs, and compatibility
@@ -102,12 +116,24 @@ there is no lifecycle persistence to describe. Create-and-run is the only path.
   `enumerateVisible` (boolean, optional) in the development contract
   `1.1.0-alpha` only. Omitted: see Defaults. Published contracts are not
   edited.
-- **Public APIs change:** No. The V1 Rust, .NET, and Node SDKs do not expose
-  the field, so no `api.md` is needed. Exposing it publicly is a separate
-  spec once the field is promoted to a published contract.
-- **Compatibility:** No change for published contracts, V1 SDK callers, or
-  development-contract requests that omit `services`. Host upgrades do not
-  implicitly grant enumeration.
+- **Public API signatures change:** No; no `api.md` is needed. Typed V1
+  request inputs remain unchanged. Existing
+  [Rust V1.Dev](../../../../api-reference/rust/v1/dev.md),
+  [.NET V1.Dev](../../../../api-reference/dotnet/v1/dev.md), and
+  [Node V1.Dev](../../../../api-reference/node/v1/dev.md) JSON execution and
+  policy-preparation APIs already accept requests declaring the development
+  contract. They can therefore carry `services` without new SDK signatures.
+  Runtime experimental authorization remains independent of contract choice.
+- **Compatibility:** No change for published-contract requests, typed V1
+  callers, or development-contract JSON requests that omit `services`.
+  Development JSON requests with an explicit services section require PSEC
+  1.3 through every existing V1.Dev API as well as the CLI. Host upgrades do
+  not implicitly grant enumeration.
+- **Policy preparation:** A restrictive candidate must preserve omitted,
+  empty, false, and true services policies distinctly. Removing an unrelated
+  denied capability must not erase the section or change its value. Candidate
+  validation and subsequent execution use the same prospective PSEC,
+  including the services section and required version.
 - **Policy identity:** hash the caller's optional services policy before
   backend construction in both create-and-run execution paths (`run.rs` and
   `dispatch.rs`). There is no host-resolved default to hash. Explicit `true`
@@ -120,8 +146,9 @@ there is no lifecycle persistence to describe. Create-and-run is the only path.
   - Contract types, adapter, and generated schema carry the field.
   - The request model holds an optional internal setting.
   - The validator rejects services policy on unsupported backends.
-  - The BaseContainer runner rejects unavailable native PSEC and requires
-    PSEC 1.3 for a present services section.
+  - The shared BaseContainer serviceability decision rejects unavailable
+    native PSEC and requires PSEC 1.3 for a present services section, for both
+    request-aware probes and launch.
   - The PSEC serializer emits `services` and bumps the minor version to 1.3.
 - Flow:
 
@@ -165,21 +192,36 @@ one.
   - `false` and the empty object add no capability.
   - Omitted `services` adds no capability on any host and preserves existing
     version selection.
-  - Published-contract and V1 SDK requests preserve existing PSEC version
-    selection and receive no grant from this setting.
+  - Published-contract and typed V1 requests preserve existing PSEC version
+    selection and receive no grant from this setting. V1.Dev JSON requests
+    declaring the development contract preserve and enforce services policy.
   - Explicit `services` is rejected on an older host or on non-ProcessContainer
     backends. If native PSEC is unavailable, ProcessContainer rejects the
     request before creation, whether or not `services` is present.
+  - Request-aware probes reject unsupported services without creation or
+    workload execution, while host-only probes retain generic availability.
+    A successful request-aware probe does not promise creation succeeds when
+    the OS feature is disabled.
 - **Existing tests (Rust unit, run by `cargo test -p mxc-sdk --lib`):** schema
   and parser mapping, section presence, host gating through an injected
   version query, rejection when native PSEC is unavailable, validator rejection
   across backends, and policy hash.
+- **SDK and probe regression coverage:** exercise the engine probe with
+  missing, pre-1.3, and 1.3 version queries and all four services shapes.
+  Exercise public V1.Dev JSON execution and nonempty-observation policy
+  preparation that removes `registryRead`; verify services presence/value
+  survive, preparation creates no resources, and the prospective PSEC
+  matches the one subsequently submitted for creation. Cover both accepted
+  candidates and pre-creation rejection on unsupported hosts.
 - **Proposed functional tests (Windows CI, PSEC 1.3 host):** run a command with
   `enumerateVisible` true, false, omitted, and an empty services object, and
   assert service listing succeeds only for explicit true. Check published
   requests remain non-granting and service-management access is denied even
   with enumeration enabled. On older hosts, every present services section
-  must fail before the workload executes. Add these scenarios to
+  must fail before the workload executes. Check request-aware CLI probes for
+  each explicit services shape on supported and older hosts, including
+  retained host facts, no tier on rejection, and no workload execution.
+  Add these scenarios to
   `run_processcontainer_policy_tests.ps1`, reached through
   `Invoke-ProcessContainerTests` in scheduled Windows backend validation, in
   the same PR that delivers backend behavior.
@@ -196,7 +238,7 @@ one.
 2. Request contract and native ProcessContainer behavior (#1868), including
    scheduled functional Windows coverage as a delivery gate. No separate
    backend PR is needed because the field is ProcessContainer-specific.
-3. Public SDK exposure and contract publication: not planned; separate spec.
+3. Typed V1 SDK exposure and contract publication: not planned; separate spec.
 
 Docs: `docs/schema.md` and `docs/containment-policy/dev/policy.md` document the
 field, opt-in behavior, and limits (included in #1868). No API reference changes.
