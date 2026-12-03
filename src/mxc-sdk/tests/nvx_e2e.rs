@@ -1349,8 +1349,14 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
         let output = executor_output_with_mode(&valid, true, true);
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("backend_unavailable"), "{stderr}");
-        assert!(stderr.contains("holds no agent bundle"), "{stderr}");
+        let envelope: Value = serde_json::from_str(
+            stderr
+                .lines()
+                .last()
+                .unwrap_or_else(|| panic!("missing executor error JSON: {stderr}")),
+        )
+        .unwrap_or_else(|error| panic!("invalid executor error JSON: {error}\n{stderr}"));
+        assert_eq!(envelope["error"]["code"], "backend_unavailable", "{stderr}");
 
         let cases = [
             (

@@ -97,7 +97,10 @@ public sealed class CaptureDenialsResult
 
 ## `Microsoft.Mxc.Sdk.V1.CaptureDenialsPolicy`
 
-Windows ProcessContainer denial-capture settings.
+Windows ProcessContainer denial-capture settings. A retained ETL (`RetainEtl`) 7
+or more days old may be deleted when any later ProcessContainer capture starts,
+including one with `RetainEtl` set to `false`. Move a trace elsewhere to keep it
+longer.
 
 ```csharp
 public sealed class CaptureDenialsPolicy
@@ -322,8 +325,9 @@ public enum ContainmentBackend
 }
 ```
 
-`MicroVm` identifies NVX in host discovery. MicroVM streaming and container
-lifecycle operations remain restricted to Rust development JSON APIs.
+`MicroVm` identifies NVX in host discovery. Typed V1 request APIs do not expose
+MicroVM selection; the `V1.Dev` JSON APIs support MicroVM streaming and container
+lifecycle operations with experimental authorization.
 
 
 ## `Microsoft.Mxc.Sdk.V1.DeprovisionOptions`

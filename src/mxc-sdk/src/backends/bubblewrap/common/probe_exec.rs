@@ -445,8 +445,9 @@ fn receive_reader(
 
 #[cfg(unix)]
 fn terminate_probe_tree(child: &mut std::process::Child, process_group: u32) -> io::Result<()> {
-    let child_result = child.kill();
+    // macOS can return EPERM for a group whose only member is already a zombie.
     let group_result = terminate_probe_group(process_group);
+    let child_result = child.kill();
     match (child_result, group_result) {
         (_, Err(err)) | (Err(err), Ok(())) => Err(err),
         (Ok(()), Ok(())) => Ok(()),
@@ -585,14 +586,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_wedged_command_times_out_rather_than_hanging() {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "while true; do :; done"]);
+    fn a_wedged_command_times_out_and_is_reaped_without_a_cleanup_error() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
 
         let started = Instant::now();
-        let error = run_bounded(&mut command, Instant::now() + Duration::from_millis(250))
-            .expect_err("must time out");
-        assert!(matches!(error, ProbeFailure::TimedOut { .. }));
+        let error =
+            run_bounded(&mut command, started + Duration::from_secs(2)).expect_err("must time out");
+        assert!(
+            matches!(
+                error,
+                ProbeFailure::TimedOut {
+                    cleanup_error: None
+                }
+            ),
+            "expected a timeout with successful cleanup, got {error:?}"
+        );
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
