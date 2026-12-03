@@ -228,6 +228,40 @@ mod tests {
             .expect("stopping the relay did not join its threads");
     }
 
+    fn read_retrying_interruptions(
+        deadline: Instant,
+        mut read: impl FnMut(Duration) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match read(remaining) {
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_relay_read_preserves_the_next_result() {
+        let mut results = [Err(ErrorKind::Interrupted.into()), Ok(0)].into_iter();
+        let result = read_retrying_interruptions(Instant::now() + Duration::from_secs(5), |_| {
+            results.next().expect("at most two reads")
+        });
+        assert_eq!(result.expect("an interruption must not hide EOF"), 0);
+    }
+
+    #[test]
+    fn an_expired_relay_read_does_not_wait_again() {
+        let err = read_retrying_interruptions(Instant::now(), |_| {
+            panic!("must not read after the deadline")
+        })
+        .expect_err("the read deadline has expired");
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
     #[test]
     fn a_relayed_connection_round_trips_and_closes_when_the_relay_stops() {
         let echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -299,9 +333,10 @@ mod tests {
 
         let mut over =
             TcpStream::connect_timeout(&address, timeout).expect("connect excess client");
-        over.set_read_timeout(Some(timeout))
-            .expect("set excess client read timeout");
-        let rejected = over.read(&mut [0; 1]);
+        let rejected = read_retrying_interruptions(Instant::now() + timeout, |remaining| {
+            over.set_read_timeout(Some(remaining))?;
+            over.read(&mut [0; 1])
+        });
         assert!(
             matches!(&rejected, Ok(0))
                 || matches!(&rejected, Err(err) if err.kind() == ErrorKind::ConnectionReset),
