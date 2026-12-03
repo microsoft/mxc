@@ -153,6 +153,8 @@ const PSEC_BASELINE_UNSUPPORTED_MSG: &str =
      the BaseContainer backend cannot be provided";
 const CREATE_PROCESS_IN_SECURITY_ENVIRONMENT_API: &str =
     "CreateProcessW(PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT)";
+const RETAINED_CAPTURE_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
 fn log_base_network_policy_audit(
     request: &ExecutionRequest,
@@ -2060,6 +2062,25 @@ impl Drop for ManagedCapturePath {
 }
 
 fn managed_capture_output_path(retain_etl: bool) -> Result<ManagedCapturePath, ScriptResponse> {
+    let capture_root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .map(|profile| profile.join("AppData").join("Local"))
+        })
+        .map(|local_app_data| {
+            local_app_data
+                .join("Microsoft")
+                .join("MXC")
+                .join("capture-denials")
+        });
+    if let Some(root) = &capture_root {
+        remove_expired_retained_captures(
+            &root.join(crate::process_container_common::capture_output::RETAINED_CAPTURE_DIR_NAME),
+        );
+    }
+
     if !retain_etl {
         return managed_capture_output_path_in(
             &std::env::temp_dir(),
@@ -2068,24 +2089,62 @@ fn managed_capture_output_path(retain_etl: bool) -> Result<ManagedCapturePath, S
         );
     }
 
-    let local_app_data = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .map(|profile| profile.join("AppData").join("Local"))
-        })
-        .ok_or_else(|| {
-            ScriptResponse::error(
-                "captureDenials could not resolve LOCALAPPDATA for protected ETL storage",
-            )
-        })?;
-    let root = local_app_data
-        .join("Microsoft")
-        .join("MXC")
-        .join("capture-denials")
-        .join("working");
-    managed_capture_output_path_in(&root, "", true)
+    let root = capture_root.ok_or_else(|| {
+        ScriptResponse::error(
+            "captureDenials could not resolve LOCALAPPDATA for protected ETL storage",
+        )
+    })?;
+    managed_capture_output_path_in(&root.join("working"), "", true)
+}
+
+fn remove_expired_retained_captures(retained_root: &Path) {
+    if let Ok(false) = retained_root.try_exists() {
+        return;
+    }
+    let warn = |path: &Path, error: &dyn std::fmt::Display| {
+        write_stderr_line_best_effort(format_args!(
+            "captureDenials could not expire retained ETLs at {}: {error}",
+            path.display()
+        ));
+    };
+    let retained_root = match crate::mxc_common::filesystem_security::lock_owner_only_directory_path(
+        retained_root,
+        &[],
+        0,
+    ) {
+        Ok(root) => root,
+        Err(error) => return warn(retained_root, &error),
+    };
+    let entries = match std::fs::read_dir(retained_root.path()) {
+        Ok(entries) => entries,
+        Err(error) => return warn(retained_root.path(), &error),
+    };
+    let expired = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE)
+    };
+    for entry in entries.flatten() {
+        if !expired(&entry.path().join("capture.etl")) {
+            continue;
+        }
+        let Ok(run) = crate::mxc_common::filesystem_security::lock_owner_only_directory_path(
+            retained_root.path(),
+            &[entry.file_name().as_os_str()],
+            0,
+        ) else {
+            continue;
+        };
+        let etl = run.path().join("capture.etl");
+        if expired(&etl) {
+            match std::fs::remove_file(&etl) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => warn(&etl, &error),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn promote_capture_for_retention(
@@ -2477,6 +2536,101 @@ mod tests {
             std::fs::read(retained_etl).expect("read retained ETL"),
             b"fake etl"
         );
+    }
+
+    fn set_age(path: &Path, days: u64) {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .access_mode(windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES.0)
+            .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+            .expect("open for timestamp")
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60),
+            )
+            .expect("set age");
+    }
+
+    fn seed_aged_etl(etl: &Path, days: u64) {
+        seed_unprotected_aged_etl(etl, days);
+        crate::mxc_common::filesystem_security::set_owner_only_dacl(etl.parent().unwrap(), true)
+            .expect("protect run directory");
+    }
+
+    fn seed_unprotected_aged_etl(etl: &Path, days: u64) {
+        std::fs::create_dir_all(etl.parent().unwrap()).expect("run directory");
+        std::fs::write(etl, b"fake etl").expect("seed ETL");
+        set_age(etl, days);
+    }
+
+    #[test]
+    fn expired_retained_captures_are_removed() {
+        let retained_root = tempfile::tempdir().expect("retained root");
+        let expired = retained_root
+            .path()
+            .join("1234_expired")
+            .join("capture.etl");
+        let kept = retained_root.path().join("1234_kept").join("capture.etl");
+        seed_aged_etl(&expired, 8);
+        seed_aged_etl(&kept, 6);
+        let report = expired.with_file_name("denials.json");
+        std::fs::write(&report, b"{}").expect("seed report");
+        let lone = retained_root.path().join("1234_lone").join("capture.etl");
+        seed_aged_etl(&lone, 8);
+        let empty = retained_root.path().join("1234_empty");
+        std::fs::create_dir(&empty).expect("empty run directory");
+        set_age(&empty, 8);
+        let unprotected = retained_root
+            .path()
+            .join("1234_unprotected")
+            .join("capture.etl");
+        seed_unprotected_aged_etl(&unprotected, 8);
+
+        remove_expired_retained_captures(retained_root.path());
+
+        assert!(!expired.exists());
+        assert!(report.is_file());
+        assert!(!lone.exists());
+        assert!(lone.parent().unwrap().is_dir());
+        assert!(empty.is_dir());
+        assert!(unprotected.is_file());
+        assert_eq!(std::fs::read(kept).expect("read kept ETL"), b"fake etl");
+    }
+
+    #[test]
+    fn expired_capture_cleanup_does_not_follow_junctions() {
+        let parent = tempfile::tempdir().expect("temp parent");
+        let outside = parent.path().join("outside");
+        let outside_etl = outside.join("1234_expired").join("capture.etl");
+        seed_aged_etl(&outside_etl, 30);
+        let junction = |link: &Path, target: &Path| {
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("run mklink");
+            assert!(
+                output.status.success(),
+                "junction fixture failed: {output:?}"
+            );
+        };
+        let retained_root = parent.path().join("retained");
+        let real_etl = retained_root.join("1234_real").join("capture.etl");
+        seed_aged_etl(&real_etl, 30);
+        junction(
+            &retained_root.join("1234_junction"),
+            &outside.join("1234_expired"),
+        );
+        junction(&real_etl.with_file_name("nested"), &outside);
+        let junctioned_root = parent.path().join("junctioned");
+        junction(&junctioned_root, &outside);
+
+        remove_expired_retained_captures(&retained_root);
+        remove_expired_retained_captures(&junctioned_root);
+
+        assert!(!real_etl.exists());
+        assert!(outside_etl.is_file());
     }
 
     #[test]

@@ -50,6 +50,7 @@ jobs:
     variables:
       integrationDirectory: $(Build.SourcesDirectory)/sdk/node/tests/integration
       sdkPkgDirectory: $(Build.SourcesDirectory)/sdk-pkg
+      fixtureNativeDirectory: $(Pipeline.Workspace)/mxc-node-fixture-${{ target.os }}
 
     steps:
       - checkout: self
@@ -91,25 +92,13 @@ jobs:
         workingDirectory: $(integrationDirectory)
         displayName: npm run build
 
-      - ${{ if eq(target.os, 'linux') }}:
-        - script: |
-            set -euo pipefail
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
-          displayName: Install W365 native TLS build dependencies
+      - task: DownloadPipelineArtifact@2
+        displayName: Download W365 Node fixture native library
+        inputs:
+          artifact: mxc-node-fixture-${{ target.os }}
+          path: $(fixtureNativeDirectory)
 
-      - template: Rust.Toolchain.Public.yml@self
-        parameters:
-          ${{ if eq(target.os, 'windows') }}:
-            targetTriple: x86_64-pc-windows-msvc
-          ${{ if eq(target.os, 'linux') }}:
-            targetTriple: x86_64-unknown-linux-gnu
-          ${{ if eq(target.os, 'macos') }}:
-            targetTriple: aarch64-apple-darwin
-
-      - template: Cargo.Setup.Public.yml@self
-
-      - pwsh: ./scripts/ci/run-w365-node-fixture.ps1
+      - pwsh: ./scripts/ci/run-w365-node-fixture.ps1 -NativeDirectory '$(fixtureNativeDirectory)'
         workingDirectory: $(Build.SourcesDirectory)
         displayName: Test W365 Dev JSON with an isolated native TLS fixture
 
@@ -119,6 +108,14 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq lxc uidmap dnsmasq-base iptables bubblewrap slirp4netns iproute2
           displayName: Install LXC, Bubblewrap, and slirp4netns
+
+        - script: |
+            set -euo pipefail
+            sudo apparmor_parser -rT /etc/apparmor.d/lxc-containers
+            sudo systemctl daemon-reload
+            sudo systemctl start lxc-net
+            sudo systemctl is-active --quiet lxc-net
+          displayName: Start LXC services
 
         - script: |
             set -euo pipefail
@@ -137,6 +134,7 @@ jobs:
                 sudo cp -a "$file" "$backup_dir/$(basename "$file")"
               fi
             done
+            sudo stat -c '%a' /var/lib/lxc > "$backup_dir/lxc-directory-mode"
             touch "$backup_dir/complete"
 
             for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
@@ -154,6 +152,8 @@ jobs:
               exit 1
             fi
 
+            # Mapped container root needs traversal, not directory listing.
+            sudo chmod o+x /var/lib/lxc
             sudo touch /etc/lxc/default.conf
 
             # Remove active mappings before adding the test-only UID/GID range.
@@ -184,6 +184,7 @@ jobs:
                   sudo rm -f "$file" || status=1
                 fi
               done
+              sudo chmod "$(cat "$backup_dir/lxc-directory-mode")" /var/lib/lxc || status=1
               exit "$status"
             fi
           condition: always()
