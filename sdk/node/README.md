@@ -150,7 +150,9 @@ Seatbelt rejects PTY mode with `guiAccess`.
 Unsupported combinations are rejected before sandbox creation.
 ProcessContainer PTY passes `timeoutMs` to `wxc-exec`, but the executor
 channel reports only an exit code: `terminal.wait().timedOut` is `false`
-even if that timeout ended the workload.
+even if that timeout ended the workload. The request reaches `wxc-exec`
+through the `MXC_CONFIG_BASE64` environment variable rather than its command
+line, so it requires the `wxc-exec` from the same SDK release.
 
 ## Spawn with this process's own console
 

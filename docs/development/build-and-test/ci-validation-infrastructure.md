@@ -415,7 +415,9 @@ cases that use private mounts, run as PID 1 of their own PID namespace, so any
 process they leave behind ends with them.
 
 ProcessContainer's required V1.Dev cases cover capture and bidirectional
-pipes in Rust, .NET, and Node, plus Node's executor-backed PTY. Rust and .NET
+pipes in Rust, .NET, and Node, plus Node's executor-backed PTY. The Node
+public PTY case also checks that `wxc-exec`'s command line carries no request
+and that the workload cannot see `MXC_CONFIG_BASE64`. Rust and .NET
 direct PTY cases run in IsolationSession. Node's `dev.test.js` also runs
 against Bubblewrap and Seatbelt in Linux and macOS PR integration jobs.
 
