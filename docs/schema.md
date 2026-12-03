@@ -422,6 +422,10 @@ container is created. WSL Container execution in an existing container (`exec`) 
 in-container path instead. See
 [`docs/backends/wslc/wsl-container-getting-started.md`](backends/wslc/wsl-container-getting-started.md).
 
+### Process timeout
+
+`process.timeout` is milliseconds. `0` waits with no deadline for the root process to exit. On Windows ProcessContainer, that deadline covers the wait for the command to finish. It does not cover confirming that every descendant has exited after teardown. See [ProcessContainer process termination](backends/process-container/process-termination.md).
+
 ### Environment
 
 `process.env` and `process.inheritDefaultEnv` combine as follows from
