@@ -7,9 +7,12 @@
 //! `script_code` on `ExecutionRequest` is a single `String`, so when the
 //! driver collects trailing CLI args we must serialise them as if the
 //! user had written the same value in `process.commandLine`. The direct
-//! Windows path uses `CommandLineToArgvW`-compatible quoting; shell-backed
-//! paths use the target shell's quoting rules so argv data does not become
-//! shell syntax.
+//! Windows path uses `CommandLineToArgvW`-compatible quoting, and the POSIX
+//! shell path single-quotes arguments so they stay literal.
+//!
+//! The `cmd.exe` path only quotes arguments. `cmd.exe` still expands `%NAME%`
+//! (and `!NAME!` with delayed expansion), and embedded or stripped quotes can
+//! expose `&`, `|`, `<`, `>`, and `^`, so it does not make untrusted argv safe.
 
 use std::error::Error;
 use std::fmt;
@@ -21,7 +24,8 @@ use crate::mxc_common::models::ContainmentBackend;
 pub enum CommandLineContext {
     /// The rendered string is passed directly to a Windows process-creation API.
     WindowsCreateProcess,
-    /// The rendered string is appended after `cmd.exe /c`.
+    /// The rendered string is appended after `cmd.exe /c`. `cmd.exe` can still
+    /// interpret argument text as shell syntax; see the module docs.
     WindowsCommandProcessor,
     /// The rendered string is passed to a POSIX shell as `/bin/sh -c`.
     PosixShell,
@@ -51,7 +55,7 @@ impl CommandLineContext {
     }
 }
 
-/// Error returned when argv cannot be safely represented in the requested
+/// Error returned when argv cannot be represented in the requested
 /// command-line context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandLineError {

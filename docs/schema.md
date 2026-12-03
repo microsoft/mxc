@@ -192,7 +192,9 @@ Every complete request that carries a process requires a non-empty
 that field when the command is supplied after `--`; `wxc-exec.exe` inserts or
 replaces `process.commandLine` before schema and typed request validation. That
 entry-point transform does not make the unmodified template a complete request
-that can be executed independently.
+that can be executed independently. See
+[`wxc-exec` command arguments](#wxc-exec-command-arguments) for how those
+arguments are quoted.
 
 ### Full Schema
 
@@ -391,6 +393,28 @@ prepend startup commands, so the supplied command's opening quote is not
 subject to this removal. Do not add the workaround quotes for these
 operations; they can break otherwise valid commands. Ordinary execution
 through `wxc-exec` can still be affected even when attached to a console.
+
+### `wxc-exec` Command Arguments
+
+When you put a command after `--`, `wxc-exec.exe` joins the arguments with
+spaces to build `process.commandLine`, wrapping any argument that contains
+spaces or quotes in double quotes. IsolationSession and Windows Sandbox run
+the result with `cmd.exe /c`. On those backends, `wxc-exec.exe` also quotes
+arguments that contain `cmd` operators such as `&` and `|`, but quoting does
+not stop `cmd` from interpreting some text:
+
+- `%NAME%` expands, even inside quotes; `!NAME!` expands when delayed
+  expansion is enabled.
+- An embedded `"` (written as `\"`) ends `cmd`'s quoted text, so a later `&`,
+  `|`, `<`, `>`, or `^` in that argument acts as shell syntax.
+- When the first argument is quoted, `cmd` can remove its opening quote and
+  the last closing quote (see
+  [above](#isolationsession-command-line-quoting)), exposing those operators
+  in the last argument.
+
+Do not pass untrusted values, such as user-supplied file names, as arguments
+after `--` on these backends unless you validate or escape them for `cmd.exe`
+first.
 
 ### Working Directory
 
