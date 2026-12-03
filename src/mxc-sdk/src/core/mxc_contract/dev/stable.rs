@@ -181,8 +181,9 @@ pub struct CaptureDenials {
     #[serde(default)]
     pub output_path: OptionalField<String>,
     /// Whether to retain the sealed ETL trace after analysis. Retained traces
-    /// can contain sensitive resource paths and identifiers; callers are
-    /// responsible for deleting them.
+    /// can contain sensitive resource paths and identifiers. When any later
+    /// capture starts, MXC may delete retained traces that are 7 or more days
+    /// old; move a trace elsewhere to keep it longer.
     #[serde(default)]
     pub retain_etl: OptionalField<bool>,
 }

@@ -70,7 +70,7 @@ class FakeNative implements StreamingNativeFacade {
   stateAwareRequest: string | undefined;
   stateAwareExperimental: number | undefined;
   stateAwareForRunCount = 0;
-  stateAwareCapture = false;
+  stateAwareBuffered = false;
   spawnWithInheritedStdioCount = 0;
 
   spawnSync(
@@ -152,14 +152,14 @@ class FakeNative implements StreamingNativeFacade {
     this.stateAwareExecAsync(request, experimental, outHandle, error, completion);
   }
 
-  stateAwareExecCaptureAsync(
+  stateAwareExecBufferedAsync(
     request: string,
     experimental: number,
     outHandle: unknown[],
     error: AbiErrorDetail,
     completion: (error: Error | null, status: number) => void,
   ): void {
-    this.stateAwareCapture = true;
+    this.stateAwareBuffered = true;
     this.stateAwareExecAsync(request, experimental, outHandle, error, completion);
   }
 
@@ -468,11 +468,11 @@ describe('native streaming binding ownership', () => {
     assert.strictEqual(native.freeCount, 1);
   });
 
-  it('dispatches captured lifecycle execution to the capture entry point', async () => {
+  it('dispatches buffered lifecycle execution to the capture ABI entry point', async () => {
     const native = new FakeNative();
     const factory = new FakeStreams();
-    const driver = await createStateAwareStreamingDriverAsync('request', false, native, factory, false, 'capture');
-    assert.strictEqual(native.stateAwareCapture, true);
+    const driver = await createStateAwareStreamingDriverAsync('request', false, native, factory, false, 'buffered');
+    assert.strictEqual(native.stateAwareBuffered, true);
     await driver.free();
   });
 

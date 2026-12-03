@@ -20,7 +20,8 @@ For technical review, use the
   project. Where useful, discuss a smaller scope or another approach.
 - Record scope or contributor changes in the issue. If the agreed direction
   is no longer viable, discuss why and the options with the contributor, remove
-  `feature-accepted`, and make clear which work needs to pause.
+  `feature-accepted`, and record what needs agreement before implementation
+  can merge.
 
 Maintainers apply approval labels to record their review decisions. Contributors
 can ask for a status update or clarification in the issue; they do not need to
@@ -33,33 +34,32 @@ Use the contributor guide's
 to determine which documents are needed.
 
 - Review the feature design and any required API proposal in the same
-  documentation-only PR. Both need approval before merge.
+  documentation-only PR. Both need maintainer approval before implementation
+  can merge.
 - Give actionable feedback: explain the concern, its effect, and what would
   resolve it. Distinguish required changes from suggestions, and acknowledge
   the contributor's reasoning and improvements.
 - After approving the design, ask the proposer to change its status from
   **Proposed** to **Accepted**. Verify that update before merging.
-- After merge, apply `design-approved` to the tracking issue. Apply `api-approved`
-  only when a public API proposal was approved and merged.
-- Add an issue comment linking the merged PR, checked-in specs, and remaining
+- After approval, apply `design-approved` to the tracking issue. Apply
+  `api-approved` when a public API proposal was approved.
+- Add an issue comment linking the spec PR, reviewed specs, and remaining
   implementation work.
 - If there are no public API changes, include
   `API review: Not applicable - no public API changes.` in that comment.
   Do not apply `api-approved`.
 
-Labels record decisions; they do not replace review and merge. If implementation
-arrives before agreement on scope or a required spec merge, acknowledge the
-effort and help the contributor return to the design discussion. Explain what
-needs to be settled before implementation review and agree on whether to pause
-or close the PR.
+Labels record completed review decisions. If implementation arrives while scope
+or required spec review is still open, acknowledge the effort and help the
+contributor resolve the open questions. Record the scope agreement and required
+design/API approvals before merging implementation.
 
 ## Handle design changes
 
 Discuss material design or API changes with the contributor and explain which
 parts need another review. Remove the affected approval labels while the spec
-is revised, then restore them after approval and merge. Pause implementation
-of those changes during review; unrelated work that still follows the agreed
-design can continue.
+is revised, then restore them after approval. Obtain renewed approval before
+merging the affected implementation.
 
 ## Complete the feature
 

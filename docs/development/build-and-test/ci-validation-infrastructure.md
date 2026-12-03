@@ -37,24 +37,70 @@ preserve compatibility with the older supported host.
 
 ### Offline TLS fixtures
 
-W365 fixtures run against loopback TLS services in GitHub Actions and Azure
-build/SDK jobs. Native engine and execution-example coverage runs on Windows,
-Linux and macOS; Windows also tests fresh executor processes and console input.
-The .NET and Node suites cover the public Dev JSON APIs. The scheduled workflow
-reuses these build jobs.
+W365 fixtures run against loopback TLS services. In GitHub Actions,
+`W365.Fixture.Test.Job.yml` runs native engine and execution-example coverage
+independently of binary production on Windows x64/ARM64, Ubuntu 24.04 and 26.04
+x64/ARM64, and macOS 15 ARM64. Both `Build.yml` and the scheduled validation
+workflow call it after the feed check. It requires ten scenarios on Windows
+and nine on Linux/macOS, including explicitly enabled ignored cases. Every
+required case must be discovered and pass; failure, cancellation or skips fail
+the aggregate. Packaging and backend validation do not wait for it; see
+[required status checks](pull-requests.md#required-status-checks).
 
-GitHub Actions requires nine native fixtures on Windows and eight on Linux/macOS.
-Azure executes them on native Windows/Linux x64 and macOS arm64 hosts, not
-cross-compiled Windows/Linux ARM64 jobs.
+Windows covers fresh executor processes and console input. Its independent
+release workspace suites also retain their W365 cases. Azure runs native
+fixtures in Windows/Linux x64 and macOS ARM64 build jobs, not cross-compiled
+ARM64 jobs. The .NET and Node suites cover public Dev JSON APIs.
 
-The `w365_lifecycle` integration target requires `test-support`. Fixture native
-libraries, executors and examples use isolated Cargo target directories and
-never replace shipping artifacts. Node selects its fixture library through
-`scripts/ci/run-w365-node-fixture.ps1`; packaged-artifact tests still use shipping
-libraries. Fixtures retain TLS verification and need no live tenant, but do not
-establish live-service compatibility. See the
+Rust, Node and .NET services listen on IPv4 and IPv6 loopback at one port and
+verify certificate trust and the `localhost` hostname through both families.
+Both .NET target frameworks execute the TLS checks. Fixtures need no live
+tenant and do not establish live-service compatibility.
+
+Native fixtures require `test-support` and the OpenSSL CLI on `PATH` or selected
+by `MXC_W365_TEST_OPENSSL`. Libraries, executors and examples use isolated Cargo
+output directories; they never replace shipping artifacts. Native debug jobs
+cache `src/target/w365-fixture` separately from production output.
+
+For Windows Node integration, `W365.Node.Fixture.Build.Job.yml` builds one
+same-run Debug `test-support` DLL on `windows-latest`. Both Node versions use
+`run-w365-node-fixture.ps1 -NativeDirectory` with that DLL; an unsuccessful
+producer or missing library fails the job without rebuilding. Rerun the whole
+workflow to recreate missing artifacts. Unix lanes retain native compilation.
+The helper's `-BuildOnly` mode produces the isolated library; its default mode
+still builds and runs fixtures locally and in Azure.
+
+Run `node --test scripts/tests/w365-fixtures.test.js` for workflow and result-gate
+regressions, also required by repository-consistency CI. See the
 [W365 backend guide](../../backends/w365agents/w365agents-backend.md#offline-functional-fixtures)
-for coverage, local commands and prerequisites.
+for local fixture commands.
+
+### Shared Windows builds
+
+`Build.Windows.Shared.Job.yml` produces one Cargo snapshot per native
+architecture. Artifact validation and the unfiltered release workspace suites
+restore it before invoking Cargo. The suites build their module-lifetime example,
+require its DLL and PDB, then run the x64 minimal-feature NVX gate. Unsuccessful
+production results fail the workspace aggregate even with retained artifacts.
+The x64 producer regenerates `hyperlight-host` assets after restoring dependencies
+so warm caches do not leave missing surrogate files.
+
+Workspace and artifact consumers keep separate target-scoped caches of compiled
+external dependencies, not workspace crates or test executables. They restore
+these before the production snapshot to retain test-only and minimal-feature
+dependency variants. Packaged-crate verification extracts source separately
+while retaining Cargo's workspace output directory.
+
+Snapshots live one day. The Zstandard-compressed PAX archive preserves source
+and build-output timestamps; its JSON metadata binds it to a SHA-256 checksum.
+Restore validates the checksum and matching Git inputs before extracting.
+It restores watched Git timestamps only for matching contents, never replacing
+Git references or configuration. Upload does not recompress the archive.
+
+Run `node --test scripts/tests/cargo-build-snapshot.test.js`; `tar` must support
+Zstandard. The regression requires Cargo to reuse a restored build and checks
+that a mismatched checkout or corrupt archive is rejected before overwriting
+source or Git inputs. Repository-consistency CI runs it as well.
 
 ## Moving parts
 
@@ -62,6 +108,10 @@ for coverage, local commands and prerequisites.
 |------|------|
 | `.github/workflows/Validation.Tests.Scheduled.yml` | Scheduled entry point. Builds artifacts, then calls the matrix job. |
 | `.github/workflows/Validation.Tests.Matrix.Job.yml` | `workflow_call`-only. Resolves the plan and runs the per-family test jobs. |
+| `.github/workflows/W365.Fixture.Test.Job.yml` | `workflow_call`-only. Runs native W365 loopback TLS fixtures independently of binary production and aggregates the host results. |
+| `.github/workflows/Test.Windows.Job.yml` | `workflow_call`-only. Builds and runs the unfiltered Windows release workspace suites on x64 and ARM64 independently of artifact production. Called by PR and scheduled workflows. |
+| `.github/workflows/Build.Windows.Shared.Job.yml` | Builds the production Windows workspace once per architecture and publishes a same-run Cargo snapshot consumed by Windows artifact validation and workspace tests. |
+| `scripts/ci/cargo-build-snapshot.ps1` | Transfers tracked sources, native/host release outputs, and Cargo fingerprints in a compressed PAX archive with checksum-bound metadata. Validates before a single extraction and restores watched Git timestamps only when their contents match, without copying Git references or configuration. |
 | `.github/workflows/Package.WindowsSdk.TestBundle.Job.yml` | `workflow_call`-only. Builds the Windows SDK test bundle natively on x64 and arm64 and uploads it as `windows-sdk-test-bundle-<target>`. |
 | `scripts/ci/build-windows-sdk-test-bundle.ps1` | Builds the IsolationSession, ProcessContainer, and WSLC SDK test payloads and checks that each payload discovers its tests. |
 | `scripts/ci/stage-isolation-session-test-helpers.ps1` | Inspects staged suites and copies the known helpers they dot-source; a required helper missing from the selected checkout fails packaging. |
@@ -81,7 +131,11 @@ for coverage, local commands and prerequisites.
 ```
 Validation.Tests.Scheduled.yml
   └─ dependency-feed-check
-      ├─ windows / linux / macos    →  Build.*.Job.yml  (upload artifacts)
+      ├─ windows-build             →  Build.Windows.Shared.Job.yml (shared Cargo snapshot)
+      │    ├─ windows              →  Build.Windows.Job.yml (validate and upload artifacts)
+      │    └─ windows-workspace-tests → Test.Windows.Job.yml (parallel release suites)
+      ├─ linux / macos             →  Build.*.Job.yml (upload artifacts)
+      ├─ w365-fixture-tests        →  W365.Fixture.Test.Job.yml (parallel debug suites)
       ├─ windows-sdk-bundle         →  Package.WindowsSdk.TestBundle.Job.yml  (upload bundle)
       └─ test-nightly / test-weekly →  Validation.Tests.Matrix.Job.yml
             └─ resolve  →  resolve-validation-test-matrix.mjs --plan <plan>
@@ -100,8 +154,10 @@ test jobs only ever `download-artifact`.
 | Job | What it does |
 |-----|--------------|
 | `dependency-feed-check` | Resolves the locked crate graph through the public `MxcDependencies` feed. Gates the builds. |
-| `windows` | `Build.Windows.Job.yml` — x64 + arm64 release build, unit tests, uploads `wxc-binaries-<target>` and the separate `telemetry-test-executor-<target>`. The x64 release artifact also includes SDK MicroVM tests and the complete signed NVX bundle staged by `aci_edge_sandboxes`. |
-| `linux` | `Build.Linux.Job.yml` — x64 + arm64 release build, unit tests including Bubblewrap seccomp, argument generation, host tool lookup, and version checks, native Bubblewrap filesystem-policy and denied-path masking suites, Bubblewrap SDK streaming/PTY tests, `wxc_e2e_tests`, Bubblewrap proxy-networking, workload-capability, and user-namespace-denial CLI tests, uploads `lxc-binaries-<target>`. |
+| `windows-build` | `Build.Windows.Shared.Job.yml` — x64 + arm64 production builds and same-run Cargo snapshots. Downstream jobs restore tracked source timestamps and release outputs before invoking Cargo. |
+| `windows` | `Build.Windows.Job.yml` — restores shared builds, runs filesystem-probe tests and telemetry smoke tests, uploads `wxc-binaries-<target>` and the separate `telemetry-test-executor-<target>`. Parallel telemetry-component jobs run default-feature release consent/policy tests. The `Windows validation` aggregate requires both groups to pass. The x64 release artifact also includes SDK MicroVM tests and the complete signed NVX bundle staged by `aci_edge_sandboxes`. |
+| `windows-workspace-tests` | `Test.Windows.Job.yml` — requires the production build, then runs parallel x64 + arm64 unfiltered release workspace suites that build the module-lifetime fixture, with the required minimal-feature NVX module-lifetime scenario afterward. |
+| `linux` | `Build.Linux.Job.yml` — x64 + arm64 release build, unit tests including Bubblewrap seccomp, argument generation, host tool lookup, version checks, and probe subprocess cleanup, native Bubblewrap filesystem-policy and denied-path masking suites, Bubblewrap SDK streaming/PTY tests, `wxc_e2e_tests`, Bubblewrap proxy-networking, workload-capability, and user-namespace-denial CLI tests, uploads `lxc-binaries-<target>`. |
 | `macos` | `Build.MacOS.Job.yml` — arm64 release build, unit tests, Seatbelt SDK streaming/PTY tests, `wxc_e2e_tests`, uploads `mxc-binaries-aarch64-apple-darwin`. |
 | `windows-sdk-bundle` | `Package.WindowsSdk.TestBundle.Job.yml` — uploads `windows-sdk-test-bundle-<target>` for x64 + arm64. |
 | `test-nightly` | Calls the matrix job with `plan: nightly`. Runs on every schedule tick and on a `nightly` dispatch. |
@@ -650,7 +706,8 @@ and deprovision three times, once per `0.9.0-alpha`, `1.0.0`, and
 ETW trace must contain one matching ExecutionStart/ExecutionEnd pair per
 recorded PID, correct phase/backend/mode attribution, one session ID and CV
 root throughout each lifecycle, and unique session IDs and roots across all
-three lifecycles after cleanup. Successful
+three lifecycles after cleanup. The test keeps every executor's process handle
+open until it has checked the trace, so no two executors share a PID. Successful
 deprovision must remove the isolated correlation records. Missing privileges,
 unsupported hosts, incomplete scenarios and missing events fail the job.
 
@@ -756,7 +813,8 @@ container run, including rejected requests. It also covers overlapping path
 grants with a deny-free sibling control. The main filesystem and
 compatibility-consent workloads pause at a ready/release handshake so their
 SDDL can also be checked while they are alive. It covers
-learning-mode enforcement, explicit capture paths and warnings, multiple
+learning-mode enforcement, explicit capture paths and warnings, expiry of
+week-old retained ETLs, multiple
 capabilities, environment/cwd/exit propagation, and timeout cleanup of a
 ready-signalled grandchild. It independently queries Learning Mode NETWORK
 source support. When the option-aware start export is present but NETWORK
@@ -1030,57 +1088,22 @@ dispatcher still refuses non-x64.
 
 ## Testing Your Changes to the Validation Infrastructure
 
-1. Pick a pre-existing trigger or make a custom trigger with the tests you plan 
-   to run in `scripts/ci/validation-test-matrix.json`. 
-2. Create a workflow file in your branch with the following code, replacing the 
-   branch name and plan name with your branch name and trigger name respectively.
-3. Push your changes.
+1. Select the tests in `scripts/ci/validation-test-matrix.json`. For a new plan,
+   also update the workflow's dispatch choices and job conditions as described
+   in [Add a new plan](#add-a-new-plan).
+2. Push the branch containing your changes.
+3. In **Actions > Scheduled Validation Tests > Run workflow**, select that
+   branch and plan. Alternatively, with the GitHub CLI authenticated, replace
+   `YOUR_BRANCH` below with the pushed branch:
 
-```yml
-name: Validation Infrastructure Testing
-
-on:
-  push:
-    branches:
-      - # BRANCH NAME HERE
-
-concurrency:
-  group: validation-infra-pr-tests-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  actions: read
-  contents: read
-
-jobs:
-  dependency-feed-check:
-    uses: ./.github/workflows/Dependency.Feed.Check.Job.yml
-
-  windows:
-    needs: dependency-feed-check
-    uses: ./.github/workflows/Build.Windows.Job.yml
-
-  linux:
-    needs: dependency-feed-check
-    uses: ./.github/workflows/Build.Linux.Job.yml
-
-  macos:
-    needs: dependency-feed-check
-    uses: ./.github/workflows/Build.MacOS.Job.yml
-
-  windows-sdk-bundle:
-    needs: dependency-feed-check
-    uses: ./.github/workflows/Package.WindowsSdk.TestBundle.Job.yml
-
-  test:
-    needs: [windows, linux, macos, windows-sdk-bundle]
-    if: >-
-      ${{ !cancelled() && needs.windows.result == 'success' && needs.linux.result == 'success'
-      && needs.macos.result == 'success' }}
-    uses: ./.github/workflows/Validation.Tests.Matrix.Job.yml
-    with:
-      plan: # YOUR PLAN HERE
+```powershell
+gh workflow run Validation.Tests.Scheduled.yml --repo microsoft/mxc `
+  --ref YOUR_BRANCH -f plan=nightly
 ```
+
+The existing entry point owns production snapshots, telemetry and artifact
+gates, and the SDK bundle used by backend validation. Branch testing therefore
+uses the same dependencies and result checks as scheduled runs.
 
 ## Important to Note
 

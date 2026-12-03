@@ -93,6 +93,11 @@ extends:
             ob_sdl_codeSignValidation_excludes: '-|**\isolation_session_test_bundle\**'
 
           steps:
+            - template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self
+              parameters:
+                requireReleaseTag: false
+                requireMatchingCommit: false
+
             - task: PowerShell@2
               displayName: Set vpack version
               inputs:

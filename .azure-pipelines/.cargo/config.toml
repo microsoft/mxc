@@ -10,6 +10,9 @@ Mxc-Azure-Feed = { index = "sparse+https://microsoft.pkgs.visualstudio.com/Dart/
 [source.crates-io]
 replace-with = "Mxc-Azure-Feed"
 
+[net]
+retry = 6
+
 # Add linker for arm64 on linux for cross-compilation
 [target.aarch64-unknown-linux-gnu]
 linker = "aarch64-linux-gnu-gcc"
