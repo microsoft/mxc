@@ -589,10 +589,11 @@ multiple processes can control one running cloned VM. The rejection assertion
 uses failure and owner liveness, not withheld native error text.
 
 Two synchronized SDK processes also provision separate containers using the
-same isolated lifecycle state directory. Each checks its distinct identity,
-writes and reads its own guest marker while both containers exist, and stops
-and deprovisions its container. The test bounds its waits and preserves the
-isolated state for diagnosis if cleanup cannot be confirmed.
+same isolated lifecycle state directory. The test checks that the provision
+calls overlap, the identities differ, and each guest has its own marker and
+the requested memory size. It bounds its waits and stops and deprovisions both
+containers. On failure it preserves the isolated state in a visible temporary
+directory for diagnosis and attempts cleanup using any available recovery IDs.
 
 An isolated SDK helper also stops and deprovisions a clone, checks release of its
 lease and sandbox state, then starts and cleans up another clone from the same

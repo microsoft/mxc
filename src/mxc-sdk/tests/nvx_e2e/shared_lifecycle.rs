@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use mxc_sdk::v1::{dev, WaitResult};
+use mxc_sdk::v1::{dev, Error, WaitResult};
 use serde_json::{json, Value};
+use windows::Win32::System::Performance::QueryPerformanceCounter;
 
 use super::windows_x64::{
-    executor, lifecycle_phase, lifecycle_provision, lifecycle_sandbox_directory, LifecycleContainer,
+    executor, guest_memory_kib, lifecycle_phase, lifecycle_provision, lifecycle_sandbox_directory,
+    LifecycleContainer,
 };
 
 const CHILD_ENV: &str = "MXC_NVX_SHARED_LIFECYCLE_CHILD";
@@ -24,11 +26,74 @@ fn wait_for_file(path: &Path) {
     }
 }
 
+fn publish_file(directory: &Path, name: &str, contents: &[u8]) {
+    let pending = directory.join(format!("{name}.pending"));
+    std::fs::write(&pending, contents).expect("write pending worker result");
+    std::fs::rename(pending, directory.join(name)).expect("publish worker result");
+}
+
 fn publish_id(directory: &Path, index: usize, id: &str) {
-    let pending = directory.join(format!("worker-{index}.pending"));
-    std::fs::write(&pending, id).expect("write pending sandbox identity");
-    std::fs::rename(pending, directory.join(format!("worker-{index}.id")))
-        .expect("publish sandbox identity");
+    publish_file(directory, &format!("worker-{index}.id"), id.as_bytes());
+}
+
+fn provision_identity(
+    result: Result<String, Error>,
+    directory: &Path,
+    index: usize,
+) -> Result<String, Error> {
+    match result {
+        Ok(response) => {
+            let result: Value = serde_json::from_str(&response).expect("provision result");
+            Ok(result["result"]["sandboxId"]
+                .as_str()
+                .expect("sandbox identity")
+                .to_owned())
+        }
+        Err(error) => {
+            if let Some(id) = error
+                .details
+                .as_deref()
+                .and_then(|details| details.pointer("/nvxRecovery/sandboxId"))
+                .and_then(Value::as_str)
+            {
+                publish_id(directory, index, id);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn counter() -> windows::core::Result<i64> {
+    let mut value = 0;
+    // The performance counter is shared across the worker processes.
+    // SAFETY: value is a valid, writable performance-counter output.
+    unsafe { QueryPerformanceCounter(&mut value)? };
+    Ok(value)
+}
+
+fn overlapping(first: [i64; 2], second: [i64; 2]) -> bool {
+    // Cross-process counter values one tick apart have ambiguous ordering.
+    first[0] < first[1]
+        && second[0] < second[1]
+        && first[0]
+            .checked_add(1)
+            .is_some_and(|start| start < second[1])
+        && second[0]
+            .checked_add(1)
+            .is_some_and(|start| start < first[1])
+}
+
+fn memory_sizes_match(small: u64, large: u64) -> bool {
+    large
+        .checked_sub(small)
+        .is_some_and(|increase| increase.abs_diff(256 * 1024) <= 16 * 1024)
+}
+
+fn shared_tempdir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("mxc-nvx-shared-lifecycle-")
+        .tempdir()
+        .expect("isolated shared lifecycle LOCALAPPDATA")
 }
 
 fn worker(index: usize, directory: &Path) {
@@ -37,26 +102,39 @@ fn worker(index: usize, directory: &Path) {
     wait_for_file(&directory.join("start"));
 
     let options = dev::JsonOptions { experimental: true };
-    let result: Value = serde_json::from_str(
-        &dev::provision_container_json(&lifecycle_provision().to_string(), options)
-            .expect("provision shared-root container"),
-    )
-    .expect("provision result");
+    let memory_mib = [256_u64, 512][index];
+    let mut provision = lifecycle_provision();
+    provision["microvm"]["provision"] = json!({"memoryMib": memory_mib});
+    let request = provision.to_string();
+    let started = counter().expect("provision start timestamp");
+    let result = dev::provision_container_json(&request, options);
+    let finished = counter();
     let mut container = LifecycleContainer {
-        id: result["result"]["sandboxId"]
-            .as_str()
-            .expect("sandbox identity")
-            .to_owned(),
+        id: provision_identity(result, directory, index).expect("provision shared-root container"),
         local_app_data: None,
         cleaned: false,
     };
     publish_id(directory, index, &container.id);
+    let interval = [started, finished.expect("provision finish timestamp")];
+    publish_file(
+        directory,
+        &format!("worker-{index}.interval"),
+        &serde_json::to_vec(&interval).unwrap(),
+    );
     let other_id_path = directory.join(format!("worker-{other}.id"));
     wait_for_file(&other_id_path);
     let other_id = std::fs::read_to_string(other_id_path).unwrap();
     assert_ne!(
         container.id, other_id,
         "concurrent provisions returned the same identity"
+    );
+    let other_interval_path = directory.join(format!("worker-{other}.interval"));
+    wait_for_file(&other_interval_path);
+    let other_interval: [i64; 2] =
+        serde_json::from_slice(&std::fs::read(other_interval_path).unwrap()).unwrap();
+    assert!(
+        overlapping(interval, other_interval),
+        "provision calls did not overlap: {interval:?}, {other_interval:?}"
     );
 
     let root = directory.join(r"Microsoft\MXC\nvx");
@@ -81,12 +159,34 @@ fn worker(index: usize, directory: &Path) {
     wait_for_file(&directory.join(format!("written-{other}")));
 
     exec["process"] = json!({
-        "commandLine": "cat /tmp/mxc-shared-state",
+        "commandLine": "cat /tmp/mxc-shared-state; printf '\\n'; cat /proc/meminfo",
         "timeout": 30000
     });
     let output = dev::run_in_container_json(&exec.to_string(), options).expect("read guest marker");
     assert_eq!(output.outcome, WaitResult::Exited(0));
-    assert_eq!(output.stdout, marker.as_bytes());
+    assert!(output.stdout.starts_with(format!("{marker}\n").as_bytes()));
+    let memory = guest_memory_kib(&output.stdout);
+    assert!(memory > 0 && memory <= memory_mib * 1024, "{output:?}");
+    publish_file(
+        directory,
+        &format!("worker-{index}.memory"),
+        memory.to_string().as_bytes(),
+    );
+    let other_memory_path = directory.join(format!("worker-{other}.memory"));
+    wait_for_file(&other_memory_path);
+    let other_memory: u64 = std::fs::read_to_string(other_memory_path)
+        .unwrap()
+        .parse()
+        .expect("other guest memory");
+    let (small, large) = if index == 0 {
+        (memory, other_memory)
+    } else {
+        (other_memory, memory)
+    };
+    assert!(
+        memory_sizes_match(small, large),
+        "guest memory values do not match the provisioned sizes: {small}, {large}"
+    );
     std::fs::write(directory.join(format!("read-{index}")), b"read").unwrap();
     wait_for_file(&directory.join(format!("read-{other}")));
     dev::stop_container_json(&lifecycle_phase(&container.id, "stop").to_string(), options)
@@ -244,7 +344,7 @@ fn signed_bundle_shared_lifecycle_processes() {
     }
 
     let mut run = SharedRun {
-        directory: Some(tempfile::tempdir().expect("isolated shared lifecycle LOCALAPPDATA")),
+        directory: Some(shared_tempdir()),
         children: Vec::new(),
         executor: executor(),
         complete: false,
@@ -305,4 +405,58 @@ fn signed_bundle_shared_lifecycle_processes() {
     }
     run.complete = true;
     println!("VM_EXECUTED shared lifecycle concurrent provision isolated guest state and cleanup");
+}
+
+#[test]
+fn provision_intervals_require_strict_overlap() {
+    assert!(overlapping([1, 5], [2, 6]));
+    assert!(overlapping([2, 6], [1, 5]));
+    assert!(!overlapping([1, 2], [2, 3]));
+    assert!(!overlapping([1, 2], [3, 4]));
+    assert!(!overlapping([1, 4], [3, 5]));
+    assert!(!overlapping([2, 1], [1, 3]));
+    assert!(!overlapping([2, 2], [1, 3]));
+}
+
+#[test]
+fn memory_check_rejects_identical_and_swapped_settings() {
+    let small = 240 * 1024;
+    let large = 496 * 1024;
+    assert!(memory_sizes_match(small, large));
+    assert!(!memory_sizes_match(small, small));
+    assert!(!memory_sizes_match(large, small));
+    assert!(!memory_sizes_match(small, large + 17 * 1024));
+}
+
+#[test]
+fn failed_provision_publishes_only_a_supplied_recovery_identity() {
+    use mxc_sdk::v1::ErrorCode;
+
+    let directory = shared_tempdir();
+    let mut error = Error::new(ErrorCode::BackendError, "close failed");
+    error.details = Some(Box::new(json!({
+        "nvxRecovery": {
+            "sandboxId": "microvm:0123456789abcdef0123456789abcdef",
+            "state": "provisioned"
+        }
+    })));
+    assert!(provision_identity(Err(error), directory.path(), 0).is_err());
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("worker-0.id")).unwrap(),
+        "microvm:0123456789abcdef0123456789abcdef"
+    );
+    let error = Error::new(ErrorCode::BackendError, "provision failed");
+    assert!(provision_identity(Err(error), directory.path(), 1).is_err());
+    assert!(!directory.path().join("worker-1.id").exists());
+}
+
+#[test]
+fn retained_shared_lifecycle_directory_is_not_hidden() {
+    let directory = shared_tempdir();
+    assert!(!directory
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with('.'));
 }

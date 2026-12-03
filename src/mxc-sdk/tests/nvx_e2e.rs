@@ -2128,25 +2128,9 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
                     "{output:?}"
                 );
                 assert_snapshot_output(&output.stdout, &label, cloned);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let memory: Vec<u64> = stdout
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("MemTotal:"))
-                    .map(|value| {
-                        let mut fields = value.split_whitespace();
-                        let memory = fields
-                            .next()
-                            .expect("guest MemTotal value")
-                            .parse()
-                            .expect("guest MemTotal KiB");
-                        assert_eq!(fields.next(), Some("kB"), "{value}");
-                        assert!(fields.next().is_none(), "{value}");
-                        memory
-                    })
-                    .collect();
-                assert_eq!(memory.len(), 1, "{stdout}");
-                assert!(memory[0] > 0 && memory[0] <= memory_mib * 1024, "{stdout}");
-                observed.push(memory[0]);
+                let memory = guest_memory_kib(&output.stdout);
+                assert!(memory > 0 && memory <= memory_mib * 1024, "{output:?}");
+                observed.push(memory);
             }
             // MemTotal excludes kernel reservations; compare the increase, not exact RAM.
             let increase = observed[1]
@@ -2157,6 +2141,27 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
         println!(
             "VM_EXECUTED snapshot memory explicit 256 clone and 512 resource cold boot guest sizing both modes"
         );
+    }
+
+    pub(super) fn guest_memory_kib(stdout: &[u8]) -> u64 {
+        let stdout = String::from_utf8_lossy(stdout);
+        let memory: Vec<u64> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("MemTotal:"))
+            .map(|value| {
+                let mut fields = value.split_whitespace();
+                let memory = fields
+                    .next()
+                    .expect("guest MemTotal value")
+                    .parse()
+                    .expect("guest MemTotal KiB");
+                assert_eq!(fields.next(), Some("kB"), "{value}");
+                assert!(fields.next().is_none(), "{value}");
+                memory
+            })
+            .collect();
+        assert_eq!(memory.len(), 1, "{stdout}");
+        memory[0]
     }
 
     fn assert_helper_success(output: &Output) {
