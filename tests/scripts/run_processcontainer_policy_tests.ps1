@@ -830,10 +830,15 @@ if ($facts.nativeCaptureAvailable) {
         throw 'Permissive capture did not emit the security warning end to end.'
     }
     $retainedRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\MXC\capture-denials\retained'
-    $expiredEtl, $report, $lockedEtl, $sentinel = 'expired\capture.etl', 'expired\denials.json',
-        'locked\capture.etl', 'no-etl\sentinel.txt' | ForEach-Object { Join-Path $retainedRoot $_ }
-    foreach ($path in $expiredEtl, $report, $lockedEtl, $sentinel) {
+    $expiredEtl, $report, $lockedEtl, $sentinel, $unprotectedEtl = 'expired\capture.etl', 'expired\denials.json',
+        'locked\capture.etl', 'no-etl\sentinel.txt', 'unprotected\capture.etl' | ForEach-Object { Join-Path $retainedRoot $_ }
+    foreach ($path in $expiredEtl, $report, $lockedEtl, $sentinel, $unprotectedEtl) {
         (New-Item -ItemType File -Path $path -Value 'keep' -Force).LastWriteTime = (Get-Date).AddDays(-8)
+    }
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach ($run in 'expired', 'locked') {
+        $aclOutput = & icacls.exe (Join-Path $retainedRoot $run) /inheritance:r /grant:r "*${user}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "Could not protect retained run fixture: $aclOutput" }
     }
     (Get-Item -LiteralPath (Split-Path $sentinel -Parent)).LastWriteTime = (Get-Date).AddDays(-8)
     $emptyRun = Join-Path $retainedRoot 'empty'
@@ -847,7 +852,7 @@ if ($facts.nativeCaptureAvailable) {
     $expiryPointer = @($expiryResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
         ForEach-Object { $_ | ConvertFrom-Json })
     if ((Test-Path -LiteralPath $expiredEtl) -or -not (Test-Path -LiteralPath $emptyRun -PathType Container) -or $expiryPointer.Count -ne 1 -or $expiryPointer[0].etlPath -or
-        @($report, $lockedEtl, $sentinel | Where-Object { (Get-Content -LiteralPath $_ -Raw -ErrorAction SilentlyContinue) -cne 'keep' }).Count -or
+        @($report, $lockedEtl, $sentinel, $unprotectedEtl | Where-Object { (Get-Content -LiteralPath $_ -Raw -ErrorAction SilentlyContinue) -cne 'keep' }).Count -or
         $expiryResult.Stderr -notmatch 'could not expire retained ETLs at .*locked\\capture\.etl' -or
         -not (Test-Path -LiteralPath $expiryPointer[0].outputPath -PathType Leaf)) {
         throw 'Capture did not expire only the unlocked week-old ETL.'

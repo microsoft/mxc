@@ -2127,13 +2127,14 @@ fn remove_expired_retained_captures(retained_root: &Path) {
             .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE)
     };
     for entry in entries.flatten() {
-        let run = entry.path();
-        if !expired(&run.join("capture.etl")) {
+        if !expired(&entry.path().join("capture.etl")) {
             continue;
         }
-        let Ok(run) =
-            crate::mxc_common::filesystem_security::lock_owner_only_directory_path(&run, &[], 0)
-        else {
+        let Ok(run) = crate::mxc_common::filesystem_security::lock_owner_only_directory_path(
+            retained_root.path(),
+            &[entry.file_name().as_os_str()],
+            0,
+        ) else {
             continue;
         };
         let etl = run.path().join("capture.etl");
@@ -2551,6 +2552,12 @@ mod tests {
     }
 
     fn seed_aged_etl(etl: &Path, days: u64) {
+        seed_unprotected_aged_etl(etl, days);
+        crate::mxc_common::filesystem_security::set_owner_only_dacl(etl.parent().unwrap(), true)
+            .expect("protect run directory");
+    }
+
+    fn seed_unprotected_aged_etl(etl: &Path, days: u64) {
         std::fs::create_dir_all(etl.parent().unwrap()).expect("run directory");
         std::fs::write(etl, b"fake etl").expect("seed ETL");
         set_age(etl, days);
@@ -2573,6 +2580,11 @@ mod tests {
         let empty = retained_root.path().join("1234_empty");
         std::fs::create_dir(&empty).expect("empty run directory");
         set_age(&empty, 8);
+        let unprotected = retained_root
+            .path()
+            .join("1234_unprotected")
+            .join("capture.etl");
+        seed_unprotected_aged_etl(&unprotected, 8);
 
         remove_expired_retained_captures(retained_root.path());
 
@@ -2581,6 +2593,7 @@ mod tests {
         assert!(!lone.exists());
         assert!(lone.parent().unwrap().is_dir());
         assert!(empty.is_dir());
+        assert!(unprotected.is_file());
         assert_eq!(std::fs::read(kept).expect("read kept ETL"), b"fake etl");
     }
 
