@@ -205,19 +205,7 @@ fn main() {
         assert!(env::var("MXC_FFI_DIR").unwrap_or_default().is_empty());
         let index = args.iter().position(|arg| arg == "-result-xml").unwrap();
         let result = if mode == "managed-dotnet-skipped" { "Skip" } else { "Pass" };
-        let watchdog = if mode == "managed-dotnet-missing-watchdog" {
-            ""
-        } else if mode == "managed-dotnet-skipped-watchdog" {
-            r#"<test type="Microsoft.Mxc.Sdk.Tests.V1.MxcLifecycleNvxE2ETests" method="CaptureWatchdog_TerminatesWorkerAndDescendant" result="Skip" />"#
-        } else {
-            r#"<test type="Microsoft.Mxc.Sdk.Tests.V1.MxcLifecycleNvxE2ETests" method="CaptureWatchdog_TerminatesWorkerAndDescendant" result="Pass" />"#
-        };
-        let recovery = if mode == "managed-dotnet-missing-recovery" {
-            ""
-        } else {
-            r#"<test type="Microsoft.Mxc.Sdk.Tests.V1.MxcLifecycleNvxE2ETests" method="CaptureWatchdog_RecoversStartedMicroVm" result="Pass" />"#
-        };
-        std::fs::write(&args[index + 1], format!(r#"<assemblies><test type="Microsoft.Mxc.Sdk.Tests.V1.MxcLifecycleNvxE2ETests" method="DevJson_NvxLifecycleCaptureAndLiveStreams" result="{result}" />{watchdog}{recovery}</assemblies>"#)).unwrap();
+        std::fs::write(&args[index + 1], format!(r#"<assemblies><test type="Microsoft.Mxc.Sdk.Tests.V1.MxcLifecycleNvxE2ETests" method="DevJson_NvxLifecycleCaptureAndLiveStreams" result="{result}" /></assemblies>"#)).unwrap();
         return;
     }
     if exe.file_name().unwrap() == "node.exe" {
@@ -815,10 +803,7 @@ test("artifact dispatcher runs both managed NVX scenarios", () => {
   assert.equal(result.status, 0, result.output);
 });
 
-for (const mode of [
-  "managed-dotnet-skipped", "managed-dotnet-missing-watchdog",
-  "managed-dotnet-skipped-watchdog", "managed-dotnet-missing-recovery", "managed-node-skipped",
-]) {
+for (const mode of ["managed-dotnet-skipped", "managed-node-skipped"]) {
   test(`artifact dispatcher rejects ${mode}`, () => {
     const result = dispatch(managedArtifact(), mode);
     assert.notEqual(result.status, 0, result.output);

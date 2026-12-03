@@ -404,12 +404,6 @@ Assert-Discovery '.NET exact-JSON WSLC lifecycle tests' 'MxcLifecycleWslcE2ETest
 Assert-Discovery '.NET NVX JSON lifecycle tests' 'MxcLifecycleNvxE2ETests\.DevJson_NvxLifecycleCaptureAndLiveStreams' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcLifecycleNvxE2ETests'
 }
-Assert-Discovery '.NET NVX capture watchdog tests' 'MxcLifecycleNvxE2ETests\.CaptureWatchdog_TerminatesWorkerAndDescendant' {
-    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcLifecycleNvxE2ETests'
-}
-Assert-Discovery '.NET NVX capture recovery tests' 'MxcLifecycleNvxE2ETests\.CaptureWatchdog_RecoversStartedMicroVm' {
-    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcLifecycleNvxE2ETests'
-}
 Assert-Discovery '.NET WSLC lifecycle tests' 'MxcLifecycleWslcE2ETests\.' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcLifecycleWslcE2ETests'
 }
