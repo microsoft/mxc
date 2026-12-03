@@ -1,15 +1,26 @@
 {
-    "$schema": "../../schemas/stable/mxc-config.schema.1.0.0.json",
-    "version": "1.0.0",
+    "$schema": "../../schemas/dev/mxc-config.schema.1.1.0-alpha.json",
+    "version": "1.1.0-alpha",
     "containment": "seatbelt",
     "process": {
-        "commandLine": "echo 'GUI access enabled \u2014 custom GUI apps can create windows under this profile'"
+        "commandLine": "/usr/bin/osascript -l JavaScript -e \"ObjC.import('AppKit'); var app = $.NSApplication.sharedApplication; app.setActivationPolicy($.NSApplicationActivationPolicyAccessory); var w = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, 400, 200), $.NSWindowStyleMaskTitled, $.NSBackingStoreBuffered, false); w.title = 'Hello from MXC'; w.center; w.orderFrontRegardless; w.display; $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(3)); console.log(w.windowNumber > 0 ? 'GUI_WINDOW_OK' : 'GUI_WINDOW_FAILED'); w.close\"",
+        "timeout": 30000
     },
     "ui": {
-        "disable": false,
-        "clipboard": "all"
+        "disable": false
     },
     "seatbelt": {
-        "guiAccess": true
+        "customMachLookups": {
+            "allow": [
+                "com.apple.CARenderServer",
+                "com.apple.hiservices-xpcservice",
+                "com.apple.windowmanager.server"
+            ]
+        },
+        "customIoKits": {
+            "allow": [
+                "IOSurfaceRootUserClient"
+            ]
+        }
     }
 }
