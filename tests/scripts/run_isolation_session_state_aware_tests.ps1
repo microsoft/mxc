@@ -42,6 +42,11 @@
     Explicitly disables request opt-in to prove Required collection ignores it.
     Records each request's contract for descriptor-keyword assertions.
 
+.PARAMETER TelemetryExecutors
+    Used with -TelemetryResultsPath. Receives every wxc-exec process the
+    telemetry lifecycles start, with its handle open, so that no later executor
+    gets the same process ID. The caller disposes them.
+
 .EXAMPLE
     .\run_isolation_session_state_aware_tests.ps1
     .\run_isolation_session_state_aware_tests.ps1 -WxcExePath C:\test\wxc-exec.exe -ConfigDir C:\test\tests\configs
@@ -51,7 +56,8 @@ param(
     [string]$WxcExePath,
     [string]$ConfigDir,
     [string]$TelemetryResultsPath,
-    [switch]$TelemetryKeywords
+    [switch]$TelemetryKeywords,
+    [Collections.Generic.List[Diagnostics.Process]]$TelemetryExecutors
 )
 
 $ErrorActionPreference = "Stop"
@@ -59,7 +65,8 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if ($TelemetryResultsPath -and
     ($env:MXC_TEST_LOCALAPPDATA_OVERRIDE_OWNER_PID -ne "$PID" -or
      $env:MXC_TEST_POLICY_KEY_OVERRIDE_OWNER_PID -ne "$PID" -or
-     -not $env:MXC_TEST_LOCALAPPDATA_OVERRIDE -or -not $env:MXC_TEST_POLICY_KEY_OVERRIDE)) {
+     -not $env:MXC_TEST_LOCALAPPDATA_OVERRIDE -or -not $env:MXC_TEST_POLICY_KEY_OVERRIDE -or
+     $null -eq $TelemetryExecutors)) {
     throw 'Run lifecycle telemetry through run_telemetry_etw_smoke_test.ps1 -IsolationSessionLifecycle for isolated consent and policy.'
 }
 
@@ -309,6 +316,7 @@ function Invoke-StateAware {
             -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile `
             -NoNewWindow -PassThru
         $null = $proc.Handle
+        if ($null -ne $TelemetryExecutors) { $TelemetryExecutors.Add($proc) }
         if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
             Stop-Process -Id $proc.Id -Force
             $proc.WaitForExit()
