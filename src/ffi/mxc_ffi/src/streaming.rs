@@ -17,7 +17,9 @@
 //!   [`mxc_sandbox_free`] (which kills the child tree if still running).
 //!   [`mxc_spawn_extended_json`] takes a stdio mode; with
 //!   [`MXC_SPAWN_STDIO_INHERIT`] the process uses the caller's own stdio and
-//!   has no streams to take.
+//!   has no streams to take. [`MXC_SPAWN_STDIO_MERGED_PIPES`] gives ProcessContainer
+//!   a shared stdout/stderr pipe, exposed as stdout; stderr is absent, including
+//!   a zero `stderr_handle` when taking native stdio on Windows.
 //! - [`mxc_sandbox_take_stdin`] / [`mxc_sandbox_take_stdout`] /
 //!   [`mxc_sandbox_take_stderr`] each hand out a **separate** opaque stream
 //!   handle (`*mut MxcWriteStream` / `*mut MxcReadStream`) the first time they
@@ -77,9 +79,9 @@ use mxc_sdk::v1::{
 
 use crate::{
     alloc_cstring, cstr_to_str, status_from_error_code, MxcErrorDetail, MXC_SPAWN_STDIO_INHERIT,
-    MXC_SPAWN_STDIO_PIPES, MXC_STATUS_BACKEND_ERROR, MXC_STATUS_BACKEND_UNAVAILABLE,
-    MXC_STATUS_INVALID_UTF8, MXC_STATUS_MALFORMED_REQUEST, MXC_STATUS_NULL_ARGUMENT,
-    MXC_STATUS_PANIC, MXC_STATUS_SUCCESS,
+    MXC_SPAWN_STDIO_MERGED_PIPES, MXC_SPAWN_STDIO_PIPES, MXC_STATUS_BACKEND_ERROR,
+    MXC_STATUS_BACKEND_UNAVAILABLE, MXC_STATUS_INVALID_UTF8, MXC_STATUS_MALFORMED_REQUEST,
+    MXC_STATUS_NULL_ARGUMENT, MXC_STATUS_PANIC, MXC_STATUS_SUCCESS,
 };
 
 // ---------------------------------------------------------------------------
@@ -436,7 +438,7 @@ pub unsafe extern "C" fn mxc_spawn_json(
     unsafe { finish_spawn(outcome, out_handle, out_error) }
 }
 
-/// [`mxc_spawn_json`] with `stdio` set to [`MXC_SPAWN_STDIO_PIPES`] or [`MXC_SPAWN_STDIO_INHERIT`].
+/// [`mxc_spawn_json`] with `stdio` set to [`MXC_SPAWN_STDIO_PIPES`], [`MXC_SPAWN_STDIO_INHERIT`], or [`MXC_SPAWN_STDIO_MERGED_PIPES`].
 ///
 /// # Safety
 /// As for [`mxc_spawn_json`].
@@ -463,6 +465,7 @@ pub unsafe extern "C" fn mxc_spawn_extended_json(
         let stdio = match stdio {
             MXC_SPAWN_STDIO_PIPES => SpawnStdio::Pipes,
             MXC_SPAWN_STDIO_INHERIT => SpawnStdio::Inherit,
+            MXC_SPAWN_STDIO_MERGED_PIPES => SpawnStdio::MergedPipes,
             _ => {
                 return Err((
                     MXC_STATUS_MALFORMED_REQUEST,
@@ -1849,10 +1852,11 @@ mod tests {
     #[test]
     fn spawn_extended_validates_stdio_and_reports_request_errors() {
         let request = CString::new("{ not json").unwrap();
-        for (stdio, expected) in [
-            (MXC_SPAWN_STDIO_PIPES, MXC_STATUS_MALFORMED_REQUEST),
-            (MXC_SPAWN_STDIO_INHERIT, MXC_STATUS_MALFORMED_REQUEST),
-            (2, MXC_STATUS_MALFORMED_REQUEST),
+        for (stdio, unknown_mode) in [
+            (MXC_SPAWN_STDIO_PIPES, false),
+            (MXC_SPAWN_STDIO_INHERIT, false),
+            (MXC_SPAWN_STDIO_MERGED_PIPES, false),
+            (3, true),
         ] {
             let mut handle: *mut MxcSandbox = ptr::null_mut();
             let mut err = MxcErrorDetail::none();
@@ -1861,9 +1865,18 @@ mod tests {
             let status = unsafe {
                 mxc_spawn_extended_json(request.as_ptr(), 0, stdio, &mut handle, &mut err)
             };
-            assert_eq!(status, expected, "stdio {stdio}");
+            assert_eq!(status, MXC_STATUS_MALFORMED_REQUEST, "stdio {stdio}");
             assert!(handle.is_null());
             assert!(!err.message_utf8.is_null());
+            // SAFETY: the entry point filled this owned error string.
+            let message = unsafe { std::ffi::CStr::from_ptr(err.message_utf8) }
+                .to_str()
+                .unwrap();
+            assert_eq!(
+                message.contains("unknown stdio mode"),
+                unknown_mode,
+                "{message}"
+            );
 
             // SAFETY: `err` was filled by the entry point and not yet freed.
             unsafe { crate::mxc_error_detail_free(&mut err) };

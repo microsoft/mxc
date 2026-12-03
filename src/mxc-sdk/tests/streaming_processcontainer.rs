@@ -120,6 +120,141 @@ fn inherited_stdio_processcontainer_uses_caller_stdio() {
 }
 
 #[test]
+fn merged_pipes_rejects_unsupported_backends_before_launch() {
+    use mxc_sdk::v1::dev::{self, SpawnExtendedJsonOptions};
+    use mxc_sdk::v1::{ErrorCode, SpawnStdio};
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let executed = workspace.path().join("executed.txt");
+    for backend in ["bubblewrap", "seatbelt", "lxc", "wslc", "isolation_session"] {
+        let request = serde_json::json!({
+            "version": "1.0.0",
+            "containment": backend,
+            "process": {
+                "commandLine": format!("cmd.exe /d /c echo executed>\"{}\"", executed.display()),
+            },
+            "network": {
+                "egress": { "default": "allow" },
+                "ingress": { "default": "allow", "hostLoopback": "allow" },
+            },
+        })
+        .to_string();
+        let mut options = SpawnExtendedJsonOptions::default();
+        options.stdio = SpawnStdio::MergedPipes;
+        let error = dev::spawn_with_extended_options_json(&request, options)
+            .err()
+            .expect("unsupported backend must reject merged pipes");
+        assert_eq!(
+            error.code,
+            ErrorCode::UnsupportedContainment,
+            "{backend}: {error}"
+        );
+        assert!(error.message.contains("merged-stdio"), "{error}");
+        assert!(!executed.exists(), "rejected request launched its workload");
+    }
+}
+
+#[test]
+#[ignore = "requires a PSEC-capable Windows host"]
+fn merged_pipes_processcontainer_preserves_order_and_stdin_eof() {
+    use mxc_sdk::v1::dev::{self, SpawnExtendedJsonOptions};
+    use mxc_sdk::v1::{spawn_with_extended_options, SpawnExtendedOptions, SpawnStdio};
+    use std::io::{Read, Write};
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let windows = std::env::var("SystemRoot").expect("Windows directory");
+    let writes = (1..=64)
+        .map(|i| format!("echo out-{i}& echo err-{i} 1>&2"))
+        .collect::<Vec<_>>()
+        .join("& ");
+    let command = format!("cmd.exe /d /c \"more & {writes}& exit /b 7\"");
+    for api in ["typed", "json", "native"] {
+        let mut process = if api == "typed" {
+            let request = ContainerRequest {
+                containment: Containment::ProcessContainer(ProcessContainerConfig::default()),
+                working_directory: Some(workspace.path().to_string_lossy().into_owned()),
+                filesystem: Some(FilesystemPolicy {
+                    readwrite_paths: vec![workspace.path().to_string_lossy().into_owned()],
+                    readonly_paths: vec![windows.clone()],
+                    ..Default::default()
+                }),
+                timeout_ms: Some(30_000),
+                ..ContainerRequest::new(&command)
+            };
+            let mut options = SpawnExtendedOptions::default();
+            options.stdio = SpawnStdio::MergedPipes;
+            spawn_with_extended_options(request, options).expect("spawn merged typed request")
+        } else {
+            let request = serde_json::json!({
+                "version": "1.0.0",
+                "containment": "processcontainer",
+                "process": { "commandLine": command, "timeout": 30000, "cwd": workspace.path() },
+                "filesystem": { "readwritePaths": [workspace.path()], "readonlyPaths": [windows] },
+            })
+            .to_string();
+            let mut options = SpawnExtendedJsonOptions::default();
+            options.stdio = SpawnStdio::MergedPipes;
+            dev::spawn_with_extended_options_json(&request, options)
+                .expect("spawn merged JSON request")
+        };
+        assert!(process.stderr_closer().is_none());
+        let (mut stdin, mut stdout): (Box<dyn Write + Send>, Box<dyn Read + Send>) =
+            if api == "native" {
+                let stdio = process
+                    .take_native_stdio()
+                    .expect("native stdio")
+                    .expect("pipes");
+                assert!(stdio.stderr.is_none());
+                assert!(process.take_native_stdio().unwrap().is_none());
+                assert!(process.take_stdin().is_none());
+                assert!(process.take_stdout().is_none());
+                (
+                    Box::new(std::fs::File::from(stdio.stdin.expect("native stdin"))),
+                    Box::new(std::fs::File::from(stdio.stdout.expect("native stdout"))),
+                )
+            } else {
+                let stdin = process.take_stdin().expect("stdin");
+                let stdout = process.take_stdout().expect("merged stdout");
+                assert!(process.take_stdin().is_none());
+                assert!(process.take_stdout().is_none());
+                (stdin, stdout)
+            };
+        assert!(process.take_stderr().is_none());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = String::new();
+            let result = stdout.read_to_string(&mut output).map(|_| output);
+            let _ = sender.send(result);
+        });
+        stdin.write_all(b"ping-pong\r\n").expect("write input");
+        drop(stdin);
+        let output = receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("merged output must reach EOF without waiting or dropping the process")
+            .expect("read merged output");
+        let mut expected = vec!["ping-pong".to_string()];
+        for i in 1..=64 {
+            expected.extend([format!("out-{i}"), format!("err-{i}")]);
+        }
+        assert_eq!(
+            output
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>(),
+            expected,
+            "{api}"
+        );
+        assert_eq!(
+            process.wait().expect("wait"),
+            WaitResult::Exited(7),
+            "{api}"
+        );
+        assert_eq!(process.try_wait().expect("poll exited process"), Some(7));
+    }
+}
+
+#[test]
 #[ignore = "requires a PSEC-capable Windows host"]
 fn dev_json_processcontainer_capture_and_pipes() {
     use mxc_sdk::v1::dev::{self, JsonOptions};

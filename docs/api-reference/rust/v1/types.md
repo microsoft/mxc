@@ -789,8 +789,16 @@ This enum is `#[non_exhaustive]` so it can gain modes in V1.
 pub enum SpawnStdio {
   Pipes, // default
   Inherit,
+  MergedPipes,
 }
 ```
+
+`MergedPipes` is supported only by ProcessContainer. Stdin is writable and
+stdout and stderr share one pipe. `MxcProcess::take_stdout()` reads that pipe;
+`take_stderr()` returns `None`. Output follows the order of writes to the
+shared pipe, not the order of application calls that may buffer output.
+Other backends return `ErrorCode::UnsupportedContainment` before creating a
+container. Unlike PTY output, this is an ordinary pipe with no terminal processing.
 
 
 ## `mxc_sdk::v1::SpawnExtendedOptions`

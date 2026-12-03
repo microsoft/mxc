@@ -206,6 +206,11 @@ acceptance, strict creation with read-only enforcement, an unrelated writable
 control, and changed-request reuse with the original inferred working directory.
 The test supplies its own observations; injected native outcomes in the backend
 tests cover refusal capture and native-attempt counts.
+The Rust merged-pipes scenario covers typed and JSON extended spawning,
+alternating stdout/stderr write order, stdin EOF, caller-owned native pipe
+transfer, and output EOF while the process handle remains live. The bundle
+builder requires discovery and the ProcessContainer dispatcher requires execution.
+Unsupported-backend rejection runs in the same suite before any workload launch.
 The network and policy suites delegate their focused loopback and enumeration
 checks to standalone native runners. These retain the host controls and
 enforcement assertions; enumeration also checks live request-probe agreement
@@ -603,6 +608,13 @@ writes. The original read-only scenarios remain required on every PSEC host.
 The dispatcher enables `MXC_E2E_PSEC_CAPABLE_HOST` for the .NET
 `MxcProcessTests` and `DevEntryPointTests` and runs the Node public `run`,
 `spawn`, and tool-discovery filesystem integration cases.
+Bundle discovery and scheduled results require
+`NativeMergedPipes_PreservesOrderAndStdinEof` in the existing .NET suite.
+It calls the C ABI with merged stdio, transfers native pipe handles, checks
+that stderr has no separate handle, verifies alternating stdout/stderr order
+and stdin EOF, reads output EOF before waiting or freeing the sandbox, and
+checks the exit code. Missing, skipped or failed execution fails validation;
+the ignored Rust C ABI case is supplemental.
 The .NET prepared-filesystem scenario creates an owner-only workspace beneath
 a parent with inheritable AppContainer write access, so ambient grants cannot
 bypass its read-only assertions during strict `run` and `spawn`.

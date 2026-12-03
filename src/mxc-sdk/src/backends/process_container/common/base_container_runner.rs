@@ -648,15 +648,15 @@ impl BaseContainerRunner {
 
     /// Set up and launch the BaseContainer child, returning a [`BaseChild`] the
     /// caller runs to completion (blocking) or wraps in a streaming handle. When
-    /// `capture` is set the child's stdio is wired to pipes the caller drives
-    /// (the streaming path); otherwise the child inherits the parent's std
-    /// handles / console (the run-to-completion path).
+    /// stdio is piped the caller drives the streams; otherwise the child
+    /// inherits the parent's standard handles / console.
     fn spawn_base(
         &mut self,
         request: &ExecutionRequest,
         logger: &mut Logger,
-        capture: bool,
+        stdio: StdioMode,
     ) -> Result<BaseChild, ScriptResponse> {
+        let capture = matches!(stdio, StdioMode::Pipes | StdioMode::MergedPipes);
         let _ = writeln!(
             logger,
             "{EMOJI_SECTION} SECTION: Backend runner 'BaseContainer'"
@@ -763,7 +763,7 @@ impl BaseContainerRunner {
 
         // Capture pipe read-ends (parent side) kept alive until after the wait;
         // child-side ends kept alive until after process creation.
-        let mut capture_reads: Option<(OwnedHandle, OwnedHandle)> = None;
+        let mut capture_reads: Option<(OwnedHandle, Option<OwnedHandle>)> = None;
         let mut capture_child_ends: Vec<OwnedHandle> = Vec::new();
         // Parent's stdin write-end; in capture mode it is handed to the caller
         // so they can write to the child.
@@ -779,18 +779,25 @@ impl BaseContainerRunner {
                     Ok(p) => p,
                     Err(e) => return Err(ScriptResponse::error(&format!("stdout pipe: {e}"))),
                 };
-                let (stderr_read, stderr_write) = match create_std_pipes(true) {
-                    Ok(p) => p,
-                    Err(e) => return Err(ScriptResponse::error(&format!("stderr pipe: {e}"))),
-                };
-
                 h_stdin = stdin_read.get();
                 h_stdout = stdout_write.get();
-                h_stderr = stderr_write.get();
+                // Merged: one pipe carries both streams, so the caller reads
+                // them in the order the child wrote them.
+                let stderr_read = if stdio == StdioMode::MergedPipes {
+                    h_stderr = h_stdout;
+                    None
+                } else {
+                    let (stderr_read, stderr_write) = match create_std_pipes(true) {
+                        Ok(p) => p,
+                        Err(e) => return Err(ScriptResponse::error(&format!("stderr pipe: {e}"))),
+                    };
+                    h_stderr = stderr_write.get();
+                    capture_child_ends.push(stderr_write);
+                    Some(stderr_read)
+                };
 
                 capture_child_ends.push(stdin_read);
                 capture_child_ends.push(stdout_write);
-                capture_child_ends.push(stderr_write);
                 captured_stdin_write = Some(stdin_write);
                 capture_reads = Some((stdout_read, stderr_read));
             } else {
@@ -1095,7 +1102,7 @@ impl BaseContainerRunner {
         capture_child_ends.clear();
 
         let (stdout_read, stderr_read) = match capture_reads {
-            Some((out, err)) => (Some(out), Some(err)),
+            Some((out, err)) => (Some(out), err),
             None => (None, None),
         };
 
@@ -1359,10 +1366,7 @@ impl SandboxBackend for BaseContainerRunner {
         validate_common(request)?;
         self.validate(request)?;
 
-        // Pipes → capture pipes the caller drives; Inherit → the child inherits
-        // the binary's own std handles / console (a TTY when the binary has one).
-        let capture = stdio == StdioMode::Pipes;
-        let child = self.spawn_base(request, logger, capture)?;
+        let child = self.spawn_base(request, logger, stdio)?;
         Ok(Box::new(BaseContainerSandboxProcess::from_child(
             child, logger,
         )))

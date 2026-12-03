@@ -15,6 +15,18 @@ Meeting the Session Isolation build does not guarantee that isolation sessions
 are available; see
 [IsolationSession availability](../isolation-session/availability.md).
 
+## Merged output pipes
+
+The Rust V1 `spawn_with_extended_options` and
+`dev::spawn_with_extended_options_json` operations accept
+`SpawnStdio::MergedPipes`. The C ABI uses
+`mxc_spawn_extended_json` with `MXC_SPAWN_STDIO_MERGED_PIPES` (`2`).
+Both child output handles refer to one pipe, read as stdout; stderr is absent.
+Stdin and container cleanup responsibilities are unchanged. This mode needs
+only the normal ProcessContainer prerequisites above, not a newer PSEC API.
+Other backends reject it before container creation. The .NET and Node V1
+stdio options remain separate pipes or inherited streams.
+
 ## Learning Mode capture compatibility
 
 `processContainer.captureDenials` selects its capture provider by runtime

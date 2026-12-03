@@ -17,6 +17,7 @@ Attached execution in an existing container is not exposed by the V1 SDK.
 |---|---|---|---|
 | Capture stdout and stderr | `v1::run` | `v1::container::run_in_container` | `ExecutionResult` |
 | Live standard pipes | `v1::spawn` | `v1::container::spawn_in_container` | `MxcProcess` |
+| Live stdout and stderr in one pipe (ProcessContainer) | `v1::spawn_with_extended_options` with `SpawnStdio::MergedPipes` | — | `MxcProcess` |
 | Interactive terminal | `v1::spawn_with_pty` | `v1::container::spawn_in_container_with_pty` | `MxcPtyProcess` |
 | The caller's own stdin, stdout, and stderr | `v1::spawn_with_extended_options` with `SpawnStdio::Inherit` | — | `MxcProcess` |
 
@@ -39,6 +40,12 @@ stderr already are, such as a console, pseudo-console, or pipes the caller set
 up. MXC allocates no pipes or PTY, so the caller keeps ownership of its
 terminal handling. Inherit is supported by ProcessContainer, Bubblewrap, and
 Seatbelt.
+
+`SpawnStdio::MergedPipes` creates a writable stdin and one shared stdout/stderr
+pipe on ProcessContainer. Read the combined output from `take_stdout()`;
+`take_stderr()` returns `None`. Writes to the shared pipe retain their order;
+MXC cannot remove buffering performed by the workload itself. Other backends
+return `ErrorCode::UnsupportedContainment` before creating a container.
 
 ## Discovery and validation
 
@@ -292,6 +299,11 @@ Spawn a [ContainerRequest] with stdio and other controls chosen in `SpawnExtende
 With `SpawnStdio::Inherit` the returned `MxcProcess` has no streams to take;
 use it to wait for or kill the process. Backends other than ProcessContainer,
 Bubblewrap, and Seatbelt reject `Inherit` with `ErrorCode::UnsupportedContainment`.
+
+With `SpawnStdio::MergedPipes`, ProcessContainer connects both output handles
+to one pipe returned by `take_stdout()`, and `take_stderr()` returns `None`.
+Stdin and process ownership are unchanged. Other backends reject the mode with
+`ErrorCode::UnsupportedContainment` before creating a container.
 
 ```rust
 pub fn spawn_with_extended_options(

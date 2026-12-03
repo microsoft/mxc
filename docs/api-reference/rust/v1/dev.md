@@ -303,6 +303,12 @@ rather than switching to another I/O mode. `spawn_with_extended_options_json`
 with `SpawnStdio::Inherit` attaches the workload to the calling process's
 stdin, stdout, and stderr and supports ProcessContainer, Bubblewrap, and Seatbelt.
 
+`SpawnStdio::MergedPipes` is ProcessContainer-only. It creates writable stdin
+and a shared stdout/stderr pipe read through `take_stdout()`; `take_stderr()`
+returns `None`. This is a launch option, not an MXC request JSON field, and
+works with every supported ProcessContainer request contract. Other backends
+return `ErrorCode::UnsupportedContainment` before creating a container.
+
 Captured existing-container execution closes unused stdin automatically.
 With live execution, drop any stdin writer you take when the workload needs EOF.
 

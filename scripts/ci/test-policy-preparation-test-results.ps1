@@ -55,9 +55,17 @@ try {
     )
     foreach ($case in 'complete', 'missing-class', 'missing-method', 'skipped-native',
         'missing-native-large', 'missing-native-duplicate', 'unrelated-skipped', 'skipped-streaming',
-        'unrelated-streaming-skipped') {
+        'unrelated-streaming-skipped', 'missing-merged', 'skipped-merged', 'failed-merged') {
         $streamingResult = if ($case -eq 'skipped-streaming') { 'Skip' } else { 'Pass' }
         $rows = @("<test type='Ns.MxcProcessTests' method='DevJson_CapturesOutputAndStreamsInput' result='$streamingResult'/>")
+        if ($case -ne 'missing-merged') {
+            $mergedResult = switch ($case) {
+                'skipped-merged' { 'Skip' }
+                'failed-merged' { 'Fail' }
+                default { 'Pass' }
+            }
+            $rows += "<test type='Ns.MxcProcessTests' method='NativeMergedPipes_PreservesOrderAndStdinEof' result='$mergedResult'/>"
+        }
         if ($case -eq 'unrelated-streaming-skipped') {
             $rows += "<test type='Ns.MxcProcessTests' method='AnotherStreamingTest' result='Skip'/>"
         }
@@ -84,7 +92,8 @@ try {
         Set-Content -LiteralPath $xunit -Value (
             '<assemblies><assembly><collection>' + ($rows -join '') + '</collection></assembly></assemblies>')
         $failure = Get-XunitSuiteFailure -ResultXml $xunit -Classes 'MxcProcessTests' -RejectSkipped `
-            -RequiredMethods 'DevJson_CapturesOutputAndStreamsInput'
+            -RequiredMethods @('DevJson_CapturesOutputAndStreamsInput',
+                'NativeMergedPipes_PreservesOrderAndStdinEof')
         if (-not $failure) {
             $failure = Get-XunitSuiteFailure -ResultXml $xunit -Classes 'DevEntryPointTests' `
                 -RequiredMethods $methods -RequiredTestNames $requiredNativeRows
@@ -93,7 +102,7 @@ try {
             throw "Unexpected .NET native preparation gate for ${case}: $failure"
         }
     }
-    Write-Host 'Policy preparation result gates passed (19 cases).'
+    Write-Host 'Policy preparation and streaming result gates passed.'
 }
 finally {
     Remove-Item -LiteralPath $directory -Recurse -Force
