@@ -80,6 +80,8 @@ The `"ui"` section is a sibling of `"processContainer"`, `"filesystem"`, `"netwo
 **When `false`:**
 - The process retains GUI capability — other fields control what it can do.
 
+`STATUS_DLL_INIT_FAILED` (`0xC0000142`) is not always this mitigation. Stock MSYS2 and Cygwin programs, including Git Bash, abort with that code because they create a session directory in `\BaseNamedObjects`, which an AppContainer cannot do. Enabling UI does not fix that. When the command looks like one of those runtimes, the ProcessContainer launch diagnostic names the object-namespace failure instead of telling you to set `ui.disable` to false. If UI is already enabled and the command is not one of those runtimes, the diagnostic says so and does not repeat the Win32k remedy.
+
 ---
 
 ### `clipboard`
