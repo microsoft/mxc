@@ -13,75 +13,41 @@ versioning, repository-consistency, and SDK jobs. Repository consistency also
 checks that `mxc-sdk` is the only Rust release crate and has a valid package
 name, version, description, repository, and license.
 
-`W365.Node.Fixture.Build.Job.yml` compiles the isolated Windows Node fixture
-library once on `windows-latest` alongside shipping builds. Node 24 and 26
-integration jobs download the same DLL rather than repeating Cargo setup and
-compilation after packaging. Both versions still run the complete fixture.
-The caller forwards the producer result, and Windows consumers fail before
-testing if it did not succeed, including when a previous run attempt left an
-artifact behind. Unix integration jobs retain their existing native builds.
+`Build.Windows.Shared.Job.yml` builds Windows production binaries once per
+native architecture. Artifact validation and `Test.Windows.Job.yml` reuse its
+same-run Cargo snapshots in parallel. The unfiltered release workspace suites
+build their module-lifetime fixture, require its DLL and PDB, then run the
+x64-only minimal-feature NVX gate. Production failures, cancellations and skips
+fail the workspace aggregate, including reruns with retained artifacts.
+See [shared Windows builds](ci-validation-infrastructure.md#shared-windows-builds)
+for cache ownership, snapshot validation and local checks.
 
-Native W365 loopback TLS fixtures run in parallel through
-`W365.Fixture.Test.Job.yml`, not in the binary build jobs. They retain the same
-Windows, Linux and macOS host coverage and require every named scenario to
-pass. The aggregate check is `w365-fixture-tests / W365 fixtures`; packaging
-does not depend on it. See the [fixture coverage and required-check rollout
-instructions](ci-validation-infrastructure.md#offline-tls-fixtures).
+Telemetry-component checks run alongside artifact validation after production.
+`windows / Windows validation` requires both artifact and telemetry validation
+before npm packaging or scheduled backend validation. Packaging does not wait
+for workspace or W365 fixture suites; those have separate required checks.
 
-Windows release workspace suites run independently through
-`Test.Windows.Job.yml` on native x64 and ARM64 hosts. `Build.Windows.Shared.Job.yml`
-first builds the production executor and sidecars once per architecture.
-The workspace suites build the module-lifetime example through their
-unfiltered `cargo test` invocation and require its DLL and PDB before the
-subsequent minimal-feature NVX gate. The workspace dependency cache uses
-the shared namespace `windows-tests-<target>-v2-test`.
-The x64 production build regenerates `hyperlight-host`
-surrogate assets after cache restoration and before building. Those generated
-files are absent from dependency caches, so restoring compiled metadata alone
-is insufficient.
-Artifact validation and workspace tests download that same-run Cargo snapshot,
-including source timestamps and build-script outputs, so compatible compilation
-can be reused rather than repeated. Snapshots are kept for one day.
-Workspace and artifact-validation consumers keep separate architecture-specific
-caches of compiled external dependencies. These cover example, workspace-test,
-minimal-feature, filesystem-probe, NVX-staging, and debug-executor builds.
-They complement the production snapshot: registry-only caching would download
-source archives but still recompile these dependency variants.
-Workspace crates and test executables are not added to that dependency cache.
-The transfer contains a Zstandard-compressed PAX archive and a JSON metadata
-sidecar bound to the archive's SHA-256 checksum. Upload stores the compressed
-bytes without compressing them again. Restore validates the metadata and
-checksum before extracting once; it does not scan the compressed archive to
-find metadata.
-Version-resource build scripts also watch Git HEAD and its referenced ref.
-Snapshots record hashes and timestamps for those inputs, not their contents.
-Restore rejects mismatched Git inputs and restores timestamps only after
-checking the existing files, without replacing Git references or configuration.
-Make `windows-build / Shared Windows build` a required status check when
-rolling out shared compilation, so failed producers block merging even when
-their consumers cannot start.
-Each workspace lane checks that production succeeded and runs the full
-unfiltered workspace tests with its existing release features.
-Failed, skipped or cancelled production results
-fail the workspace aggregate even if an earlier run attempt left artifacts.
-Cargo's normal example compilation in that full suite is unchanged, as is the
-minimal-feature NVX gate that runs afterward. The suites
-retain their release W365 cases as well as the separate debug fixture coverage.
-Packaging does not wait for workspace tests; make
-`windows-workspace-tests / Windows workspace tests` a required status check
-before merging the job extraction. The NVX module-lifetime gate follows its
-example into the workspace suite. The existing Windows build checks retain
-their focused telemetry, filesystem-probe, NVX artifact, and package validation.
+Native W365 TLS fixtures run independently on Windows, Linux and macOS.
+`W365.Node.Fixture.Build.Job.yml` also builds one isolated Windows DLL for both
+Node 24 and 26 integration lanes. Each runs the complete fixture and rejects an
+unsuccessful producer; Unix lanes build their own fixtures. See
+[offline TLS fixtures](ci-validation-infrastructure.md#offline-tls-fixtures)
+for coverage, isolation, prerequisites and failure remedies.
 
-Run `node --test scripts/tests/cargo-build-snapshot.test.js` to check raw and
-compressed snapshot reuse locally; `tar` must support Zstandard compression.
-The regression builds a small crate with a build script,
-deletes its output, changes its source timestamp to simulate a fresh checkout,
-changes Git HEAD's timestamp, restores the snapshot, and requires Cargo to
-reuse the existing compilation. It also checks that a mismatched checkout is
-rejected without overwriting its Git references or source files, and that
-archive corruption is rejected before extraction.
-Repository-consistency CI runs the same check.
+### Required status checks
+
+Merge workflow definitions before updating the repository ruleset. Require
+these aggregate checks alongside the existing required checks:
+
+- `windows-build / Shared Windows build`
+- `windows / Windows validation`
+- `windows-workspace-tests / Windows workspace tests`
+- `w365-fixture-tests / W365 fixtures`
+
+Until that update, a failed independent suite can fail the workflow without
+being independently merge-blocking.
+
+### Host-only validation
 
 Windows builds first run host-only regression checks for loopback command
 quoting and native-process output capture. These verify direct and
@@ -100,19 +66,13 @@ not an intermediate command shell.
 
 ### Telemetry component build checks
 
-The Windows workflow also runs a separate `Telemetry component` check on native
-x64 and arm64 hosts. It checks that the default release build loads the bundled
-signed DLL, an empty component path builds without routing, and a tampered DLL
-fails Authenticode verification. Each failure fails the check.
-These jobs also run the consent and policy unit suites in release mode with
-default features, once per architecture, using their existing Cargo target
-directory. The commands retain the same profile and feature configuration as
-the artifact lane; moving them avoids blocking artifact publication on this
-separate test compilation.
-
-Make `windows / Windows validation` a required status check when rolling out
-this split. It fails unless both artifact validation and both telemetry host
-lanes succeed. Existing artifact and workspace check names stay unchanged.
+`Build.Windows.Job.yml` runs native x64/ARM64 telemetry-component jobs alongside
+artifact validation after shared production. They verify bundled signed-DLL
+loading, empty-path builds and rejection of tampered DLLs, then run default-feature
+release consent/policy suites once per architecture. The final
+`windows / Windows validation` aggregate requires both telemetry and artifact
+success, including rejection of failed, cancelled or skipped dependencies.
+Telemetry checks are named `windows / Telemetry component (<arch>)`.
 
 Run locally on Windows from the repository root:
 
