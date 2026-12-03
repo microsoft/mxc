@@ -363,21 +363,7 @@ fn run_state_aware_typed(
 /// `unsupported_phase`.
 pub fn exec_state_aware(
     parsed: ParsedStateAwareRequest,
-    wslc_stdin: bool,
-) -> Result<Box<dyn SandboxProcess>, MxcError> {
-    exec_state_aware_with_buffered_mode(parsed, wslc_stdin, false)
-}
-
-fn exec_state_aware_buffered(
-    parsed: ParsedStateAwareRequest,
-) -> Result<Box<dyn SandboxProcess>, MxcError> {
-    exec_state_aware_with_buffered_mode(parsed, false, true)
-}
-
-fn exec_state_aware_with_buffered_mode(
-    parsed: ParsedStateAwareRequest,
     _wslc_stdin: bool,
-    _buffered_output: bool,
 ) -> Result<Box<dyn SandboxProcess>, MxcError> {
     let backend = resolve_backend(&parsed)?;
     crate::mxc_engine::experimental::require_experimental_optin(
@@ -439,7 +425,7 @@ fn exec_state_aware_with_buffered_mode(
         #[cfg(all(target_os = "windows", target_arch = "x86_64", feature = "microvm"))]
         crate::mxc_common::models::ContainmentBackend::MicroVm => {
             let bound = crate::mxc_common::state_aware_binding::bind_microvm(parsed)?;
-            crate::backend_modules::nvx::state_aware::dispatch_exec(bound, _buffered_output)
+            crate::backend_modules::nvx::state_aware::dispatch_exec(bound)
         }
         #[cfg(not(all(target_os = "windows", feature = "wslc")))]
         crate::mxc_common::models::ContainmentBackend::Wslc => Err(wslc_unavailable()),
@@ -452,6 +438,12 @@ fn exec_state_aware_with_buffered_mode(
             backend
         ))),
     }
+}
+
+fn exec_state_aware_buffered(
+    parsed: ParsedStateAwareRequest,
+) -> Result<Box<dyn SandboxProcess>, MxcError> {
+    exec_state_aware(parsed, false)
 }
 
 /// Resolve `parsed`'s backend and run the `exec` phase with a caller-controlled PTY.

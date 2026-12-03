@@ -13,7 +13,7 @@ namespace Microsoft.Mxc.Sdk.Tests.V1;
 [Collection("MxcLiveHost")]
 public class MxcLifecycleNvxE2ETests
 {
-    private const int CaptureHalfLimit = 32 * 1024 * 1024;
+    private const int LargeOutputHalf = 32 * 1024 * 1024;
     private const string CaptureWorkerRecovery = "MXC_NVX_CAPTURE_WORKER_RECOVERY";
     private const string CaptureWorkerResult = "MXC_NVX_CAPTURE_WORKER_RESULT";
     private const string CaptureWorkerStall = "MXC_NVX_CAPTURE_WORKER_STALL";
@@ -79,10 +79,23 @@ public class MxcLifecycleNvxE2ETests
     {
         var options = new Dev.JsonOptions { Experimental = true };
         const string image = "mcr.microsoft.com/azurelinux/base/core:3.0";
-        var run = JsonSerializer.Serialize(new { version = "1.1.0-alpha", containment = "microvm", microvm = new { image }, process = new { commandLine = "printf 'NVX_ONESHOT\\n'", timeout = 30000 } });
-        var oneShot = await Dev.MxcContainer.RunJsonAsync(run, options, TestContext.Current.CancellationToken);
-        Assert.Equal(0, oneShot.ExitCode);
-        Assert.Contains("NVX_ONESHOT", oneShot.Stdout);
+        var stallAfterStart = Environment.GetEnvironmentVariable(CaptureWorkerStall) == "1";
+        if (!stallAfterStart)
+        {
+            var run = JsonSerializer.Serialize(new { version = "1.1.0-alpha", containment = "microvm", microvm = new { image }, process = new { commandLine = "printf 'NVX_ONESHOT\\n'", timeout = 30000 } });
+            var oneShot = await Dev.MxcContainer.RunJsonAsync(run, options, TestContext.Current.CancellationToken);
+            Assert.Equal(0, oneShot.ExitCode);
+            Assert.Contains("NVX_ONESHOT", oneShot.Stdout);
+            var largeCommand = $"head -c {LargeOutputHalf} /dev/zero | tr '\\000' a; head -c {LargeOutputHalf + 1} /dev/zero | tr '\\000' b >&2";
+            var largeRun = JsonSerializer.Serialize(new { version = "1.1.0-alpha", containment = "microvm", microvm = new { image }, process = new { commandLine = largeCommand, timeout = 0 } });
+            var largeOneShot = await Dev.MxcContainer.RunJsonAsync(largeRun, options, TestContext.Current.CancellationToken);
+            Assert.False(largeOneShot.TimedOut);
+            Assert.Equal(0, largeOneShot.ExitCode);
+            Assert.Equal(LargeOutputHalf, largeOneShot.Stdout.Length);
+            Assert.Equal(LargeOutputHalf + 1, largeOneShot.Stderr.Length);
+            Assert.Equal(-1, largeOneShot.Stdout.AsSpan().IndexOfAnyExcept('a'));
+            Assert.Equal(-1, largeOneShot.Stderr.AsSpan().IndexOfAnyExcept('b'));
+        }
         var provision = JsonSerializer.Serialize(new { version = "1.1.0-alpha", phase = "provision", containment = "microvm", microvm = new { image } });
         using var response = JsonDocument.Parse(await Dev.MxcLifecycle.ProvisionContainerJsonAsync(provision, options));
         var id = response.RootElement.GetProperty("result").GetProperty("sandboxId").GetString();
@@ -95,7 +108,7 @@ public class MxcLifecycleNvxE2ETests
             await PublishMarkerAsync(recoveryPath, id!, TestContext.Current.CancellationToken);
             await Dev.MxcLifecycle.StartContainerJsonAsync(Phase("start"), options);
             started = true;
-            if (Environment.GetEnvironmentVariable(CaptureWorkerStall) == "1")
+            if (stallAfterStart)
             {
                 var resultPath = Environment.GetEnvironmentVariable(CaptureWorkerResult) ??
                     throw new InvalidOperationException("The NVX capture worker has no result path.");
@@ -106,7 +119,7 @@ public class MxcLifecycleNvxE2ETests
             Assert.Equal(0, captured.ExitCode);
             Assert.Contains("NVX_CAPTURE", captured.Stdout);
             Assert.Contains("NVX_ERROR", captured.Stderr);
-            await RunCaptureBoundariesAsync(id!);
+            await RunLargeCaptureAsync(id!);
             using var process = await Dev.MxcLifecycle.SpawnInContainerJsonAsync(Exec("printf 'NVX_LIVE_OUT\\n'; printf 'NVX_LIVE_ERR\\n' >&2; sleep 3"), options, TestContext.Current.CancellationToken);
             using var stdout = new StreamReader(Assert.IsAssignableFrom<Stream>(process.StandardOutput));
             using var stderr = new StreamReader(Assert.IsAssignableFrom<Stream>(process.StandardError));
@@ -291,7 +304,7 @@ public class MxcLifecycleNvxE2ETests
         }
     }
 
-    private static async Task RunCaptureBoundariesAsync(string sandboxId)
+    private static async Task RunLargeCaptureAsync(string sandboxId)
     {
         var options = new Dev.JsonOptions { Experimental = true };
         var cancellationToken = TestContext.Current.CancellationToken;
@@ -302,48 +315,34 @@ public class MxcLifecycleNvxE2ETests
             sandboxId,
             process = new { commandLine = command, timeout },
         });
-        string Boundary(int stderrBytes) => Exec(
-            $"head -c {CaptureHalfLimit} /dev/zero && head -c {stderrBytes} /dev/zero >&2");
+        string LargeOutput(int stderrBytes) => Exec(
+            $"head -c {LargeOutputHalf} /dev/zero | tr '\\000' a; head -c {stderrBytes} /dev/zero | tr '\\000' b >&2");
 
-        async Task AssertBoundaryAsync(int stderrBytes, bool synchronous)
+        async Task AssertLargeOutputAsync(int stderrBytes, bool synchronous)
         {
-            var request = Boundary(stderrBytes);
+            var request = LargeOutput(stderrBytes);
             var result = synchronous
                 ? Dev.MxcLifecycle.RunInContainerJson(request, options)
                 : await Dev.MxcLifecycle.RunInContainerJsonAsync(request, options, cancellationToken);
             Assert.False(result.TimedOut);
             Assert.Equal(0, result.ExitCode);
-            Assert.Equal(CaptureHalfLimit, result.Stdout.Length);
+            Assert.Equal(LargeOutputHalf, result.Stdout.Length);
             Assert.Equal(stderrBytes, result.Stderr.Length);
-            Assert.Equal(-1, result.Stdout.AsSpan().IndexOfAnyExcept('\0'));
-            Assert.Equal(-1, result.Stderr.AsSpan().IndexOfAnyExcept('\0'));
+            Assert.Equal(-1, result.Stdout.AsSpan().IndexOfAnyExcept('a'));
+            Assert.Equal(-1, result.Stderr.AsSpan().IndexOfAnyExcept('b'));
         }
 
-        await AssertBoundaryAsync(CaptureHalfLimit - 1, synchronous: false);
-        await AssertBoundaryAsync(CaptureHalfLimit, synchronous: true);
-
-        var marker = $"/tmp/mxc-capture-{Guid.NewGuid():N}";
-        var started = $"{marker}-started";
-        var completed = $"{marker}-completed";
-        var command = $"printf started > {started}; " +
-            $"head -c {CaptureHalfLimit} /dev/zero; " +
-            $"head -c {CaptureHalfLimit + 1} /dev/zero >&2; " +
-            $"sleep 8; printf completed > {completed}";
-        var overflow = await Assert.ThrowsAsync<MxcException>(() =>
-            Dev.MxcLifecycle.RunInContainerJsonAsync(Exec(command), options, cancellationToken));
-        Assert.Equal(ErrorCode.BackendError, overflow.Code);
-        Assert.Contains("capture limit of 67108864 bytes exceeded", overflow.Message);
+        await AssertLargeOutputAsync(LargeOutputHalf + 1, synchronous: false);
+        await AssertLargeOutputAsync(LargeOutputHalf + 1, synchronous: true);
 
         var reused = await Dev.MxcLifecycle.RunInContainerJsonAsync(
-            Exec($"test -f {started} && sleep 10 && test ! -e {completed} && " +
-                $"printf completed > {completed} && test -f {completed} && " +
-                $"rm -f {started} {completed} && printf NVX_REUSED", 30000),
+            Exec("printf NVX_REUSED", 30000),
             options, cancellationToken);
         Assert.Equal(0, reused.ExitCode);
         Assert.Contains("NVX_REUSED", reused.Stdout);
 
         using var stream = await Dev.MxcLifecycle.SpawnInContainerJsonAsync(
-            Exec($"head -c {2 * CaptureHalfLimit + 1} /dev/zero"), options, cancellationToken);
+            Exec($"head -c {2 * LargeOutputHalf + 1} /dev/zero"), options, cancellationToken);
         using var output = Assert.IsAssignableFrom<Stream>(stream.StandardOutput);
         var wait = stream.WaitAsync(cancellationToken);
         var buffer = new byte[64 * 1024];
@@ -353,7 +352,7 @@ public class MxcLifecycleNvxE2ETests
         {
             total += count;
         }
-        Assert.Equal(2L * CaptureHalfLimit + 1, total);
+        Assert.Equal(2L * LargeOutputHalf + 1, total);
         Assert.Equal(0, (await wait).ExitCode);
     }
 }

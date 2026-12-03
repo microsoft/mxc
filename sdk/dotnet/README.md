@@ -42,11 +42,11 @@ var result = await MxcContainer.RunJsonAsync(
 Console.WriteLine(result.Stdout);
 ```
 
-For captured execution in an existing MicroVM container, the
-`V1.Dev.MxcLifecycle` methods limit combined stdout and stderr to 64 MiB.
-Live streams are not subject to this capture limit. See the
+MicroVM capture buffers stdout and stderr in host memory without a fixed MXC
+output limit. For large or untrusted output, use live streams and consume both
+streams concurrently. See the
 [MicroVM backend guide](https://github.com/microsoft/mxc/blob/main/docs/backends/nvx/nvx.md#output-timeout-and-cleanup)
-for overflow and cleanup behavior.
+for output and cleanup behavior.
 
 ## Run to completion
 

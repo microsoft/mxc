@@ -294,7 +294,7 @@ support, `run_json` returns `BackendUnavailable`, `spawn_json` returns
 `UnsupportedContainment`, and lifecycle functions return `UnsupportedPhase`.
 Missing runtime prerequisites on a supported build return `BackendUnavailable`.
 See the [MicroVM guide](https://github.com/microsoft/mxc/blob/main/docs/backends/nvx/nvx.md)
-for the 64 MiB capture limit, caller-owned streams, and sensitive
+for capture memory use, caller-owned streams, and sensitive
 `Error.details.nvxRecovery` information when provision succeeds but cleanup fails.
 
 Pipe and PTY spawns and existing-container capture require the selected
