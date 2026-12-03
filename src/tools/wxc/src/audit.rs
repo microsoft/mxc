@@ -247,6 +247,7 @@ fn move_new_file(
         "retained ETL",
         source,
         destination,
+        mxc_sdk::learning_mode_core::OutputAccess::Default,
     )
     .map_err(|error| {
         format!(

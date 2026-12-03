@@ -102,6 +102,15 @@ pub enum ExistingOutputPolicy {
     Replace,
 }
 
+/// Who can open a new output file.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum OutputAccess {
+    /// Inherited from the destination folder on Windows; owner-only elsewhere.
+    Default,
+    /// Only the current user and Local SYSTEM, from the moment the file exists.
+    OwnerOnly,
+}
+
 /// Result of a successfully committed output relocation.
 ///
 /// Source cleanup happens after the destination is committed. Cleanup failures
@@ -159,12 +168,18 @@ pub fn write_paired_output_files(
         }
     }
 
-    let actionable_temp =
-        stage_output_file(operation, actionable_path, "actionable", write_actionable)?;
+    let actionable_temp = stage_output_file(
+        operation,
+        actionable_path,
+        "actionable",
+        OutputAccess::Default,
+        write_actionable,
+    )?;
     let verbose_logging_temp = stage_output_file(
         operation,
         verbose_logging_path,
         "verbose logging",
+        OutputAccess::Default,
         write_verbose_logging,
     )?;
 
@@ -320,6 +335,7 @@ pub fn relocate_output_file(
     kind: &str,
     source_path: &Path,
     destination_path: &Path,
+    access: OutputAccess,
 ) -> std::io::Result<RelocationOutcome> {
     if source_path == destination_path {
         return Ok(RelocationOutcome::default());
@@ -328,7 +344,7 @@ pub fn relocate_output_file(
     let mut source = std::fs::File::open(source_path)?;
     let source_identity = PromotedOutput::from_file(source.try_clone()?)?;
     ensure_output_absent(operation, destination_path, kind)?;
-    let temp = stage_output_file(operation, destination_path, kind, |writer| {
+    let temp = stage_output_file(operation, destination_path, kind, access, |writer| {
         source.rewind()?;
         std::io::copy(&mut source, writer).map(|_| ())
     })?;
@@ -379,14 +395,32 @@ fn ensure_output_replaceable(operation: &str, path: &Path, kind: &str) -> std::i
     }
 }
 
+#[cfg(target_os = "windows")]
+fn new_temp_file(parent: &Path, access: OutputAccess) -> std::io::Result<tempfile::NamedTempFile> {
+    match access {
+        OutputAccess::Default => tempfile::NamedTempFile::new_in(parent),
+        OutputAccess::OwnerOnly => tempfile::Builder::new().make_in(
+            parent,
+            crate::mxc_common::filesystem_security::create_owner_only_file,
+        ),
+    }
+}
+
+/// tempfile already creates owner-only files outside Windows.
+#[cfg(not(target_os = "windows"))]
+fn new_temp_file(parent: &Path, _access: OutputAccess) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(parent)
+}
+
 fn stage_output_file(
     operation: &str,
     final_path: &Path,
     kind: &str,
+    access: OutputAccess,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
 ) -> std::io::Result<tempfile::NamedTempFile> {
     let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
-    let temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+    let temp = new_temp_file(parent, access).map_err(|error| {
         std::io::Error::other(format!(
             "{operation} failed to create temporary {kind} output file in {}: {error}",
             parent.display()
