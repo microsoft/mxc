@@ -198,7 +198,7 @@ This changes no isolation, permissions, policy trust, or container resource
 ownership. No new crate or broad refactor is needed. The reader performs no
 backend probes, trace decoding, telemetry, workload execution, or file access.
 Its allocations follow the existing parser's behavior; this proposal adds no
-new configurable limits or promise of constant memory use for arbitrary input.
+new configurable input limits or promise of constant memory use for arbitrary input.
 Existing decoder/producer bounds are not evidence that caller-supplied JSON
 is small.
 
@@ -210,7 +210,13 @@ and AOT-safe conversions. Generated P/Invoke bindings are regenerated, not edite
 
 Parsing does not redact caller-supplied properties. The producer's redaction
 rules are unchanged, and a forged artifact is not made safe for logging by
-successful parsing. Do not echo complete input documents in SDK diagnostics.
+successful parsing. The shared public adapter must replace parser error text
+with a fixed SDK-authored category and numeric location when available, never
+copying input field names or values. Malformed-input messages must be printable
+ASCII and at most 512 UTF-8 bytes, including binding-added prefixes. Apply the
+[API error requirements](api.md#required-input-and-errors) at the Rust and C ABI
+boundaries and preserve them in .NET and Node; do not expose the original Serde
+message through error details or nested errors.
 
 The main alternative is independent pure-managed and TypeScript parsers.
 That removes their native-library dependency but duplicates four closed artifact
@@ -254,6 +260,7 @@ No existing CI checks are removed or replaced.
 | `capture_diagnostics_api` Rust integration target and equivalent .NET/Node parser tests | Shared version-3/4/5/6 fixtures through public entry points | Same typed values, original version, ordered signatures/properties, optional fields, and flags |
 | Reason coverage in the shared fixture corpus | Each of the 18 reasons in a version permitting it; all accompanying enums and Seatbelt provider | Typed members/constants match the parsed values; no string matching in caller examples |
 | Strict contract rejection | Unknown version/field/value, missing required field, newer vocabulary under an older version, malformed JSON, trailing data, invalid numeric range | Malformed-input error and no partial result in all SDKs |
+| Parser error safety through Rust, the C ABI helper, .NET, and Node | Unknown enum value containing JSON-escaped newline and terminal escape characters; unknown field name at least 1 MiB long, each in an otherwise valid artifact | Malformed-input error and no partial result; complete message is printable ASCII, at most 512 UTF-8 bytes including binding prefixes, and contains only an SDK-authored category/location, not input names or values; error details and nested errors do not expose original parser text |
 | Exact-count transport | Counts and each summary counter at `2^53 + 1` and `u64::MAX` | Exact Rust `u64`, .NET `ulong`, and Node `bigint` values |
 | Empty/optional/property cases | Empty valid document; omitted and null optional fields; repeated property names | Empty document succeeds; optional values normalize as today; property pairs are not collapsed into a dictionary |
 | `learning_mode_public_api_compat` | Existing exhaustive legacy matches and legacy projection tests | Compile and pass unchanged |

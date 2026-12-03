@@ -471,13 +471,13 @@ The identically named Rust/.NET members have the same meaning.
 | Member | Meaning |
 | --- | --- |
 | `Actionable` | Event produced an actionable denial candidate |
-| `UnsupportedEventSchema` | Event schema has no supported actionable extractor |
+| `UnsupportedEventSchema` | Event schema has no supported actionable extractor, or validation within a supported extractor failed |
 | `SchemaUnavailable` | Event schema could not be obtained |
 | `EventPayloadMalformed` | Payload was malformed or conflicted with its schema |
 | `DecoderLimitReached` | A decoder safety bound stopped processing |
 | `UnsupportedPropertyEncoding` | Decoder could not consume a property encoding |
-| `MissingObjectType` | Required object-type value was absent or empty |
-| `MissingObjectName` | Required object/resource-name value was absent or empty |
+| `MissingObjectType` | Required object-type value was absent, empty, or unparseable |
+| `MissingObjectName` | Required object/resource-name value was absent, empty, or unparseable |
 | `UnsupportedObjectType` | Object category is outside the supported diagnostic model |
 | `UnusableResourcePath` | Resource could not be converted to a safe usable path |
 | `UnresolvedCapability` | Capability event lacked a usable capability denial |
@@ -514,9 +514,19 @@ Omission is a compile-time error in typed calls; Rust cannot pass null.
 | Native library/helper unavailable | Not applicable to linked Rust reader | Existing native-loading failure with actionable install/rebuild context | `MxcError` with `code: 'backend_error'` and actionable install/rebuild context |
 | Native internal failure or invalid normalized transport | Existing SDK error, not malformed-input success | Existing native-error mapping / `ErrorCode.BackendError` for invalid transport | Existing native-error mapping / `code: 'backend_error'` for invalid transport |
 
-Validation errors identify the failing document context without echoing the
-entire input. They do not carry a native operation/status when no OS API failed.
-Messages are descriptive, not a stable machine-readable subcode API.
+Malformed-input errors use a fixed SDK-authored category and numeric line/column
+when available, not input snippets. The complete public message, including any
+binding-added prefix, must contain only printable ASCII (`U+0020` through
+`U+007E`) and be at most 512 UTF-8 bytes. This also applies to validation before
+marshaling. Do not copy caller-supplied field names, enum values, or document
+excerpts into messages, structured details, inner exceptions, or error chains.
+Do not forward Serde's formatted error text through any of those surfaces.
+The shared Rust adapter applies this rule before exposing an error directly or
+through the C ABI; .NET and Node preserve it.
+
+Validation errors do not carry a native operation/status when no OS API failed.
+Categories and locations aid diagnosis; message wording is not a stable
+machine-readable subcode API.
 `null` on optional JSON fields is different from JSON `null` as the entire input.
 
 No timeout/cancellation is supported; success returns the whole model and failure
@@ -545,7 +555,14 @@ native handle, or disposal obligation.
 | `actionableOverflowOccurrences` | Actionable occurrences represented by overflow accounting |
 | `aggregateGroupsTruncated` | Artifact reports omitted aggregate groups |
 | `processedEventsTruncated` | Artifact reports incomplete event processing |
-| `actionableLimitReached` | Artifact reports reaching the actionable unique-denial bound |
+| `actionableLimitReached` | At least one otherwise valid unique denial was omitted from the actionable output because of the cap |
+
+Exactly filling the actionable output, or observing duplicates of retained
+denials afterward, does not set `actionableLimitReached`. A further distinct,
+otherwise valid denial sets it because that denial is omitted; verbose accounting
+continues. This flag is separate from verbose aggregate overflow, and false does
+not prove overall completeness. The reader preserves the supplied flag rather
+than inferring it from counts.
 
 All results own their data. Optional values map to Rust `Option`, .NET nullable
 properties, and omitted Node properties. JSON-null and missing optional values
