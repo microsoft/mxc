@@ -986,7 +986,17 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("bwrap");
-        std::fs::write(&script, "#!/this/interpreter/does/not/exist\nexit 0\n").unwrap();
+        // Keep the writable descriptor out of the test process and its concurrent spawns.
+        let written = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s\n' '#!/this/interpreter/does/not/exist' 'exit 0' > "$1""#,
+                "write-probe-fixture",
+            ])
+            .arg(&script)
+            .status()
+            .expect("write fixture in a separate process");
+        assert!(written.success(), "writing probe fixture failed: {written}");
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script, permissions).unwrap();
@@ -1074,8 +1084,12 @@ printf 'bubblewrap 0.5.0\n'"#,
         let dir = tempfile::tempdir().expect("create probe fixture directory");
         let pid_file = dir.path().join("descendant.pid");
         let output = run_probe_fixture(
-            r#"/bin/sleep 30 >/dev/null 2>&1 &
+            r#"(
+    : > "$1.ready" || exit 1
+    exec /bin/sleep 30
+) >/dev/null 2>&1 &
 printf '%s\n' "$!" > "$1"
+while [ ! -f "$1.ready" ]; do /bin/sleep 0.01; done
 printf 'bubblewrap 0.5.0\n'"#,
             &pid_file,
         )
