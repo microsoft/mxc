@@ -692,14 +692,19 @@ pub mod __ffi {
             .map(MxcProcess::new)
     }
 
-    /// Execute with the backend's captured-output limits.
-    pub fn execute_lifecycle_capture_json(
+    /// Execute with the backend's bounded output collection settings.
+    ///
+    /// Returns a cancellable process handle with pipes; the caller collects the
+    /// output and waits for completion.
+    pub fn execute_lifecycle_buffered_json(
         request_json: &str,
         experimental: bool,
     ) -> Result<MxcProcess, Error> {
-        crate::mxc_engine::exec_state_aware_capture_json(request_json, experimental)
+        crate::mxc_engine::exec_state_aware_buffered_json(request_json, experimental)
             .map(MxcProcess::new)
     }
+
+    pub use execute_lifecycle_buffered_json as execute_lifecycle_capture_json;
 
     /// Spawn a lifecycle execution request with a caller-controlled PTY.
     #[doc(hidden)]

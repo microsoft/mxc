@@ -13,6 +13,42 @@ versioning, repository-consistency, and SDK jobs. Repository consistency also
 checks that `mxc-sdk` is the only Rust release crate and has a valid package
 name, version, description, repository, and license.
 
+`Build.Windows.Shared.Job.yml` builds Windows production binaries once per
+native architecture. Artifact validation and `Test.Windows.Job.yml` reuse its
+same-run Cargo snapshots in parallel. The unfiltered release workspace suites
+build their module-lifetime fixture, require its DLL and PDB, then run the
+x64-only minimal-feature NVX gate. Production failures, cancellations and skips
+fail the workspace aggregate, including reruns with retained artifacts.
+See [shared Windows builds](ci-validation-infrastructure.md#shared-windows-builds)
+for cache ownership, snapshot validation and local checks.
+
+Telemetry-component checks run alongside artifact validation after production.
+`windows / Windows validation` requires both artifact and telemetry validation
+before npm packaging or scheduled backend validation. Packaging does not wait
+for workspace or W365 fixture suites; those have separate required checks.
+
+Native W365 TLS fixtures run independently on Windows, Linux and macOS.
+`W365.Node.Fixture.Build.Job.yml` also builds one isolated Windows DLL for both
+Node 24 and 26 integration lanes. Each runs the complete fixture and rejects an
+unsuccessful producer; Unix lanes build their own fixtures. See
+[offline TLS fixtures](ci-validation-infrastructure.md#offline-tls-fixtures)
+for coverage, isolation, prerequisites and failure remedies.
+
+### Required status checks
+
+Merge workflow definitions before updating the repository ruleset. Require
+these aggregate checks alongside the existing required checks:
+
+- `windows-build / Shared Windows build`
+- `windows / Windows validation`
+- `windows-workspace-tests / Windows workspace tests`
+- `w365-fixture-tests / W365 fixtures`
+
+Until that update, a failed independent suite can fail the workflow without
+being independently merge-blocking.
+
+### Host-only validation
+
 Windows builds first run host-only regression checks for loopback command
 quoting and native-process output capture. These verify direct and
 shell-wrapped launches, normal stdout/stderr capture, and prompt failure when
@@ -21,12 +57,22 @@ regressions also reject empty selections and skipped SDK streaming cases.
 These checks do not require PSEC; scheduled ProcessContainer hosts execute the
 prebuilt public SDK streaming tests from the Windows SDK test bundle.
 
+The MicroVM infrastructure suite also packs real npm fixture archives and
+checks their file lists and contents. It invokes the configured npm CLI
+directly, resolving the Windows shim's prefix once rather than for every pack.
+Each pack retains a 30-second subprocess budget, including initial resolution,
+and failures report npm timing output. The watchdog owns the npm process,
+not an intermediate command shell.
+
 ### Telemetry component build checks
 
-The Windows workflow also runs a separate `Telemetry component` check on native
-x64 and arm64 hosts. It checks that the default release build loads the bundled
-signed DLL, an empty component path builds without routing, and a tampered DLL
-fails Authenticode verification. Each failure fails the check.
+`Build.Windows.Job.yml` runs native x64/ARM64 telemetry-component jobs alongside
+artifact validation after shared production. They verify bundled signed-DLL
+loading, empty-path builds and rejection of tampered DLLs, then run default-feature
+release consent/policy suites once per architecture. The final
+`windows / Windows validation` aggregate requires both telemetry and artifact
+success, including rejection of failed, cancelled or skipped dependencies.
+Telemetry checks are named `windows / Telemetry component (<arch>)`.
 
 Run locally on Windows from the repository root:
 
@@ -51,7 +97,9 @@ then closes its library handle, releases the blocked operation, and checks that
 the worker can finish. Removing the probe's module pin must fail this regression.
 It runs in a subprocess so an unload
 regression cannot crash the test runner. The full native Cargo test suites also
-build the fixture example and run this test on Windows and macOS. Both Linux
+run this test in the independent Windows workspace suites and the macOS build.
+Windows builds the fixture as part of its full workspace suite; macOS builds it
+before its suite. Both Linux
 matrix lanes explicitly build the fixture and run the test in their release
 profile with the lane's target.
 

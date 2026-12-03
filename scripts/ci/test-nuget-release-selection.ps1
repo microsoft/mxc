@@ -54,7 +54,169 @@ function Assert-Failure {
     throw "Expected package selection to fail: $Expected"
 }
 
+function Test-SourceBuildGate {
+    $azure = Join-Path $PSScriptRoot '..\..\.azure-pipelines'
+    $template = Get-Content -LiteralPath (Join-Path $azure 'templates\Release.Validate.Source.Build.Steps.yml') -Raw
+    $body = [regex]::Match($template, '(?m)^    script: \|\r?\n((?:      [^\r\n]*\r?\n)+)')
+    if (-not $body.Success) { throw 'Source-build validation script is missing.' }
+    $gate = [scriptblock]::Create(($body.Groups[1].Value -replace '(?m)^      ', ''))
+    foreach ($name in 'Npm', 'Nuget') {
+        $pipeline = Get-Content -LiteralPath (Join-Path $azure "1ES.Release.$name.yml") -Raw
+        $gateIndex = $pipeline.IndexOf('- template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self')
+        $selectionIndex = $pipeline.IndexOf('displayName: Select ')
+        if ($gateIndex -lt 0 -or $selectionIndex -le $gateIndex) {
+            throw "$name releases must check the selected build before selecting or publishing packages."
+        }
+    }
+    $vpack = Get-Content -LiteralPath (Join-Path $azure 'templates\Vpack.Package.Job.yml') -Raw
+    $vpackGate = $vpack.IndexOf('- template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self')
+    if ($vpackGate -lt 0 -or $vpack.IndexOf('- download: MXC') -le $vpackGate) {
+        throw 'Vpack must validate the source build before downloading or staging its binaries.'
+    }
+    if ($vpack -notmatch 'requireReleaseTag: false\r?\n\s+requireMatchingCommit: false') {
+        throw 'Vpack must retain its existing branch and source-commit policy.'
+    }
+
+    $environment = @{
+        SYSTEM_ACCESSTOKEN = 'fixture-token'
+        SYSTEM_COLLECTIONURI = 'https://dev.azure.com/fixture/'
+        SOURCE_PROJECT_ID = 'fixture-project'
+        SOURCE_BUILD_ID = '42'
+        SOURCE_PIPELINE_ID = '7'
+        RELEASE_SOURCE_COMMIT = '0123456789abcdef0123456789abcdef01234567'
+        RELEASE_SOURCE_REF = 'refs/tags/v1.2.3'
+        REQUIRE_RELEASE_TAG = 'True'
+        REQUIRE_MATCHING_COMMIT = 'True'
+    }
+    $previous = @{}
+    function Invoke-RestMethod {
+        param($Uri, $Method, $TimeoutSec, $Headers)
+        if ($Method -ne 'Get' -or $TimeoutSec -ne 30 -or $Headers.Authorization -ne 'Bearer fixture-token') {
+            throw 'Unexpected source-build lookup.'
+        }
+        switch ($Uri) {
+            'https://dev.azure.com/fixture/fixture-project/_apis/build/builds/42?api-version=7.1' {
+                if ($response -is [string]) { throw $response }
+                return $response
+            }
+            'https://dev.azure.com/fixture/fixture-project/_apis/build/builds/42/timeline?api-version=7.1' {
+                if ($timeline -is [string]) { throw $timeline }
+                return $timeline
+            }
+            default { throw "Unexpected source-build lookup: $Uri" }
+        }
+    }
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+        }
+        foreach ($case in @(
+            @{ Status = 'completed'; Result = 'succeeded'; Error = $null }
+            @{ Status = 'completed'; Result = 'failed'; Error = 'must complete successfully' }
+            @{ Status = 'completed'; Result = 'partiallySucceeded'; Error = 'must complete successfully' }
+            @{ Status = 'completed'; Result = 'canceled'; Error = 'must complete successfully' }
+            @{ Status = 'inProgress'; Result = $null; Error = 'must complete successfully' }
+            @{ Status = 'notStarted'; Result = $null; Error = 'must complete successfully' }
+            @{ Status = 'wrong-build'; Result = 'succeeded'; Error = 'does not match' }
+            @{ Status = 'lookup-failed'; Result = $null; Error = 'fixture: build lookup failed' }
+            @{ Status = 'completed'; Result = 'succeeded'; SourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'; Error = 'does not match release commit' }
+            @{ Status = 'completed'; Result = 'succeeded'; SourceCommit = ''; Error = 'does not match release commit' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_COMMIT = '' }; Error = 'valid Build.SourceVersion' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_COMMIT = '$(Build.SourceVersion)' }; Error = 'valid Build.SourceVersion' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ REQUIRE_RELEASE_TAG = '' }; Error = 'boolean release tag policy' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main' }; Error = 'requires refs/tags/v' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/tags/test' }; Error = 'requires refs/tags/v' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/tags/v' }; Error = 'requires refs/tags/v' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = ''; REQUIRE_RELEASE_TAG = 'True' }; Error = 'requires refs/tags/v' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main'; REQUIRE_RELEASE_TAG = 'False' }; Error = $null }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main'; REQUIRE_RELEASE_TAG = 'False' }; SourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'; Error = 'does not match release commit' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ REQUIRE_MATCHING_COMMIT = '' }; Error = 'boolean source-commit policy' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main'; REQUIRE_RELEASE_TAG = 'False'; REQUIRE_MATCHING_COMMIT = 'False' }; SourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'; Error = $null }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Rust_Tests'; StageResult = 'skipped'; Error = "stage 'Rust_Tests' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Native_Fixtures'; StageResult = 'skipped'; Error = "stage 'Native_Fixtures' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main'; REQUIRE_RELEASE_TAG = 'False'; REQUIRE_MATCHING_COMMIT = 'False' }; SourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'; Stage = 'Native_Fixtures'; StageResult = 'skipped'; Error = "stage 'Native_Fixtures' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Rust_Tests'; StageResult = 'failed'; Error = "stage 'Rust_Tests' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Native_Fixtures'; StageResult = 'succeededWithIssues'; Error = "stage 'Native_Fixtures' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Rust_Tests'; StageState = 'inProgress'; Error = "stage 'Rust_Tests' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; MissingStage = 'Native_Fixtures'; Error = "missing required validation stage 'Native_Fixtures'" }
+            @{ Status = 'completed'; Result = 'succeeded'; TimelineError = 'fixture: timeline lookup failed'; Error = 'fixture: timeline lookup failed' }
+            @{ Status = 'completed'; Result = 'succeeded'; PreviousStageResult = 'failed'; Error = $null }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Rust_Tests'; StageResult = 'failed'; PreviousStageResult = 'succeeded'; Error = "stage 'Rust_Tests' must complete successfully" }
+        )) {
+            foreach ($name in $environment.Keys) {
+                $value = $environment[$name]
+                if ($case.ContainsKey('Environment') -and $case.Environment.ContainsKey($name)) {
+                    $value = $case.Environment[$name]
+                }
+                [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+            }
+            $response = @{
+                id = 42
+                definition = @{ id = 7 }
+                status = $case.Status
+                sourceVersion = $environment.RELEASE_SOURCE_COMMIT
+            }
+            if ($case.ContainsKey('SourceCommit')) { $response.sourceVersion = $case.SourceCommit }
+            if ($case.Result) { $response.result = $case.Result }
+            if ($case.Status -eq 'wrong-build') { $response.definition.id = 8 }
+            if ($case.Status -eq 'lookup-failed') { $response = 'fixture: build lookup failed' }
+            $records = @(foreach ($stageName in 'Rust_Tests', 'Native_Fixtures') {
+                if ($case.ContainsKey('MissingStage') -and $case.MissingStage -eq $stageName) { continue }
+                [pscustomobject]@{
+                    type = 'Stage'
+                    identifier = $stageName
+                    attempt = 2
+                    state = if ($case.ContainsKey('StageState') -and $case.Stage -eq $stageName) { $case.StageState } else { 'completed' }
+                    result = if ($case.ContainsKey('StageResult') -and $case.Stage -eq $stageName) { $case.StageResult } else { 'succeeded' }
+                }
+            })
+            if ($case.ContainsKey('PreviousStageResult')) {
+                $records += [pscustomobject]@{
+                    type = 'Stage'; identifier = 'Rust_Tests'; attempt = 1
+                    state = 'completed'; result = $case.PreviousStageResult
+                }
+            }
+            $timeline = @{ records = $records }
+            if ($case.ContainsKey('TimelineError')) { $timeline = $case.TimelineError }
+            $failure = $null
+            try { & $gate 6>&1 | Out-Null } catch { $failure = $_ }
+            if ($case.Error) {
+                if (-not $failure -or $failure.Exception.Message -notmatch $case.Error) {
+                    throw "Source-build gate did not reject $($case.Status)/$($case.Result) with '$($case.Error)': $failure"
+                }
+            } elseif ($failure) {
+                throw "Source-build gate unexpectedly rejected case $($case | ConvertTo-Json -Compress): $($failure.Exception.Message)"
+            }
+        }
+    } finally {
+        foreach ($name in $previous.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+        }
+    }
+    foreach ($required in @(
+        'RELEASE_SOURCE_COMMIT: $(Build.SourceVersion)'
+        'RELEASE_SOURCE_REF: $(Build.SourceBranch)'
+        'REQUIRE_RELEASE_TAG: ${{ parameters.requireReleaseTag }}'
+        'REQUIRE_MATCHING_COMMIT: ${{ parameters.requireMatchingCommit }}'
+    )) {
+        if (-not $template.Contains($required)) { throw "Source-build gate is missing: $required" }
+    }
+    foreach ($setting in @(
+        @{ Pipeline = 'Npm'; Value = 'true' }
+        @{ Pipeline = 'Nuget'; Value = "`${{ eq(parameters.publishTarget, 'NuGet.org') }}" }
+    )) {
+        $pipeline = Get-Content -LiteralPath (Join-Path $azure "1ES.Release.$($setting.Pipeline).yml") -Raw
+        $expected = '        - template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self' +
+            '\r?\n          parameters:\r?\n            requireReleaseTag: ' + [regex]::Escape($setting.Value)
+        if ($pipeline -notmatch $expected) {
+            throw "$($setting.Pipeline) must configure the public release tag requirement."
+        }
+    }
+}
+
 try {
+    Test-SourceBuildGate
     $artifact = Join-Path $root 'artifact'
     New-Item -ItemType Directory -Path $artifact | Out-Null
     Copy-Item -LiteralPath $selector -Destination $artifact

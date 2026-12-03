@@ -1,0 +1,97 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+parameters:
+- name: isOfficialBuild
+  type: boolean
+  default: false
+- name: targets
+  type: object
+  default:
+    - os: windows
+      arch: x64
+      triplet: x86_64-pc-windows-msvc
+    - os: linux
+      arch: x64
+      triplet: x86_64-unknown-linux-gnu
+    - os: macos
+      arch: arm64
+      triplet: aarch64-apple-darwin
+
+jobs:
+- ${{ each target in parameters.targets }}:
+  - job: 'native_fixtures_${{ target.os }}'
+    displayName: 'Native W365 fixtures (${{ target.os }} ${{ target.arch }})'
+    dependsOn: []
+    timeoutInMinutes: 240
+    pool:
+      ${{ if eq(target.os, 'windows') }}:
+        name: Azure-Pipelines-1ESPT-ExDShared
+        image: windows-latest
+        os: windows
+      ${{ if eq(target.os, 'linux') }}:
+        name: Azure-Pipelines-1ESPT-ExDShared
+        image: ubuntu-latest
+        os: linux
+      ${{ if eq(target.os, 'macos') }}:
+        name: Azure Pipelines
+        vmImage: macOS-15-arm64
+        os: macOS
+
+    variables:
+      targetTriple: ${{ target.triplet }}
+      workingDirectory: $(Build.SourcesDirectory)/src
+      configTomlPath: $(Build.SourcesDirectory)/.cargo/config.toml
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      # Never share feature-enabled fixture outputs with shipping builds.
+      CARGO_TARGET_DIR: $(Build.SourcesDirectory)/src/target/w365-fixture
+
+    ${{ if eq(parameters.isOfficialBuild, true) }}:
+      templateContext:
+        rust:
+          rustToolchain:
+            toolchainFeed: https://microsoft.pkgs.visualstudio.com/Dart/_packaging/Mxc-Azure-Feed/nuget/v3/index.json
+            version: 'ms-prod-1.93'
+            additionalTargets: $(targetTriple)
+          workingDirectory: $(workingDirectory)
+          authenticateOptions:
+            configFile: $(configTomlPath)
+          installOptions:
+            configFile: $(configTomlPath)
+          cacheOptions:
+            enabled: false
+            enableTargetCache: false
+          ${{ if eq(target.os, 'macos') }}:
+            setupOptions:
+              setupPython: true
+              pythonArtifactFeeds: Dart/Mxc-Azure-Feed
+
+    steps:
+      - checkout: self
+
+      - ${{ if eq(target.os, 'windows') }}:
+        - pwsh: |
+            $openssl = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
+            if (-not (Test-Path $openssl)) {
+              throw 'Windows TLS fixtures require OpenSSL from Git for Windows'
+            }
+            Write-Host "##vso[task.setvariable variable=MXC_W365_TEST_OPENSSL]$openssl"
+          displayName: Expose OpenSSL for Windows TLS fixtures
+
+      - ${{ if eq(target.os, 'linux') }}:
+        - script: |
+            set -euo pipefail
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+          displayName: Install Linux TLS build dependencies
+
+      - template: Rust.Setup.Steps.yml@self
+        parameters:
+          isOfficialBuild: ${{ parameters.isOfficialBuild }}
+          targetTriple: $(targetTriple)
+
+      - template: Rust.W365.Fixture.Steps.yml@self
+        parameters:
+          os: ${{ target.os }}
+          targetTriple: $(targetTriple)

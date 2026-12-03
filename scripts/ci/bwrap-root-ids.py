@@ -87,8 +87,10 @@ def pool_limits(contents, kind):
         if len(fields) != 2 or fields[0] in values:
             raise ValueError(f"Invalid or duplicate {fields[0]} in login.defs")
         values[fields[0]] = number(fields[1])
-    minimum, maximum = values.get(prefix + "MIN"), values.get(prefix + "MAX")
-    if minimum is None or maximum is None or minimum == 0 or maximum - minimum + 1 < COUNT:
+    # Match shadow's defaults when the host leaves either setting unspecified.
+    minimum = values.get(prefix + "MIN", 100000)
+    maximum = values.get(prefix + "MAX", 600100000)
+    if minimum == 0 or maximum - minimum + 1 < COUNT:
         raise ValueError(f"login.defs must define a usable {prefix}MIN/MAX pool")
     return minimum, maximum + 1
 

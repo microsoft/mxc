@@ -25,8 +25,12 @@ jobs:
     name: Azure-Pipelines-1ESPT-ExDShared
     image: windows-2022
     os: windows
-  ${{ if eq(parameters.isOfficialBuild, true) }}:
-    templateContext:
+  templateContext:
+    outputs:
+    - output: pipelineArtifact
+      targetPath: $(packageOutput)
+      artifactName: mxc-dotnet-sdk-nuget
+    ${{ if eq(parameters.isOfficialBuild, true) }}:
       sdl:
         sbom:
           continueOnError: false
@@ -259,42 +263,43 @@ jobs:
           -PackagePath "$(packageOutput)\Microsoft.Mxc.Sdk.${{ package.version }}.nupkg"
           -RequireWslc
 
-    - ${{ if eq(parameters.isOfficialBuild, true) }}:
-      - task: EsrpCodeSigning@6
-        displayName: Sign Microsoft.Mxc.Sdk for ${{ package.displayName }}
-        inputs:
-          ConnectedServiceName: ${{ parameters.ESRPInfo.serviceName }}
-          AppRegistrationClientId: ${{ parameters.ESRPInfo.clientId }}
-          AppRegistrationTenantId: ${{ parameters.ESRPInfo.tenantId }}
-          esrpClientId: ${{ parameters.ESRPInfo.clientId }}
-          AuthAKVName: ${{ parameters.ESRPInfo.azureKeyVaultName }}
-          AuthCertName: ${{ parameters.ESRPInfo.authCertName }}
-          AuthSignCertName: ${{ parameters.ESRPInfo.signCertName }}
-          FolderPath: $(packageOutput)
-          Pattern: Microsoft.Mxc.Sdk*.${{ package.version }}.nupkg
-          UseMinimatch: true
-          SessionTimeout: '90'
-          MaxConcurrency: '25'
-          ServiceEndpointUrl: https://api.esrp.microsoft.com/api/v2
-          signConfigType: inlineSignParams
-          inlineOperation: >-
-            [
-              {
-                "KeyCode": "CP-401405",
-                "OperationCode": "NuGetSign",
-                "Parameters": {},
-                "ToolName": "sign",
-                "ToolVersion": "1.0"
-              },
-              {
-                "KeyCode": "CP-401405",
-                "OperationCode": "NuGetVerify",
-                "Parameters": {},
-                "ToolName": "sign",
-                "ToolVersion": "1.0"
-              }
-            ]
+  - ${{ if eq(parameters.isOfficialBuild, true) }}:
+    - task: EsrpCodeSigning@6
+      displayName: Sign NuGet release packages
+      inputs:
+        ConnectedServiceName: ${{ parameters.ESRPInfo.serviceName }}
+        AppRegistrationClientId: ${{ parameters.ESRPInfo.clientId }}
+        AppRegistrationTenantId: ${{ parameters.ESRPInfo.tenantId }}
+        esrpClientId: ${{ parameters.ESRPInfo.clientId }}
+        AuthAKVName: ${{ parameters.ESRPInfo.azureKeyVaultName }}
+        AuthCertName: ${{ parameters.ESRPInfo.authCertName }}
+        AuthSignCertName: ${{ parameters.ESRPInfo.signCertName }}
+        FolderPath: $(packageOutput)
+        Pattern: Microsoft.Mxc.Sdk*.nupkg
+        UseMinimatch: true
+        SessionTimeout: '90'
+        MaxConcurrency: '25'
+        ServiceEndpointUrl: https://api.esrp.microsoft.com/api/v2
+        signConfigType: inlineSignParams
+        inlineOperation: >-
+          [
+            {
+              "KeyCode": "CP-401405",
+              "OperationCode": "NuGetSign",
+              "Parameters": {},
+              "ToolName": "sign",
+              "ToolVersion": "1.0"
+            },
+            {
+              "KeyCode": "CP-401405",
+              "OperationCode": "NuGetVerify",
+              "Parameters": {},
+              "ToolName": "sign",
+              "ToolVersion": "1.0"
+            }
+          ]
 
+  - ${{ each package in parameters.nugetPackageVariants }}:
     - task: PowerShell@2
       displayName: Stage ${{ package.displayName }} package for release
       inputs:
@@ -331,9 +336,3 @@ jobs:
       sourceFolder: $(Build.SourcesDirectory)\.azure-pipelines\scripts
       contents: select-dotnet-nuget-packages.ps1
       targetFolder: $(packageOutput)
-
-  - task: 1ES.PublishPipelineArtifact@1
-    displayName: Publish NuGet release payload
-    inputs:
-      path: $(packageOutput)
-      artifactName: mxc-dotnet-sdk-nuget
