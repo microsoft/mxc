@@ -5,9 +5,8 @@
 # Microsoft-hosted agent and publishes the binary as a pipeline artifact.
 
 parameters:
-- name: triplet
-  type: string
-  default: aarch64-apple-darwin
+- name: target
+  type: object
 - name: isOfficialBuild
   type: boolean
   default: false
@@ -30,11 +29,11 @@ jobs:
 
   variables:
     CARGO_TARGET_DIR: $(Agent.TempDirectory)/target
-    targetTriple: ${{ parameters.triplet }}
+    targetTriple: ${{ parameters.target.triplet }}
     targetTripleDir: $(CARGO_TARGET_DIR)/$(targetTriple)/release
     outputDirectory: $(Build.SourcesDirectory)/out
     artifactBaseName: mxc-binaries-$(targetTriple)
-    workingDirectory: $(Build.SourcesDirectory)/src
+    workingDirectory: $(Build.SourcesDirectory)/${{ parameters.target.directory }}
     configTomlPath: $(Build.SourcesDirectory)/.cargo/config.toml
 
   templateContext:
@@ -71,7 +70,7 @@ jobs:
           # macOS-compatible crate set; backend and shared runtime modules are
           # consolidated in mxc-sdk. unix_test_proxy and mxc_ffi ship next to
           # mxc-exec-mac.
-          cargoPackages: mxc_darwin,mxc-sdk,unix_test_proxy,mxc_ffi
+          cargoPackages: ${{ join(',', parameters.target.packages) }}
           enableTest: 'false'
 
     - ${{ else }}:
@@ -79,7 +78,7 @@ jobs:
         parameters:
           targetTriple: $(targetTriple)
           workingDirectory: $(workingDirectory)
-          cargoArgs: -p mxc_darwin -p mxc-sdk -p unix_test_proxy -p mxc_ffi
+          cargoArgs: -p ${{ join(' -p ', parameters.target.packages) }}
           enableTest: 'false'
 
     # --- macOS Code Signing + Notarization (official builds only) ---

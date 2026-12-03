@@ -5,6 +5,9 @@ parameters:
 - name: requireReleaseTag
   type: boolean
   default: true
+- name: requireMatchingCommit
+  type: boolean
+  default: true
 
 steps:
 - task: PowerShell@2
@@ -14,7 +17,10 @@ steps:
     script: |
       $ErrorActionPreference = 'Stop'
       Set-StrictMode -Version Latest
-      if ($env:RELEASE_SOURCE_COMMIT -notmatch '\A[0-9a-f]{40}\z') {
+      if ($env:REQUIRE_MATCHING_COMMIT -notin @('true', 'false')) {
+          throw 'The source-build check requires a boolean source-commit policy.'
+      }
+      if ($env:REQUIRE_MATCHING_COMMIT -eq 'true' -and $env:RELEASE_SOURCE_COMMIT -notmatch '\A[0-9a-f]{40}\z') {
           throw 'The source-build check requires a valid Build.SourceVersion commit SHA.'
       }
       if ($env:REQUIRE_RELEASE_TAG -notin @('true', 'false')) {
@@ -24,8 +30,8 @@ steps:
           throw "Public publication requires refs/tags/v*; queued ref was '$($env:RELEASE_SOURCE_REF)'. Select a version tag."
       }
       if (-not $env:SYSTEM_ACCESSTOKEN) { throw 'The source-build check requires System.AccessToken.' }
-      $uri = "$($env:SYSTEM_COLLECTIONURI)$($env:SOURCE_PROJECT_ID)/_apis/build/builds/$($env:SOURCE_BUILD_ID)?api-version=7.1"
-      $build = Invoke-RestMethod -Uri $uri -Method Get -TimeoutSec 30 `
+      $buildUri = "$($env:SYSTEM_COLLECTIONURI)$($env:SOURCE_PROJECT_ID)/_apis/build/builds/$($env:SOURCE_BUILD_ID)"
+      $build = Invoke-RestMethod -Uri "${buildUri}?api-version=7.1" -Method Get -TimeoutSec 30 `
           -Headers @{ Authorization = "Bearer $env:SYSTEM_ACCESSTOKEN" }
       if ($build.id -ne [int]$env:SOURCE_BUILD_ID -or $build.definition.id -ne [int]$env:SOURCE_PIPELINE_ID) {
           throw 'The source-build response does not match the selected pipeline run.'
@@ -33,10 +39,24 @@ steps:
       if ($build.status -ne 'completed' -or $build.result -ne 'succeeded') {
           throw "Source build $($build.id) must complete successfully before release. Check its Rust, fixture, and SDK validation results."
       }
-      if ($build.sourceVersion -ne $env:RELEASE_SOURCE_COMMIT) {
+      if ($env:REQUIRE_MATCHING_COMMIT -eq 'true' -and $build.sourceVersion -ne $env:RELEASE_SOURCE_COMMIT) {
           throw "Source build $($build.id) commit '$($build.sourceVersion)' does not match release commit '$($env:RELEASE_SOURCE_COMMIT)'. Select a build from the release commit."
       }
-      Write-Host "Source build $($build.id) completed successfully at release commit $($build.sourceVersion)."
+      $timeline = Invoke-RestMethod -Uri "${buildUri}/timeline?api-version=7.1" -Method Get -TimeoutSec 30 `
+          -Headers @{ Authorization = "Bearer $env:SYSTEM_ACCESSTOKEN" }
+      foreach ($stageName in 'Rust_Tests', 'Native_Fixtures') {
+          $stages = @($timeline.records | Where-Object {
+              $_.type -eq 'Stage' -and $_.identifier -ceq $stageName
+          } | Sort-Object -Property attempt -Descending)
+          if ($stages.Count -eq 0) {
+              throw "Source build $($build.id) is missing required validation stage '$stageName'."
+          }
+          $stage = $stages[0]
+          if ($stage.state -ne 'completed' -or $stage.result -ne 'succeeded') {
+              throw "Source build $($build.id) validation stage '$stageName' must complete successfully before release."
+          }
+      }
+      Write-Host "Source build $($build.id) and its required native validation stages completed successfully at commit $($build.sourceVersion)."
   env:
     SYSTEM_ACCESSTOKEN: $(System.AccessToken)
     SOURCE_PROJECT_ID: $(resources.pipeline.MXC.projectID)
@@ -45,3 +65,4 @@ steps:
     RELEASE_SOURCE_COMMIT: $(Build.SourceVersion)
     RELEASE_SOURCE_REF: $(Build.SourceBranch)
     REQUIRE_RELEASE_TAG: ${{ parameters.requireReleaseTag }}
+    REQUIRE_MATCHING_COMMIT: ${{ parameters.requireMatchingCommit }}

@@ -68,6 +68,14 @@ function Test-SourceBuildGate {
             throw "$name releases must check the selected build before selecting or publishing packages."
         }
     }
+    $vpack = Get-Content -LiteralPath (Join-Path $azure 'templates\Vpack.Package.Job.yml') -Raw
+    $vpackGate = $vpack.IndexOf('- template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self')
+    if ($vpackGate -lt 0 -or $vpack.IndexOf('- download: MXC') -le $vpackGate) {
+        throw 'Vpack must validate the source build before downloading or staging its binaries.'
+    }
+    if ($vpack -notmatch 'requireReleaseTag: false\r?\n\s+requireMatchingCommit: false') {
+        throw 'Vpack must retain its existing branch and source-commit policy.'
+    }
 
     $environment = @{
         SYSTEM_ACCESSTOKEN = 'fixture-token'
@@ -78,16 +86,25 @@ function Test-SourceBuildGate {
         RELEASE_SOURCE_COMMIT = '0123456789abcdef0123456789abcdef01234567'
         RELEASE_SOURCE_REF = 'refs/tags/v1.2.3'
         REQUIRE_RELEASE_TAG = 'True'
+        REQUIRE_MATCHING_COMMIT = 'True'
     }
     $previous = @{}
     function Invoke-RestMethod {
         param($Uri, $Method, $TimeoutSec, $Headers)
-        if ($Uri -ne 'https://dev.azure.com/fixture/fixture-project/_apis/build/builds/42?api-version=7.1' -or
-            $Method -ne 'Get' -or $TimeoutSec -ne 30 -or $Headers.Authorization -ne 'Bearer fixture-token') {
+        if ($Method -ne 'Get' -or $TimeoutSec -ne 30 -or $Headers.Authorization -ne 'Bearer fixture-token') {
             throw 'Unexpected source-build lookup.'
         }
-        if ($response -is [string]) { throw $response }
-        return $response
+        switch ($Uri) {
+            'https://dev.azure.com/fixture/fixture-project/_apis/build/builds/42?api-version=7.1' {
+                if ($response -is [string]) { throw $response }
+                return $response
+            }
+            'https://dev.azure.com/fixture/fixture-project/_apis/build/builds/42/timeline?api-version=7.1' {
+                if ($timeline -is [string]) { throw $timeline }
+                return $timeline
+            }
+            default { throw "Unexpected source-build lookup: $Uri" }
+        }
     }
     try {
         foreach ($name in $environment.Keys) {
@@ -114,6 +131,18 @@ function Test-SourceBuildGate {
             @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = ''; REQUIRE_RELEASE_TAG = 'True' }; Error = 'requires refs/tags/v' }
             @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main'; REQUIRE_RELEASE_TAG = 'False' }; Error = $null }
             @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main'; REQUIRE_RELEASE_TAG = 'False' }; SourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'; Error = 'does not match release commit' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ REQUIRE_MATCHING_COMMIT = '' }; Error = 'boolean source-commit policy' }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main'; REQUIRE_RELEASE_TAG = 'False'; REQUIRE_MATCHING_COMMIT = 'False' }; SourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'; Error = $null }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Rust_Tests'; StageResult = 'skipped'; Error = "stage 'Rust_Tests' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Native_Fixtures'; StageResult = 'skipped'; Error = "stage 'Native_Fixtures' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; Environment = @{ RELEASE_SOURCE_REF = 'refs/heads/main'; REQUIRE_RELEASE_TAG = 'False'; REQUIRE_MATCHING_COMMIT = 'False' }; SourceCommit = 'abcdef0123456789abcdef0123456789abcdef01'; Stage = 'Native_Fixtures'; StageResult = 'skipped'; Error = "stage 'Native_Fixtures' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Rust_Tests'; StageResult = 'failed'; Error = "stage 'Rust_Tests' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Native_Fixtures'; StageResult = 'succeededWithIssues'; Error = "stage 'Native_Fixtures' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Rust_Tests'; StageState = 'inProgress'; Error = "stage 'Rust_Tests' must complete successfully" }
+            @{ Status = 'completed'; Result = 'succeeded'; MissingStage = 'Native_Fixtures'; Error = "missing required validation stage 'Native_Fixtures'" }
+            @{ Status = 'completed'; Result = 'succeeded'; TimelineError = 'fixture: timeline lookup failed'; Error = 'fixture: timeline lookup failed' }
+            @{ Status = 'completed'; Result = 'succeeded'; PreviousStageResult = 'failed'; Error = $null }
+            @{ Status = 'completed'; Result = 'succeeded'; Stage = 'Rust_Tests'; StageResult = 'failed'; PreviousStageResult = 'succeeded'; Error = "stage 'Rust_Tests' must complete successfully" }
         )) {
             foreach ($name in $environment.Keys) {
                 $value = $environment[$name]
@@ -132,6 +161,24 @@ function Test-SourceBuildGate {
             if ($case.Result) { $response.result = $case.Result }
             if ($case.Status -eq 'wrong-build') { $response.definition.id = 8 }
             if ($case.Status -eq 'lookup-failed') { $response = 'fixture: build lookup failed' }
+            $records = @(foreach ($stageName in 'Rust_Tests', 'Native_Fixtures') {
+                if ($case.ContainsKey('MissingStage') -and $case.MissingStage -eq $stageName) { continue }
+                [pscustomobject]@{
+                    type = 'Stage'
+                    identifier = $stageName
+                    attempt = 2
+                    state = if ($case.ContainsKey('StageState') -and $case.Stage -eq $stageName) { $case.StageState } else { 'completed' }
+                    result = if ($case.ContainsKey('StageResult') -and $case.Stage -eq $stageName) { $case.StageResult } else { 'succeeded' }
+                }
+            })
+            if ($case.ContainsKey('PreviousStageResult')) {
+                $records += [pscustomobject]@{
+                    type = 'Stage'; identifier = 'Rust_Tests'; attempt = 1
+                    state = 'completed'; result = $case.PreviousStageResult
+                }
+            }
+            $timeline = @{ records = $records }
+            if ($case.ContainsKey('TimelineError')) { $timeline = $case.TimelineError }
             $failure = $null
             try { & $gate 6>&1 | Out-Null } catch { $failure = $_ }
             if ($case.Error) {
@@ -139,7 +186,7 @@ function Test-SourceBuildGate {
                     throw "Source-build gate did not reject $($case.Status)/$($case.Result) with '$($case.Error)': $failure"
                 }
             } elseif ($failure) {
-                throw $failure
+                throw "Source-build gate unexpectedly rejected case $($case | ConvertTo-Json -Compress): $($failure.Exception.Message)"
             }
         }
     } finally {
@@ -151,6 +198,7 @@ function Test-SourceBuildGate {
         'RELEASE_SOURCE_COMMIT: $(Build.SourceVersion)'
         'RELEASE_SOURCE_REF: $(Build.SourceBranch)'
         'REQUIRE_RELEASE_TAG: ${{ parameters.requireReleaseTag }}'
+        'REQUIRE_MATCHING_COMMIT: ${{ parameters.requireMatchingCommit }}'
     )) {
         if (-not $template.Contains($required)) { throw "Source-build gate is missing: $required" }
     }

@@ -29,25 +29,14 @@ jobs:
 
     variables:
 
-      # Triplet
-      ${{ if and(eq(item.os, 'windows'), eq(item.arch, 'x64')) }}:
-        triplet: x86_64-pc-windows-msvc
-      ${{ if and(eq(item.os, 'windows'), eq(item.arch, 'arm64')) }}:
-        triplet: aarch64-pc-windows-msvc
-      ${{ if and(eq(item.os, 'linux'), eq(item.arch, 'x64')) }}:
-        triplet: x86_64-unknown-linux-gnu
-      ${{ if and(eq(item.os, 'linux'), eq(item.arch, 'arm64')) }}:
-        triplet: aarch64-unknown-linux-gnu
+      triplet: ${{ item.triplet }}
+      workingDirectory: $(Build.SourcesDirectory)/${{ item.directory }}
+      cargoFeatures: ${{ item.features }}
 
       # Windows specific variables
       ${{ if eq(item.os, 'windows') }}:
         CARGO_TARGET_DIR: c:/t/target
         artifactPrefix: wxc-binaries
-        workingDirectory: $(Build.SourcesDirectory)/src
-        ${{ if eq(item.arch, 'x64') }}:
-          cargoFeatures: hyperlight isolation_session microvm wslc dotnetsdk
-        ${{ else }}:
-          cargoFeatures: hyperlight isolation_session microvm wslc
         signPattern: |
             wxc-exec.exe
             wxc-windows-sandbox-daemon.exe
@@ -61,8 +50,6 @@ jobs:
       ${{ if eq(item.os, 'linux') }}:
         CARGO_TARGET_DIR: /tmp/target
         artifactPrefix: lxc-binaries
-        workingDirectory: $(Build.SourcesDirectory)/src/tools/lxc
-        cargoFeatures: hyperlight
         ${{ if eq(item.arch, 'arm64') }}:
           AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR: /usr/lib/aarch64-linux-gnu
           AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR: /usr/include

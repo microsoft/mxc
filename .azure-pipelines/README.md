@@ -56,6 +56,20 @@ from crates.io and npmjs, helping ensure secure and vetted consumption of thirdâ
   When retrying a partial release, select only the unpublished package from
   the same build and version.
 
+Npm, NuGet, and Vpack publication requires the selected official build and its
+`Rust_Tests` and `Native_Fixtures` stages to have completed with result `succeeded`. Build
+stages remain manually skippable, but builds that omit native validation cannot
+be released.
+Vpack checks the same source-build and native-validation results without adding
+the npm/NuGet tag or matching-commit requirements.
+
+For npm and NuGet retries, keep the same source commit and selected build. If a
+release-pipeline repair changes the commit, create and validate a new official
+build from the repaired commit; an older build cannot be published using the
+repaired pipeline revision. Public npm/NuGet.org releases also need a version
+tag on that commit. Internal NuGet releases do not need a tag, but still require
+matching commits.
+
 ### Rust crates.io release
 
 `1ES.Release.Crates.yml` is a manual pipeline. `dryRun` defaults to `true` and
