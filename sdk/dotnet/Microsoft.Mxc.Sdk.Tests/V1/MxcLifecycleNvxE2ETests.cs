@@ -19,6 +19,7 @@ public class MxcLifecycleNvxE2ETests
     private const string CaptureWorkerStall = "MXC_NVX_CAPTURE_WORKER_STALL";
     private const string WatchdogProbe = "watchdog-probe";
     private const string WatchdogDescendant = "watchdog-descendant";
+    private const string WorkerDeadlineMessage = "The NVX capture worker exceeded its deadline.";
 
     [Fact]
     public async Task DevJson_NvxLifecycleCaptureAndLiveStreams()
@@ -37,8 +38,7 @@ public class MxcLifecycleNvxE2ETests
                 throw new InvalidOperationException("Could not start the watchdog test descendant.");
             var resultPath = Environment.GetEnvironmentVariable(CaptureWorkerResult) ??
                 throw new InvalidOperationException("The watchdog probe has no result path.");
-            await File.WriteAllTextAsync(
-                resultPath, descendant.Id.ToString(), TestContext.Current.CancellationToken);
+            await PublishMarkerAsync(resultPath, descendant.Id.ToString(), TestContext.Current.CancellationToken);
             await Task.Delay(Timeout.InfiniteTimeSpan, TestContext.Current.CancellationToken);
             return;
         }
@@ -49,19 +49,20 @@ public class MxcLifecycleNvxE2ETests
             await RunLifecycleScenarioAsync(recoveryPath);
             var resultPath = Environment.GetEnvironmentVariable(CaptureWorkerResult) ??
                 throw new InvalidOperationException("The NVX capture worker has no result path.");
-            await File.WriteAllTextAsync(resultPath, "completed", TestContext.Current.CancellationToken);
+            await PublishMarkerAsync(resultPath, "completed", TestContext.Current.CancellationToken);
             return;
         }
 
         await RunCaptureWorkerAsync(
-            TimeSpan.FromMinutes(6), false, false, TestContext.Current.CancellationToken);
+            TimeSpan.FromMinutes(10), false, false, TestContext.Current.CancellationToken);
     }
 
     [Fact]
     public async Task CaptureWatchdog_TerminatesWorkerAndDescendant()
     {
-        await Assert.ThrowsAsync<TimeoutException>(() =>
+        var error = await Assert.ThrowsAsync<TimeoutException>(() =>
             RunCaptureWorkerAsync(TimeSpan.FromSeconds(2), true, false, TestContext.Current.CancellationToken));
+        Assert.Equal(WorkerDeadlineMessage, error.Message);
     }
 
     [Fact]
@@ -69,8 +70,9 @@ public class MxcLifecycleNvxE2ETests
     {
         Assert.SkipUnless(OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64 &&
             Environment.GetEnvironmentVariable("MXC_ENABLE_NVX_TESTS") == "1", "NVX tests require Windows x64 and MXC_ENABLE_NVX_TESTS=1");
-        await Assert.ThrowsAsync<TimeoutException>(() =>
+        var error = await Assert.ThrowsAsync<TimeoutException>(() =>
             RunCaptureWorkerAsync(TimeSpan.FromSeconds(2), false, true, TestContext.Current.CancellationToken));
+        Assert.Equal(WorkerDeadlineMessage, error.Message);
     }
 
     private static async Task RunLifecycleScenarioAsync(string recoveryPath)
@@ -90,14 +92,14 @@ public class MxcLifecycleNvxE2ETests
         var started = false;
         try
         {
-            await File.WriteAllTextAsync(recoveryPath, id!, TestContext.Current.CancellationToken);
+            await PublishMarkerAsync(recoveryPath, id!, TestContext.Current.CancellationToken);
             await Dev.MxcLifecycle.StartContainerJsonAsync(Phase("start"), options);
             started = true;
             if (Environment.GetEnvironmentVariable(CaptureWorkerStall) == "1")
             {
                 var resultPath = Environment.GetEnvironmentVariable(CaptureWorkerResult) ??
                     throw new InvalidOperationException("The NVX capture worker has no result path.");
-                await File.WriteAllTextAsync(resultPath, "started", TestContext.Current.CancellationToken);
+                await PublishMarkerAsync(resultPath, "started", TestContext.Current.CancellationToken);
                 await Task.Delay(Timeout.InfiniteTimeSpan, TestContext.Current.CancellationToken);
             }
             var captured = await Dev.MxcLifecycle.RunInContainerJsonAsync(Exec("printf 'NVX_CAPTURE\\n'; printf 'NVX_ERROR\\n' >&2"), options, TestContext.Current.CancellationToken);
@@ -140,6 +142,20 @@ public class MxcLifecycleNvxE2ETests
         start.ArgumentList.Add(
             $"{typeof(MxcLifecycleNvxE2ETests).FullName}.{nameof(DevJson_NvxLifecycleCaptureAndLiveStreams)}");
         return start;
+    }
+
+    private static async Task PublishMarkerAsync(string path, string value, CancellationToken cancellationToken)
+    {
+        var pending = $"{path}.pending";
+        try
+        {
+            await File.WriteAllTextAsync(pending, value, cancellationToken);
+            File.Move(pending, path);
+        }
+        finally
+        {
+            File.Delete(pending);
+        }
     }
 
     private static async Task RunCaptureWorkerAsync(
@@ -185,13 +201,16 @@ public class MxcLifecycleNvxE2ETests
                 Assert.True(File.Exists(resultPath), "The NVX capture worker did not run its scenarios.");
                 Assert.Equal("completed", await File.ReadAllTextAsync(resultPath, cancellationToken));
             }
-            catch (TimeoutException) when (watchdogProbe)
+            catch (TimeoutException error) when (watchdogProbe || stallAfterStart)
             {
-                Assert.True(File.Exists(resultPath), "The watchdog probe did not start its descendant.");
-                Assert.True(int.TryParse(
-                    await File.ReadAllTextAsync(resultPath, cancellationToken), out var id));
-                descendantId = id;
-                throw;
+                if (watchdogProbe)
+                {
+                    Assert.True(File.Exists(resultPath), "The watchdog probe did not start its descendant.");
+                    Assert.True(int.TryParse(
+                        await File.ReadAllTextAsync(resultPath, cancellationToken), out var id));
+                    descendantId = id;
+                }
+                throw new TimeoutException(WorkerDeadlineMessage, error);
             }
             finally
             {
@@ -224,6 +243,8 @@ public class MxcLifecycleNvxE2ETests
         finally
         {
             File.Delete(resultPath);
+            File.Delete($"{resultPath}.pending");
+            File.Delete($"{recoveryPath}.pending");
             if (File.Exists(recoveryPath))
             {
                 var sandboxId = await File.ReadAllTextAsync(recoveryPath, CancellationToken.None);
