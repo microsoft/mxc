@@ -424,7 +424,7 @@ test("Windows Node versions share one early native fixture build without changin
   )].map(([, name, os, runner, node]) => [name, os, runner, node]);
   assert.deepEqual(lanes, [
     ["windows-node24", "windows", "windows-latest", "24.21.0"],
-    ["windows-node26", "windows", "windows-latest", "26.8.0"],
+    ["windows-node26", "windows", "windows-latest", "26.13.0"],
     ["linux-ubuntu24.04", "linux", "ubuntu-24.04", "24"],
     ["linux-ubuntu26.04", "linux", "ubuntu-26.04", "24"],
     ["macos", "macos", "macos-26", "24"],
