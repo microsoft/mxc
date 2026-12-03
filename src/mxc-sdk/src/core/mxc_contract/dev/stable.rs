@@ -372,7 +372,10 @@ pub struct Seatbelt {
     /// Optional override of the generated sandbox profile.
     #[serde(default)]
     pub profile_override: OptionalField<String>,
-    /// Whether GUI application access is allowed.
+    /// Allows all Mach lookups and registrations, IOKit user clients, and
+    /// POSIX shared memory, plus writes to the system temp folders. This
+    /// includes system services that can make network requests for the sandbox.
+    /// Deprecated: use the `custom*` Mach, IOKit, and shared memory lists.
     #[serde(default)]
     pub gui_access: OptionalField<bool>,
     /// Whether the contained process may allocate nested pseudo-terminals.

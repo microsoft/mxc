@@ -16,7 +16,7 @@ parameters:
       nodeVersion: '24.21.0'
     - name: windows_node26
       os: windows
-      nodeVersion: '26.8.0'
+      nodeVersion: '26.13.0'
     - name: linux
       os: linux
       nodeVersion: '24.x'

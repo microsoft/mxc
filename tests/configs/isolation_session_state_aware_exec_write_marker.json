@@ -4,7 +4,7 @@
     "phase": "exec",
     "sandboxId": "{{SANDBOX_ID}}",
     "process": {
-        "commandLine": "echo multi-exec-marker-content > %TEMP%\\sa-multi-exec.txt",
+        "commandLine": "(if defined TEMP (echo TEMP=\"%TEMP%\") else (echo TEMP-UNDEFINED)) 1>&2& echo multi-exec-marker-content > \"%TEMP%\\sa-multi-exec.txt\"",
         "timeout": 30000
     }
 }
