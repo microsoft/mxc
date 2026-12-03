@@ -310,8 +310,8 @@ checks the set of local accounts before and after the suites. The uploaded
 `mxc-test-temp/legacy` and `mxc-test-temp/new` directories contain separate
 validation logs, SDK test results, and lifecycle telemetry traces.
 
-The second pass adds `--use-new-isosession` to every executor invocation,
-including probes and the telemetry test executor. The in-process Rust, .NET,
+The second pass adds `--experimental --use-new-isosession` to workload,
+lifecycle, and probe commands, but not telemetry consent commands. The in-process Rust, .NET,
 Node, and apartment tests use native payloads built with `mxc-sdk/test-support`.
 In those tests and the telemetry test executor, each concrete manager checks
 `MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL` (`legacy` or `new`) when it activates.

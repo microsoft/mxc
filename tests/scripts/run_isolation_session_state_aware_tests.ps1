@@ -48,7 +48,7 @@
     gets the same process ID. The caller disposes them.
 
 .PARAMETER UseNewIsoSession
-    Run every executor command with --use-new-isosession.
+    Run every executor command with --experimental --use-new-isosession.
 
 .EXAMPLE
     .\run_isolation_session_state_aware_tests.ps1
@@ -64,7 +64,7 @@ param(
     [switch]$UseNewIsoSession
 )
 
-$isoSessionArgs = @(if ($UseNewIsoSession) { '--use-new-isosession' })
+$isoSessionArgs = @(if ($UseNewIsoSession) { '--experimental', '--use-new-isosession' })
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if ($TelemetryResultsPath -and

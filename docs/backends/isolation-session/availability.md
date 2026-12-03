@@ -42,14 +42,12 @@ The request probe reports the same answer: `isolation_session_available` in
 Rust, `IsolationSessionAvailable` in .NET, and `isolationSessionAvailable` in
 Node and in `wxc-exec --probe` output.
 
-## Selecting the IsolationSession implementation
+## Experimental: selecting the new IsolationSession implementation
 
-`wxc-exec.exe` uses the legacy IsolationSession implementation by default. Pass
-`--use-new-isosession` to use the new implementation for that invocation.
-To use the new implementation throughout a container lifecycle,
-pass the flag on each command, including cleanup.
-It neither requires nor implies `--experimental`, and it has no effect on
-other backends or on `--probe`.
+`wxc-exec.exe` uses the legacy implementation by default. To test the
+experimental implementation, pass `--experimental --use-new-isosession` on
+each command, including cleanup. `--experimental` alone does not select it.
+Implementation selection does not change availability reported by `--probe`.
 
 ## When creating an isolation session fails
 

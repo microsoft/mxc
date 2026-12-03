@@ -486,7 +486,7 @@ function Invoke-IsolationSessionSuites {
         Assert-File -Path $file
     }
 
-    $isoSessionArgs = @(if ($useNew) { '--use-new-isosession' })
+    $isoSessionArgs = @(if ($useNew) { '--experimental', '--use-new-isosession' })
     $probe = Get-IsolationSessionProbe -IsoSessionArgs $isoSessionArgs
     if ($probe.Status -eq 'unavailable') {
         throw 'wxc-exec --probe reports isolationSessionAvailable=false.'
@@ -608,7 +608,13 @@ function Invoke-IsolationSessionTests {
         }
     }
     finally {
-        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+        foreach ($key in $saved.Keys) {
+            if ($null -eq $saved[$key]) {
+                Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($key, $saved[$key])
+            }
+        }
     }
     if ($failures) { throw ($failures -join [Environment]::NewLine) }
 }

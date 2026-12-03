@@ -50,7 +50,7 @@
     release dirs relative to the repo root.
 
 .PARAMETER UseNewIsoSession
-    Run every executor command with --use-new-isosession.
+    Run every executor command with --experimental --use-new-isosession.
 
 .PARAMETER ConfigDir
     Path to the tests/configs directory. Defaults to ..\configs.
@@ -66,7 +66,7 @@ param(
     [switch]$UseNewIsoSession
 )
 
-$isoSessionArgs = @(if ($UseNewIsoSession) { '--use-new-isosession' })
+$isoSessionArgs = @(if ($UseNewIsoSession) { '--experimental', '--use-new-isosession' })
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
@@ -908,6 +908,7 @@ if (-not (Test-Path $streamingConfig)) {
 function Run-PostExitOutputTest {
     $name = 'post-exit stdout/stderr draining'
     $root = 'C:\mxc_post_exit_output'
+    $captureDir = Join-Path $env:TEMP ('mxc-post-exit-output-' + [guid]::NewGuid().ToString('N'))
     $process = $null
     $pass = $false
     $reason = ''
@@ -971,8 +972,9 @@ exit 42
         if (-not (Test-Path -LiteralPath $config -PathType Leaf)) {
             throw "Required config missing: $config"
         }
-        $stdout = Join-Path $root 'stdout.txt'
-        $stderr = Join-Path $root 'stderr.txt'
+        New-Item -Path $captureDir -ItemType Directory -ErrorAction Stop | Out-Null
+        $stdout = Join-Path $captureDir 'stdout.txt'
+        $stderr = Join-Path $captureDir 'stderr.txt'
         $command = '/d /s /c "{0} "{1}" 1>"{2}" 2>"{3}""' -f $cmdExecutor, $config, $stdout, $stderr
         $process = Start-Process -FilePath $env:ComSpec -ArgumentList $command `
             -WindowStyle Hidden -PassThru
@@ -1007,6 +1009,7 @@ exit 42
             }
             if ($pass) {
                 Remove-Item -LiteralPath $root -Recurse -Force
+                Remove-Item -LiteralPath $captureDir -Recurse -Force
             }
         } catch {
             $pass = $false
@@ -1020,7 +1023,9 @@ exit 42
     } else {
         Write-Host 'FAIL' -ForegroundColor Red
         Write-Host "    Reason: $reason" -ForegroundColor Red
-        Write-Host "    Diagnostics: $root (preserved until the next run)" -ForegroundColor Gray
+        if (Test-Path -LiteralPath $captureDir) {
+            Write-Host "    Captured output: $captureDir" -ForegroundColor Gray
+        }
     }
     return @{ Name = $name; Pass = $pass; Skipped = $false; Reason = $reason }
 }

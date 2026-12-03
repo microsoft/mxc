@@ -52,8 +52,8 @@ struct Cli {
     experimental: bool,
 
     /// Use the new IsolationSession implementation for this invocation (default: legacy).
-    /// Independent of --experimental; has no effect on other backends or on --probe.
-    #[arg(long)]
+    /// Requires --experimental; has no effect on other backends or on --probe.
+    #[arg(long, requires = "experimental")]
     use_new_isosession: bool,
 
     /// Parse and validate config then exit without executing
@@ -1661,6 +1661,24 @@ mod tests {
 
     fn encoded_policy(json: &str) -> String {
         base64_encode(json.as_bytes())
+    }
+
+    #[test]
+    fn cli_requires_experimental_to_select_new_isosession() {
+        let err = Cli::try_parse_from(["wxc-exec", "policy.json", "--use-new-isosession"])
+            .err()
+            .expect("selection without experimental opt-in must fail");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(!parse_cli(&["wxc-exec", "policy.json", "--experimental"]).use_new_isosession);
+        assert!(
+            parse_cli(&[
+                "wxc-exec",
+                "policy.json",
+                "--experimental",
+                "--use-new-isosession"
+            ])
+            .use_new_isosession
+        );
     }
 
     #[test]

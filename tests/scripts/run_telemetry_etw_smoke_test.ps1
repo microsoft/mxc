@@ -16,7 +16,7 @@
     isolation_session features.
 
 .PARAMETER UseNewIsoSession
-    Run every executor command, including the lifecycle suite, with --use-new-isosession.
+    Run workload and lifecycle commands with --experimental --use-new-isosession.
 
 .PARAMETER CheckKeywords
     Requires a local-only debug test-support executor built with
@@ -33,7 +33,7 @@ param(
     [switch]$UseNewIsoSession
 )
 
-$isoSessionArgs = @(if ($UseNewIsoSession) { '--use-new-isosession' })
+$isoSessionArgs = @(if ($UseNewIsoSession) { '--experimental', '--use-new-isosession' })
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\TelemetryEtwAssertions.ps1')
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -80,7 +80,7 @@ function Get-TraceLoggingProviderGuid {
 }
 
 function Invoke-Status {
-    $output = & $wxcExe @isoSessionArgs --telemetry-consent status
+    $output = & $wxcExe --telemetry-consent status
     if ($LASTEXITCODE -ne 0) { throw "Consent status failed with exit code $LASTEXITCODE" }
     return ($output | ConvertFrom-Json)
 }
@@ -88,7 +88,7 @@ function Invoke-Status {
 function Invoke-CanonicalGrant {
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $wxcExe
-    $start.Arguments = ($isoSessionArgs + @('--telemetry-consent request --telemetry-consent-locale en-US')) -join ' '
+    $start.Arguments = '--telemetry-consent request --telemetry-consent-locale en-US'
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
