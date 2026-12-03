@@ -593,6 +593,7 @@ function Invoke-MicroVmTests {
         'facade' = 'VM_EXECUTED facade sequential '
         'SDK JSON capture' = 'VM_EXECUTED SDK JSON binary capture timeout limit and cleanup'
         'SDK JSON lifecycle' = 'VM_EXECUTED SDK JSON lifecycle clone start state reuse live-owner rejection and adoption'
+        'shared lifecycle' = 'VM_EXECUTED shared lifecycle concurrent provision isolated guest state and cleanup'
         'SDK clone cleanup' = 'VM_EXECUTED SDK JSON lifecycle same-process clone cleanup lease release and reuse'
         'snapshot memory' = 'VM_EXECUTED snapshot memory explicit 256 clone and 512 resource cold boot guest sizing both modes'
         'executor lifecycle' = 'VM_EXECUTED executor lifecycle provision/dry-run clone start cross-process exec and cleanup'

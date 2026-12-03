@@ -588,6 +588,12 @@ helper exits. Different VM IDs can run concurrently; this does not imply
 multiple processes can control one running cloned VM. The rejection assertion
 uses failure and owner liveness, not withheld native error text.
 
+Two synchronized SDK processes also provision separate containers using the
+same isolated lifecycle state directory. Each checks its distinct identity,
+writes and reads its own guest marker while both containers exist, and stops
+and deprovisions its container. The test bounds its waits and preserves the
+isolated state for diagnosis if cleanup cannot be confirmed.
+
 An isolated SDK helper also stops and deprovisions a clone, checks release of its
 lease and sandbox state, then starts and cleans up another clone from the same
 template without exiting the owning SDK process.
@@ -622,8 +628,9 @@ Regular Windows x64 PR builds remain host-only: they verify the signed bundle,
 require staged test-name discovery (including snapshot and lifecycle tests),
 and unpack the Rust crate package to check that its tests compile. Actual VM
 scenarios run only in the scheduled Windows x64 job. Its dispatcher requires
-completion markers for CLI and SDK snapshots, lifecycle adoption, fallback
-warnings and lifecycle diagnostics, concurrent image reuse, and all three
+completion markers for CLI and SDK snapshots, lifecycle adoption, shared-root
+concurrent lifecycle operations, fallback warnings and lifecycle diagnostics,
+concurrent image reuse, and all three
 interruption phases, as well as the existing execution and policy scenarios.
 Missing markers, empty suites, skips, ignored tests, and filtered tests fail
 the job.

@@ -388,6 +388,8 @@ binary stdout/stderr, exit codes, environment and working-directory settings,
 timeouts, capture limits, cleanup, and the seven MicroVM config fixtures.
 The SDK JSON scenario also covers live output larger than pipe capacity,
 container provision/start, live and captured exec, reuse, stop and deprovision.
+Two synchronized SDK processes also provision separate containers in the same
+isolated lifecycle state directory and verify their guest state and cleanup.
 An isolated-console scenario interrupts a first request's template capture,
 startup, and running execution, then verifies that the OpenVMM processes that
 the executor started have terminated and that a later request succeeds with

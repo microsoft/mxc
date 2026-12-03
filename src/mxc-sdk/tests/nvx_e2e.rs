@@ -10,6 +10,10 @@ use mxc_sdk::{
 #[path = "nvx_e2e/network.rs"]
 mod windows_network;
 
+#[cfg(all(windows, target_arch = "x86_64", feature = "microvm"))]
+#[path = "nvx_e2e/shared_lifecycle.rs"]
+mod windows_shared_lifecycle;
+
 fn process_only_request(command: &str) -> serde_json::Value {
     serde_json::json!({
         "version": "1.1.0-alpha",
@@ -384,7 +388,7 @@ mod windows_x64 {
         assert_no_run_state(std::process::id());
     }
 
-    fn executor() -> PathBuf {
+    pub(super) fn executor() -> PathBuf {
         let current = std::env::current_exe().expect("current test executable");
         let directory = current.parent().expect("test executable directory");
         let beside = directory.join("wxc-exec.exe");
@@ -752,21 +756,21 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
         assert_no_run_state(std::process::id());
     }
 
-    fn lifecycle_phase(id: &str, phase: &str) -> Value {
+    pub(super) fn lifecycle_phase(id: &str, phase: &str) -> Value {
         json!({"version": "1.1.0-alpha", "phase": phase, "sandboxId": id})
     }
 
-    fn lifecycle_provision() -> Value {
+    pub(super) fn lifecycle_provision() -> Value {
         let mut provision = process_only_request("unused");
         provision.as_object_mut().unwrap().remove("process");
         provision["phase"] = json!("provision");
         provision
     }
 
-    struct LifecycleContainer {
-        id: String,
-        local_app_data: Option<PathBuf>,
-        cleaned: bool,
+    pub(super) struct LifecycleContainer {
+        pub(super) id: String,
+        pub(super) local_app_data: Option<PathBuf>,
+        pub(super) cleaned: bool,
     }
 
     impl Drop for LifecycleContainer {
@@ -2231,7 +2235,7 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
         assert!(metadata["template"].is_null(), "{metadata}");
     }
 
-    fn lifecycle_sandbox_directory(root: &Path, id: &str) -> PathBuf {
+    pub(super) fn lifecycle_sandbox_directory(root: &Path, id: &str) -> PathBuf {
         root.join(id.strip_prefix("microvm:").expect("MicroVM lifecycle ID"))
     }
 
