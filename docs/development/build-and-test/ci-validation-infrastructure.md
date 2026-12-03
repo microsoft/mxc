@@ -813,7 +813,8 @@ container run, including rejected requests. It also covers overlapping path
 grants with a deny-free sibling control. The main filesystem and
 compatibility-consent workloads pause at a ready/release handshake so their
 SDDL can also be checked while they are alive. It covers
-learning-mode enforcement, explicit capture paths and warnings, multiple
+learning-mode enforcement, explicit capture paths and warnings, expiry of
+week-old retained ETLs, multiple
 capabilities, environment/cwd/exit propagation, and timeout cleanup of a
 ready-signalled grandchild. It independently queries Learning Mode NETWORK
 source support. When the option-aware start export is present but NETWORK
