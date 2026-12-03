@@ -1,0 +1,235 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Native ProcessContainer filesystem combinations: file and directory grants,
+# nested and duplicate grants, path forms, absent targets, reparse points,
+# moves, volume roots, and read-only working directories.
+
+#Requires -Version 7.0
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$BinDir)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'lib\NativeProcessContainer.ps1')
+$wxc = Join-Path (Resolve-Path -LiteralPath $BinDir).Path 'wxc-exec.exe'
+$powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$probeScript = Join-Path $PSScriptRoot 'lib\processcontainer_policy_probe.ps1'
+foreach ($file in $wxc, $powershell, $probeScript) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Required filesystem matrix prerequisite not found: $file" }
+}
+$S = Join-Path $env:TEMP ("mxc-native-fs-matrix-" + [guid]::NewGuid().ToString('N'))
+Write-Host "Filesystem matrix artifacts: $S"
+
+function P { param([string]$Relative) Join-Path $S $Relative }
+$unicode = 'forms\with space\Ã¼nÃ¯ æ–‡å­—'
+$long = 'forms\long\' + ((1..6 | ForEach-Object { "segment$_-" + ('x' * 40) }) -join '\')
+$directories = @(
+    'work', 'unlisted', 'files', 'nest-ro\rw', 'nest-rw\ro', 'deny-ro\ro', 'ro-deny\blocked',
+    'dup-rw-ro', 'dup-ro-deny', 'enum-ro\ro', $unicode, 'forms\trailing', 'forms\sibling',
+    'forms\MixedCase', $long, 'absent', 'links\rw', 'moves\rw', 'moves\ro', 'moves\denied', 'cwd-ro'
+)
+foreach ($directory in $directories) { New-Item -ItemType Directory -Path (P $directory) -Force | Out-Null }
+$seeds = @(
+    'unlisted', 'nest-ro', 'nest-ro\rw', 'nest-rw', 'nest-rw\ro', 'deny-ro', 'deny-ro\ro', 'ro-deny',
+    'ro-deny\blocked', 'dup-rw-ro', 'dup-ro-deny', 'enum-ro', 'enum-ro\ro', $unicode, 'forms\trailing',
+    'forms\sibling', 'forms\MixedCase', $long, 'moves\ro', 'moves\denied', 'cwd-ro'
+)
+foreach ($directory in $seeds) { Set-Content -LiteralPath (Join-Path (P $directory) 'seed.txt') -Value 'seed' -NoNewline }
+foreach ($file in 'files\ro.txt', 'files\rw.txt', 'files\other.txt', 'ro-deny\secret.txt',
+    'moves\rw\rename.txt', 'moves\rw\to-ro.txt', 'moves\rw\to-denied.txt', 'moves\rw\delete.txt') {
+    Set-Content -LiteralPath (P $file) -Value 'seed' -NoNewline
+}
+New-Item -ItemType Junction -Path (P 'links\rw\junction') -Target (P 'unlisted') | Out-Null
+$hasSymlink = $true
+try { New-Item -ItemType SymbolicLink -Path (P 'links\rw\file-link') -Target (P 'unlisted\seed.txt') -ErrorAction Stop | Out-Null }
+catch { $hasSymlink = $false; Write-Host "Host cannot create symbolic links: $($_.Exception.Message)" }
+if ([IO.File]::ReadAllText((P 'unlisted\seed.txt')) -cne 'seed' -or
+    [IO.File]::ReadAllText((Join-Path (P 'links\rw\junction') 'seed.txt')) -cne 'seed' -or
+    [IO.File]::ReadAllText("\\?\$(P $long)\seed.txt") -cne 'seed') {
+    throw 'The host fixture controls are not usable.'
+}
+
+$hostResult = Invoke-NativeProcessContainer -WxcExec $wxc -ScratchRoot $S -Name 'host-probe' -Arguments @('--probe')
+if ($hostResult.ExitCode -ne 0) { throw "Host probe failed: $($hostResult.Stderr)" }
+$facts = ($hostResult.Stdout | ConvertFrom-Json).probes
+if (-not $facts.baseContainerApiPresent) { throw 'Filesystem matrix validation requires native PSEC.' }
+
+function Allow { param([string]$Op, [string]$Path, [string]$Target) New-Check $Op $Path 'allow' $Target }
+function Deny { param([string]$Op, [string]$Path, [string]$Target) New-Check $Op $Path 'deny' $Target }
+function New-Check {
+    param([string]$Op, [string]$Path, [string]$Expect, [string]$Target)
+    $check = [ordered]@{ op = $Op; path = $Path; expect = $Expect }
+    if ($Target) { $check.target = $Target }
+    $check
+}
+
+$results = [Collections.Generic.List[object]]::new()
+$security = Get-NativeFixtureSecuritySnapshot -Paths (@('') + $directories | ForEach-Object { P $_ })
+function Invoke-MatrixCase {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][object[]]$Checks,
+        [string[]]$ReadWrite = @(),
+        [string[]]$ReadOnly = @(),
+        [string[]]$Denied = @(),
+        [string[]]$Enumerate = @(),
+        [string]$Cwd = (P 'work')
+    )
+    if ($Denied.Count -and -not $facts.baseContainerSupportsDenyPaths) {
+        Write-Host "SKIPPED: $Name (host PSEC lacks denied-path support)"; return
+    }
+    if ($Enumerate.Count -and -not $facts.baseContainerSupportsEnumeratePaths) {
+        Write-Host "SKIPPED: $Name (host PSEC lacks enumeration-only support)"; return
+    }
+    $spec = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{ checks = $Checks } | ConvertTo-Json -Depth 5 -Compress)))
+    $command = @($powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', $probeScript, 'matrix', $S, $spec)
+    $filesystem = @{
+        readwritePaths = @((P 'work')) + $ReadWrite
+        readonlyPaths = @($env:SystemRoot, (Split-Path $probeScript -Parent)) + $ReadOnly
+    }
+    if ($Denied.Count) { $filesystem.deniedPaths = $Denied }
+    $request = @{
+        version = '1.0.0'
+        containment = 'processcontainer'
+        process = @{
+            commandLine = (($command | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+            cwd = $Cwd
+            timeout = 30000
+        }
+        filesystem = $filesystem
+        ui = @{ disable = $false }
+        processContainer = @{ ui = @{ isolation = 'container' } }
+    }
+    if ($Enumerate.Count) { $request.processContainer.filesystem = @{ enumeratePaths = $Enumerate } }
+    $path = P "$Name.json"
+    $request | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path -Encoding utf8NoBOM
+    $failure = $null
+    try {
+        $result = Invoke-NativeProcessContainer -WxcExec $wxc -ScratchRoot $S -Name $Name -Arguments @($path)
+        if ($result.ExitCode -ne 0 -or $result.Stdout.Trim() -cne 'NATIVE_POLICY_OK' -or
+            $result.Log -notmatch '"tier":"base-container"') {
+            $failure = "exit=$($result.ExitCode)`n$($result.Stderr.Trim())"
+        }
+    } catch {
+        $failure = $_.Exception.Message
+    }
+    if ($failure) { Write-Host "FAILED: $Name`n$failure" } else { Write-Host "PASSED: $Name" }
+    $results.Add([pscustomobject]@{ Name = $Name; Failed = [bool]$failure })
+}
+
+try {
+    Invoke-MatrixCase -Name 'single-file-grants' -ReadOnly (P 'files\ro.txt') -ReadWrite (P 'files\rw.txt') -Checks @(
+        (Allow read (P 'files\ro.txt'))
+        (Deny write (P 'files\ro.txt'))
+        (Allow read (P 'files\rw.txt'))
+        (Allow write (P 'files\rw.txt'))
+        (Deny read (P 'files\other.txt'))
+        (Deny create (P 'files\new.txt'))
+    )
+    Invoke-MatrixCase -Name 'readonly-parent-readwrite-child' -ReadOnly (P 'nest-ro') -ReadWrite (P 'nest-ro\rw') -Checks @(
+        (Allow read (P 'nest-ro\seed.txt'))
+        (Deny write (P 'nest-ro\written.txt'))
+        (Allow read (P 'nest-ro\rw\seed.txt'))
+        (Allow write (P 'nest-ro\rw\written.txt'))
+    )
+    Invoke-MatrixCase -Name 'readwrite-parent-readonly-child' -ReadWrite (P 'nest-rw') -ReadOnly (P 'nest-rw\ro') -Checks @(
+        (Allow write (P 'nest-rw\written.txt'))
+        (Allow read (P 'nest-rw\ro\seed.txt'))
+        (Deny write (P 'nest-rw\ro\written.txt'))
+        (Deny delete (P 'nest-rw\ro\seed.txt'))
+    )
+    Invoke-MatrixCase -Name 'denied-parent-readonly-child' -Denied (P 'deny-ro') -ReadOnly (P 'deny-ro\ro') -Checks @(
+        (Deny read (P 'deny-ro\seed.txt'))
+        (Allow read (P 'deny-ro\ro\seed.txt'))
+        (Deny write (P 'deny-ro\ro\written.txt'))
+    )
+    Invoke-MatrixCase -Name 'readonly-parent-denied-file-and-directory' -ReadOnly (P 'ro-deny') `
+        -Denied (P 'ro-deny\secret.txt'), (P 'ro-deny\blocked') -Checks @(
+        (Allow read (P 'ro-deny\seed.txt'))
+        (Deny read (P 'ro-deny\secret.txt'))
+        (Deny read (P 'ro-deny\blocked\seed.txt'))
+        (Deny list (P 'ro-deny\blocked'))
+    )
+    Invoke-MatrixCase -Name 'same-path-readwrite-and-readonly-is-readonly' -ReadWrite (P 'dup-rw-ro') -ReadOnly (P 'dup-rw-ro') -Checks @(
+        (Allow read (P 'dup-rw-ro\seed.txt'))
+        (Deny write (P 'dup-rw-ro\written.txt'))
+    )
+    Invoke-MatrixCase -Name 'same-path-readonly-and-denied-is-denied' -ReadOnly (P 'dup-ro-deny') -Denied (P 'dup-ro-deny') -Checks @(
+        (Deny read (P 'dup-ro-deny\seed.txt'))
+        (Deny list (P 'dup-ro-deny'))
+    )
+    Invoke-MatrixCase -Name 'enumerate-parent-readonly-child' -Enumerate (P 'enum-ro') -ReadOnly (P 'enum-ro\ro') -Checks @(
+        (Allow list (P 'enum-ro'))
+        (Deny read (P 'enum-ro\seed.txt'))
+        (Deny write (P 'enum-ro\written.txt'))
+        (Allow read (P 'enum-ro\ro\seed.txt'))
+        (Deny write (P 'enum-ro\ro\written.txt'))
+    )
+    Invoke-MatrixCase -Name 'path-forms' -ReadWrite (P $unicode), "$(P 'forms\trailing')\", (P 'forms\mixedcase') -Checks @(
+        (Allow read (Join-Path (P $unicode) 'seed.txt'))
+        (Allow write (Join-Path (P $unicode) 'written.txt'))
+        (Allow write (P 'forms\trailing\written.txt'))
+        (Deny read (P 'forms\sibling\seed.txt'))
+        (Allow read (P 'forms\MixedCase\seed.txt'))
+        (Allow write (P 'forms\MixedCase\written.txt'))
+    )
+    Invoke-MatrixCase -Name 'grant-longer-than-max-path' -ReadWrite (P $long) -Checks @(
+        (Allow read "\\?\$(P $long)\seed.txt")
+        (Allow write "\\?\$(P $long)\written.txt")
+        (Deny read (P 'forms\sibling\seed.txt'))
+    )
+    Invoke-MatrixCase -Name 'absent-targets-under-readonly-parent' -ReadOnly (P 'absent') `
+        -ReadWrite (P 'absent\new.txt'), (P 'absent\newdir') -Checks @(
+        (Allow create (P 'absent\new.txt'))
+        (Deny create (P 'absent\ungranted.txt'))
+        (Allow mkdir (P 'absent\newdir'))
+        (Allow create (P 'absent\newdir\inner.txt'))
+    )
+    $linkChecks = @(
+        (Deny read (P 'links\rw\junction\seed.txt'))
+        (Deny list (P 'links\rw\junction'))
+        (Allow write (P 'links\rw\written.txt'))
+    )
+    if ($hasSymlink) { $linkChecks += Deny read (P 'links\rw\file-link') }
+    else { Write-Host 'NOT EXERCISED: symbolic link to an unlisted file (host cannot create symbolic links)' }
+    Invoke-MatrixCase -Name 'reparse-points-to-unlisted-targets' -ReadWrite (P 'links\rw') -Checks $linkChecks
+    Invoke-MatrixCase -Name 'moves-and-deletes-across-grants' -ReadWrite (P 'moves\rw') -ReadOnly (P 'moves\ro') `
+        -Denied (P 'moves\denied') -Checks @(
+        (Allow move (P 'moves\rw\rename.txt') (P 'moves\rw\renamed.txt'))
+        (Deny move (P 'moves\rw\to-ro.txt') (P 'moves\ro\to-ro.txt'))
+        (Deny move (P 'moves\rw\to-denied.txt') (P 'moves\denied\to-denied.txt'))
+        (Deny move (P 'moves\ro\seed.txt') (P 'moves\rw\from-ro.txt'))
+        (Allow delete (P 'moves\rw\delete.txt'))
+        (Deny delete (P 'moves\ro\seed.txt'))
+        (Allow mkdir (P 'moves\rw\newdir'))
+        (Deny mkdir (P 'moves\ro\newdir'))
+    )
+    $volumeRoot = [IO.Path]::GetPathRoot($S)
+    Invoke-MatrixCase -Name 'volume-root-metadata-of-granted-path' -Checks @(
+        (Allow attributes $volumeRoot)
+        (Allow volume $volumeRoot)
+        (Deny read (P 'unlisted\seed.txt'))
+    )
+    Invoke-MatrixCase -Name 'readwrite-volume-root-does-not-cascade' -ReadWrite $volumeRoot -Checks @(
+        (Deny read (P 'unlisted\seed.txt'))
+        (Deny write (P 'unlisted\written.txt'))
+    )
+    Invoke-MatrixCase -Name 'readonly-working-directory' -ReadOnly (P 'cwd-ro') -Cwd (P 'cwd-ro') -Checks @(
+        (Allow cd (P 'cwd-ro'))
+        (Allow list (P 'cwd-ro'))
+        (Allow read (P 'cwd-ro\seed.txt'))
+        (Deny write (P 'cwd-ro\written.txt'))
+    )
+} finally {
+    Assert-NativeFixtureSecurity -Name 'filesystem matrix' -Snapshot $security
+}
+
+$failed = @($results | Where-Object Failed)
+Write-Host "Filesystem matrix: $($results.Count - $failed.Count) passed, $($failed.Count) failed."
+if ($failed.Count) {
+    $failed | ForEach-Object { Write-Host "  FAILED: $($_.Name)" }
+    exit 1
+}
+exit 0

@@ -740,6 +740,13 @@ denial capture verify enforcement when advertised and fail-closed rejection
 otherwise. Deterministic Rust tests also force each unsupported-capability
 decision through selection, dispatch, and probing under the shared test lock.
 
+`run_processcontainer_filesystem_matrix_test.ps1` runs last and covers filesystem
+policy combinations: single-file grants, nested and duplicate read-only,
+read-write, denied, and enumerate grants, Unicode/trailing-separator/case/long
+path forms, absent grant targets, junctions and symbolic links to unlisted
+targets, moves and deletes across grants, volume-root metadata, and a read-only
+working directory. Every case runs before the suite reports its failures.
+
 The two native suites use Windows PowerShell 5.1 from
 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` for their contained
 workloads, always with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`.
