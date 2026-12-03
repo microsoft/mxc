@@ -1212,8 +1212,33 @@ try {
             Assert-True ($w.ExitCode -eq 0) "exec #1 (write) exit code = 0"
             $rd = Invoke-StateAware -ConfigFile 'isolation_session_state_aware_exec_read_marker.json' -SandboxId $script:sandboxId
             Assert-True ($rd.ExitCode -eq 0) "exec #2 (read) exit code = 0"
-            Assert-True ($rd.Stdout -match 'multi-exec-marker-content') `
+            $markerRead = $rd.Stdout -match 'multi-exec-marker-content'
+            Assert-True $markerRead `
                 "exec #2 stdout contains the marker exec #1 wrote (state preserved across wxc-exec processes)"
+            if ($w.ExitCode -ne 0 -or $rd.ExitCode -ne 0 -or -not $markerRead) {
+                # The configs print each exec's %TEMP% on a TEMP= line of stderr. The
+                # path can contain the agent account's name: compare the two paths and
+                # print neither, and mask the name wherever else it appears.
+                $agent = (Decode-SandboxId $script:sandboxId).agentUserName
+                $execs = [ordered]@{ 'exec #1' = $w; 'exec #2' = $rd }
+                $temp = foreach ($r in $execs.Values) {
+                    if ($r.Stderr -match '(?m)^TEMP=(.*?)\r?$') { $Matches[1] } else { '' }
+                }
+                $sameTemp = if ($temp[0] -and $temp[1]) { $temp[0] -eq $temp[1] } else { 'unknown' }
+                Write-Host "  Both execs resolved the same %TEMP%: $sameTemp" -ForegroundColor Gray
+                foreach ($name in $execs.Keys) {
+                    $r = $execs[$name]
+                    $stdout = $r.Stdout.TrimEnd()
+                    $stderr = ($r.Stderr -replace '(?m)^TEMP=.*(\r?\n)?', '').TrimEnd()
+                    if ($agent) {
+                        $stdout = $stdout -replace [regex]::Escape($agent), '<agent>'
+                        $stderr = $stderr -replace [regex]::Escape($agent), '<agent>'
+                    }
+                    Write-Host "  $name exit code: $($r.ExitCode)" -ForegroundColor Gray
+                    Write-Host "  $name stdout: $stdout" -ForegroundColor Gray
+                    Write-Host "  $name stderr: $stderr" -ForegroundColor Gray
+                }
+            }
         } | Out-Null
     }
 
