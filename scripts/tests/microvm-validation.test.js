@@ -445,7 +445,12 @@ function azureBundleStep() {
     match[2].trim(),
     "and(succeeded(), eq('${{ item.os }}', 'windows'), eq('${{ item.arch }}', 'x64'))"
   );
-  assert.ok(pipeline.indexOf(match[0]) < pipeline.search(/displayName: Publish\r?\n/));
+  const output = pipeline.match(
+    /    templateContext:\r?\n      outputs:\r?\n      - output: pipelineArtifact\r?\n        targetPath: ([^\r\n]+)\r?\n        artifactName: ([^\r\n]+)/
+  );
+  assert.ok(output, "Azure builds must declare the staged binaries as an artifact");
+  assert.equal(output[1].trim(), "$(outputDirectory)/$(targetTriple)");
+  assert.equal(output[2].trim(), "$(artifactBaseName)");
   const signing = pipeline.match(/        signPattern: \|\r?\n((?:            .*\r?\n)+)/);
   assert.ok(signing, "Windows signing patterns must remain explicit");
   assert.doesNotMatch(signing[1], /aci.edge|openvmm|direct-images|guest[\\/]|[*?]/);
