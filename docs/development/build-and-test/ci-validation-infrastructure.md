@@ -745,7 +745,9 @@ policy combinations: single-file grants, nested and duplicate read-only,
 read-write, denied, and enumerate grants, Unicode/trailing-separator/case/long
 path forms, absent grant targets, junctions and symbolic links to unlisted
 targets, moves and deletes across grants, volume-root metadata, and a read-only
-working directory. Every case runs before the suite reports its failures.
+working directory. Every case runs before the suite reports its failures. CI
+passes `-RequireSymlink`, so the host must be able to create symbolic links
+(elevated or Developer Mode); local runs skip that check otherwise.
 
 The two native suites use Windows PowerShell 5.1 from
 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` for their contained

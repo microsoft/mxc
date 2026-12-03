@@ -7,7 +7,11 @@
 
 #Requires -Version 7.0
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$BinDir)
+param(
+    [Parameter(Mandatory)][string]$BinDir,
+    # Fail instead of skipping the file-symlink check when the host cannot create symbolic links.
+    [switch]$RequireSymlink
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -22,7 +26,8 @@ $S = Join-Path $env:TEMP ("mxc-native-fs-matrix-" + [guid]::NewGuid().ToString('
 Write-Host "Filesystem matrix artifacts: $S"
 
 function P { param([string]$Relative) Join-Path $S $Relative }
-$unicode = 'forms\with space\Ã¼nÃ¯ æ–‡å­—'
+# Built from code points so the name includes characters outside Windows-1252.
+$unicode = 'forms\with space\' + [string]::new([char[]](0xFC, 0x6E, 0xEF, 0x20, 0x6587, 0x5B57))
 $long = 'forms\long\' + ((1..6 | ForEach-Object { "segment$_-" + ('x' * 40) }) -join '\')
 $directories = @(
     'work', 'unlisted', 'files', 'nest-ro\rw', 'nest-rw\ro', 'deny-ro\ro', 'ro-deny\blocked',
@@ -42,30 +47,41 @@ foreach ($file in 'files\ro.txt', 'files\rw.txt', 'files\other.txt', 'ro-deny\se
 }
 New-Item -ItemType Junction -Path (P 'links\rw\junction') -Target (P 'unlisted') | Out-Null
 $hasSymlink = $true
-try { New-Item -ItemType SymbolicLink -Path (P 'links\rw\file-link') -Target (P 'unlisted\seed.txt') -ErrorAction Stop | Out-Null }
-catch { $hasSymlink = $false; Write-Host "Host cannot create symbolic links: $($_.Exception.Message)" }
+try { [void][IO.File]::CreateSymbolicLink((P 'links\rw\file-link'), (P 'unlisted\seed.txt')) }
+catch {
+    # ERROR_PRIVILEGE_NOT_HELD: no symlink privilege and Developer Mode is off.
+    if ($_.Exception.GetBaseException().HResult -ne -2147023582 -or $RequireSymlink) { throw }
+    $hasSymlink = $false
+    Write-Host "Host cannot create symbolic links: $($_.Exception.Message)"
+}
 if ([IO.File]::ReadAllText((P 'unlisted\seed.txt')) -cne 'seed' -or
     [IO.File]::ReadAllText((Join-Path (P 'links\rw\junction') 'seed.txt')) -cne 'seed' -or
     [IO.File]::ReadAllText("\\?\$(P $long)\seed.txt") -cne 'seed') {
     throw 'The host fixture controls are not usable.'
 }
+# Files under moves\ are moved or deleted by the cases, so only their directories are tracked.
+$securityPaths = @($S) + @(Get-ChildItem -LiteralPath $S -Recurse -Force |
+    Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+    Where-Object { $_.PSIsContainer -or -not $_.FullName.StartsWith((P 'moves\'), [StringComparison]::OrdinalIgnoreCase) } |
+    ForEach-Object FullName)
+$security = Get-NativeFixtureSecuritySnapshot -Paths $securityPaths
 
 $hostResult = Invoke-NativeProcessContainer -WxcExec $wxc -ScratchRoot $S -Name 'host-probe' -Arguments @('--probe')
 if ($hostResult.ExitCode -ne 0) { throw "Host probe failed: $($hostResult.Stderr)" }
 $facts = ($hostResult.Stdout | ConvertFrom-Json).probes
 if (-not $facts.baseContainerApiPresent) { throw 'Filesystem matrix validation requires native PSEC.' }
 
-function Allow { param([string]$Op, [string]$Path, [string]$Target) New-Check $Op $Path 'allow' $Target }
+function Allow { param([string]$Op, [string]$Path, [string]$Target, [string[]]$Entries) New-Check $Op $Path 'allow' $Target $Entries }
 function Deny { param([string]$Op, [string]$Path, [string]$Target) New-Check $Op $Path 'deny' $Target }
 function New-Check {
-    param([string]$Op, [string]$Path, [string]$Expect, [string]$Target)
+    param([string]$Op, [string]$Path, [string]$Expect, [string]$Target, [string[]]$Entries)
     $check = [ordered]@{ op = $Op; path = $Path; expect = $Expect }
     if ($Target) { $check.target = $Target }
+    if ($Entries) { $check.entries = $Entries }
     $check
 }
 
 $results = [Collections.Generic.List[object]]::new()
-$security = Get-NativeFixtureSecuritySnapshot -Paths (@('') + $directories | ForEach-Object { P $_ })
 function Invoke-MatrixCase {
     param(
         [Parameter(Mandatory)][string]$Name,
@@ -161,7 +177,7 @@ try {
         (Deny list (P 'dup-ro-deny'))
     )
     Invoke-MatrixCase -Name 'enumerate-parent-readonly-child' -Enumerate (P 'enum-ro') -ReadOnly (P 'enum-ro\ro') -Checks @(
-        (Allow list (P 'enum-ro'))
+        (Allow list (P 'enum-ro') -Entries 'seed.txt', 'ro')
         (Deny read (P 'enum-ro\seed.txt'))
         (Deny write (P 'enum-ro\written.txt'))
         (Allow read (P 'enum-ro\ro\seed.txt'))
@@ -195,16 +211,18 @@ try {
     if ($hasSymlink) { $linkChecks += Deny read (P 'links\rw\file-link') }
     else { Write-Host 'NOT EXERCISED: symbolic link to an unlisted file (host cannot create symbolic links)' }
     Invoke-MatrixCase -Name 'reparse-points-to-unlisted-targets' -ReadWrite (P 'links\rw') -Checks $linkChecks
-    Invoke-MatrixCase -Name 'moves-and-deletes-across-grants' -ReadWrite (P 'moves\rw') -ReadOnly (P 'moves\ro') `
-        -Denied (P 'moves\denied') -Checks @(
+    Invoke-MatrixCase -Name 'moves-and-deletes-across-grants' -ReadWrite (P 'moves\rw') -ReadOnly (P 'moves\ro') -Checks @(
         (Allow move (P 'moves\rw\rename.txt') (P 'moves\rw\renamed.txt'))
         (Deny move (P 'moves\rw\to-ro.txt') (P 'moves\ro\to-ro.txt'))
-        (Deny move (P 'moves\rw\to-denied.txt') (P 'moves\denied\to-denied.txt'))
         (Deny move (P 'moves\ro\seed.txt') (P 'moves\rw\from-ro.txt'))
         (Allow delete (P 'moves\rw\delete.txt'))
         (Deny delete (P 'moves\ro\seed.txt'))
         (Allow mkdir (P 'moves\rw\newdir'))
         (Deny mkdir (P 'moves\ro\newdir'))
+    )
+    Invoke-MatrixCase -Name 'move-into-denied-directory' -ReadWrite (P 'moves\rw') -Denied (P 'moves\denied') -Checks @(
+        (Deny move (P 'moves\rw\to-denied.txt') (P 'moves\denied\to-denied.txt'))
+        (Allow read (P 'moves\rw\to-denied.txt'))
     )
     $volumeRoot = [IO.Path]::GetPathRoot($S)
     Invoke-MatrixCase -Name 'volume-root-metadata-of-granted-path' -Checks @(
@@ -217,8 +235,9 @@ try {
         (Deny write (P 'unlisted\written.txt'))
     )
     Invoke-MatrixCase -Name 'readonly-working-directory' -ReadOnly (P 'cwd-ro') -Cwd (P 'cwd-ro') -Checks @(
+        (Allow cwd (P 'cwd-ro'))
         (Allow cd (P 'cwd-ro'))
-        (Allow list (P 'cwd-ro'))
+        (Allow list (P 'cwd-ro') -Entries 'seed.txt')
         (Allow read (P 'cwd-ro\seed.txt'))
         (Deny write (P 'cwd-ro\written.txt'))
     )

@@ -127,7 +127,7 @@ function Invoke-ProcessContainerTests {
         -Arguments @{ BinDir = $binaryDirectoryPath; FinalPathProbe = $finalPathProbe }
     # Last, so failures here cannot hide the suites above.
     Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_processcontainer_filesystem_matrix_test.ps1') `
-        -Arguments @{ BinDir = $binaryDirectoryPath }
+        -Arguments @{ BinDir = $binaryDirectoryPath; RequireSymlink = $true }
 }
 
 # stderr is read apart from stdout: wxc-exec can report host cleanup there

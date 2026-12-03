@@ -61,10 +61,19 @@ function Invoke-MatrixOperation {
             [IO.File]::Delete($path)
         }
         'move' { [IO.File]::Move($path, $Check.target) }
-        'list' { [void][IO.Directory]::GetFileSystemEntries($path) }
+        'list' {
+            $names = @([IO.Directory]::GetFileSystemEntries($path) | ForEach-Object { [IO.Path]::GetFileName($_) })
+            foreach ($entry in @($Check.entries)) {
+                if ($entry -and $names -notcontains $entry) { throw "list is missing $entry (got: $($names -join ', '))" }
+            }
+        }
         'mkdir' {
             if ([IO.Directory]::Exists($path)) { throw 'mkdir target already exists' }
             [void][IO.Directory]::CreateDirectory($path)
+        }
+        'cwd' {
+            $current = [Environment]::CurrentDirectory.TrimEnd('\')
+            if ($current -ne $path.TrimEnd('\')) { throw "working directory is $current" }
         }
         'cd' { [IO.Directory]::SetCurrentDirectory($path) }
         'attributes' { [void][IO.File]::GetAttributes($path) }
