@@ -159,7 +159,18 @@ Copy-Item -LiteralPath $WxcExecPath, $nativeLibrary, $wslcDaemon, $wslcSdk, $wsl
 foreach ($project in $nodeSdkRoot, $integrationRoot) {
     Push-Location $project
     try {
-        Invoke-Checked "npm ci in $project" { npm ci }
+        # Registry timeouts are transient.
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                Invoke-Checked "npm ci in $project" { npm ci }
+                break
+            }
+            catch {
+                if ($attempt -ge 3) { throw }
+                Write-Warning "$($_.Exception.Message) Retrying in $(15 * $attempt) seconds."
+                Start-Sleep -Seconds (15 * $attempt)
+            }
+        }
         Invoke-Checked "npm run build in $project" { npm run build }
     }
     finally {
