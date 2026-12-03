@@ -80,7 +80,7 @@ The `"ui"` section is a sibling of `"processContainer"`, `"filesystem"`, `"netwo
 **When `false`:**
 - The process retains GUI capability — other fields control what it can do.
 
-`STATUS_DLL_INIT_FAILED` (`0xC0000142`) is not always this mitigation. Stock MSYS2 and Cygwin programs, including Git Bash, abort with that code because they create a session directory in `\BaseNamedObjects`, which an AppContainer cannot do. Enabling UI does not fix that. When the command looks like one of those runtimes, the ProcessContainer launch diagnostic names the object-namespace failure instead of telling you to set `ui.disable` to false. If UI is already enabled and the command is not one of those runtimes, the diagnostic says so and does not repeat the Win32k remedy.
+`STATUS_DLL_INIT_FAILED` (`0xC0000142`) is not always this mitigation. Stock MSYS2 and Cygwin programs, including Git Bash, can abort with that code when they create a session directory in `\BaseNamedObjects`, which an AppContainer cannot do. The ProcessContainer launch diagnostic treats that denial as one possible cause when the executable path looks like those runtimes and the process output reports `NtCreateDirectoryObject` on `\BaseNamedObjects`. When UI access is still disabled, the same diagnostic keeps the Win32k remedy for a failure that does not print that message. Native UCRT, MinGW, and Clang programs under an MSYS or Git Bash tree are not classified as that runtime. If UI is already enabled, the diagnostic does not repeat the Win32k remedy.
 
 ---
 
