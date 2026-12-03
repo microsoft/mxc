@@ -650,7 +650,8 @@ and deprovision three times, once per `0.9.0-alpha`, `1.0.0`, and
 ETW trace must contain one matching ExecutionStart/ExecutionEnd pair per
 recorded PID, correct phase/backend/mode attribution, one session ID and CV
 root throughout each lifecycle, and unique session IDs and roots across all
-three lifecycles after cleanup. Successful
+three lifecycles after cleanup. The test keeps every executor's process handle
+open until it has checked the trace, so no two executors share a PID. Successful
 deprovision must remove the isolated correlation records. Missing privileges,
 unsupported hosts, incomplete scenarios and missing events fail the job.
 
