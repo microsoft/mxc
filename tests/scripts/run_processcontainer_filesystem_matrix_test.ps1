@@ -23,6 +23,13 @@ foreach ($file in $wxc, $powershell, $probeScript) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Required filesystem matrix prerequisite not found: $file" }
 }
 $S = Join-Path $env:TEMP ("mxc-native-fs-matrix-" + [guid]::NewGuid().ToString('N'))
+$baselineReadOnly = @($env:SystemRoot, (Split-Path $probeScript -Parent))
+foreach ($root in $baselineReadOnly) {
+    # A baseline grant on an ancestor would make every unlisted fixture readable.
+    if ($S.StartsWith($root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Filesystem matrix scratch $S is under baseline read-only path $root; set TEMP elsewhere."
+    }
+}
 Write-Host "Filesystem matrix artifacts: $S"
 
 function P { param([string]$Relative) Join-Path $S $Relative }
@@ -59,10 +66,10 @@ if ([IO.File]::ReadAllText((P 'unlisted\seed.txt')) -cne 'seed' -or
     [IO.File]::ReadAllText("\\?\$(P $long)\seed.txt") -cne 'seed') {
     throw 'The host fixture controls are not usable.'
 }
-# Files under moves\ are moved or deleted by the cases, so only their directories are tracked.
+# The moves case renames or deletes these files.
+$removed = (P 'moves\rw\rename.txt'), (P 'moves\rw\delete.txt')
 $securityPaths = @($S) + @(Get-ChildItem -LiteralPath $S -Recurse -Force |
-    Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
-    Where-Object { $_.PSIsContainer -or -not $_.FullName.StartsWith((P 'moves\'), [StringComparison]::OrdinalIgnoreCase) } |
+    Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.FullName -notin $removed } |
     ForEach-Object FullName)
 $security = Get-NativeFixtureSecuritySnapshot -Paths $securityPaths
 
@@ -103,7 +110,7 @@ function Invoke-MatrixCase {
         '-File', $probeScript, 'matrix', $S, $spec)
     $filesystem = @{
         readwritePaths = @((P 'work')) + $ReadWrite
-        readonlyPaths = @($env:SystemRoot, (Split-Path $probeScript -Parent)) + $ReadOnly
+        readonlyPaths = $baselineReadOnly + $ReadOnly
     }
     if ($Denied.Count) { $filesystem.deniedPaths = $Denied }
     $request = @{
@@ -154,6 +161,7 @@ try {
         (Allow write (P 'nest-rw\written.txt'))
         (Allow read (P 'nest-rw\ro\seed.txt'))
         (Deny write (P 'nest-rw\ro\written.txt'))
+        (Deny write (P 'nest-rw\ro\seed.txt'))
         (Deny delete (P 'nest-rw\ro\seed.txt'))
     )
     Invoke-MatrixCase -Name 'denied-parent-readonly-child' -Denied (P 'deny-ro') -ReadOnly (P 'deny-ro\ro') -Checks @(
@@ -171,6 +179,7 @@ try {
     Invoke-MatrixCase -Name 'same-path-readwrite-and-readonly-is-readonly' -ReadWrite (P 'dup-rw-ro') -ReadOnly (P 'dup-rw-ro') -Checks @(
         (Allow read (P 'dup-rw-ro\seed.txt'))
         (Deny write (P 'dup-rw-ro\written.txt'))
+        (Deny write (P 'dup-rw-ro\seed.txt'))
     )
     Invoke-MatrixCase -Name 'same-path-readonly-and-denied-is-denied' -ReadOnly (P 'dup-ro-deny') -Denied (P 'dup-ro-deny') -Checks @(
         (Deny read (P 'dup-ro-deny\seed.txt'))

@@ -749,11 +749,11 @@ working directory. Every case runs before the suite reports its failures. CI
 passes `-RequireSymlink`, so the host must be able to create symbolic links
 (elevated or Developer Mode); local runs skip that check otherwise.
 
-The two native suites use Windows PowerShell 5.1 from
+The native network, policy, and filesystem matrix suites use Windows PowerShell 5.1 from
 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` for their contained
 workloads, always with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`.
 They share `tests/scripts/lib/processcontainer_policy_probe.ps1`; Python and
-Node are not prerequisites for either suite. The timeout grandchild is a
+Node are not prerequisites for any of them. The timeout grandchild is a
 uniquely named copy of Windows PowerShell with its matching configuration.
 Global-atom calls use the shipped `wxc-ui-probe` rather than compiling C# inside
 the container. Win32k-disabled cases launch that native probe directly, without
