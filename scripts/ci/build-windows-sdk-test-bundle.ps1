@@ -198,6 +198,18 @@ if (-not (Test-Path -LiteralPath $fixtureCompiler -PathType Leaf)) {
 Invoke-Checked 'Building the native final-path fixture' {
     & $fixtureCompiler /nologo /target:exe /platform:anycpu "/out:$finalPathProbe" $finalPathSource
 }
+$dllInitProbe = Join-Path $inproc 'mxc-dll-init-exit.exe'
+$dllInitSource = Join-Path $repoRoot 'tests\regression_tests\test_cases\data\DllInitExit.rs'
+$rustc = Get-Command rustc -ErrorAction SilentlyContinue
+if (-not $rustc) { throw 'The SDK test bundle requires rustc to stage mxc-dll-init-exit.exe.' }
+Invoke-Checked 'Building the DLL-init exit fixture' {
+    & $rustc.Source --edition 2021 -C opt-level=0 --out-dir $inproc $dllInitSource
+}
+$dllInitBuilt = Join-Path $inproc 'DllInitExit.exe'
+if (-not (Test-Path -LiteralPath $dllInitBuilt -PathType Leaf)) {
+    throw "rustc did not write $dllInitBuilt"
+}
+Move-Item -LiteralPath $dllInitBuilt -Destination $dllInitProbe -Force
 Copy-Item -LiteralPath (Get-CargoExecutable $testArtifacts 'isolation_session') -Destination (Join-Path $inproc 'mxc-sdk-isolation-session-tests.exe')
 Copy-Item -LiteralPath (Get-CargoExecutable $testArtifacts 'sdk_helpers') -Destination (Join-Path $inproc 'mxc-sdk-helpers-tests.exe')
 Copy-Item -LiteralPath (Get-CargoExecutable $testArtifacts 'streaming_processcontainer') -Destination (Join-Path $inproc 'mxc-sdk-process-container-streaming-tests.exe')
@@ -284,6 +296,7 @@ $required = @(
     'inproc\wxc-wslc-daemon.exe',
     'inproc\wslcsdk.dll',
     'inproc\mxc-final-path-probe.exe',
+    'inproc\mxc-dll-init-exit.exe',
     'inproc\sta_probe.exe',
     'dotnet\Microsoft.Mxc.Sdk.Tests.exe',
     'dotnet\mxc_ffi.dll',

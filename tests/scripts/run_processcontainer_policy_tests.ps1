@@ -5,7 +5,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$BinDir,
-    [string]$FinalPathProbe
+    [string]$FinalPathProbe,
+    [string]$DllInitProbe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -835,24 +836,15 @@ if ($facts.nativeCaptureAvailable) {
 }
 # Signed process exit code for 0xC0000142 (STATUS_DLL_INIT_FAILED).
 $dllInitExit = -1073741502
-$dllInitSource = Join-Path $ScratchRoot 'dll-init-exit.rs'
-Set-Content -LiteralPath $dllInitSource -Value @'
-fn main() {
-    std::process::exit(-1073741502);
+if ([string]::IsNullOrWhiteSpace($DllInitProbe) -or -not (Test-Path -LiteralPath $DllInitProbe -PathType Leaf)) {
+    throw "DLL-init diagnostic coverage requires the staged fixture: $DllInitProbe"
 }
-'@
-$rustc = Get-Command rustc -ErrorAction SilentlyContinue
-if (-not $rustc) { throw 'DLL-init diagnostic coverage requires rustc.' }
 $ordinaryExe = Join-Path $ScratchRoot 'rw\ordinary\tool.exe'
 $msysLikeExe = Join-Path $ScratchRoot 'rw\git-bash\bin\bash.exe'
 New-Item -ItemType Directory -Path (Split-Path -Parent $ordinaryExe) -Force | Out-Null
 New-Item -ItemType Directory -Path (Split-Path -Parent $msysLikeExe) -Force | Out-Null
-& $rustc.Source --edition 2021 -C opt-level=0 --out-dir (Split-Path -Parent $ordinaryExe) $dllInitSource
-if ($LASTEXITCODE -ne 0) { throw 'rustc failed to build the DLL-init exit fixture.' }
-$built = Join-Path (Split-Path -Parent $ordinaryExe) 'dll-init-exit.exe'
-if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "rustc did not write $built" }
-Move-Item -LiteralPath $built -Destination $ordinaryExe -Force
-Copy-Item -LiteralPath $ordinaryExe -Destination $msysLikeExe -Force
+Copy-Item -LiteralPath $DllInitProbe -Destination $ordinaryExe -Force
+Copy-Item -LiteralPath $DllInitProbe -Destination $msysLikeExe -Force
 function New-DllInitRequest {
     param([string]$Exe, [bool]$UiDisabled)
     $request = New-PolicyRequest -Mode 'allowed'
@@ -887,16 +879,16 @@ function Assert-DllInitGuidance {
 }
 Assert-DllInitGuidance -Name 'dll-init-msys-path-ui-enabled' -Exe $msysLikeExe -UiDisabled $false `
     -Must @('STATUS_DLL_INIT_FAILED', 'NtCreateDirectoryObject', 'already enabled') `
-    -MustNot @('set `ui.disable: false`')
+    -MustNot @('set `ui.disable` to false')
 Assert-DllInitGuidance -Name 'dll-init-msys-path-ui-disabled' -Exe $msysLikeExe -UiDisabled $true `
-    -Must @('STATUS_DLL_INIT_FAILED', 'NtCreateDirectoryObject', 'set `ui.disable: false`') `
+    -Must @('STATUS_DLL_INIT_FAILED', 'NtCreateDirectoryObject', 'set `ui.disable` to false') `
     -MustNot @()
 Assert-DllInitGuidance -Name 'dll-init-ordinary-path-ui-disabled' -Exe $ordinaryExe -UiDisabled $true `
-    -Must @('Win32k', 'set `ui.disable: false`') `
+    -Must @('Win32k', 'set `ui.disable` to false') `
     -MustNot @('looks like an MSYS2')
 Assert-DllInitGuidance -Name 'dll-init-ordinary-path-ui-enabled' -Exe $ordinaryExe -UiDisabled $false `
     -Must @('already enabled') `
-    -MustNot @('set `ui.disable: false`', 'looks like an MSYS2')
+    -MustNot @('set `ui.disable` to false', 'looks like an MSYS2')
 
 $global:LASTEXITCODE = 0
 & (Join-Path $PSScriptRoot 'run_processcontainer_contract_tests.ps1') -BinDir $BinDir

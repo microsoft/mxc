@@ -324,8 +324,8 @@ fn msys_namespace_dll_init_diagnostic(ui_disabled: bool) -> LaunchDiagnostic {
     if ui_disabled {
         message.push_str(
             " If there is no such message, the Win32k system-call mitigation is still \
-             a possible cause: set `ui.disable: false` in the JSON config, or \
-             `ui.allowWindows: true` if you are using the SDK's SandboxPolicy.",
+             a possible cause: set `ui.disable` to false in the JSON config, or set \
+             `UiPolicy.disable` to false (`UiPolicy.Disable` in .NET).",
         );
     } else {
         message.push_str(
@@ -356,9 +356,9 @@ fn ui_required_dll_init_diagnostic() -> LaunchDiagnostic {
         message: "The target executable exited with STATUS_DLL_INIT_FAILED (0xC0000142). \
                   This often means the sandbox is blocking Win32k system calls \
                   (UI subsystem access), which is often required to initialize. \
-                  Enable UI access in your sandbox policy: set `ui.disable: false` \
-                  in the JSON config, or `ui.allowWindows: true` if you are using \
-                  the SDK's SandboxPolicy."
+                  Enable UI access in your sandbox policy: set `ui.disable` to false \
+                  in the JSON config, or set `UiPolicy.disable` to false \
+                  (`UiPolicy.Disable` in .NET)."
             .to_string(),
     }
 }
@@ -777,7 +777,7 @@ mod tests {
         assert_eq!(diag.kind, "dll_init_failed");
         assert!(diag.message.contains("already enabled"));
         assert!(
-            !diag.message.contains("set `ui.disable: false`"),
+            !diag.message.contains("set `ui.disable` to false"),
             "UI is already enabled: {}",
             diag.message
         );
@@ -807,7 +807,7 @@ mod tests {
         assert!(diag.message.contains("NtCreateDirectoryObject"));
         assert!(diag.message.contains("already enabled"));
         assert!(
-            !diag.message.contains("set `ui.disable: false`"),
+            !diag.message.contains("set `ui.disable` to false"),
             "UI is already enabled: {}",
             diag.message
         );
@@ -824,7 +824,7 @@ mod tests {
         assert_eq!(diag.kind, "dll_init_failed_msys_namespace");
         assert!(diag.message.contains("If its output reports"));
         assert!(diag.message.contains("NtCreateDirectoryObject"));
-        assert!(diag.message.contains("set `ui.disable: false`"));
+        assert!(diag.message.contains("set `ui.disable` to false"));
     }
 
     #[test]
