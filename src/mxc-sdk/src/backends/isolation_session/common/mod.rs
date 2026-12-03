@@ -54,7 +54,7 @@ mod state_aware;
 
 #[cfg(target_os = "windows")]
 fn use_new_implementation(selection: Option<bool>) -> bool {
-    #[cfg(feature = "test-support")]
+    #[cfg(feature = "isosession-test-support")]
     if selection.is_none() {
         return std::env::var_os("MXC_TEST_USE_NEW_ISOSESSION").as_deref()
             == Some(std::ffi::OsStr::new("1"));

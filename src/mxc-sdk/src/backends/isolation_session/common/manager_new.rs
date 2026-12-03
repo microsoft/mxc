@@ -41,7 +41,7 @@ use super::process_options::{
 /// Activates the in-proc IsolationSession runtime factory and returns the
 /// instance.
 fn check_service_available_and_activate() -> Result<IsoSessionOps, IsolationSessionError> {
-    #[cfg(feature = "test-support")]
+    #[cfg(feature = "isosession-test-support")]
     super::manager::check_expected_manager("new")?;
     match IsoSessionOps::new() {
         Ok(ops) => Ok(ops),

@@ -32,7 +32,7 @@ use super::use_new_implementation;
 // The OS account name is lifecycle addressing data, not diagnostic identity.
 pub(super) const AGENT_IDENTITY_MARKER: &str = "isolation-session-agent";
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "isosession-test-support")]
 pub(super) fn check_expected_manager(actual: &str) -> Result<(), IsolationSessionError> {
     if let Some(expected) = std::env::var_os("MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL") {
         if expected != actual {

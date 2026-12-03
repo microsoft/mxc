@@ -149,7 +149,7 @@ jobs:
         env:
           MXC_TELEMETRY_COMPONENT_PATH: ''
           MXC_TELEMETRY_TEST_KEYWORDS: '1'
-        run: cargo build --locked -p wxc --features "test-support isolation_session"
+        run: cargo build --locked -p wxc --features "test-support isosession-test-support"
 
       - name: Test telemetry ETW assertions, lifecycle requests and consent fixtures
         shell: pwsh

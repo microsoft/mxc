@@ -26,7 +26,7 @@ preserve compatibility with the older supported host.
   in the same workflow run, so what gets tested is exactly what got built.
 
 - IsolationSession also downloads `telemetry-test-executor-<target>`, a separate
-  local-only debug executor with `test-support` and `isolation_session`. Shipping
+  local-only debug executor with `test-support` and `isosession-test-support`. Shipping
   release binaries never enable the consent/policy test overrides.
 
 - The matrix is **declarative**. `scripts/ci/validation-test-matrix.json` is the
@@ -312,7 +312,10 @@ validation logs, SDK test results, and lifecycle telemetry traces.
 
 The second pass adds `--experimental --use-new-isosession` to workload,
 lifecycle, and probe commands, but not telemetry consent commands. The in-process Rust, .NET,
-Node, and apartment tests use native payloads built with `mxc-sdk/test-support`.
+Node, and apartment tests use native payloads built with `isosession-test-support`.
+This feature enables the IsolationSession backend and its test controls without
+enabling shared `test-support`. The combined native test library and telemetry
+test executor enable both features.
 In those tests and the telemetry test executor, each concrete manager checks
 `MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL` (`legacy` or `new`) when it activates.
 Direct library tests set `MXC_TEST_USE_NEW_ISOSESSION=1` only in the new pass.
