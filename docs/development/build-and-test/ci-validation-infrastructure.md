@@ -499,6 +499,12 @@ operations, image selection, file access rules, and network address and port
 rules. They also check that traffic through a proxy works while direct
 connections are blocked.
 
+The .NET lifecycle scenario checks combined-output capture boundaries,
+overflow cancellation and container reuse, and live output above the capture
+limit. Its zero-timeout requests run in a supervised process. Bundle discovery
+and nightly results also require the watchdog's worker-and-descendant
+termination test and recovery of a started MicroVM after worker termination.
+
 Platform snapshot scenarios require parsed native `StartResult` diagnostics,
 not just template files. MXC configures the native snapshot host for one virtual
 processor and 256 MiB of memory; the crate and bundled native agent own template

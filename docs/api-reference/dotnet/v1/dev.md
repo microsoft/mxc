@@ -84,13 +84,13 @@ A descendant holding an output pipe open can delay captured execution
 completion after a workload timeout.
 
 For MicroVM execution in an existing container, `RunInContainerJson` and
-`RunInContainerJsonAsync` do not enforce the 64 MiB combined stdout and stderr
-capture limit. They buffer both streams in the calling process, so large output
-can exhaust its memory. To limit potentially large or untrusted output, use
-`SpawnInContainerJson` or `SpawnInContainerJsonAsync`, consume stdout and stderr
-concurrently, and track their combined byte count. Request termination with
-`MxcProcess.Kill()` if the application-defined limit is exceeded. Dispose the
-process and stop and deprovision the caller-owned container when finished.
+`RunInContainerJsonAsync` allow up to 64 MiB combined stdout and stderr.
+Exceeding the limit requests cancellation and returns a backend error. To
+consume larger output, use `SpawnInContainerJson` or
+`SpawnInContainerJsonAsync` and read both streams concurrently. Live streams
+are not subject to the capture limit; callers are responsible for limiting
+their own memory use. Dispose the process and stop and deprovision the
+caller-owned container when finished.
 
 ## Policy preparation and caller-owned observations
 

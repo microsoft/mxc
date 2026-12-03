@@ -620,7 +620,11 @@ function Invoke-MicroVmTests {
         $env:ACI_EDGE_SANDBOXES_AGENT_ARTIFACTS_DIR = ''
         $env:MXC_FFI_DIR = ''
         $env:MXC_ENABLE_NVX_TESTS = '1'
-        $failure = Invoke-XunitClasses -Bundle $bundle -Name 'microvm-json' -Classes 'MxcLifecycleNvxE2ETests' -RequiredMethods 'DevJson_NvxLifecycleCaptureAndLiveStreams'
+        $failure = Invoke-XunitClasses -Bundle $bundle -Name 'microvm-json' -Classes 'MxcLifecycleNvxE2ETests' -RequiredMethods @(
+            'DevJson_NvxLifecycleCaptureAndLiveStreams',
+            'CaptureWatchdog_TerminatesWorkerAndDescendant',
+            'CaptureWatchdog_RecoversStartedMicroVm'
+        )
         if ($failure) { throw ".NET NVX JSON: $failure" }
         # Explicit Node reporters can crash native NVX execution when the image is cached.
         Push-Location (Join-Path $bundle 'sdk-integration')
