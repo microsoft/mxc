@@ -2,23 +2,32 @@
 
 > **Audience:** MXC consumers and developers
 
-This page is the Windows `processcontainer` answer for how long MXC waits, what a timeout means, and what is still running when the call returns. The request field is `process.timeout`.
+This page is how Windows `processcontainer` waits, what a timeout means, and what is still running when a call returns. The request field is `process.timeout`. These statements are for a completed runner `wait`. They do not describe every SDK wrapper. The [Node V1 API](../../api-reference/node/v1/api.md) is the exception called out below.
 
 ## Waiting for the command
 
-`process.timeout` is a number of milliseconds. `0` means the wait for the root process to exit has no deadline. A positive value is that deadline. When it expires, the run result is a timeout (`script timed out after <ms>ms`). Teardown then starts. The timeout does not, by itself, mean the process tree has exited.
+`process.timeout` is milliseconds.
+
+- `0` and `4294967295` both wait with no deadline. The runner passes `4294967295` to `WaitForSingleObject`, and that value is `INFINITE`. `0` is converted to the same value before the wait.
+- `1` through `4294967294` are finite waits, in milliseconds.
+
+When a finite wait expires inside blocking `wait`, the run result is a timeout (`script timed out after <ms>ms`). That result does not, by itself, mean the process tree has exited.
+
+`try_wait` only polls the root process. It does not apply `process.timeout`, and it does not terminate descendants after the root exits. The timeout clock starts when blocking `wait` runs. `kill` and `kill_for_timeout` terminate the job and poll it, then leave the final root wait to a later `wait` or to `Drop`.
 
 ## Ending the tree
 
-On timeout, on drop of the run handle, and after the root has already exited, MXC calls `TerminateJobObject` on the job that contains the root and the descendants created after the root was assigned to that job. The root is created suspended and resumed only after that assignment.
+On timeout, on `kill` / `kill_for_timeout`, and inside `wait` and `Drop`, MXC calls `TerminateJobObject` on the job that contains the root and the descendants created after the root was assigned to that job. The root is created suspended and resumed only after that assignment.
 
-MXC then polls job accounting for 5 seconds. That window is fixed. It is not a request field and it does not change with schema version.
+Each of those calls then polls job accounting for up to 5 seconds. The window is per call, not per run. A timeout that kills, then waits, then drops the handle can poll more than once and can emit more than one warning. The window is fixed. It is not a request field and it does not change with schema version.
 
-If the job still reports active processes, stderr gets a warning that starts with `sandbox job did not fully drain within the teardown window (continuing)`. The run result is unchanged: a child exit code stays that exit code, and a timeout stays a timeout.
+If that poll still reports active processes, or if the accounting query itself fails, the MXC host process writes a warning to its own stderr. The text starts with `sandbox job did not fully drain within the teardown window (continuing)`. The write is best-effort. It is not a structured SDK warning and it is not a separate capture of the command's stderr. `wxc-exec` prints it on the same stderr stream as the command, so a command can print a line that looks like the warning. SDK callers that do not read the host process stderr can miss it.
 
-MXC then waits with no deadline until the root process handle is signaled. `wait` and `Drop` do this before they release the sandbox. The call does not return the timeout, and does not finish drop, until that wait returns. If the root never becomes signaled, the call does not return.
+The run result is unchanged when the poll is only a warning: a child exit code stays that exit code, and a timeout stays a timeout.
 
-There is no request field, flag, or execution mode that puts a deadline on that last wait, or that confirms every descendant has exited.
+`wait` and `Drop` then wait with no deadline until the root process handle is signaled, unless `TerminateJobObject` already failed. There is no request field that puts a deadline on that last wait, or that confirms every job process has exited.
+
+If `TerminateJobObject` fails, `terminate_and_reap` does not wait on the root. `wait` returns that failure instead of the exit code or the timeout. `Drop` logs `failed to terminate sandbox process tree during drop` and then releases the handles it owns. A root wait that returns without `WAIT_OBJECT_0` is also a failure, and that path does not confirm an exit code.
 
 Two launch failures are different:
 
@@ -27,15 +36,19 @@ Two launch failures are different:
 
 ## Telling settlement from the warning
 
-A returned exit code or a returned timeout means the root process handle was signaled. It does not mean the 5-second poll saw zero active processes.
+For a completed runner `wait`, a returned exit code or a returned timeout means the root process handle was signaled. It does not mean a 5-second poll saw zero active processes.
 
-Incomplete drain is not its own exit code and does not replace the exit code or the timeout. The stderr warning is the record that the poll stopped while the job still reported active processes. Nothing in the request turns that warning into a failed result.
+Incomplete drain is not its own exit code and does not replace the exit code or the timeout. The stderr warning is only a best-effort host log. Nothing in the request turns that warning into a failed result.
+
+Node's ProcessContainer PTY is outside those result rules. It returns the `wxc-exec` exit code, including a failure before any sandbox root existed, and `wait().timedOut` is `false` even when the executor timed out. See [Node V1 API](../../api-reference/node/v1/api.md).
 
 ## No separate custodian
 
 MXC does not give the caller a second process, a job handle, or an API that bounds settlement or counts descendants. The job stays inside the runner.
 
-The job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. When that handle closes, the kernel ends processes still in the job. The runner closes the handle after the unbounded root wait returns, so stopping the MXC process from outside is not a settlement API.
+The job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Stopping the MXC host process closes that handle even while the runner is blocked in the root wait, and the kernel then ends processes still in the job. That is not a confirmation that those processes have exited.
+
+On the normal path, the job handle is released when the run handle is dropped or freed. `wait` returning does not by itself close the job.
 
 ## Builds
 

@@ -424,7 +424,9 @@ in-container path instead. See
 
 ### Process timeout
 
-`process.timeout` is milliseconds. `0` waits with no deadline for the root process to exit. On Windows ProcessContainer, that deadline covers the wait for the command to finish. It does not cover confirming that every descendant has exited after teardown. See [ProcessContainer process termination](backends/process-container/process-termination.md).
+On Windows ProcessContainer, `process.timeout` is milliseconds. `0` and `4294967295` wait with no deadline for the root process to exit. `1` through `4294967294` are finite waits. That deadline covers the wait for the command to finish. It does not cover confirming that every descendant has exited after teardown. See [ProcessContainer process termination](backends/process-container/process-termination.md).
+
+Other backends do not use that rule. W365 Agents sends `0` to the service, and the service picks a finite default (normally 300,000 ms). See [W365 Agents](backends/w365agents/w365agents-backend.md).
 
 ### Environment
 
