@@ -912,7 +912,10 @@ pub enum WaitResult {
 
 ## `mxc_sdk::v1::configs::CaptureDenials`
 
-ProcessContainer denial-capture settings.
+ProcessContainer denial-capture settings. A retained ETL (`retain_etl`) 7 or
+more days old may be deleted when any later ProcessContainer capture starts,
+including one with `retain_etl` set to `false`. Move a trace elsewhere to keep
+it longer.
 
 ```rust
 pub struct CaptureDenials {

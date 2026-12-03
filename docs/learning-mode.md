@@ -602,6 +602,14 @@ absolute `etlPath`:
 
 If native post-seal analysis fails while retention is enabled, MXC preserves
 the ETL and exposes its path through `captureDenialsError`.
-ETL traces can contain sensitive resource paths and identifiers; callers that
-retain them are responsible for deleting the ETL and its now-empty per-run
-parent directory when no longer needed.
+ETL traces can contain sensitive resource paths and identifiers, and they use
+disk space. When any ProcessContainer capture starts, including one without
+`retainEtl`, MXC tries to delete each `capture.etl` that is 7 or more days old
+from the run folders it created for the current user under
+`capture-denials\retained`. Run folders and any other
+files in them are left in place. To keep a trace longer, move it to a
+different location. Cleanup is best effort: if MXC can't delete a trace, it
+prints a warning and the capture continues. A trace reported through
+`captureDenialsError` that wasn't moved into `retained` isn't deleted
+automatically. You can also delete a trace and its per-run directory sooner when
+you no longer need it.

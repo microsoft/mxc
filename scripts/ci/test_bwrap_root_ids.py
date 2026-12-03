@@ -51,10 +51,27 @@ class RootIdFixtures(unittest.TestCase):
         self.assertEqual(names, {"root"})
         self.assertEqual(uids, {0, 1000})
         self.assertEqual(gids, {0, 300000, 400000})
-        for text in ("", "SUB_UID_MIN 100000\nSUB_UID_MAX 100001\n",
+        for text in ("SUB_UID_MIN 0\n", "SUB_UID_MIN 100000\nSUB_UID_MAX 100001\n",
                      "SUB_UID_MIN 100000\nSUB_UID_MIN 200000\nSUB_UID_MAX 500000\n"):
             with self.assertRaises(ValueError):
                 ids.pool_limits(text, "subuid")
+
+    def test_omitted_pool_settings_use_shadow_defaults(self):
+        for kind, prefix in (("subuid", "SUB_UID_"), ("subgid", "SUB_GID_")):
+            for contents, expected in (
+                ("# SUB_UID_MIN 100000\n# SUB_GID_MAX 600100000\n", (100000, 600100001)),
+                (f"{prefix}MIN 200000\n", (200000, 600100001)),
+                (f"{prefix}MAX 300000\n", (100000, 300001)),
+            ):
+                with self.subTest(kind=kind, contents=contents):
+                    self.assertEqual(ids.pool_limits(contents, kind), expected)
+
+    def test_default_pool_still_excludes_allocations_and_host_accounts(self):
+        minimum, limit = ids.pool_limits("", "subuid")
+        records = ids.allocations("user:100000:65536\n")
+        self.assertEqual(ids.free_range(records, {170000}, minimum, limit), 170001)
+        with self.assertRaises(ValueError):
+            ids.pool_limits("SUB_UID_MAX 100001\n", "subuid")
 
     def test_configuration_restores_contents_modes_and_original_absence(self):
         with tempfile.TemporaryDirectory(prefix="mxc-bwrap-ci-ids-") as directory:
@@ -77,6 +94,17 @@ class RootIdFixtures(unittest.TestCase):
             self.assertEqual((etc / "subuid").stat().st_mode & 0o777, 0o640)
             self.assertFalse((etc / "subgid").exists())
             self.assertFalse(backup.exists())
+
+    def test_configuration_with_omitted_limits_avoids_host_identities(self):
+        with tempfile.TemporaryDirectory(prefix="mxc-bwrap-ci-ids-") as directory:
+            root = Path(directory)
+            etc, backup = root / "etc", root / "backup"
+            etc.mkdir()
+            (etc / "login.defs").write_text("# SUB_UID_MIN 100000\n")
+            with mock.patch.object(ids, "require_root_file"):
+                ids.configure(etc, backup, ({"root"}, {0, 100010}, {0, 100020}))
+            self.assertEqual((etc / "subuid").read_text(), "0:100011:65536\n")
+            self.assertEqual((etc / "subgid").read_text(), "0:100021:65536\n")
 
     def test_partial_setup_failure_restores_both_files(self):
         with tempfile.TemporaryDirectory(prefix="mxc-bwrap-ci-ids-") as directory:

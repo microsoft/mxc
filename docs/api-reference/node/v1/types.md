@@ -643,7 +643,10 @@ export interface ProbeOutput {
 
 ## `@microsoft/mxc-sdk/v1::ProcessContainerConfig`
 
-ProcessContainer configuration for the Windows process-level backend.
+ProcessContainer configuration for the Windows process-level backend. A
+retained ETL (`captureDenials.retainEtl`) 7 or more days old may be deleted when
+any later ProcessContainer capture starts, including one without `retainEtl`.
+Move a trace elsewhere to keep it longer.
 
 ```typescript
 export interface ProcessContainerConfig {

@@ -1,0 +1,33 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+parameters:
+- name: isOfficialBuild
+  type: boolean
+- name: targetTriple
+  type: string
+- name: useVirtualRestore
+  type: boolean
+  default: false
+
+steps:
+- ${{ if eq(parameters.isOfficialBuild, true) }}:
+  - template: Cargo.Setup.Private.yml@self
+    parameters:
+      authenticate: false
+  - task: 1ES.Build.Rust.Setup@1
+  - ${{ if eq(parameters.useVirtualRestore, true) }}:
+    - task: 1ES.Build.Rust.Restore@1
+- ${{ else }}:
+  - template: Rust.Toolchain.Public.yml@self
+    parameters:
+      targetTriple: ${{ parameters.targetTriple }}
+  - template: Cargo.Setup.Public.yml@self
+
+# Virtual Restore only fetches for subsequent 1ES.Build.Rust.Run tasks.
+- ${{ if eq(parameters.useVirtualRestore, false) }}:
+  - script: cargo fetch --locked --target ${{ parameters.targetTriple }}
+    displayName: Fetch dependencies
+    workingDirectory: $(workingDirectory)
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'

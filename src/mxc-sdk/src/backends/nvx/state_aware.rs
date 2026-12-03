@@ -62,7 +62,7 @@ fn validate_exec_before_worker(
 
 pub(crate) fn dispatch_exec(
     bound: crate::mxc_common::state_aware_binding::BoundStateAwareRequest<NvxStateAwareRunner>,
-    capture_output: bool,
+    buffered_output: bool,
 ) -> Result<Box<dyn crate::mxc_common::sandbox_process::SandboxProcess>, MxcError> {
     use crate::mxc_common::state_aware_binding::BoundStateAwareOperation;
     let BoundStateAwareOperation::Exec { sandbox_id, .. } = bound.operation() else {
@@ -74,8 +74,8 @@ pub(crate) fn dispatch_exec(
     validate_exec_before_worker(bound.request(), sandbox_id)?;
 
     super::run_with_sufficient_stack(move || {
-        let mut runner = if capture_output {
-            NvxStateAwareRunner::for_capture()
+        let mut runner = if buffered_output {
+            NvxStateAwareRunner::for_buffered_output()
         } else {
             NvxStateAwareRunner::new()
         };
@@ -106,7 +106,7 @@ impl NvxStateAwareRunner {
         }
     }
 
-    pub(crate) fn for_capture() -> Self {
+    pub(crate) fn for_buffered_output() -> Self {
         let mut runner = Self::new();
         runner.capture_limit = Some(super::runtime::CAPTURE_LIMIT_BYTES);
         runner

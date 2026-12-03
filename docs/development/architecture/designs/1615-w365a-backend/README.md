@@ -600,8 +600,8 @@ No current gate is removed or weakened.
 
 Delivery follows the current
 [feature guide](https://github.com/microsoft/mxc/blob/main/docs/development/guides/authoring-a-new-feature.md).
-Design approval and merge precede implementation, including draft implementation
-PRs. Implementation PRs use the non-closing reference `Refs #1615`.
+Maintainers approve the design and API proposal before implementation merges.
+Implementation PRs use the non-closing reference `Refs #1615`.
 
 | Stage | Reviewable change |
 | --- | --- |
