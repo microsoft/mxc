@@ -37,15 +37,15 @@ function P { param([string]$Relative) Join-Path $S $Relative }
 $unicode = 'forms\with space\' + [string]::new([char[]](0xFC, 0x6E, 0xEF, 0x20, 0x6587, 0x5B57))
 $long = 'forms\long\' + ((1..6 | ForEach-Object { "segment$_-" + ('x' * 40) }) -join '\')
 $directories = @(
-    'work', 'unlisted', 'files', 'nest-ro\rw', 'nest-rw\ro', 'deny-ro\ro', 'ro-deny\blocked',
-    'dup-rw-ro', 'dup-ro-deny', 'enum-ro\ro', $unicode, 'forms\trailing', 'forms\sibling',
+    'work', 'unlisted', 'files', 'nest-ro\rw', 'nest-rw\ro', 'rw-deny\denied\ro', 'ro-deny\blocked',
+    'dup-rw-ro', 'rw-dup\ro-deny', 'enum-ro\ro', $unicode, 'forms\trailing', 'forms\sibling',
     'forms\MixedCase', $long, 'absent', 'links\rw', 'moves\rw', 'moves\ro', 'moves\denied', 'cwd-ro'
 )
 foreach ($directory in $directories) { New-Item -ItemType Directory -Path (P $directory) -Force | Out-Null }
 $seeds = @(
-    'unlisted', 'nest-ro', 'nest-ro\rw', 'nest-rw', 'nest-rw\ro', 'deny-ro', 'deny-ro\ro', 'ro-deny',
-    'ro-deny\blocked', 'dup-rw-ro', 'dup-ro-deny', 'enum-ro', 'enum-ro\ro', $unicode, 'forms\trailing',
-    'forms\sibling', 'forms\MixedCase', $long, 'moves\ro', 'moves\denied', 'cwd-ro'
+    'unlisted', 'nest-ro', 'nest-ro\rw', 'nest-rw', 'nest-rw\ro', 'rw-deny', 'rw-deny\denied', 'rw-deny\denied\ro',
+    'ro-deny', 'ro-deny\blocked', 'dup-rw-ro', 'rw-dup', 'rw-dup\ro-deny', 'enum-ro', 'enum-ro\ro', $unicode,
+    'forms\trailing', 'forms\sibling', 'forms\MixedCase', $long, 'moves\ro', 'moves\denied', 'cwd-ro'
 )
 foreach ($directory in $seeds) { Set-Content -LiteralPath (Join-Path (P $directory) 'seed.txt') -Value 'seed' -NoNewline }
 foreach ($file in 'files\ro.txt', 'files\rw.txt', 'files\other.txt', 'ro-deny\secret.txt',
@@ -164,10 +164,13 @@ try {
         (Deny write (P 'nest-rw\ro\seed.txt'))
         (Deny delete (P 'nest-rw\ro\seed.txt'))
     )
-    Invoke-MatrixCase -Name 'denied-parent-readonly-child' -Denied (P 'deny-ro') -ReadOnly (P 'deny-ro\ro') -Checks @(
-        (Deny read (P 'deny-ro\seed.txt'))
-        (Allow read (P 'deny-ro\ro\seed.txt'))
-        (Deny write (P 'deny-ro\ro\written.txt'))
+    Invoke-MatrixCase -Name 'denied-parent-readonly-child' -ReadWrite (P 'rw-deny') -Denied (P 'rw-deny\denied') `
+        -ReadOnly (P 'rw-deny\denied\ro') -Checks @(
+        (Allow read (P 'rw-deny\seed.txt'))
+        (Deny read (P 'rw-deny\denied\seed.txt'))
+        (Deny write (P 'rw-deny\denied\written.txt'))
+        (Allow read (P 'rw-deny\denied\ro\seed.txt'))
+        (Deny write (P 'rw-deny\denied\ro\written.txt'))
     )
     Invoke-MatrixCase -Name 'readonly-parent-denied-file-and-directory' -ReadOnly (P 'ro-deny') `
         -Denied (P 'ro-deny\secret.txt'), (P 'ro-deny\blocked') -Checks @(
@@ -181,9 +184,12 @@ try {
         (Deny write (P 'dup-rw-ro\written.txt'))
         (Deny write (P 'dup-rw-ro\seed.txt'))
     )
-    Invoke-MatrixCase -Name 'same-path-readonly-and-denied-is-denied' -ReadOnly (P 'dup-ro-deny') -Denied (P 'dup-ro-deny') -Checks @(
-        (Deny read (P 'dup-ro-deny\seed.txt'))
-        (Deny list (P 'dup-ro-deny'))
+    Invoke-MatrixCase -Name 'same-path-readonly-and-denied-is-denied' -ReadWrite (P 'rw-dup') `
+        -ReadOnly (P 'rw-dup\ro-deny') -Denied (P 'rw-dup\ro-deny') -Checks @(
+        (Allow read (P 'rw-dup\seed.txt'))
+        (Deny read (P 'rw-dup\ro-deny\seed.txt'))
+        (Deny list (P 'rw-dup\ro-deny'))
+        (Deny write (P 'rw-dup\ro-deny\written.txt'))
     )
     Invoke-MatrixCase -Name 'enumerate-parent-readonly-child' -Enumerate (P 'enum-ro') -ReadOnly (P 'enum-ro\ro') -Checks @(
         (Allow list (P 'enum-ro') -Entries 'seed.txt', 'ro')
@@ -251,7 +257,11 @@ try {
         (Deny write (P 'cwd-ro\written.txt'))
     )
 } finally {
-    Assert-NativeFixtureSecurity -Name 'filesystem matrix' -Snapshot $security
+    try { Assert-NativeFixtureSecurity -Name 'filesystem matrix' -Snapshot $security }
+    catch {
+        Write-Host "FAILED: fixture-security`n$($_.Exception.Message)"
+        $results.Add([pscustomobject]@{ Name = 'fixture-security'; Failed = $true })
+    }
 }
 
 $failed = @($results | Where-Object Failed)

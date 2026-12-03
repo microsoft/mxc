@@ -19,7 +19,12 @@ function Assert-NativeFixtureSecurity {
     )
 
     $changed = @()
+    $missing = @()
     foreach ($entry in $Snapshot.GetEnumerator()) {
+        if (-not (Test-Path -LiteralPath $entry.Key)) {
+            $missing += $entry.Key
+            continue
+        }
         if ((Get-Acl -LiteralPath $entry.Key).Sddl -cne $entry.Value.Sddl) {
             $changed += $entry.Key
             # Restore only the owned fixture before reporting the violation.
@@ -46,7 +51,10 @@ function Assert-NativeFixtureSecurity {
             }
         }
     }
-    if ($changed.Count) { throw "$Name changed fixture security descriptors: $($changed -join ', ')" }
+    $problems = @()
+    if ($changed.Count) { $problems += "$Name changed fixture security descriptors: $($changed -join ', ')" }
+    if ($missing.Count) { $problems += "$Name removed fixtures: $($missing -join ', ')" }
+    if ($problems.Count) { throw ($problems -join "`n") }
 }
 
 function Invoke-NativeProcessContainer {
