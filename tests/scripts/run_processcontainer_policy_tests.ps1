@@ -833,6 +833,71 @@ if ($facts.nativeCaptureAvailable) {
     Invoke-PolicyCase -Name 'unsupported-native-capture-rejected-before-execution' -Request $capture -Reject `
         -RejectionMessage 'Windows ProcessContainer requires native Learning Mode capture support for this request'
 }
+# Signed process exit code for 0xC0000142 (STATUS_DLL_INIT_FAILED).
+$dllInitExit = -1073741502
+$dllInitSource = Join-Path $ScratchRoot 'dll-init-exit.rs'
+Set-Content -LiteralPath $dllInitSource -Value @'
+fn main() {
+    std::process::exit(-1073741502);
+}
+'@
+$rustc = Get-Command rustc -ErrorAction SilentlyContinue
+if (-not $rustc) { throw 'DLL-init diagnostic coverage requires rustc.' }
+$ordinaryExe = Join-Path $ScratchRoot 'rw\ordinary\tool.exe'
+$msysLikeExe = Join-Path $ScratchRoot 'rw\git-bash\bin\bash.exe'
+New-Item -ItemType Directory -Path (Split-Path -Parent $ordinaryExe) -Force | Out-Null
+New-Item -ItemType Directory -Path (Split-Path -Parent $msysLikeExe) -Force | Out-Null
+& $rustc.Source --edition 2021 -C opt-level=0 --out-dir (Split-Path -Parent $ordinaryExe) $dllInitSource
+if ($LASTEXITCODE -ne 0) { throw 'rustc failed to build the DLL-init exit fixture.' }
+$built = Join-Path (Split-Path -Parent $ordinaryExe) 'dll-init-exit.exe'
+if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "rustc did not write $built" }
+Move-Item -LiteralPath $built -Destination $ordinaryExe -Force
+Copy-Item -LiteralPath $ordinaryExe -Destination $msysLikeExe -Force
+function New-DllInitRequest {
+    param([string]$Exe, [bool]$UiDisabled)
+    $request = New-PolicyRequest -Mode 'allowed'
+    $request.process.commandLine = '"' + $Exe + '"'
+    $request.ui.disable = $UiDisabled
+    $request
+}
+function Assert-DllInitGuidance {
+    param(
+        [string]$Name,
+        [string]$Exe,
+        [bool]$UiDisabled,
+        [string[]]$Must,
+        [string[]]$MustNot
+    )
+    $request = New-DllInitRequest -Exe $Exe -UiDisabled $UiDisabled
+    $validator = {
+        param($Result)
+        foreach ($text in $Must) {
+            if (-not $Result.Stderr.Contains($text)) {
+                throw "$Name stderr is missing '$text': $($Result.Stderr)"
+            }
+        }
+        foreach ($text in $MustNot) {
+            if ($Result.Stderr.Contains($text)) {
+                throw "$Name stderr unexpectedly contains '$text': $($Result.Stderr)"
+            }
+        }
+        $true
+    }.GetNewClosure()
+    Invoke-PolicyCase -Name $Name -Request $request -ExpectedOutput '' -ExpectedExitCode $dllInitExit -ValidateResult $validator | Out-Null
+}
+Assert-DllInitGuidance -Name 'dll-init-msys-path-ui-enabled' -Exe $msysLikeExe -UiDisabled $false `
+    -Must @('STATUS_DLL_INIT_FAILED', 'NtCreateDirectoryObject', 'already enabled') `
+    -MustNot @('set `ui.disable: false`')
+Assert-DllInitGuidance -Name 'dll-init-msys-path-ui-disabled' -Exe $msysLikeExe -UiDisabled $true `
+    -Must @('STATUS_DLL_INIT_FAILED', 'NtCreateDirectoryObject', 'set `ui.disable: false`') `
+    -MustNot @()
+Assert-DllInitGuidance -Name 'dll-init-ordinary-path-ui-disabled' -Exe $ordinaryExe -UiDisabled $true `
+    -Must @('Win32k', 'set `ui.disable: false`') `
+    -MustNot @('looks like an MSYS2')
+Assert-DllInitGuidance -Name 'dll-init-ordinary-path-ui-enabled' -Exe $ordinaryExe -UiDisabled $false `
+    -Must @('already enabled') `
+    -MustNot @('set `ui.disable: false`', 'looks like an MSYS2')
+
 $global:LASTEXITCODE = 0
 & (Join-Path $PSScriptRoot 'run_processcontainer_contract_tests.ps1') -BinDir $BinDir
 if ($LASTEXITCODE -ne 0) { throw "Native CLI contract suite exited $LASTEXITCODE." }
