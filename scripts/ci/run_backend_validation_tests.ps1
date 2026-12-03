@@ -130,10 +130,11 @@ function Invoke-ProcessContainerTests {
 # stderr is read apart from stdout: wxc-exec can report host cleanup there
 # before the probe's JSON.
 function Get-IsolationSessionProbe {
+    param([string[]]$IsoSessionArgs)
     $errFile = [System.IO.Path]::GetTempFileName()
     $ErrorActionPreference = 'Continue'
     try {
-        $stdout = (& $wxc --probe 2>$errFile) | Out-String
+        $stdout = (& $wxc @IsoSessionArgs --probe 2>$errFile) | Out-String
         $exitCode = $LASTEXITCODE
         $stderr = Get-Content -LiteralPath $errFile -Raw
     }
@@ -170,11 +171,11 @@ function Invoke-LoggedNative {
 }
 
 function Invoke-ScriptSuite {
-    param([Parameter(Mandatory)][string]$Name)
+    param([Parameter(Mandatory)][string]$Name, [hashtable]$Arguments = @{})
 
     $skipped = $null
     $global:LASTEXITCODE = 0
-    & (Join-Path $testScriptRoot $Name) -WxcExePath $wxc 6>&1 | ForEach-Object {
+    & (Join-Path $testScriptRoot $Name) -WxcExePath $wxc @Arguments 6>&1 | ForEach-Object {
         if ($_.MessageData -is [System.Management.Automation.HostInformationMessage]) {
             if ($_.MessageData.Message -match '^SKIPPED:') { $skipped = $_.MessageData.Message }
             Write-Host $_.MessageData.Message -NoNewline:$_.MessageData.NoNewLine
@@ -474,6 +475,9 @@ function Invoke-WslcSuites {
 }
 
 function Invoke-IsolationSessionSuites {
+    param([Parameter(Mandatory)][ValidateSet('legacy', 'new')][string]$Implementation)
+
+    $useNew = $Implementation -eq 'new'
     $bundle = Join-Path $binaryDirectoryPath 'windows-sdk-bundle'
     $inProcTests = Join-Path $bundle 'inproc\mxc-sdk-isolation-session-tests.exe'
     $helperTests = Join-Path $bundle 'inproc\mxc-sdk-helpers-tests.exe'
@@ -482,7 +486,8 @@ function Invoke-IsolationSessionSuites {
         Assert-File -Path $file
     }
 
-    $probe = Get-IsolationSessionProbe
+    $isoSessionArgs = @(if ($useNew) { '--use-new-isosession' })
+    $probe = Get-IsolationSessionProbe -IsoSessionArgs $isoSessionArgs
     if ($probe.Status -eq 'unavailable') {
         throw 'wxc-exec --probe reports isolationSessionAvailable=false.'
     }
@@ -490,19 +495,23 @@ function Invoke-IsolationSessionSuites {
         throw "Could not determine whether isolation sessions are available: $($probe.Detail)"
     }
 
-    $env:MXC_ISO_TESTS_REQUIRED = '1'
-    Remove-Item Env:MXC_SKIP_OS_BUILD_DEPENDENT_TESTS -ErrorAction SilentlyContinue
-
     $suites = [ordered]@{
-        'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' }
-        'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' }
+        'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
+        'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
+        'create-and-run implementation selection' = {
+            $testExecutor = Join-Path $binaryDirectoryPath 'telemetry-test\wxc-exec.exe'
+            & $testExecutor @isoSessionArgs (Join-Path $repoRoot 'tests\configs\isolation_session_exit42.json') | Out-Host
+            if ($LASTEXITCODE -ne 42) { throw "Expected workload exit 42, got $LASTEXITCODE." }
+        }
         'lifecycle telemetry' = {
             $telemetryBin = Join-Path $binaryDirectoryPath 'telemetry-test'
             Assert-File -Path (Join-Path $telemetryBin 'wxc-exec.exe')
             Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_telemetry_etw_smoke_test.ps1') `
-                -Arguments @{ BinDir = $telemetryBin; IsolationSessionLifecycle = $true; CheckKeywords = $true; SkipClean = $true } |
+                -Arguments @{ BinDir = $telemetryBin; IsolationSessionLifecycle = $true; CheckKeywords = $true; SkipClean = $true; UseNewIsoSession = $useNew } |
                 Out-Host
         }
+    }
+    $sdkSuites = [ordered]@{
         'Node' = {
             Invoke-NodeIntegrationSuite -Bundle $bundle -Name 'isolation-session' -TestFile 'isolation-session-state-aware.test.js' `
                 -RequiredTests @('V1.Dev preserves lifecycle responses, captured exec, pipes, PTY, and caller ownership',
@@ -542,9 +551,20 @@ function Invoke-IsolationSessionSuites {
         }
     }
 
+    $suites['in-process tests'] = {
+        $executorSelector = $env:MXC_TEST_USE_NEW_ISOSESSION
+        try {
+            $env:MXC_TEST_USE_NEW_ISOSESSION = if ($useNew) { '1' } else { $null }
+            Invoke-NamedSuites -Backend "isolation-session/$Implementation SDK" -Suites $sdkSuites
+        }
+        finally {
+            $env:MXC_TEST_USE_NEW_ISOSESSION = $executorSelector
+        }
+    }
+
     # Account names stay in memory; they must not reach the log.
     $accountsBefore = @((Get-LocalUser).Name)
-    Invoke-NamedSuites -Backend 'isolation-session' -Suites $suites -Finally {
+    Invoke-NamedSuites -Backend "isolation-session/$Implementation" -Suites $suites -Finally {
         param($results)
         $accountsAfter = @((Get-LocalUser).Name)
         $added = @($accountsAfter | Where-Object { $accountsBefore -notcontains $_ }).Count
@@ -555,6 +575,42 @@ function Invoke-IsolationSessionSuites {
             $results['local accounts'] = ''
         }
     }
+}
+
+function Invoke-IsolationSessionTests {
+    $saved = @{}
+    foreach ($key in 'TEMP', 'TMP', 'MXC_FFI_DIR', 'MXC_ISO_TESTS_REQUIRED', 'MXC_SKIP_OS_BUILD_DEPENDENT_TESTS',
+                     'MXC_TEST_USE_NEW_ISOSESSION', 'MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL') {
+        $saved[$key] = [Environment]::GetEnvironmentVariable($key)
+    }
+    $root = if ($TempDirectory) { $TempDirectory } else { Join-Path $env:TEMP "mxc-isolation-session-$PID" }
+    $failures = @()
+    try {
+        $env:MXC_ISO_TESTS_REQUIRED = '1'
+        Remove-Item Env:MXC_SKIP_OS_BUILD_DEPENDENT_TESTS, Env:MXC_FFI_DIR,
+            Env:MXC_TEST_USE_NEW_ISOSESSION, Env:MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL -ErrorAction SilentlyContinue
+        foreach ($implementation in 'legacy', 'new') {
+            $env:MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL = $implementation
+            # The executor must honor the command line even when the library default disagrees.
+            $env:MXC_TEST_USE_NEW_ISOSESSION = if ($implementation -eq 'legacy') { '1' } else { $null }
+            $directory = (New-Item -ItemType Directory -Force -Path (Join-Path $root $implementation)).FullName
+            $env:TEMP = $env:TMP = $directory
+            $log = Join-Path $directory 'validation.log'
+            try {
+                Write-Host "Running IsolationSession $implementation validation; results: $directory"
+                Invoke-IsolationSessionSuites -Implementation $implementation *>&1 | Tee-Object -FilePath $log | Out-Host
+            }
+            catch {
+                $failure = "${implementation}: $($_.Exception.Message)"
+                $failure | Tee-Object -FilePath $log -Append | Out-Host
+                $failures += $failure
+            }
+        }
+    }
+    finally {
+        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+    }
+    if ($failures) { throw ($failures -join [Environment]::NewLine) }
 }
 
 function Invoke-MicroVmTests {
@@ -642,12 +698,12 @@ function Invoke-MicroVmTests {
     }
 }
 
-Redirect-Temp
+if ($Backend -ne 'isolation-session') { Redirect-Temp }
 
 switch ($Backend) {
     'process' { Invoke-ProcessContainerTests }
     'isolation-session' {
-        Invoke-IsolationSessionSuites
+        Invoke-IsolationSessionTests
     }
     'windows-sandbox' {
         Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_windows_sandbox_one_shot_tests.ps1') -Arguments @{

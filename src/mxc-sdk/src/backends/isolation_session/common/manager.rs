@@ -27,9 +27,22 @@ use super::pipe_relay::{
 };
 use super::process::ClosingProcess;
 use super::process_options::ProcessOptions;
+use super::use_new_implementation;
 
 // The OS account name is lifecycle addressing data, not diagnostic identity.
 pub(super) const AGENT_IDENTITY_MARKER: &str = "isolation-session-agent";
+
+#[cfg(feature = "test-support")]
+pub(super) fn check_expected_manager(actual: &str) -> Result<(), IsolationSessionError> {
+    if let Some(expected) = std::env::var_os("MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL") {
+        if expected != actual {
+            return Err(lifecycle_err(format!(
+                "expected {expected:?} IsolationSession implementation, activated {actual}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StdinHandleKind {
@@ -193,10 +206,10 @@ pub(super) trait IsolationSessionManager: Send {
 }
 
 pub(super) fn open_manager(
-    use_new: bool,
+    use_new: Option<bool>,
     agent_user_name: &str,
 ) -> Result<Box<dyn IsolationSessionManager>, IsolationSessionError> {
-    if use_new {
+    if use_new_implementation(use_new) {
         Ok(Box::new(IsolationSessionManagerNew::new(agent_user_name)?))
     } else {
         Ok(Box::new(IsolationSessionManagerLegacy::new(
@@ -206,10 +219,10 @@ pub(super) fn open_manager(
 }
 
 pub(super) fn add_user(
-    use_new: bool,
+    use_new: Option<bool>,
     app_id: Option<&str>,
 ) -> Result<(ProvisionedUser, Box<dyn IsolationSessionManager>), IsolationSessionError> {
-    if use_new {
+    if use_new_implementation(use_new) {
         let (user, manager) = IsolationSessionManagerNew::add_user(app_id)?;
         Ok((user, Box::new(manager)))
     } else {

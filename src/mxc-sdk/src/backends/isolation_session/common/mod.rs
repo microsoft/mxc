@@ -52,6 +52,16 @@ mod sandbox_id;
 #[cfg(target_os = "windows")]
 mod state_aware;
 
+#[cfg(target_os = "windows")]
+fn use_new_implementation(selection: Option<bool>) -> bool {
+    #[cfg(feature = "test-support")]
+    if selection.is_none() {
+        return std::env::var_os("MXC_TEST_USE_NEW_ISOSESSION").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+    }
+    selection.unwrap_or(false)
+}
+
 /// Stateless marker type. Trait impls live in `one_shot` (`ScriptRunner`)
 /// and `state_aware` (`StatefulSandboxBackend`).
 #[cfg(target_os = "windows")]

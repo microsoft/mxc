@@ -138,7 +138,7 @@ pub fn spawn_one_shot_pty(
     ScriptRunner::validate_runner(&IsolationSessionRunner::new(), request)
         .map_err(OneShotSpawnFailure::Refused)?;
 
-    let (_provisioned, manager) = manager::add_user(false, None)
+    let (_provisioned, manager) = manager::add_user(request.use_new_isosession, None)
         .map_err(super::error::map_lifecycle_error)
         .map_err(OneShotSpawnFailure::Launch)?;
     let _ = writeln!(logger, "Isolation Session: agent user provisioned");
@@ -299,7 +299,7 @@ fn spawn_piped(
 
     // The manager comes from `add_user` rather than a separate `new()` — see
     // its doc for why a second activation can strand the account it just minted.
-    let (_provisioned, manager) = manager::add_user(false, None)?;
+    let (_provisioned, manager) = manager::add_user(request.use_new_isosession, None)?;
     let _ = writeln!(logger, "Isolation Session: agent user provisioned");
 
     // From here the account exists, so every failure reclaims it rather than

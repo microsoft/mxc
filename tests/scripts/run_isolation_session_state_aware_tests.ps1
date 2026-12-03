@@ -47,6 +47,9 @@
     telemetry lifecycles start, with its handle open, so that no later executor
     gets the same process ID. The caller disposes them.
 
+.PARAMETER UseNewIsoSession
+    Run every executor command with --use-new-isosession.
+
 .EXAMPLE
     .\run_isolation_session_state_aware_tests.ps1
     .\run_isolation_session_state_aware_tests.ps1 -WxcExePath C:\test\wxc-exec.exe -ConfigDir C:\test\tests\configs
@@ -57,9 +60,11 @@ param(
     [string]$ConfigDir,
     [string]$TelemetryResultsPath,
     [switch]$TelemetryKeywords,
-    [Collections.Generic.List[Diagnostics.Process]]$TelemetryExecutors
+    [Collections.Generic.List[Diagnostics.Process]]$TelemetryExecutors,
+    [switch]$UseNewIsoSession
 )
 
+$isoSessionArgs = @(if ($UseNewIsoSession) { '--use-new-isosession' })
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if ($TelemetryResultsPath -and
@@ -136,7 +141,7 @@ function Get-IsolationSessionProbe {
         # relax it for the duration of the call — the same idiom used around
         # the wxc-exec invocation in Run-IsolationSessionTest below.
         $ErrorActionPreference = "Continue"
-        $stdout = (& $Exe --probe 2>$errFile) | Out-String
+        $stdout = (& $Exe @isoSessionArgs --probe 2>$errFile) | Out-String
         $exitCode = $LASTEXITCODE
         $stderr = (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
     } catch {
@@ -300,7 +305,7 @@ function Invoke-StateAware {
     $invocation = ConvertTo-StateAwareInvocation `
         -Request $Request -ConfigFile $ConfigFile -SandboxId $SandboxId
 
-    $argList = @('--operation', $invocation.Operation)
+    $argList = $isoSessionArgs + @('--operation', $invocation.Operation)
     if ($invocation.Operation -ne 'provision') {
         $argList += @('--container-id', $invocation.SandboxId)
     }
@@ -377,7 +382,7 @@ function Start-StateAwareAsync {
     $invocation = ConvertTo-StateAwareInvocation `
         -Request $Request -ConfigFile $ConfigFile -SandboxId $SandboxId
 
-    $argList = @('--operation', $invocation.Operation)
+    $argList = $isoSessionArgs + @('--operation', $invocation.Operation)
     if ($invocation.Operation -ne 'provision') {
         $argList += @('--container-id', $invocation.SandboxId)
     }

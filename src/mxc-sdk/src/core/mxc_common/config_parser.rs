@@ -1771,6 +1771,7 @@ fn normalize_common_request_ir(
         microvm_image: cfg.microvm.map(|config| config.image),
         microvm_memory_mib,
         experimental_enabled: false,
+        use_new_isosession: None,
         dry_run: false,
     })
 }

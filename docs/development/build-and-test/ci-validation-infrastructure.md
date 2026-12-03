@@ -202,7 +202,8 @@ stopped container.
 
 Per-job display name: `<platform id>, <architecture>, <backend>` (macOS omits
 the architecture). Job timeout 180 min; host prep 15 min (20 on Windows); the
-test step 45 min on Linux and 60 on Windows and macOS, so a hung backend fails
+test step 45 min on Linux, 120 for Windows IsolationSession, and 60 on other
+Windows jobs and macOS, so a hung backend fails
 while the log is still useful. Logs are
 uploaded either way — see [Log collection](#log-collection).
 
@@ -301,6 +302,24 @@ Before the Node lifecycle and .NET suites, the dispatcher stops every
 `wslcsession.exe` on the host, including WSLC sessions MXC did not start, so a
 session left by an earlier suite cannot hold its store. CI passes
 `-AllowMachineMutation` to allow this; without it, both suites are skipped.
+
+Every scheduled `isolation-session` job runs the same binaries and suites twice:
+first with the legacy implementation, then with the new implementation.
+Both passes run even if a suite fails in the first pass. Each pass
+checks the set of local accounts before and after the suites. The uploaded
+`mxc-test-temp/legacy` and `mxc-test-temp/new` directories contain separate
+validation logs, SDK test results, and lifecycle telemetry traces.
+
+The second pass adds `--use-new-isosession` to every executor invocation,
+including probes and the telemetry test executor. The in-process Rust, .NET,
+Node, and apartment tests use native payloads built with `mxc-sdk/test-support`.
+In those tests and the telemetry test executor, each concrete manager checks
+`MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL` (`legacy` or `new`) when it activates.
+Direct library tests set `MXC_TEST_USE_NEW_ISOSESSION=1` only in the new pass.
+The command-line tests do the opposite: the legacy pass sets the variable but omits
+the flag, and the new pass supplies the flag with the variable unset. This checks
+that the executable's choice wins for both create-and-run and lifecycle operations.
+The create-and-run workload must also return its expected exit code, 42.
 
 The IsolationSession command-line suite also checks that piped and file stdin
 reach the workload when stdout is a console. A workload reads one line and

@@ -222,6 +222,11 @@ impl ParsedStateAwareRequest {
         self.request.experimental_enabled = enabled;
     }
 
+    /// Select the IsolationSession implementation for this lifecycle operation.
+    pub fn set_use_new_isosession(&mut self, enabled: bool) {
+        self.request.use_new_isosession = Some(enabled);
+    }
+
     /// Set validation-only execution.
     pub fn set_dry_run(&mut self, dry_run: bool) {
         self.request.dry_run = dry_run;
@@ -249,10 +254,15 @@ mod tests {
             ParsedStateAwareRequest::new(ExecutionRequest::default(), operation.clone());
         let policy = serde_json::to_value(&parsed.request().policy).unwrap();
         assert!(!parsed.request().experimental_enabled);
+        assert_eq!(parsed.request().use_new_isosession, None);
+        parsed.set_use_new_isosession(false);
+        assert_eq!(parsed.request().use_new_isosession, Some(false));
         assert!(!parsed.request().dry_run);
         parsed.set_experimental_enabled(true);
+        parsed.set_use_new_isosession(true);
         parsed.set_dry_run(true);
         assert!(parsed.request().experimental_enabled);
+        assert_eq!(parsed.request().use_new_isosession, Some(true));
         assert!(parsed.request().dry_run);
         assert_eq!(parsed.operation(), &operation);
         assert_eq!(parsed.phase(), Phase::Exec);
@@ -264,6 +274,7 @@ mod tests {
         );
         let request = parsed.into_request();
         assert!(request.experimental_enabled);
+        assert_eq!(request.use_new_isosession, Some(true));
         assert!(request.dry_run);
     }
 
