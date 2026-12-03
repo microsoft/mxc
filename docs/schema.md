@@ -117,8 +117,16 @@ hosts and other backends reject any present services section, including `{}`
 and explicit false, rather than silently ignoring it. ProcessContainer is
 native-only: if native PSEC is unavailable, the request is rejected before
 container creation. Omitting `services` does not require PSEC 1.3. Published
-contracts and the high-level V1 SDKs do not expose this setting or receive an
-implicit grant; their existing PSEC version-selection rules are unchanged.
+contracts and typed V1 SDK request inputs do not expose this setting or receive
+an implicit grant; their existing PSEC version-selection rules are unchanged.
+Existing V1.Dev JSON APIs can express the field by submitting a
+development-contract request, including through policy preparation.
+
+A request-aware `wxc-exec --probe <config>` checks the PSEC 1.3 requirement
+through the same native serviceability decision as creation. A host-only probe
+does not check a services request. Successful probing is not OS approval:
+creation still reevaluates support and can fail if the OS enumeration feature
+is disabled or administrative policy refuses the request.
 
 ### Directional networking (supported contracts)
 

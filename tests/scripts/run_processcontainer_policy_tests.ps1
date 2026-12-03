@@ -258,6 +258,28 @@ foreach ($case in @(
     $request.filesystem.readonlyPaths += (Split-Path $UiProbe -Parent)
     $request.process.commandLine += ' -UiProbe "' + $UiProbe + '"'
     $request.processContainer.services = $case.Policy
+    $probePath = Join-Path $ScratchRoot "services-$($case.Name).probe.json"
+    $probeSentinel = Join-Path $ScratchRoot "rw\services-$($case.Name).probe-executed"
+    $probeRequest = $request.Clone()
+    $probeRequest.process = $request.process.Clone()
+    $probeRequest.process.commandLine = 'cmd.exe /d /s /c "echo executed > "' + $probeSentinel + '""'
+    $probeRequest | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $probePath
+    $requestProbe = Invoke-NativeProcessContainer -WxcExec $WxcExec -ScratchRoot $ScratchRoot `
+        -Name "services-$($case.Name)-probe" -Arguments @('--probe', $probePath, '--experimental')
+    $compatibility = $requestProbe.Stdout | ConvertFrom-Json
+    if (Test-Path -LiteralPath $probeSentinel) { throw 'A services request probe executed the workload.' }
+    if (-not $compatibility.probes.baseContainerApiPresent) { throw 'A services request probe lost native host facts.' }
+    if ($servicesSupported) {
+        if ($requestProbe.ExitCode -ne 0 -or $compatibility.tier -ne 'base-container' -or $compatibility.error) {
+            throw "PSEC 1.3 services request probe failed: $($requestProbe.Stdout) $($requestProbe.Stderr)"
+        }
+    } elseif ($requestProbe.ExitCode -eq 0 -or $compatibility.tier -or
+        $compatibility.error -notlike '*processContainer.services*' -or
+        $compatibility.error -notlike '*PSEC 1.3*') {
+        throw "Unsupported services request probe did not reject: $($requestProbe.Stdout) $($requestProbe.Stderr)"
+    }
+    $script:Passed++
+    Write-Host "PASSED: services-$($case.Name)-probe"
     if (-not $servicesSupported) {
         Invoke-PolicyCase -Name "services-$($case.Name)-unsupported" -Request $request -Experimental `
             -Reject -RejectionMessage 'Windows ProcessContainer requires PSEC 1.3 service enumeration support for processContainer.services'

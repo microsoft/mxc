@@ -236,7 +236,11 @@ changing a service; management-rights host controls on PSEC 1.3 require elevatio
 and BITS.
 PSEC 1.3 hosts must allow listing only for explicit true and deny management
 in every sandbox. Older hosts must reject every present services section
-before workload execution. Run the policy script with `-ServicesFeatureDisabled`
+before workload execution. Request-aware CLI probes check every explicit
+services shape through the shared PSEC 1.3 gate, retain native host facts on
+rejection, and must not execute a workload. A compatible probe does not establish
+OS feature enablement or creation-policy approval.
+Run the policy script with `-ServicesFeatureDisabled`
 on a PSEC 1.3 host with the OS enumeration feature disabled to require creation
 failure for explicit true. Scheduled hosts without PSEC 1.3 report the positive
 enforcement case as not exercised; backend delivery still requires a successful
