@@ -2,14 +2,15 @@
 
 > **Audience:** MXC consumers and developers
 
-This page is how Windows `processcontainer` waits, what a timeout means, and what is still running when a call returns. The request field is `process.timeout`. These statements are for a completed runner `wait`. They do not describe every SDK wrapper. The [Node V1 API](../../api-reference/node/v1/api.md) is the exception called out below.
+This page describes how the native Windows ProcessContainer runner waits, what a timeout means, and what is still running when `wait` returns. The request field is `process.timeout`. These statements are for that blocking `wait`. They do not describe every SDK wrapper. The [Node V1 API](../../api-reference/node/v1/api.md) is the exception called out below.
 
 ## Waiting for the command
 
 `process.timeout` is milliseconds.
 
-- `0` and `4294967295` both wait with no deadline. The runner passes `4294967295` to `WaitForSingleObject`, and that value is `INFINITE`. `0` is converted to the same value before the wait.
-- `1` through `4294967294` are finite waits, in milliseconds.
+- For the native runner's blocking `wait`, `0` and `4294967295` both wait with no deadline. The runner passes `4294967295` to `WaitForSingleObject`, and that value is `INFINITE`. `0` is converted to the same value before the wait.
+- For that same `wait`, `1` through `4294967294` are finite waits, in milliseconds.
+- Node and .NET `MxcProcess` handles measure a positive timeout, including `4294967295`, from handle creation. That value is a finite timeout on those handles. `try_wait` only polls the root and does not enforce the timeout.
 
 When a finite wait expires inside blocking `wait`, the run result is a timeout (`script timed out after <ms>ms`). That result does not, by itself, mean the process tree has exited.
 
