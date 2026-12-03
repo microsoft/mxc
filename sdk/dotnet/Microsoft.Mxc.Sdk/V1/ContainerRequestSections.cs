@@ -57,9 +57,11 @@ public sealed class CaptureDenialsPolicy
 
     /// <summary>
     /// Preserve the sealed ETL trace and report its path through output metadata. Retained traces
-    /// can contain sensitive paths and identifiers. A retained trace 7 or more days old may be
-    /// deleted when any later ProcessContainer capture starts, including one with
-    /// <see cref="RetainEtl"/> set to <see langword="false"/>; move it elsewhere to keep it longer.
+    /// can contain sensitive paths and identifiers. With <see cref="OutputPath"/> set, MXC moves
+    /// the trace next to the report and doesn't delete it there. A trace left in MXC's
+    /// retained-trace folder 7 or more days old may be deleted when any later ProcessContainer
+    /// capture starts, including one with <see cref="RetainEtl"/> set to
+    /// <see langword="false"/>; move it elsewhere to keep it longer.
     /// Callers can delete the reported trace sooner. Do not delete its parent directory unless the
     /// caller independently owns or positively recognizes that directory.
     /// </summary>

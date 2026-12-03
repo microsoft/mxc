@@ -97,10 +97,11 @@ public sealed class CaptureDenialsResult
 
 ## `Microsoft.Mxc.Sdk.V1.CaptureDenialsPolicy`
 
-Windows ProcessContainer denial-capture settings. A retained ETL (`RetainEtl`) 7
-or more days old may be deleted when any later ProcessContainer capture starts,
-including one with `RetainEtl` set to `false`. Move a trace elsewhere to keep it
-longer.
+Windows ProcessContainer denial-capture settings. With `OutputPath` set, MXC
+moves a retained ETL (`RetainEtl`) next to the report and doesn't delete it
+there. A retained ETL left in MXC's retained-trace folder 7 or more days old may
+be deleted when any later ProcessContainer capture starts, including one with
+`RetainEtl` set to `false`. Move a trace elsewhere to keep it longer.
 
 ```csharp
 public sealed class CaptureDenialsPolicy

@@ -3,9 +3,10 @@
 
 //! Native `processContainer.captureDenials` output. Generic path and error
 //! helpers live in [`crate::learning_mode_core::capture_output`]; retained ETLs
-//! use the runner's protected managed-capture store.
+//! use the runner's protected managed-capture store until they move next to a
+//! caller-selected report.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::learning_mode_core::capture_diagnostics::CaptureAnalysis;
 use crate::mxc_common::models::CaptureDenialsOutput;
@@ -27,6 +28,25 @@ pub fn is_retained_capture_run_dir(directory: &Path) -> bool {
         .parent()
         .and_then(Path::file_name)
         .is_some_and(|name| name.eq_ignore_ascii_case(RETAINED_CAPTURE_DIR_NAME))
+}
+
+/// Where a retained ETL is kept for a caller-selected report:
+/// `C:\logs\denials.<run>.json` gives `C:\logs\denials.<run>.trace.etl`. A
+/// report from an `outputPath` without an extension keeps its whole name, so
+/// the run id stays in the trace name.
+pub(crate) fn retained_etl_path_beside_report(configured: &Path, report: &Path) -> PathBuf {
+    let has_extension = configured
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some();
+    let name = if has_extension {
+        report.file_stem()
+    } else {
+        report.file_name()
+    };
+    let mut name = name.unwrap_or_default().to_os_string();
+    name.push(".trace.etl");
+    report.with_file_name(name)
 }
 
 /// Writes native capture analysis with the complete internal v5 diagnostics.
@@ -51,8 +71,26 @@ mod tests {
         CaptureVerboseLoggingSignature, CaptureVerboseLoggingSummary, ConfigurationRecommendation,
         NetworkDecisionReason, NetworkEndpoint, CAPTURE_VERBOSE_LOGGING_VERSION,
     };
-    use crate::learning_mode_core::capture_output::verbose_logging_output_path;
+    use crate::learning_mode_core::capture_output::{
+        insert_run_id_into_stem, verbose_logging_output_path,
+    };
     use crate::learning_mode_core::{AccessType, DeniedResource, ResourceType};
+
+    #[test]
+    fn retained_etl_name_keeps_the_run_id() {
+        for (configured, expected) in [
+            (r"C:\logs\denials.json", r"C:\logs\denials.1_ab.trace.etl"),
+            (r"C:\logs\denials", r"C:\logs\denials.1_ab.trace.etl"),
+            (r"C:\logs\trace.etl", r"C:\logs\trace.1_ab.trace.etl"),
+        ] {
+            let configured = Path::new(configured);
+            let report = insert_run_id_into_stem(configured, "1_ab");
+            assert_eq!(
+                retained_etl_path_beside_report(configured, &report),
+                PathBuf::from(expected)
+            );
+        }
+    }
 
     #[test]
     fn native_capture_writes_version_five_reason_specific_guidance() {

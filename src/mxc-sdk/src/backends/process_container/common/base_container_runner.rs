@@ -12,7 +12,9 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::learning_mode_core::{capture_diagnostics::CaptureAnalysis, AnalyzeError};
+use crate::learning_mode_core::{
+    capture_diagnostics::CaptureAnalysis, relocate_output_file, AnalyzeError, OutputAccess,
+};
 use crate::learning_mode_windows::{
     EtlDenialAnalyzer, LearningModeApi, LearningModeError, LearningModeTraceSources,
 };
@@ -65,7 +67,9 @@ use crate::mxc_common::validator::{validate_network_policy_support, NetworkPolic
 use crate::process_container_common::base_container_helpers::{
     build_psec_v1_security_environment_spec, has_conflicting_proxy_identity,
 };
-use crate::process_container_common::capture_output::write_capture_denials_document;
+use crate::process_container_common::capture_output::{
+    retained_etl_path_beside_report, write_capture_denials_document,
+};
 use crate::process_container_common::job_object::UiJobObject;
 use crate::process_container_common::launch_diagnostics::{
     diagnose_create_process_failure, diagnose_missing_required_env, diagnose_process_exit,
@@ -699,12 +703,14 @@ impl BaseContainerRunner {
             process_security_environment_spec.len()
         );
 
-        // Resolve two paths for the capture:
+        // Resolve the capture paths:
         //   * `capture_etl_path` — a runner-managed `.etl` in a protected
         //     per-run directory for native capture.
         //   * `capture_output_path` — the JSON denials deliverable that consuming
         //     apps read: caller-specified via `captureDenials.outputPath` when
         //     provided, else a managed per-run temp `.json` file.
+        //   * `retained_etl_destination` — where a retained ETL moves after
+        //     analysis when the caller set `outputPath`.
         let mut managed_capture = capture_denials
             .as_ref()
             .map(|config| managed_capture_output_path(config.retain_etl))
@@ -714,6 +720,14 @@ impl BaseContainerRunner {
             .map(|config| unique_denials_output_path(config.output_path.as_deref()))
             .transpose()
             .map_err(|error| ScriptResponse::error(&error))?;
+        let retained_etl_destination = capture_denials
+            .as_ref()
+            .filter(|config| config.retain_etl)
+            .and_then(|config| config.output_path.as_deref())
+            .zip(capture_output_path.as_deref())
+            .map(|(configured, report)| {
+                retained_etl_path_beside_report(Path::new(configured), report)
+            });
 
         let _ = writeln!(logger, "{EMOJI_SECTION} SECTION: Load API");
 
@@ -1262,6 +1276,7 @@ impl BaseContainerRunner {
             retain_capture_etl: capture_denials
                 .as_ref()
                 .is_some_and(|config| config.retain_etl),
+            retained_etl_destination,
         })
     }
 }
@@ -1332,6 +1347,8 @@ struct BaseChild {
     capture_output_path: Option<PathBuf>,
     /// Whether the sealed ETL is retained after analysis.
     retain_capture_etl: bool,
+    /// Where a retained ETL moves after analysis: next to a caller-specified report.
+    retained_etl_destination: Option<PathBuf>,
 }
 
 impl SandboxBackend for BaseContainerRunner {
@@ -1435,6 +1452,10 @@ struct BaseContainerSandboxProcess {
     capture_output_path: Option<PathBuf>,
     /// Whether the sealed ETL is retained after analysis.
     retain_capture_etl: bool,
+    /// Where a retained ETL moves after analysis: next to a caller-specified report.
+    retained_etl_destination: Option<PathBuf>,
+    /// Capture problems found after exit that don't fail the run.
+    capture_warnings: Vec<String>,
     /// Exit code of the child, recorded by `wait` before teardown so the
     /// denials summary can carry it. `None` on the `Drop`/early-exit path.
     last_exit_code: Option<i32>,
@@ -1478,6 +1499,8 @@ impl BaseContainerSandboxProcess {
             managed_capture: child.managed_capture.take(),
             capture_output_path: child.capture_output_path.take(),
             retain_capture_etl: child.retain_capture_etl,
+            retained_etl_destination: child.retained_etl_destination.take(),
+            capture_warnings: Vec::new(),
             last_exit_code: None,
             output_metadata: None,
             audit_logger: logger.clone_diagnostic_sink(),
@@ -1575,6 +1598,18 @@ impl BaseContainerSandboxProcess {
                         .map(Some),
                         false,
                     ),
+                };
+                let capture_result = match (capture_result, self.retained_etl_destination.take()) {
+                    (Ok(Some(mut metadata)), Some(destination)) if promotion_error.is_none() => {
+                        self.capture_warnings
+                            .extend(move_retained_etl_beside_report(
+                                &mut metadata,
+                                etl_directory.as_deref(),
+                                &destination,
+                            ));
+                        Ok(Some(metadata))
+                    }
+                    (capture_result, _) => capture_result,
                 };
                 let result = match (capture_result, promotion_error) {
                     (Ok(Some(metadata)), Some(error)) => {
@@ -1807,6 +1842,57 @@ fn finalize_capture_result(
     )
 }
 
+/// Moves a retained ETL next to the caller's report after the report is
+/// written from the protected copy, returning any warnings. If the move fails,
+/// the ETL stays in the retained store, where `etlPath` still points.
+fn move_retained_etl_beside_report(
+    output: &mut CaptureDenialsOutput,
+    retained_directory: Option<&Path>,
+    destination: &Path,
+) -> Vec<String> {
+    let Some(source) = output.etl_path.as_deref().map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let outcome = match relocate_output_file(
+        "captureDenials",
+        "ETL",
+        &source,
+        destination,
+        OutputAccess::OwnerOnly,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return vec![format!(
+                "captureDenials left the ETL at {} instead of next to the report: {error}",
+                source.display()
+            )]
+        }
+    };
+    output.etl_path = Some(destination.to_string_lossy().into_owned());
+    let mut warnings: Vec<String> = outcome
+        .into_cleanup_warnings()
+        .into_iter()
+        .map(|warning| format!("captureDenials {warning}"))
+        .collect();
+    if let Some(directory) = retained_directory {
+        match std::fs::remove_dir(directory) {
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                warnings.push(format!(
+                    "captureDenials could not remove the empty retained run folder {}: {error}",
+                    directory.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+    warnings
+}
+
 fn combine_capture_output_and_cleanup_results(
     capture_result: std::io::Result<CaptureDenialsOutput>,
     cleanup_result: std::io::Result<()>,
@@ -1902,6 +1988,10 @@ fn base_container_teardown_status(
 }
 
 impl SandboxProcess for BaseContainerSandboxProcess {
+    fn warnings(&self) -> Vec<String> {
+        self.capture_warnings.clone()
+    }
+
     fn output_metadata(&self) -> Option<&SandboxOutputMetadata> {
         self.output_metadata.as_ref()
     }
@@ -2656,6 +2746,65 @@ mod tests {
 
         assert!(!real_etl.exists());
         assert!(outside_etl.is_file());
+    }
+
+    #[test]
+    fn retained_etl_moves_beside_the_report() {
+        let parent = tempfile::tempdir().expect("temp parent");
+        let run = parent.path().join("retained").join("1234_abcd");
+        let etl = run.join("capture.etl");
+        seed_aged_etl(&etl, 0);
+        let destination = parent.path().join("denials.1234_abcd.trace.etl");
+        let mut output = capture_output_with_etl(&etl);
+
+        let warnings = move_retained_etl_beside_report(&mut output, Some(&run), &destination);
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            output.etl_path.as_deref().map(Path::new),
+            Some(destination.as_path())
+        );
+        assert_eq!(std::fs::read(&destination).expect("read ETL"), b"fake etl");
+        assert!(crate::mxc_common::filesystem_security::has_owner_only_dacl(
+            &destination
+        ));
+        assert!(!run.exists());
+    }
+
+    #[test]
+    fn retained_etl_stays_in_the_store_when_it_cannot_move() {
+        let parent = tempfile::tempdir().expect("temp parent");
+        let run = parent.path().join("retained").join("1234_abcd");
+        let etl = run.join("capture.etl");
+        seed_aged_etl(&etl, 0);
+        let destination = parent.path().join("denials.1234_abcd.trace.etl");
+        std::fs::write(&destination, b"existing").expect("seed destination");
+        let mut output = capture_output_with_etl(&etl);
+
+        let warnings = move_retained_etl_beside_report(&mut output, Some(&run), &destination);
+
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(&etl.to_string_lossy().into_owned()));
+        assert_eq!(
+            output.etl_path.as_deref().map(Path::new),
+            Some(etl.as_path())
+        );
+        assert_eq!(std::fs::read(&etl).expect("read ETL"), b"fake etl");
+        assert_eq!(
+            std::fs::read(&destination).expect("read destination"),
+            b"existing"
+        );
+    }
+
+    fn capture_output_with_etl(etl: &Path) -> CaptureDenialsOutput {
+        CaptureDenialsOutput {
+            kind: CaptureDenialsOutput::KIND.to_string(),
+            output_path: "denials.json".to_string(),
+            exit_code: 0,
+            total_denials: 0,
+            denied_resources_truncated: false,
+            etl_path: Some(etl.to_string_lossy().into_owned()),
+        }
     }
 
     #[test]

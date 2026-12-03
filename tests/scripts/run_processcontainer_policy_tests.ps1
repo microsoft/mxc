@@ -114,6 +114,7 @@ function Invoke-PolicyCase {
         [switch]$Timeout,
         [switch]$ObserveSecurity,
         [scriptblock]$ValidateResult,
+        [string[]]$ExtraArguments = @(),
         [switch]$PassThru
     )
     if ($ObserveSecurity) {
@@ -156,7 +157,7 @@ function Invoke-PolicyCase {
     try {
         $elapsed = [Diagnostics.Stopwatch]::StartNew()
         $result = Invoke-NativeProcessContainer -WxcExec $WxcExec -ScratchRoot $ScratchRoot `
-            -Name $Name -Arguments @($path) -Observe $Observe -Environment $Environment -WorkingDirectory $WorkingDirectory
+            -Name $Name -Arguments ($ExtraArguments + $path) -Observe $Observe -Environment $Environment -WorkingDirectory $WorkingDirectory
         $elapsed.Stop()
         if (-not $Reject -and $result.Log -notmatch '"tier":"base-container"') {
             throw "$Name did not report native ProcessContainer execution."
@@ -857,14 +858,44 @@ if ($facts.nativeCaptureAvailable) {
         -not (Test-Path -LiteralPath $expiryPointer[0].outputPath -PathType Leaf)) {
         throw 'Capture did not expire only the unlocked week-old ETL.'
     }
+    $runsBefore = @(Get-ChildItem -LiteralPath $retainedRoot -Directory -Name)
+    $newRuns = { @(Compare-Object $runsBefore @(Get-ChildItem -LiteralPath $retainedRoot -Directory -Name)).Count }
     $retainCapture = New-PolicyRequest -Mode 'denial'
     $retainCapture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'retain-capture.json'); retainEtl = $true }
-    $retainResult = Invoke-PolicyCase -Name 'retained-capture-keeps-new-etl' -Request $retainCapture -PassThru
+    $retainResult = Invoke-PolicyCase -Name 'retained-capture-keeps-etl-beside-report' -Request $retainCapture -PassThru
     $retainPointer = @($retainResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
         ForEach-Object { $_ | ConvertFrom-Json })
-    if ($retainPointer.Count -ne 1 -or -not $retainPointer[0].etlPath.StartsWith("$retainedRoot\") -or
-        -not (Test-Path -LiteralPath $retainPointer[0].etlPath -PathType Leaf)) {
-        throw 'Retained capture did not keep its new ETL in the retained store.'
+    $retainAcl = if ($retainPointer.Count -eq 1 -and $retainPointer[0].etlPath -and
+        (Test-Path -LiteralPath $retainPointer[0].etlPath -PathType Leaf)) {
+        Get-Acl -LiteralPath $retainPointer[0].etlPath
+    }
+    $retainSids = if ($retainAcl) {
+        @($retainAcl.Access | ForEach-Object {
+            $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique) -join ','
+    }
+    if (-not $retainAcl -or $retainPointer[0].etlPath -cne ($retainPointer[0].outputPath -replace '\.json$', '.trace.etl') -or
+        -not (Test-Path -LiteralPath $retainPointer[0].outputPath -PathType Leaf) -or -not $retainAcl.AreAccessRulesProtected -or
+        $retainSids -cne ((@($user, 'S-1-5-18') | Sort-Object -Unique) -join ',') -or (& $newRuns)) {
+        throw 'Retained capture did not move its ETL next to the report with owner-only access.'
+    }
+    $storeCapture = New-PolicyRequest -Mode 'denial'
+    $storeCapture.processContainer.captureDenials = @{ retainEtl = $true }
+    $storeResult = Invoke-PolicyCase -Name 'retained-capture-without-output-path-stays-in-store' -Request $storeCapture `
+        -Environment @{ TEMP = $ScratchRoot; TMP = $ScratchRoot } -PassThru
+    $storePointer = @($storeResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
+        ForEach-Object { $_ | ConvertFrom-Json })
+    if ($storePointer.Count -ne 1 -or -not $storePointer[0].etlPath -or -not $storePointer[0].etlPath.StartsWith("$retainedRoot\") -or
+        -not (Test-Path -LiteralPath $storePointer[0].etlPath -PathType Leaf)) {
+        throw 'Retained capture without outputPath did not keep its ETL in the retained store.'
+    }
+    $runsBefore = @(Get-ChildItem -LiteralPath $retainedRoot -Directory -Name)
+    $auditResult = Invoke-PolicyCase -Name 'audit-keeps-trace-in-log-folder' -Request (New-PolicyRequest -Mode 'allowed') `
+        -ExtraArguments '--audit' -PassThru
+    $auditDir = if ($auditResult.Stderr -match '\[audit\] artifacts written to (.+)') { $Matches[1].Trim() }
+    if (-not $auditDir -or -not (Test-Path -LiteralPath (Join-Path $auditDir 'trace.etl') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $auditDir 'denials.json') -PathType Leaf) -or
+        @(Get-ChildItem -LiteralPath $auditDir -Filter '*.trace.etl').Count -or (& $newRuns)) {
+        throw "wxc-exec --audit did not keep its trace in the audit log folder: $($auditResult.Stderr)"
     }
     $outputRun = Join-Path $retainedRoot 'output-run'
     (New-Item -ItemType Directory -Path $outputRun -Force).LastWriteTime = (Get-Date).AddDays(-8)
