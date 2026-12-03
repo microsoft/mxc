@@ -108,9 +108,24 @@ jobs:
             sudo apt-get install -y -qq lxc lxc-utils dnsmasq-base iptables bubblewrap slirp4netns iproute2
           displayName: Install LXC, Bubblewrap, and slirp4netns
 
-        - script: sudo MXC_SKIP_LXC_NETWORK_TESTS=1 MXC_DEBUG=${{ parameters.debug }} npm test
+        - script: sudo --preserve-env=TF_BUILD env "PATH=$PATH" MXC_SKIP_LXC_NETWORK_TESTS=1 MXC_DEBUG=${{ parameters.debug }} npm test
           workingDirectory: $(integrationDirectory)
           displayName: npm test (sudo, with LXC)
+
+        - script: |
+            set -euo pipefail
+            log="$(Agent.TempDirectory)/node-platform-support-host-tests.log"
+            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD \
+              env "PATH=$PATH" \
+              bash ../../../../scripts/ci/run-linux-platform-support-host-tests.sh \
+              node --test --test-reporter=tap --test-concurrency=1 \
+                dist/host/platform-support.test.js 2>&1 | tee "$log"
+            if [ "$(grep -cE '^# pass 1$' "$log")" -ne 4 ] || grep -q 'SKIP:' "$log"; then
+              echo "The Node platform-support test must execute in each of the four host configurations." >&2
+              exit 1
+            fi
+          workingDirectory: $(integrationDirectory)
+          displayName: Test Linux SDK platform support on configured hosts
 
       - ${{ if eq(target.os, 'windows') }}:
         - script: npm test

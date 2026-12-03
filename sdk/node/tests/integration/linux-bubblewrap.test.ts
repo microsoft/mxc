@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import { linuxHostTestsEnabled } from './linux-host-tests.js';
 import {
   sdk,
   supportedVersions,
@@ -93,21 +94,17 @@ describe(`Linux Bubblewrap (schema ${schemaVersion})`, {
 // rootless slirp4netns, which the legacy path does not need -- hence the extra
 // prerequisite here.
 //
-// The SDK's own capability answers it: the native probe runs `slirp4netns
-// --version`, checks that private namespaces can actually be unshared, and
-// inspects the iptables backend, so it fails closed on any part of the
-// dependency set. Testing for the binary alone would let a host with an
-// unusable slirp, `unshare`, `nsenter`, `iptables`, or `ip6tables` past the
-// gate and report an environmental failure as a test failure.
 const hasProxyEnforcement =
   isLinuxBubblewrap &&
-  sdk.getPlatformSupport().bubblewrapNetwork?.proxyEnforcement === 'supported';
+  sdk.getAvailableBackends().some(
+    backend => backend.backend === 'bubblewrap' && backend.capabilities.includes('proxyEnforcement'),
+  );
 
 describe('Linux Bubblewrap network proxy (v1 SDK policy)', {
   skip: !isLinuxBubblewrap
     ? 'Linux Bubblewrap proxy tests require Linux with bwrap installed'
     : !hasProxyEnforcement
-      ? 'this host cannot enforce proxy-only egress (see PlatformSupport.bubblewrapNetwork.warnings)'
+      ? 'this host cannot enforce proxy-only egress (see getAvailableBackends warnings)'
       : undefined,
 }, () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mxc-sdk-bwrap-proxy-v1-'));
@@ -202,13 +199,6 @@ describe('Linux Bubblewrap network proxy (v1 SDK policy)', {
   });
 });
 
-// The Rust serializer and the TypeScript parser are each unit-tested against
-// fixtures, but a fixture cannot catch the two drifting apart. This pins the
-// transport: the real `lxc-exec --available-backends` payload is fed to the
-// real SDK parser, so a rename or reshape on either side fails here.
-//
-// The gate is only "Linux with a bwrap on PATH" — whether that bwrap is
-// actually *usable* is what the tests below assert, not something they assume.
 describe('lxc-exec --available-backends contract', {
   skip: !isLinuxBubblewrap
     ? 'the backend-discovery contract test requires Linux with bwrap installed'
@@ -248,75 +238,30 @@ describe('lxc-exec --available-backends contract', {
     }
   });
 
-  // Deliberately an assertion rather than a skip gate. `isLinuxBubblewrap` only
-  // proves a `bwrap` file is on PATH; both probes additionally require it to run
-  // and be >= MIN_BWRAP_VERSION. Those two version floors live in different
-  // languages, so pin that they agree instead of trusting either.
-  it('agrees with getPlatformSupport on whether bubblewrap is usable', () => {
+  it('agrees with getAvailableBackends on whether bubblewrap tooling is available', () => {
     const { stdout, backends } = runAvailableBackends();
 
     const nativeReportsBubblewrap = backends.some((entry) => entry.backend === 'bubblewrap');
-    const sdkReportsBubblewrap = sdk.getPlatformSupport().availableMethods.includes('bubblewrap');
+    const sdkReportsBubblewrap = sdk.getAvailableBackends().some(
+      entry => entry.backend === 'bubblewrap',
+    );
 
     assert.strictEqual(
       nativeReportsBubblewrap,
       sdkReportsBubblewrap,
-      'the native probe and the SDK disagree about whether bubblewrap is usable; ' +
-        'MIN_BWRAP_VERSION is mirrored between bwrap_version.rs and platform.ts and ' +
-        `may have drifted. --available-backends said: ${stdout}`,
+      `native backend discovery and the SDK disagree about Bubblewrap tooling: ${stdout}`,
     );
   });
 
-  it('projects the native payload into PlatformSupport.bubblewrapNetwork', async (t) => {
-    const { stdout, backends } = runAvailableBackends();
-    const bubblewrap = backends.find((entry) => entry.backend === 'bubblewrap');
-    if (!bubblewrap) {
-      // A `bwrap` on PATH can still be too old or not executable, in which case
-      // omitting it is the correct contract and there is nothing to project.
-      t.skip('this host has no usable bubblewrap to project');
+  it('leaves separate Linux diagnostic metadata null', () => {
+    if (!linuxHostTestsEnabled())
+    {
       return;
     }
-    const capabilities = (bubblewrap.capabilities ?? []) as string[];
-    const cliSupportsProxyEnforcement = capabilities.includes('proxyEnforcement');
 
-    // Drive the real parser with the bytes this CLI just produced. Injecting
-    // them rather than re-probing keeps the comparison exact: a second live
-    // walk could legitimately disagree by exhausting its pre-flight budget.
-    const platform = await import(
-      pathToFileURL(path.join(getSdkPackageRoot(), 'dist', 'v1', 'platform.js')).href
-    ) as {
-      getPlatformSupport(): { bubblewrapNetwork?: { proxyEnforcement: string; warnings: string[] } };
-      _setLinuxProbeRunner(runner: (() => string) | null): void;
-      _resetPlatformSupportCache(): void;
-    };
-
-    try {
-      platform._setLinuxProbeRunner(() => stdout);
-      platform._resetPlatformSupportCache();
-      const network = platform.getPlatformSupport().bubblewrapNetwork;
-
-      assert.ok(network, `bubblewrapNetwork must be reported when bubblewrap is available: ${stdout}`);
-      assert.strictEqual(
-        network.proxyEnforcement,
-        cliSupportsProxyEnforcement ? 'supported' : 'unsupported',
-        `the SDK disagreed with the CLI capability list: ${stdout}`);
-
-      if (cliSupportsProxyEnforcement) {
-        assert.deepStrictEqual(network.warnings, [], 'a supported host reports no warnings');
-      } else {
-        // Never fail closed anonymously: the reason is the only actionable
-        // detail an unsupported host gives a caller.
-        assert.ok(
-          network.warnings.length > 0,
-          `an unsupported host must explain why, got: ${JSON.stringify(network)}`);
-        for (const warning of network.warnings) {
-          assert.strictEqual(typeof warning, 'string');
-        }
-      }
-    } finally {
-      platform._setLinuxProbeRunner(null);
-      platform._resetPlatformSupportCache();
-    }
+    const support = sdk.getPlatformSupport();
+    assert.strictEqual(support.unavailableReasons, null);
+    assert.strictEqual(support.bubblewrapNetwork, null);
   });
 });
 

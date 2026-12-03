@@ -6,9 +6,9 @@ How MXC runs its backend end-to-end suites across real operating systems, what
 each job covers today, and what to change when you need to add, remove, or
 retire something.
 
-This document describes the GitHub Actions validation matrix only. PR-time
-build/lint/SDK validation is covered by [`pull-requests.md`](pull-requests.md);
-the individual local test scripts are documented in
+This document describes the GitHub Actions validation matrix and CI-only Linux
+platform-support tests.  Other PR-time build/lint/SDK validation is covered by
+[`pull-requests.md`](pull-requests.md); the individual local test scripts are documented in
 [`tests/scripts/README.md`](../../../tests/scripts/README.md).
 
 ## At a glance
@@ -107,6 +107,26 @@ the architecture). Job timeout 180 min; host prep 15 min (20 on Windows); the
 test step 45 min on Linux and 60 on Windows and macOS, so a hung backend fails
 while the log is still useful. Logs are
 uploaded either way — see [Log collection](#log-collection).
+
+## CI-only Linux platform-support tests
+
+Real Linux platform-support tests require effective root and either
+`GITHUB_ACTIONS=true` or `TF_BUILD=True`.  Without both prerequisites, they
+explain that the test changes the host and skip probing.  Rust and Node return
+successfully; .NET reports a runtime skip.  The tests are not marked ignored
+and never elevate themselves.
+
+The Linux build and SDK jobs run
+`scripts/ci/run-linux-platform-support-host-tests.sh` under `sudo`, preserving
+the CI marker.  It installs and removes packages on the existing CI host to
+test neither backend, Bubblewrap alone, LXC alone, and both backends.
+`MXC_PLATFORM_SUPPORT_TEST_BACKENDS` supplies the expected result independently
+of discovery.  Coverage includes the individual backend probes, the combined
+Rust report, FFI, and the Node and .NET public SDKs.  CI rejects skipped or
+empty selections.
+
+Do not run the fixture driver on a development host.  It changes installed
+packages and LXC services without restoring their previous state.
 
 ## The catalog
 

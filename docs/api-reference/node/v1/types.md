@@ -559,20 +559,22 @@ export interface NetworkRuleConfig {
 
 ## `@microsoft/mxc-sdk/v1::PlatformSupport`
 
-Platform support information. `unavailableReasons` includes individual Linux
-backend diagnostics and Windows discovery failures, even when another backend
-keeps the platform supported. Transient Windows failures are retried.
+Platform support information.  Linux returns the native support flag, combined
+`reason`, and available methods; `unavailableReasons` and `bubblewrapNetwork`
+are null.  On Windows, `unavailableReasons` contains backend discovery failures,
+even when another backend keeps the platform supported, and transient failures
+are retried.
 
 ```typescript
 export interface PlatformSupport {
   isSupported: boolean;
-  reason?: string;
+  reason?: string | null;
   availableMethods: ContainmentBackend[];
-  unavailableReasons?: Partial<Record<ContainmentBackend, string>>;
+  unavailableReasons?: Partial<Record<ContainmentBackend, string>> | null;
   isolationTier?: IsolationTier;
   isolationWarnings?: string[];
   uiCapabilities?: UiCapabilitySupport;
-  bubblewrapNetwork?: BubblewrapNetworkSupport;
+  bubblewrapNetwork?: BubblewrapNetworkSupport | null;
 }
 ```
 

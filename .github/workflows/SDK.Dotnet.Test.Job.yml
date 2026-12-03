@@ -173,6 +173,27 @@ jobs:
             fi
           done
 
+      - name: Test Linux SDK platform support on configured hosts
+        if: matrix.os_label == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for framework in net8.0 net10.0; do
+            log="$RUNNER_TEMP/dotnet-platform-support-host-tests-$framework.log"
+            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,DOTNET_ROOT \
+              env "PATH=$PATH" \
+              bash ../../scripts/ci/run-linux-platform-support-host-tests.sh \
+              "$(command -v dotnet)" test \
+                --project Microsoft.Mxc.Sdk.Tests/Microsoft.Mxc.Sdk.Tests.csproj \
+                --framework "$framework" --no-build --no-restore -- \
+                --filter-method '*GetPlatformSupport*' 2>&1 | tee "$log"
+            if [ "$(grep -cE 'succeeded: *2([[:space:]]|$)' "$log")" -ne 4 ] ||
+              grep -q 'SKIP:' "$log"; then
+              echo "::error::$framework must execute both platform-support tests in each of the four host configurations."
+              exit 1
+            fi
+          done
+
       # Exercise the opt-in backends as one complete native unit. The managed
       # tests dry-run both backends and verify WSLC's daemon + SDK DLL were
       # propagated into the application output.

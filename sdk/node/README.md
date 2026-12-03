@@ -61,6 +61,14 @@ retried rather than cached as permanent lack of host support. Request probing
 reports host-capability serviceability; launch still validates the environment,
 network policy, and required PSEC contract version.
 
+On Linux, `getPlatformSupport()` returns the native support flag, combined
+`reason`, and available methods.  `unavailableReasons` and `bubblewrapNetwork`
+are null; network-check failures are included in `reason`.
+Checks can launch test workloads and block while they run.  Without root, LXC
+checks tooling but does not run a test container.  Successful discovery is
+cached for the module's lifetime, and failed native checks are retried.
+Network capabilities can change after discovery; launch checks them again.
+
 ## Spawn with streaming output
 
 ```typescript

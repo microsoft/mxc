@@ -155,6 +155,48 @@ jobs:
         workingDirectory: $(Build.SourcesDirectory)/src
         condition: and(eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'x64'))
 
+      - script: |
+          set -euo pipefail
+          log="$(Agent.TempDirectory)/platform-support-host-tests.log"
+          sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
+            env "PATH=$PATH" \
+            bash ../scripts/ci/run-linux-platform-support-host-tests.sh \
+            cargo test --locked --release --target "$(triplet)" \
+              -p mxc-sdk --lib platform_support_host_tests -- --test-threads=1 --show-output \
+            2>&1 | tee "$log"
+          if [ "$(grep -cE '^test result: ok\. 3 passed; 0 failed;' "$log")" -ne 4 ] ||
+            grep -q 'SKIP:' "$log"; then
+            echo "All three platform-support tests must execute in each of the four host configurations." >&2
+            exit 1
+          fi
+          log="$(Agent.TempDirectory)/platform-support-boundary-tests.log"
+          {
+            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
+              env "PATH=$PATH" \
+              cargo test --locked --release --target "$(triplet)" \
+                -p mxc-sdk --lib every_reported_method_is_a_real_wire_name -- --show-output
+            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
+              env "PATH=$PATH" \
+              cargo test --locked --release --target "$(triplet)" \
+                -p mxc-sdk --test sdk_helpers -- --test-threads=1 --show-output
+            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
+              env "PATH=$PATH" \
+              cargo test --locked --release --target "$(triplet)" \
+                -p mxc_ffi --lib platform_support_returns_owned_camel_case_json -- --show-output
+            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
+              env "PATH=$PATH" \
+              cargo test --locked --release --target "$(triplet)" \
+                -p mxc_ffi --test ffi extern_platform_support_returns_owned_json -- --show-output
+          } 2>&1 | tee "$log"
+          if [ "$(grep -cE '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log")" -ne 4 ] ||
+            grep -q 'SKIP:' "$log"; then
+            echo "All platform-support boundary targets must execute without skips." >&2
+            exit 1
+          fi
+        displayName: Test Linux platform support on configured hosts
+        workingDirectory: $(Build.SourcesDirectory)/src
+        condition: and(eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'x64'))
+
       - task: EsrpCodeSigning@6
         displayName: Code Sign
         condition: and(eq(${{ parameters.isOfficialBuild }}, true), eq('${{ item.os }}', 'windows'))

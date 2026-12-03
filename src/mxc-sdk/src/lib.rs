@@ -146,6 +146,12 @@ mod backend_modules;
 #[path = "core/mod.rs"]
 mod core_modules;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/linux_host_tests.rs"]
+mod linux_host_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod platform_support_host_tests;
+
 #[doc(hidden)]
 pub use backend_modules::bubblewrap::common as bwrap_common;
 #[doc(hidden)]

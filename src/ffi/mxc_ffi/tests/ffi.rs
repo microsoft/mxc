@@ -5,6 +5,10 @@
 //! would — constructing C strings, calling the `extern "C"` entry points, and
 //! freeing the results.
 
+#[cfg(target_os = "linux")]
+#[path = "../../../mxc-sdk/tests/support/linux_host_tests.rs"]
+mod linux_host_tests;
+
 use std::ffi::{CStr, CString};
 use std::ptr;
 
@@ -83,6 +87,17 @@ fn extern_discovery_returns_owned_json() {
         ));
     }
 
+    // SAFETY: the string is an owned result from the FFI.
+    unsafe { mxc_string_free(backends) };
+}
+
+#[test]
+fn extern_platform_support_returns_owned_json() {
+    #[cfg(target_os = "linux")]
+    if !linux_host_tests::enabled() {
+        return;
+    }
+
     let support = mxc_platform_support_json();
     assert!(!support.is_null());
     // SAFETY: the entry point returned a valid owned C string.
@@ -91,11 +106,8 @@ fn extern_discovery_returns_owned_json() {
     assert!(support_value.get("isSupported").is_some());
     assert!(support_value.get("availableMethods").is_some());
 
-    // SAFETY: both strings are owned results from the FFI.
-    unsafe {
-        mxc_string_free(backends);
-        mxc_string_free(support);
-    }
+    // SAFETY: the string is an owned result from the FFI.
+    unsafe { mxc_string_free(support) };
 }
 
 #[cfg(target_os = "windows")]

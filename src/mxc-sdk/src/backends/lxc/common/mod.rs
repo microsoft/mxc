@@ -7,6 +7,8 @@ mod connection;
 pub mod filesystem_mounts;
 pub(crate) mod loopback_relay;
 pub mod lxc_bindings;
+#[cfg(target_os = "linux")]
+pub(crate) mod lxc_container;
 pub mod lxc_runner;
 pub mod network_ingress;
 pub mod network_iptables;

@@ -734,16 +734,12 @@ export interface BubblewrapNetworkSupport {
 export interface PlatformSupport {
   /** Whether WXC is supported on the current platform */
   isSupported: boolean;
-  /** Reason why the platform is not supported (if applicable) */
-  reason?: string;
+  /** Platform or backend availability diagnostics, when applicable. */
+  reason?: string | null;
   /** Available sandboxing methods on this platform */
   availableMethods: ContainmentBackend[];
-  /**
-   * Individual Linux backend unavailability or Windows discovery failures,
-   * whether or not another backend keeps the platform supported.
-   * Omitted when no such diagnostics were observed.
-   */
-  unavailableReasons?: Partial<Record<ContainmentBackend, string>>;
+  /** Windows backend discovery failures, omitted when none occur; null on Linux. */
+  unavailableReasons?: Partial<Record<ContainmentBackend, string>> | null;
   /**
    * Present when the native Windows BaseContainer contract is available.
    * Omitted on non-Windows platforms or when the probe fails.
@@ -759,10 +755,6 @@ export interface PlatformSupport {
    * determine them, including on Linux and macOS today.
    */
   uiCapabilities?: UiCapabilitySupport;
-  /**
-   * Bubblewrap host network capability. Omitted on non-Linux platforms and
-   * when bubblewrap itself is unavailable. Reported fail-closed: if the probe
-   * cannot run, `proxyEnforcement` is `'unsupported'`, never absent.
-   */
-  bubblewrapNetwork?: BubblewrapNetworkSupport;
+  /** Null on Linux, where network-check failures are included in reason; omitted elsewhere. */
+  bubblewrapNetwork?: BubblewrapNetworkSupport | null;
 }

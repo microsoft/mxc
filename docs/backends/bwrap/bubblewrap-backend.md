@@ -978,20 +978,18 @@ proxy-only egress, and a `warnings` entry explaining why when it cannot:
 ]
 ```
 
-From the TypeScript SDK, `getPlatformSupport()` surfaces the same fact as
-`bubblewrapNetwork`; from Rust, `mxc_engine::platform_support()` surfaces it as
-`bubblewrap_network`. Both are reported **fail closed** — if the probe cannot
-run, the result is `unsupported`, never "unknown".
+From the TypeScript SDK, `getAvailableBackends()` exposes the same capabilities
+and warnings.  On Linux, `getPlatformSupport()` returns network-check failures
+in its combined `reason`; its `bubblewrapNetwork` field is null.  Rust platform
+support uses the same combined reason.
 
-This check is advisory, not a gate. The runner still probes the dependencies at
-launch: the probe runs in a different process and at an earlier time, so a
-package can be removed in between.
+Capability discovery is advisory, not a launch gate.  The runner checks the
+dependencies again at launch, after host configuration may have changed.
 
-The pre-flight walk is bounded to a few seconds in total, tighter than the
-per-tool timeout the launch path allows itself, so `getPlatformSupport()`
-answers promptly. A host slow enough to exhaust that budget is reported
-`unsupported` with a warning naming the timeout — the run itself is not
-subject to that budget, so such a host may still launch successfully.
+The capability pre-flight walk is bounded to a few seconds in total, tighter
+than the per-tool timeout the launch path allows itself.  If that budget
+expires, proxy enforcement is not advertised, and the warnings include the
+timeout.  Launch uses its own budget and may still succeed.
 
 It is also not exhaustive. It confirms `slirp4netns`, the `iptables` tooling and
 a usable backend, and that the kernel actually grants the unprivileged user and
