@@ -50,6 +50,16 @@ function targetTriple(platform: NodeJS.Platform, arch: string): string {
   }
 }
 
+/**
+ * @internal Windows root-relative (`\dir`) and drive-relative (`C:dir`) paths
+ * resolve against the current drive or directory, so they are not accepted.
+ */
+export function isFullyQualifiedPath(value: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32'
+    ? /^(?:[a-zA-Z]:[\\/]|[\\/]{2})/.test(value)
+    : path.posix.isAbsolute(value);
+}
+
 /** @internal Candidate paths are exported for deterministic unit tests. */
 export function _mxcFfiCandidates(
   packageRoot = getPackageRoot(),
@@ -67,8 +77,12 @@ export function _mxcFfiCandidates(
     path.join(targetDir, 'debug', file),
   ];
 
-  if (process.env.MXC_FFI_DIR) {
-    candidates.unshift(path.join(process.env.MXC_FFI_DIR, file));
+  const overrideDir = process.env.MXC_FFI_DIR;
+  if (overrideDir) {
+    if (!isFullyQualifiedPath(overrideDir)) {
+      throw new Error(`MXC_FFI_DIR must be an absolute path, but was '${overrideDir}'.`);
+    }
+    candidates.unshift(path.join(overrideDir, file));
   }
   return candidates;
 }

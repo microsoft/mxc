@@ -11,7 +11,9 @@ import { AbiErrorDetailType, type AbiErrorDetail } from '../../src/bindings/nati
 import { runBindingStateAwareRequestAsync } from '../../src/bindings/state-aware.js';
 import { MxcError } from '../../src/v1/errors.js';
 import koffi from 'koffi';
-import { _bootstrapNvxRuntimeForTest, _mxcFfiCandidates, loadMxcFfi } from '../../src/native-library.js';
+import {
+  _bootstrapNvxRuntimeForTest, _mxcFfiCandidates, isFullyQualifiedPath, loadMxcFfi,
+} from '../../src/native-library.js';
 
 const oldFfiDir = process.env.MXC_FFI_DIR;
 
@@ -39,10 +41,27 @@ describe('mxc_ffi library resolution', () => {
   });
 
   it('prefers the explicit native library location', () => {
-    process.env.MXC_FFI_DIR = path.join('custom', 'ffi');
+    process.env.MXC_FFI_DIR = path.resolve('custom', 'ffi');
 
     const candidates = _mxcFfiCandidates('sdk', 'win32', 'x64');
-    assert.strictEqual(candidates[0], path.join('custom', 'ffi', 'mxc_ffi.dll'));
+    assert.strictEqual(candidates[0], path.resolve('custom', 'ffi', 'mxc_ffi.dll'));
+  });
+
+  it('rejects a relative native library location', () => {
+    process.env.MXC_FFI_DIR = path.join('custom', 'ffi');
+
+    assert.throws(() => _mxcFfiCandidates('sdk', 'win32', 'x64'), /MXC_FFI_DIR must be an absolute path/);
+  });
+
+  it('accepts only fully qualified override paths', () => {
+    for (const value of ['C:\\ffi', 'c:/ffi', '\\\\server\\share\\ffi', '//server/share/ffi']) {
+      assert.ok(isFullyQualifiedPath(value, 'win32'), value);
+    }
+    for (const value of ['\\ffi', '/ffi', 'C:ffi', 'ffi']) {
+      assert.ok(!isFullyQualifiedPath(value, 'win32'), value);
+    }
+    assert.ok(isFullyQualifiedPath('/opt/ffi', 'linux'));
+    assert.ok(!isFullyQualifiedPath('opt/ffi', 'linux'));
   });
 
   it('falls back to target-specific Cargo output', () => {

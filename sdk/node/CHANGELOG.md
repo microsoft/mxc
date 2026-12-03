@@ -68,6 +68,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reading a process's `warnings` or output metadata no longer corrupts the
   native heap and crashes Node when the native side returns a value.
 
+### Security
+
+- `MXC_FFI_DIR` must be a fully qualified path; any other value fails native
+  library loading. Any other `MXC_BIN_DIR` is ignored. On Windows, root-relative
+  (`\dir`) and drive-relative (`C:dir`) paths are not fully qualified.
+
 Entries below describe historical release APIs, not the current V1 surface.
 
 ## [0.9.0]

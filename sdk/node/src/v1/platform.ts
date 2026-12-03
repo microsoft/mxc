@@ -17,6 +17,7 @@ import {
 } from './types.js';
 import { diagLog } from '../diagnostic.js';
 import { readAvailableBackendsJson } from '../bindings/probe.js';
+import { isFullyQualifiedPath } from '../native-library.js';
 import { MxcError } from './errors.js';
 
 const discoveryBackends: readonly ContainmentBackend[] = [
@@ -1046,6 +1047,12 @@ function getLinuxRustTargetTriple(): string {
   }
 }
 
+/** MXC_BIN_DIR is honored only as an absolute path, so lookups never depend on the working directory. */
+function binDirOverride(): string | undefined {
+  const binDir = process.env.MXC_BIN_DIR;
+  return binDir && isFullyQualifiedPath(binDir) ? binDir : undefined;
+}
+
 /**
  * Find the wxc-exec executable
  * Searches in common locations relative to the SDK package,
@@ -1053,7 +1060,7 @@ function getLinuxRustTargetTriple(): string {
  * @returns Path to wxc-exec.exe if found, null otherwise
  */
 export function findWxcExecutable(): string | null {
-  const binDir = process.env.MXC_BIN_DIR;
+  const binDir = binDirOverride();
   const overridePath = binDir
     ? path.join(binDir, getSdkArch(), 'wxc-exec.exe')
     : undefined;
@@ -1155,8 +1162,9 @@ function verifyWxcExecutable(wxcPath: string): boolean {
  */
 export function findLxcExecutable(): string | null {
   // Allow override for bundled deployments (debugging/testing)
-  if (process.env.MXC_BIN_DIR) {
-    const overridePath = path.join(process.env.MXC_BIN_DIR, getSdkArch(), 'lxc-exec');
+  const binDir = binDirOverride();
+  if (binDir) {
+    const overridePath = path.join(binDir, getSdkArch(), 'lxc-exec');
     if (verifyExecutable(overridePath)) {
       return overridePath;
     }

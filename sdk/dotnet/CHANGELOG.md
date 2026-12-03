@@ -69,6 +69,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   completes, before the wait returns, without waiting for output a descendant
   process still holds open.
 
+### Security
+
+- Release builds load `mxc_ffi` only from the application directory, its
+  `runtimes/{rid}/native` asset, or safe system directories. `MXC_FFI_DIR` and
+  the checkout `src/target` search are Debug-only, and `MXC_FFI_DIR` must be
+  an absolute path.
+
 Entries below describe historical release APIs, not the current V1 surface.
 
 ## [0.9.0]
