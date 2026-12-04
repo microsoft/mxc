@@ -50,6 +50,15 @@ jobs:
             sdk/node/package-lock.json
             sdk/node/tests/integration/package-lock.json
 
+      - name: Test model proxy sample
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          dotnet build ./samples/process-container-packaged-proxy/Proxy/Proxy.csproj
+          if ($LASTEXITCODE -ne 0) { throw 'Model proxy sample build failed.' }
+          python ./samples/process-container-packaged-proxy/test_proxy.py
+          if ($LASTEXITCODE -ne 0) { throw 'Model proxy sample checks failed.' }
+
       - name: Build bundle
         shell: pwsh
         env:
@@ -66,6 +75,13 @@ jobs:
             -BranchName $env:BUNDLE_BRANCH `
             -SourceRef $env:BUNDLE_REF `
             -BuildId $env:BUNDLE_BUILD_ID
+
+      - name: Stage packaged proxy validation fixture
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          & ./scripts/ci/stage-processcontainer-proxy-test.ps1 `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP 'windows-sdk-bundle\process-proxy')
 
       - name: Upload bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

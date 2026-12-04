@@ -33,3 +33,7 @@ by `src/rust-toolchain.toml`.
 
 Running a sample requires a supported and prepared host. See the applicable
 backend guide under [`docs/`](../docs/) for platform-specific prerequisites.
+
+The Windows-only [packaged Process Container proxy](process-container-packaged-proxy/README.md)
+sample demonstrates proxy package identity and does not have equivalent
+language-specific SDK samples.
