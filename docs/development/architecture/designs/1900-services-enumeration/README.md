@@ -55,7 +55,8 @@ by another request field.
   - `enumerateVisible: true` / `false`: used as written.
 - `false` and the empty object add no permission. They do not revoke a
   permission granted independently elsewhere in the request.
-- **Unsupported requests are rejected, not ignored:**
+- **Execution and request-aware probing reject unsupported requests, rather
+  than ignoring policy** (empty-observation preparation is a no-op, as below):
   - Any explicit `services` on a host without PSEC 1.3.
   - Any `services` on a backend other than native Windows ProcessContainer
     (including non-Windows backends).
@@ -78,11 +79,19 @@ created, so it applies uniformly:
 | --- | --- |
 | Run-to-completion, buffered output | Yes |
 | Live stdio streaming | Yes (policy is independent of stdio) |
-| Interactive PTY | Unsupported by ProcessContainer; unchanged by this feature |
+| Direct native in-process PTY | Unsupported by ProcessContainer; unchanged by this feature |
+| Node V1.Dev executor-backed PTY | Existing `spawnWithPtyJson` runs `wxc-exec` under ConPTY; the executor enforces the same services policy without a new API |
 | Existing container execution | Not applicable: ProcessContainer has no persistent container; each run creates its own security environment |
 
 ProcessContainer has no provision/start/stop/deprovision lifecycle state, so
 there is no lifecycle persistence to describe. Create-and-run is the only path.
+
+For Node's executor-backed PTY, the Promise resolves when the executor starts,
+before policy validation or sandbox creation. Later services-policy refusal
+appears in combined terminal output and a nonzero exit status, not as a rejected
+startup Promise. Preserve the existing
+[Node V1.Dev failure contract](../../../../api-reference/node/v1/dev.md);
+this proposal does not add native in-process PTY support.
 
 ## Backend applicability and availability
 
@@ -103,11 +112,13 @@ there is no lifecycle persistence to describe. Create-and-run is the only path.
   executing the workload. Bare `--probe` checks generic availability, not
   compatibility with a services request; its output can still report
   `base-container` on a pre-1.3 host.
-- A successful request-aware probe establishes version compatibility, not OS
-  approval of creation. Launch rechecks compatibility, and Windows can still reject
-  creation because the OS enumeration feature is disabled or administrative
-  policy refuses the request. The probe does not create a test environment
-  to discover those creation-time failures.
+- A successful request-aware probe with an explicit `services` section
+  establishes support for that section's PSEC 1.3 requirement, not general
+  selected-version compatibility or OS approval of creation. Requests omitting
+  services retain the existing probe behavior; launch separately validates the
+  selected PSEC version. Launch rechecks compatibility, and Windows can still
+  refuse creation, for example because of administrative policy. The probe
+  neither creates a test environment nor establishes OS feature enablement.
 - No experimental backend is added and no backend's experimental status changes.
 
 ## Contracts, APIs, and compatibility
@@ -126,14 +137,23 @@ there is no lifecycle persistence to describe. Create-and-run is the only path.
   Runtime experimental authorization remains independent of contract choice.
 - **Compatibility:** No change for published-contract requests, typed V1
   callers, or development-contract JSON requests that omit `services`.
-  Development JSON requests with an explicit services section require PSEC
-  1.3 through every existing V1.Dev API as well as the CLI. Host upgrades do
-  not implicitly grant enumeration.
-- **Policy preparation:** A restrictive candidate must preserve omitted,
-  empty, false, and true services policies distinctly. Removing an unrelated
-  denied capability must not erase the section or change its value. Candidate
-  validation and subsequent execution use the same prospective PSEC,
-  including the services section and required version.
+  Executing development JSON with an explicit services section requires PSEC
+  1.3 through the existing V1.Dev APIs as well as the CLI. Empty-observation
+  preparation does not establish host compatibility. Host upgrades do not
+  implicitly grant enumeration.
+- **Policy preparation:** Empty observations (`results: []`) return valid,
+  authorized request JSON byte-for-byte unchanged, with no edits, including
+  any services policy. This skips backend serviceability and is not host
+  validation or approval; it can succeed on a pre-1.3 host that cannot execute
+  the request. Contract, phase, and experimental-authorization checks still
+  apply, as specified by the
+  [accepted preparation design](../1634-creation-policy-correction/README.md).
+  With nonempty observations, candidate compatibility is checked and a
+  restrictive candidate must preserve omitted, empty, false, and true services
+  policies distinctly. Removing an unrelated denied capability must not erase
+  the section or change its value. Candidate validation and subsequent
+  execution use the same prospective PSEC, including the services section and
+  required version. Execution always rechecks launch eligibility.
 - **Policy identity:** hash the caller's optional services policy before
   backend construction in both create-and-run execution paths (`run.rs` and
   `dispatch.rs`). There is no host-resolved default to hash. Explicit `true`
@@ -168,9 +188,11 @@ sequenceDiagram
 - **Isolation and permissions change:** Yes. The sandbox may enumerate
   services visible to it. Enforcement is by Windows via the token capability.
   Only explicit `enumerateVisible: true` adds this permission, and the setting
-  is limited to the development contract. The OS feature
-  that implements the capability can be disabled, and Windows then fails the
-  request closed rather than ignoring it.
+  is limited to the development contract. If Windows refuses creation,
+  including on a feature-disabled build or configuration if the OS team
+  supplies one, MXC must propagate the refusal rather than retrying without
+  the services policy. No supported feature-toggle mechanism is established
+  by this proposal.
 - No refactor or new crate.
 
 ## Resource ownership and failure recovery
@@ -182,7 +204,8 @@ storage, mounts, network configuration, or temporary files. Validation
 failures occur before any security environment is created, so nothing is
 left behind. If Windows rejects PSEC 1.3, creation fails with the existing
 error path and cleanup behavior; a later creation is independent of the failed
-one.
+one. A creation refusal must not launch work or trigger a retry with services
+removed.
 
 ## Acceptance criteria and validation plan
 
@@ -195,13 +218,15 @@ one.
   - Published-contract and typed V1 requests preserve existing PSEC version
     selection and receive no grant from this setting. V1.Dev JSON requests
     declaring the development contract preserve and enforce services policy.
-  - Explicit `services` is rejected on an older host or on non-ProcessContainer
-    backends. If native PSEC is unavailable, ProcessContainer rejects the
-    request before creation, whether or not `services` is present.
+  - Execution and request-aware probing reject explicit `services` on an
+    older host or on non-ProcessContainer backends. If native PSEC is
+    unavailable, ProcessContainer rejects execution before creation, whether
+    or not `services` is present. Empty-observation preparation is not an
+    execution-compatibility check.
   - Request-aware probes reject unsupported services without creation or
     workload execution, while host-only probes retain generic availability.
-    A successful request-aware probe does not promise creation succeeds when
-    the OS feature is disabled.
+    A successful request-aware probe establishes only the services-specific
+    version support described above, not creation approval.
 - **Existing tests (Rust unit, run by `cargo test -p mxc-sdk --lib`):** schema
   and parser mapping, section presence, host gating through an injected
   version query, rejection when native PSEC is unavailable, validator rejection
@@ -213,11 +238,38 @@ one.
   survive, preparation creates no resources, and the prospective PSEC
   matches the one subsequently submitted for creation. Cover both accepted
   candidates and pre-creation rejection on unsupported hosts.
+  Separately, pass empty observations through public V1.Dev preparation on
+  injected missing, pre-1.3, and 1.3 version-query configurations for all four
+  services shapes. Assert byte-for-byte unchanged JSON, no edits, no native
+  creation or workload, and no backend serviceability check; subsequent
+  execution must still reject explicit services when 1.3 is unsupported.
+- **Injected creation-refusal regression:** make the version query accept
+  PSEC 1.3, then call public V1.Dev `spawn_json` with explicit services. Capture
+  the PSEC passed to `CreateProcessSecurityEnvironment` and assert version
+  1.3 and the unchanged services value; make that call return a known failing
+  HRESULT (for example `E_ACCESSDENIED`). Assert exactly one creation call,
+  propagation of that HRESULT and creation-operation context, no workload
+  launch, and no retry with services removed or disabled. This proves creation
+  was reached, unlike older-host version rejection, and does not require a
+  feature-disabled physical host. It checks MXC's response to a refusal, not
+  Windows' feature-disabled enforcement.
 - **Proposed functional tests (Windows CI, PSEC 1.3 host):** run a command with
   `enumerateVisible` true, false, omitted, and an empty services object, and
   assert service listing succeeds only for explicit true. Check published
-  requests remain non-granting and service-management access is denied even
-  with enumeration enabled. On older hosts, every present services section
+  requests remain non-granting. For management denial, use the installed
+  `BITS` service and the same elevated test identity outside and inside the
+  sandbox. First require unsandboxed `OpenSCManagerW` access with
+  `SC_MANAGER_CREATE_SERVICE` and `OpenServiceW("BITS")` access with
+  `SERVICE_CHANGE_CONFIG`, `SERVICE_START`, and `SERVICE_STOP` to succeed.
+  Close the handles without modifying a service. In the enumeration-enabled
+  sandbox, require those management-access attempts to fail with
+  `ERROR_ACCESS_DENIED` (5), while enumeration succeeds. A denied
+  `SC_MANAGER_CONNECT` also establishes denial of dependent service opens;
+  assert error 5 there rather than treating an arbitrary open failure as
+  management denial. Missing BITS, unavailable tooling, other errors, or a
+  failed unsandboxed positive control make the scenario unverified, not a
+  passing denial test.
+  On older hosts, every present services section
   must fail before the workload executes. Check request-aware CLI probes for
   each explicit services shape on supported and older hosts, including
   retained host facts, no tier on rejection, and no workload execution.
@@ -225,10 +277,32 @@ one.
   `run_processcontainer_policy_tests.ps1`, reached through
   `Invoke-ProcessContainerTests` in scheduled Windows backend validation, in
   the same PR that delivers backend behavior.
-- **Required host matrix:** a PSEC 1.3-enabled Windows host for positive and
-  negative enforcement; an older host for explicit-policy rejection; and a
-  host with the OS enumeration feature disabled for creation-failure coverage.
-  A skipped or unavailable host scenario is not evidence that it passed.
+- **Node executor-backed PTY coverage:** extend the scheduled Windows Node
+  V1.Dev `dev.test.js` cases with development services requests through
+  `spawnWithPtyJson`. On a services-enabled PSEC 1.3 host, verify the same
+  enumeration and management-access assertions for true, false, empty, and
+  omitted services. On an older host, verify explicit services resolves the
+  startup Promise but reports the services/PSEC 1.3 refusal through terminal
+  output and a nonzero executor exit; a workload sentinel must stay absent.
+  Do not expect policy refusal to reject the startup Promise.
+- **Required coverage and host provisioning:** the real-host PSEC 1.3
+  enforcement run, older-host version-rejection run, and injected
+  creation-refusal regression above are distinct requirements. Record the
+  actual build, version-query result, and enforcement results; generic
+  `base-container` availability does not establish these states. Use separate
+  hosts or images as needed, not an assumed toggle on one machine.
+  The OS team must identify the services-enabled build/image and a CI host
+  for required positive/negative enforcement before backend delivery.
+  For an older-host run, use an image whose version query demonstrably lacks
+  PSEC 1.3; reject explicit services before any creation call or workload.
+  Real feature-disabled coverage is currently **unverified**: no supported
+  provisioning mechanism has been identified. Ask the OS team for a specific
+  build/image or supported configuration procedure and record it before
+  claiming this scenario was exercised. If supplied, establish PSEC 1.3
+  support and creation-time refusal with explicit services; do not substitute
+  an older-host rejection. Until then, injected refusal covers MXC error
+  propagation only. A skip, missing host, or unavailable prerequisite cannot
+  satisfy any required execution or count as a successful enforcement run.
 - No CI checks are removed or replaced.
 
 ## Delivery and documentation
@@ -246,6 +320,10 @@ field, opt-in behavior, and limits (included in #1868). No API reference changes
 ## Open questions
 
 - Which Windows build and CI host will provide PSEC 1.3 for functional tests?
+  (Owner: @beervoley with the OS team.)
+- Can the OS team supply a real feature-disabled build/image or supported
+  configuration procedure while retaining PSEC 1.3 version support? This
+  scenario remains unverified until that mechanism and results are recorded.
   (Owner: @beervoley with the OS team.)
 
 ## Review checklist
