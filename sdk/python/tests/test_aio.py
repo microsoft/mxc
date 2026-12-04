@@ -130,16 +130,13 @@ async def test_process_wait_progresses_while_operation_workers_are_occupied(monk
 @pytest.mark.native
 @pytest.mark.functional
 async def test_async_duplex_streams_progress_with_a_single_operation_worker(
-    monkeypatch, host_command
+    monkeypatch, stdin_request
 ):
-    import os
-
     import mxc._async as implementation
 
-    command = host_command("findstr .") if os.name == "nt" else "cat"
     with ThreadPoolExecutor(max_workers=1) as executor:
         monkeypatch.setattr(implementation, "_IO", executor)
-        async with await aio.spawn(ContainerRequest(command=command, timeout_ms=10000)) as process:
+        async with await aio.spawn(stdin_request) as process:
             source, output = process.standard_input, process.standard_output
             assert source is not None and output is not None
             reading = asyncio.create_task(output.read())

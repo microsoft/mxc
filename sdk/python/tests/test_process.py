@@ -3,6 +3,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 
@@ -25,9 +26,8 @@ def busy_command(host_command):
 
 @pytest.mark.native
 @pytest.mark.functional
-def test_streaming_stdin_and_eof(host_command):
-    command = host_command("findstr .") if os.name == "nt" else "cat"
-    with spawn(ContainerRequest(command=command, timeout_ms=10000)) as process:
+def test_streaming_stdin_and_eof(stdin_request):
+    with spawn(stdin_request) as process:
         source, output = process.standard_input, process.standard_output
         assert source is not None and output is not None
         value = b"python_stdin_roundtrip\n"
@@ -103,12 +103,12 @@ def test_merged_pipes_reject_an_unsupported_backend_without_launching():
 @pytest.mark.native
 @pytest.mark.functional
 @pytest.mark.skipif(os.name != "nt", reason="ProcessContainer-only merged output")
-def test_merged_pipes_preserve_stdin_write_order_and_eof(host_command):
+def test_merged_pipes_preserve_stdin_write_order_and_eof(host_command, stdin_request):
     command = host_command(
         "findstr . & echo out-1 & echo err-1 1>&2 & echo out-2 & echo err-2 1>&2 & exit /b 7"
     )
     with spawn_with_extended_options(
-        ContainerRequest(command=command, timeout_ms=10000),
+        replace(stdin_request, command=command),
         SpawnExtendedOptions(stdio="merged_pipes"),
     ) as process:
         source, output = process.standard_input, process.standard_output
