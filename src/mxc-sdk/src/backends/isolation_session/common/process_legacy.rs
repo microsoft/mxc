@@ -12,6 +12,17 @@ use crate::mxc_common::logger::Logger;
 use crate::mxc_common::state_aware_backend::ExecOutcome;
 use std::sync::{Arc, Mutex, PoisonError};
 
+/// A process started inside an isolation session but **not yet awaited**.
+///
+/// Separating start from wait is what makes streaming possible: the executor
+/// path hands these handles to its own relay threads and blocks, while an
+/// in-process SDK caller takes them and drives them itself.
+///
+/// **Handle ownership stays here.** The three pipe handles belong to the
+/// `IsoSessionProcess` and are released by its `Close()`; a consumer duplicates
+/// them and must never close the originals. A `0` means the stream is genuinely
+/// absent, not that a getter failed — `start_process` propagates getter errors
+/// rather than coercing them.
 pub(super) struct StartedProcessLegacy {
     pub(super) process: IsoSessionProcess,
     pub(super) close_lock: Arc<Mutex<()>>,
@@ -112,6 +123,93 @@ impl StartedProcessLegacy {
 }
 
 impl StartedProcess for StartedProcessLegacy {
+    /// Block until the process exits and yield its exit code, escalating
+    /// through the graceful-shutdown ladder if it outlives `timeout_ms`.
+    ///
+    /// The *instruction sequence* is the one the relayed path runs inline, but
+    /// the ladder's first two tiers are **inert for a consumer that holds
+    /// duplicates of the pipe handles**:
+    ///
+    /// - Tier 1 closes the backend's stdin write end, but a pipe reaches EOF
+    ///   only when *every* write end is closed, so tier 1 alone does not
+    ///   produce EOF.
+    /// - Tier 2 (`SendCtrlClose`) is ConPTY-only and returns `E_NOTIMPL`
+    ///   otherwise, and a piped exec never allocates one.
+    ///
+    /// The ladder therefore degrades to the full 5s + 3s stall followed by
+    /// tier 3's hard terminate.
+    ///
+    /// # Telling a timeout from an exit
+    ///
+    /// Reported as [`ExecOutcome::TimedOut`] when the deadline elapsed with the
+    /// process still running, and [`ExecOutcome::Exited`] otherwise.
+    ///
+    /// **Neither available signal is sound alone**, because each is also a legal
+    /// exit code: `WaitForExit` answers `-1` on timeout, and a timed-out
+    /// process still reads [`STILL_ACTIVE`] (259) from `ExitCode()`. A workload
+    /// is untrusted code and can return either value at will.
+    ///
+    /// Their *conjunction* establishes **whether the process was still running
+    /// when it was sampled**, which is what the ladder decision needs. A process
+    /// that exited cannot have exited with both values at once, so requiring
+    /// both pins the live case:
+    ///
+    /// | Case | `WaitForExit` | `ExitCode()` | Verdict |
+    /// |---|---|---|---|
+    /// | still running | `-1` | `259` | `TimedOut` (after the ladder confirms it died) |
+    /// | exited after the deadline | `-1` | `7` | `TimedOut` (already gone; no ladder) |
+    /// | ambiguous | `-1` | `-1` | `Exited(-1)` |
+    /// | exited `259` | `259` | `259` | `Exited(259)` |
+    ///
+    /// # A spent deadline is sticky
+    ///
+    /// The two reads are not atomic, so a process can exit in the window between
+    /// them. That still reports [`ExecOutcome::TimedOut`]: the sentinel proves
+    /// the deadline elapsed while the process was running, and a later-observed
+    /// exit code does not un-spend it. Reporting that code instead would hide a
+    /// missed deadline from a caller who asked for one.
+    ///
+    /// `TimedOut` promises the process is **gone**, not that this code killed
+    /// it — a process that died on its own satisfies that just as a killed one
+    /// does. The sibling WSLc backend draws the same line, tracking
+    /// `deadline_elapsed` separately from `timed_out` so a spent deadline is
+    /// reported "stickily rather than a later-observed exit code", and treating
+    /// an already-confirmed exit as satisfying its termination check.
+    ///
+    /// The one irreducible case is `-1`/`-1`, where the sentinel and the exit
+    /// code collide: nothing distinguishes a timeout from a workload that
+    /// exited with `-1`, so it is read as the exit.
+    ///
+    /// # How far "gone" reaches here
+    ///
+    /// Both timeout paths confirm **the foreground process only**, because that
+    /// is the only thing this API exposes: `IsoSessionProcess` has `Terminate`
+    /// and `ExitCode` for the process it represents and no tree primitive. A
+    /// descendant the workload backgrounded can therefore outlive a reported
+    /// timeout on either path — the live one, which checks `ExitCode()` after
+    /// the ladder, and the late-exit one, which has nothing left to terminate.
+    ///
+    /// That is not a gap this layer can close: descendants live in the isolation
+    /// session's own user context and are reclaimed when the session is stopped
+    /// and deprovisioned. Stated rather than implied, because
+    /// [`ExecOutcome::TimedOut`] leaves the reach to the backend and the SDK's
+    /// `WaitOutcome::TimedOut` describes process-tree backends where the kill
+    /// does cover the tree.
+    ///
+    /// A zero `timeout_ms` short-circuits the whole test: it means INFINITE, and
+    /// a wait with no deadline cannot have missed one. This is the default, so
+    /// without the guard the common configuration would be the one at risk.
+    ///
+    /// # Why the ladder does not run for an exit
+    ///
+    /// The ladder exists to kill a **survivor**. Running it for a process that
+    /// already exited reintroduces the very ambiguity this function avoids: its
+    /// first `ExitCode()` reads 259 for a workload that exited with 259, so it
+    /// walks all three tiers and cannot then tell that exit from a live
+    /// process. An exited process therefore returns its code directly.
+    ///
+    /// `before_shutdown` stops caller-owned input copying after a timeout.
+    /// Returning false skips the stdin-close grace period.
     fn wait(
         &self,
         timeout_ms: u32,
@@ -193,13 +291,39 @@ impl StartedProcess for StartedProcessLegacy {
             .ResizeConsole(columns, rows)
             .map_err(|error| lifecycle_err(format!("ResizeConsole failed: {error}")))
     }
+    /// Kill the process now, reporting whether the kill request was *accepted*.
+    ///
+    /// Deliberately **not** the graceful ladder [`Self::wait`] uses. That ladder
+    /// gives a well-behaved child up to eight seconds to notice a closed stdin
+    /// or a Ctrl-Close, which is right for a shutdown and wrong for a caller who
+    /// asked to terminate: `SandboxProcess::kill` promises to kill, and a
+    /// cancellation path that takes eight seconds to act reads as a hang.
+    ///
+    /// The post-kill wait is **bounded**. `WaitForExit(0)` means INFINITE here,
+    /// so waiting on the assumption that `Terminate` succeeded would wedge this
+    /// call forever if it ever failed against a live process.
+    ///
+    /// That bound covers *this call only*. A caller that also owns a waiter must
+    /// not infer completion from `Ok(())` and unconditionally join it. The PTY
+    /// streaming adapter joins only an already-finished waiter during drop and
+    /// otherwise detaches it, keeping handle destruction bounded.
+    ///
+    /// **What this does not tell you.** The bounded wait's result is discarded,
+    /// so a `Terminate` the platform accepted but that left the process running
+    /// still yields `Ok(())`. What *is* now reported is the distinction between
+    /// an accepted request and a refused one: the `Err` this returns reaches the
+    /// caller through `ExecHandle::terminator` and `SandboxProcess::kill`.
+    /// Confirming the process actually died would need the bounded wait's result
+    /// as well, which this type does not carry.
     fn terminate(&self) -> Result<(), IsolationSessionError> {
         if let Err(error) = self.process.Terminate() {
             self.record_kill_failed(error.code().0);
             return Err(transport_err(op::RUN_PROCESS, "Terminate failed", &error));
         }
-        // Wait only briefly. Success means Windows accepted the request,
-        // not that the process exited or its waiter thread finished.
+        // Bounded rather than INFINITE so a `Terminate` that was accepted but
+        // never took effect cannot park the caller inside this function. The
+        // result is discarded because there is nowhere to report it; see the
+        // note above, which also covers why this does not bound teardown.
         let _ = self.process.WaitForExit(TERMINATE_WAIT_MS);
         Ok(())
     }
@@ -238,9 +362,27 @@ impl StartedProcess for StartedProcessLegacy {
     }
 }
 
-/// Shutdown ladder: if the input relay released stdin, close stdin and wait up to
-/// five seconds. If still running, send Ctrl-Close and wait up to three seconds,
-/// then force termination and wait for exit if needed.
+/// Three-tier graceful shutdown for an `IsoSessionProcess` that's still
+/// running after `WaitForExit(timeout_ms)` returns. Tier 1 asks the platform
+/// to close stdin, tier 2 tries `SendCtrlClose` (ConPTY-only; `E_NOTIMPL`
+/// outside ConPTY is benign), and tier 3 force-terminates, then waits
+/// infinitely (`WaitForExit(0)` = INFINITE) for the kill to land.
+/// Tier 1 is skipped if the caller's stdin relay has not exited.
+///
+/// The first `ExitCode()` query is `?`-propagated: a failure there means
+/// the kernel handle is broken, and the cleanup methods on the same
+/// handle are unlikely to make progress — better to surface the COM error
+/// than to fire blind. Per-tier subsequent queries fall back to
+/// `STILL_ACTIVE` so a transient read failure does not short-circuit the
+/// escalation.
+///
+/// # What this does not tell you
+///
+/// The returned code cannot distinguish a process that exited with 259 from
+/// one that is still running, because `ExitCode()` reports 259 for both. A
+/// caller that needs that distinction must establish it separately —
+/// [`StartedProcess::wait`] does, which is why it only calls this once it has
+/// independently determined the process was still running.
 fn wait_with_graceful_shutdown(
     started: &StartedProcessLegacy,
     stdin_released: bool,
