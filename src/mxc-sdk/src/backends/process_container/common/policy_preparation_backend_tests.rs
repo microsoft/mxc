@@ -86,7 +86,16 @@ fn services_policy_probe_preparation_and_creation_preserve_presence() {
             if let Some(services) = &services {
                 original["processContainer"]["services"] = services.clone();
             }
-            let request_json = original.to_string();
+            let request_json = format!(" \r\n{original}\r\n");
+            // Even an unavailable backend accepts authorized no-op preparation.
+            // SAFETY: _host holds the shared environment lock and clears overrides on drop.
+            unsafe { std::env::set_var("MXC_FORCE_BC_USABLE", "0") };
+            let unchanged = prepare_candidate(&request_json, &PolicyFailures::default());
+            assert_eq!(unchanged.request_json, request_json);
+            assert!(unchanged.changes.is_empty());
+            STATE.with(|state| assert!(state.borrow().calls.is_empty()));
+            // SAFETY: the same shared environment lock is still held.
+            unsafe { std::env::set_var("MXC_FORCE_BC_USABLE", "1") };
             let request = parsed_request(&request_json);
             let decision = BaseContainerRunner::can_backend_service_request(&request);
             let probe = crate::mxc_engine::probe_execution_request(Some(&request)).unwrap();
@@ -131,11 +140,15 @@ fn services_policy_probe_preparation_and_creation_preserve_presence() {
                     error.operation.as_deref(),
                     Some("CreateProcessSecurityEnvironment")
                 );
+                assert_eq!(error.message, POLICY_DENIED_MESSAGE);
                 STATE.with(|state| {
+                    let state = state.borrow();
+                    assert_eq!(state.specifications, vec![expected_spec.clone()]);
                     assert_eq!(
-                        state.borrow().specifications.last().unwrap(),
-                        &expected_spec
-                    )
+                        state.calls.iter().filter(|call| **call == "create").count(),
+                        1
+                    );
+                    assert!(!state.calls.contains(&"launch"));
                 });
                 execute_accepted_candidate(&prepared.request_json);
                 STATE.with(|state| {

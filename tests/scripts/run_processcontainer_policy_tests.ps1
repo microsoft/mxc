@@ -226,6 +226,7 @@ function Invoke-PolicyCase {
 }
 
 $servicesSupported = [MxcPolicyLearningMode]::SupportsServices()
+Write-Host "Services host: build=$([Environment]::OSVersion.Version); PSEC1.3=$servicesSupported"
 $invalidServices = New-PolicyRequest -Mode 'services'
 $invalidServices.version = '1.1.0-alpha'
 $invalidServices.processContainer.services = @($true)
