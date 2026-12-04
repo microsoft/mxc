@@ -468,7 +468,7 @@ try {
     Assert-Discovery 'Node prepared exact-JSON creation test' 'V1.Dev prepares filesystem ceilings for caller-accepted strict creation' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/dev.test.js
     }
-    Assert-Discovery 'Node NVX JSON lifecycle suite' 'V1.Dev NVX JSON lifecycle capture, live streams and overflow recovery' {
+    Assert-Discovery 'Node NVX JSON lifecycle suite' 'V1.Dev NVX JSON lifecycle capture, live streams and large output' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/nvx-json.test.js
     }
     Assert-Discovery 'Node WSLC lifecycle suite' 'WSLC state-aware lifecycle E2E' {
