@@ -84,6 +84,9 @@ cancelling a wait on a caller-owned process does not kill it. Launch cancellatio
 waits for native completion and reclaims the returned handle before completing.
 Cancelling a blocked stream read closes that reader. Cancelling a blocked write
 terminates the workload because native writers have no independent closer.
+If cancellation rollback fails, the cancellation exception is chained to
+`mxc.v1.errors.MxcCleanupError`; its `recovery_result` preserves the completed
+operation's result so the caller can retry cleanup.
 
 ## Building from a checkout
 

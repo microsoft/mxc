@@ -75,6 +75,10 @@ SIGNATURES.update(
                 "*mut MxcErrorDetail",
             ),
         ),
+        "mxc_sandbox_wait_with_error": (
+            "i32",
+            ("*mut MxcSandbox", "*mut i32", "*mut i32", "*mut MxcErrorDetail"),
+        ),
         "mxc_sandbox_output_metadata_json": ("i32", ("*mut MxcSandbox", "*mut *mut c_char")),
         "mxc_sandbox_warnings_json": ("i32", ("*mut MxcSandbox", "*mut *mut c_char")),
     }
@@ -224,6 +228,7 @@ class MxcProcess:
         self._handle = handle
         self._lock = threading.RLock()
         self._close_lock = threading.Lock()
+        self._closed = False
         self._finalizer = weakref.finalize(self, _free, runtime, handle, self._lock)
         self._result: WaitResult | None = None
         self._stdin: WriteStream | None = None
@@ -338,6 +343,15 @@ class MxcProcess:
                         )
                         self._deadline = None
                     return None
+                # Polling observes exit; wait performs backend cleanup and finalizes metadata.
+                status = self._native.function("mxc_sandbox_wait_with_error")(
+                    self._handle,
+                    C.byref(exit_code),
+                    C.byref(timed_out),
+                    C.byref(detail),
+                )
+                if status != 0:
+                    raise self._native.error(status, detail)
                 self._result = WaitResult(exit_code.value, bool(timed_out.value))
                 if self._timer is not None:
                     self._timer.cancel()
@@ -383,15 +397,21 @@ class MxcProcess:
         with self._lock:
             check(self._native.function("mxc_sandbox_kill")(self._live()), "kill")
 
-    def close(self) -> None:
-        with self._close_lock:
-            with self._lock:
-                if not self._handle:
-                    return
+    def _release_handle(self) -> None:
+        with self._lock:
+            if self._handle:
                 if self._timer is not None:
                     self._timer.cancel()
                 self._finalizer()
                 self._handle = 0
+
+    def close(self) -> None:
+        with self._close_lock:
+            with self._lock:
+                if self._closed:
+                    return
+                self._closed = True
+                self._release_handle()
             errors: list[BaseException] = []
             for stream in (self._stdin, self._stdout, self._stderr):
                 if stream is not None:
@@ -493,6 +513,9 @@ def capture(process: MxcProcess) -> ExecutionResult:
             for stream in streams:
                 if stream is not None:
                     stream.close()
+        warnings, output_metadata = process.warnings, process.output_metadata
+        # Some backends keep original output endpoints until the process owner is released.
+        process._release_handle()
         while any(reader.is_alive() for reader in readers):
             if failures:
                 raise failures[0]
@@ -505,8 +528,8 @@ def capture(process: MxcProcess) -> ExecutionResult:
             b"".join(chunks[1]).decode("utf-8", errors="replace"),
             result.exit_code,
             result.timed_out,
-            process.warnings,
-            process.output_metadata,
+            warnings,
+            output_metadata,
         )
     except BaseException as error:
         process.__exit__(type(error), error, None)

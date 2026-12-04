@@ -1,5 +1,7 @@
 import asyncio
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from test_process import busy_command
@@ -27,6 +29,59 @@ async def test_cancellation_during_launch_reclaims_returned_owner():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert freed == [owner]
+
+
+async def test_failed_cancelled_rollback_preserves_the_completed_resource():
+    from mxc.v1.errors import MxcCleanupError
+
+    entered, release = threading.Event(), threading.Event()
+    owner = object()
+
+    def launch():
+        entered.set()
+        assert release.wait(5)
+        return owner
+
+    def rollback(value):
+        raise OSError("forced cleanup failure")
+
+    task = asyncio.create_task(owned_call(launch, rollback))
+    assert await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError) as error:
+        await task
+    failure = error.value.__cause__
+    assert isinstance(failure, MxcCleanupError)
+    assert failure.recovery_result is owner
+    assert isinstance(failure.__cause__, OSError)
+
+
+async def test_cancelled_read_can_interrupt_a_saturated_sdk_executor(monkeypatch):
+    import mxc._async as implementation
+
+    entered, release = threading.Event(), threading.Event()
+
+    class Reader:
+        def read(self, size):
+            entered.set()
+            assert release.wait(5)
+            return b""
+
+        def close(self):
+            release.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(implementation, "_IO", executor)
+        stream = implementation.AsyncReadStream(Reader())
+        task = asyncio.create_task(stream.read())
+        assert await asyncio.to_thread(entered.wait, 5)
+        started = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert time.monotonic() - started < 2
+        assert release.is_set()
 
 
 @pytest.mark.native

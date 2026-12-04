@@ -38,3 +38,15 @@ class MxcError(Exception):
         self.remediation = remediation
         self.details = details
         self.ffi_status = ffi_status
+
+
+class MxcCleanupError(MxcError):
+    """Cleanup failed after an operation returned a resource the caller must recover."""
+
+    def __init__(self, recovery_result: object) -> None:
+        super().__init__(
+            ErrorCode.BACKEND_ERROR,
+            "MXC cancellation cleanup failed; "
+            "recovery_result retains the completed operation result",
+        )
+        self.recovery_result = recovery_result

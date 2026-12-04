@@ -1,13 +1,18 @@
 import asyncio
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from types import TracebackType
 from typing import Self
 
+from ._errors import MxcCleanupError
 from ._process import MxcProcess, ReadStream, WriteStream, capture
 from ._types import ExecutionMetadata, ExecutionResult, WaitResult
 
+_IO = ThreadPoolExecutor(thread_name_prefix="mxc-io")
+_CONTROL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mxc-control")
 
-async def finish[T](task: asyncio.Task[T]) -> T:
+
+async def finish[T](task: asyncio.Future[T]) -> T:
     while not task.done():
         try:
             await asyncio.shield(task)
@@ -16,17 +21,35 @@ async def finish[T](task: asyncio.Task[T]) -> T:
     return task.result()
 
 
-async def owned_call[T](operation: Callable[[], T], rollback: Callable[[T], None]) -> T:
-    task = asyncio.create_task(asyncio.to_thread(operation))
+async def control[T](operation: Callable[[], T]) -> T:
+    # Cleanup must not queue behind the blocked I/O it needs to interrupt.
+    task = asyncio.wrap_future(_CONTROL.submit(operation))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await finish(task)
+        raise
+
+
+async def owned_call[T](operation: Callable[[], T], rollback: Callable[[T], object]) -> T:
+    work = _IO.submit(operation)
+    task = asyncio.wrap_future(work)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError as cancelled:
+        if work.cancel():
+            raise
         try:
             result = await finish(task)
-            cleanup = asyncio.create_task(asyncio.to_thread(rollback, result))
-            await finish(cleanup)
         except BaseException as error:
             raise cancelled from error
+        cleanup = asyncio.wrap_future(_CONTROL.submit(rollback, result))
+        try:
+            await finish(cleanup)
+        except BaseException as error:
+            failure = MxcCleanupError(result)
+            failure.__cause__ = error
+            raise cancelled from failure
         raise
 
 
@@ -35,16 +58,22 @@ class AsyncReadStream:
         self._stream = stream
 
     async def read(self, size: int = -1) -> bytes:
-        task = asyncio.create_task(asyncio.to_thread(self._stream.read, size))
+        work = _IO.submit(self._stream.read, size)
+        task = asyncio.wrap_future(work)
         try:
             return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await owned_call(self._stream.close, lambda _: None)
-            await finish(task)
+        except asyncio.CancelledError as cancelled:
+            if work.cancel():
+                raise
+            try:
+                await control(self._stream.close)
+                await finish(task)
+            except BaseException as error:
+                raise cancelled from error
             raise
 
     async def close(self) -> None:
-        await owned_call(self._stream.close, lambda _: None)
+        await control(self._stream.close)
 
     async def __aenter__(self) -> Self:
         return self
@@ -63,25 +92,29 @@ class AsyncWriteStream:
         self._stream = stream
         self._owner = owner
 
-    async def write(self, data: bytes) -> int:
-        task = asyncio.create_task(asyncio.to_thread(self._stream.write, data))
+    async def _invoke[T](self, operation: Callable[[], T]) -> T:
+        work = _IO.submit(operation)
+        task = asyncio.wrap_future(work)
         try:
             return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            # There is no independent native writer closer. Termination releases a blocked write.
-            await owned_call(self._owner.kill, lambda _: None)
+        except asyncio.CancelledError as cancelled:
+            if work.cancel():
+                raise
             try:
+                await control(self._owner.kill)
                 await finish(task)
-            except Exception:
-                # The broken write remains available as the cancellation's cause.
-                raise asyncio.CancelledError from task.exception()
+            except BaseException as error:
+                raise cancelled from error
             raise
 
+    async def write(self, data: bytes) -> int:
+        return await self._invoke(lambda: self._stream.write(data))
+
     async def flush(self) -> None:
-        await owned_call(self._stream.flush, lambda _: None)
+        await self._invoke(self._stream.flush)
 
     async def close(self) -> None:
-        await owned_call(self._stream.close, lambda _: None)
+        await control(self._stream.close)
 
     async def __aenter__(self) -> Self:
         return self
@@ -115,16 +148,16 @@ class AsyncMxcProcess:
         return AsyncReadStream(stream) if stream is not None else None
 
     async def get_warnings(self) -> tuple[str, ...]:
-        return await asyncio.to_thread(lambda: self._process.warnings)
+        return await owned_call(lambda: self._process.warnings, lambda _: None)
 
     async def get_output_metadata(self) -> ExecutionMetadata | None:
-        return await asyncio.to_thread(lambda: self._process.output_metadata)
+        return await owned_call(lambda: self._process.output_metadata, lambda _: None)
 
     async def try_wait(self) -> WaitResult | None:
-        return await asyncio.to_thread(self._process.try_wait)
+        return await owned_call(self._process.try_wait, lambda _: None)
 
     async def wait(self) -> WaitResult:
-        await asyncio.to_thread(self._process._prepare_wait)
+        await owned_call(self._process._prepare_wait, lambda _: None)
         while True:
             if self._process._drain_errors:
                 raise self._process._drain_errors[0]
@@ -134,10 +167,10 @@ class AsyncMxcProcess:
             await asyncio.sleep(0.01)
 
     async def kill(self) -> None:
-        await owned_call(self._process.kill, lambda _: None)
+        await control(self._process.kill)
 
     async def close(self) -> None:
-        await owned_call(self._process.close, lambda _: None)
+        await control(self._process.close)
 
     async def __aenter__(self) -> Self:
         return self
@@ -159,16 +192,17 @@ class AsyncMxcProcess:
 
 
 async def capture_async(process: MxcProcess) -> ExecutionResult:
-    task = asyncio.create_task(asyncio.to_thread(capture, process))
+    work = _IO.submit(capture, process)
+    task = asyncio.wrap_future(work)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError as cancelled:
-        cleanup = asyncio.create_task(asyncio.to_thread(process.close))
         try:
-            await finish(cleanup)
-            await finish(task)
+            await control(process.close)
+            if not work.cancel():
+                await finish(task)
         except BaseException as error:
             raise cancelled from error
         raise
     finally:
-        await owned_call(process.close, lambda _: None)
+        await control(process.close)

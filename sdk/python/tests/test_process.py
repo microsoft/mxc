@@ -87,6 +87,26 @@ def test_inherited_stdio_has_no_owned_streams(host_command):
         assert process.wait().exit_code == 0
 
 
+@pytest.mark.native
+@pytest.mark.functional
+@pytest.mark.skipif(os.name != "nt", reason="Windows ProcessContainer descendant finalization")
+def test_capture_finalizes_exited_parent_before_waiting_for_descendant_pipes(host_command):
+    root = os.environ["SystemRoot"]
+    command = (
+        rf'{root}\System32\cmd.exe /d /c start "" /b '
+        rf'{root}\System32\cmd.exe /d /c "for /L %n in (1,0,2) do @rem busy"'
+    )
+    with spawn(ContainerRequest(command=command, timeout_ms=1000)) as process:
+        with ThreadPoolExecutor() as pool:
+            future = pool.submit(capture, process)
+            try:
+                result = future.result(timeout=5)
+            finally:
+                process.close()
+    assert result.exit_code == 0
+    assert not result.timed_out
+
+
 def test_close_unblocks_read_and_frees_only_after_read_returns():
     entered, closed, returned = threading.Event(), threading.Event(), threading.Event()
     events = []
