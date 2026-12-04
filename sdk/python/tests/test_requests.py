@@ -2,7 +2,7 @@ import json
 import types
 from dataclasses import fields, is_dataclass
 from pathlib import Path
-from typing import get_args, get_origin, get_type_hints
+from typing import Union, get_args, get_origin, get_type_hints
 
 import pytest
 
@@ -33,7 +33,7 @@ FIXTURES = Path(__file__).resolve().parents[3] / "tests/policy/sdk-v1"
 
 
 def hydrate(annotation, value):
-    if get_origin(annotation) is types.UnionType:
+    if get_origin(annotation) in (types.UnionType, Union):
         if value is None:
             return None
         annotation = next(option for option in get_args(annotation) if option is not type(None))

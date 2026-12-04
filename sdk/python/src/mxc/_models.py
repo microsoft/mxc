@@ -5,7 +5,7 @@ import re
 import types
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
-from typing import Any, Literal, get_args, get_origin, get_type_hints
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from ._errors import ErrorCode, MxcError
 
@@ -17,7 +17,7 @@ def camel(name: str) -> str:
 def valid(value: object, annotation: Any) -> bool:
     origin = get_origin(annotation)
     arguments = get_args(annotation)
-    if origin is types.UnionType:
+    if origin in (types.UnionType, Union):
         return any(valid(value, option) for option in arguments)
     if origin is Literal:
         return any(type(value) is type(option) and value == option for option in arguments)
