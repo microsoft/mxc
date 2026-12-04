@@ -114,6 +114,18 @@ def test_preparation_storage_distinguishes_null_from_absence_and_checks_json():
         )
 
 
+@pytest.mark.parametrize("snapshot", [{1: "first", "1": "second"}, {False: "value"}])
+def test_preparation_storage_rejects_non_string_object_keys(snapshot):
+    value = PreparedPolicyRequest(
+        request_json='{"version":"1.0.0"}',
+        changes=(
+            PolicyPreparationChange(operation="add", path="/value", before=None, after=snapshot),
+        ),
+    )
+    with pytest.raises(MxcError, match="keys must be strings"):
+        serialize_prepared_policy_request(value)
+
+
 def test_dev_preserves_original_json_and_separate_authorization(monkeypatch):
     value = '\n { "version": "1.1.0-alpha", "process": {"commandLine":"true"} } \n'
     calls = []
@@ -160,3 +172,37 @@ def test_dev_does_not_authorize_an_experimental_backend_from_version():
     with pytest.raises(MxcError) as error:
         dev.run_json(value)
     assert error.value.code in (ErrorCode.BACKEND_UNAVAILABLE, ErrorCode.UNSUPPORTED_CONTAINMENT)
+
+
+async def test_failed_cancelled_dev_provision_preserves_the_response(monkeypatch):
+    import asyncio
+    import threading
+
+    from mxc.v1.dev import aio
+    from mxc.v1.errors import MxcCleanupError
+
+    entered, release = threading.Event(), threading.Event()
+    response = '{"result":{"sandboxId":"wslc:retry-cleanup"}}'
+
+    def provision(*args):
+        entered.set()
+        assert release.wait(5)
+        return response
+
+    def deprovision(*args):
+        raise OSError("forced Dev cleanup failure")
+
+    monkeypatch.setattr(aio, "_provision", provision)
+    monkeypatch.setattr(aio, "_deprovision", deprovision)
+    task = asyncio.create_task(
+        aio.provision_container_json(
+            '{"version":"1.0.0","phase":"provision","containment":"wslc"}',
+        )
+    )
+    assert await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError) as error:
+        await task
+    assert isinstance(error.value.__cause__, MxcCleanupError)
+    assert error.value.__cause__.recovery_result == response

@@ -1,6 +1,8 @@
 import ctypes as C
 import json
+import math
 import re
+from collections.abc import Iterable
 from dataclasses import replace
 
 from ._dev_types import (
@@ -33,6 +35,37 @@ def malformed(message: str) -> MxcError:
 
 
 def bounded_json(value: object, limit: int) -> str:
+    pending = [(value, False)]
+    ancestors: set[int] = set()
+    complete: set[int] = set()
+    while pending:
+        item, leaving = pending.pop()
+        if isinstance(item, (dict, list)) and type(item) in (dict, list):
+            identity = id(item)
+            if leaving:
+                ancestors.remove(identity)
+                complete.add(identity)
+                continue
+            if identity in ancestors:
+                raise malformed("JSON snapshots must not contain cycles")
+            if identity in complete:
+                continue
+            if len(item) > limit:
+                raise malformed("JSON size limit exceeded")
+            children: Iterable[object]
+            if isinstance(item, dict):
+                if any(not isinstance(key, str) for key in item):
+                    raise malformed("JSON object keys must be strings")
+                children = item.values()
+            else:
+                children = item
+            ancestors.add(identity)
+            pending.append((item, True))
+            pending.extend((child, False) for child in children)
+        elif item is not None and type(item) not in (str, bool, int, float):
+            raise malformed("Snapshots must contain only JSON values")
+        elif isinstance(item, float) and not math.isfinite(item):
+            raise malformed("Snapshots must contain finite numbers")
     parts = []
     length = 0
     try:
