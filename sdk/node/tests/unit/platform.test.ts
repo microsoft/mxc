@@ -743,6 +743,15 @@ describe('findWxcExecutable failure modes', () => {
     assert.ok(result === null || typeof result === 'string');
   });
 
+  it('ignores a relative MXC_BIN_DIR', () => {
+    const override = path.join('relative', 'bin');
+    process.env.MXC_BIN_DIR = override;
+    _setWxcExecutableVerifier(() => true);
+
+    const resolved = findWxcExecutable();
+    assert.ok(resolved && path.isAbsolute(resolved) && !resolved.startsWith(override), `got: ${resolved}`);
+  });
+
   it('does not cache a failed executable lookup', () => {
     process.env.MXC_BIN_DIR = path.join(
       os.tmpdir(),

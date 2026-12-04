@@ -245,8 +245,11 @@ package's `wxc-test-proxy.exe`; .NET and Rust require an already-running proxy a
 | `sdk/dotnet` | `dotnet test Microsoft.Mxc.Sdk.Tests/Microsoft.Mxc.Sdk.Tests.csproj --filter FullyQualifiedName~MxcContainerProxyE2ETests` |
 | `src` | `cargo test -p mxc-sdk --test streaming_processcontainer processcontainer_unpackaged_proxy_reaches_origin -- --ignored --test-threads=1` |
 
-Select the current native build using `MXC_FFI_DIR` for Node and the managed
-prebuilt-native MSBuild properties for .NET. These are opt-in host tests, not
+Select the current native build by setting `MXC_FFI_DIR` to its absolute
+directory for Node and the managed prebuilt-native MSBuild properties for .NET.
+Node rejects a relative `MXC_FFI_DIR` and ignores a relative `MXC_BIN_DIR`. Only
+Debug builds of the .NET SDK read `MXC_FFI_DIR` (absolute paths only) or search
+the checkout's `src/target`. These are opt-in host tests, not
 substitutes for the PR build matrix.
 
 ### Local Windows capture diagnostics benchmark

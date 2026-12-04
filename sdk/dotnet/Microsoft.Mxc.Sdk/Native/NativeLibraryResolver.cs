@@ -6,18 +6,23 @@ using System.Runtime.InteropServices;
 
 using Microsoft.Mxc.Sdk.V1;
 
+// The default-loader fallback must not search PATH or the working directory.
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.SafeDirectories)]
+
 namespace Microsoft.Mxc.Sdk.Native;
 
 /// <summary>
-/// Resolves the native <c>mxc_ffi</c> library at runtime. When the SDK is
-/// packaged as a NuGet with <c>runtimes/{rid}/native</c> assets, the default
-/// loader finds it; this resolver additionally covers dev/test scenarios by
-/// searching the Cargo build output (<c>src/target/{debug,release}</c>) and an
-/// <c>MXC_FFI_DIR</c> override.
+/// Resolves the native <c>mxc_ffi</c> library at runtime from the application
+/// base directory or its <c>runtimes/{rid}/native</c> asset, then falls back to
+/// the default loader. Debug builds of the SDK also search an absolute
+/// <c>MXC_FFI_DIR</c> override and the Cargo build output
+/// (<c>src/target/{debug,release}</c>) of an enclosing checkout; Release builds
+/// never search outside the application.
 /// </summary>
 internal static class NativeLibraryResolver
 {
     private const string LibraryName = "mxc_ffi";
+    private const string OverrideVariable = "MXC_FFI_DIR";
     private static int _initialized;
 
     /// <summary>
@@ -56,7 +61,12 @@ internal static class NativeLibraryResolver
             return IntPtr.Zero;
         }
 
-        foreach (var candidate in CandidatePaths())
+#if DEBUG
+        var overrideDir = Environment.GetEnvironmentVariable(OverrideVariable);
+#else
+        string? overrideDir = null;
+#endif
+        foreach (var candidate in CandidatePaths(AppContext.BaseDirectory, overrideDir))
         {
             if (File.Exists(candidate) && NativeLibrary.TryLoad(candidate, out var handle))
             {
@@ -68,19 +78,26 @@ internal static class NativeLibraryResolver
         return IntPtr.Zero;
     }
 
-    private static IEnumerable<string> CandidatePaths()
+    internal static IEnumerable<string> CandidatePaths(string baseDir, string? overrideDir)
     {
         var file = NativeFileName();
-        var overrideDir = Environment.GetEnvironmentVariable("MXC_FFI_DIR");
+#if DEBUG
         if (!string.IsNullOrEmpty(overrideDir))
         {
+            if (!Path.IsPathFullyQualified(overrideDir))
+            {
+                throw new DllNotFoundException(
+                    $"{OverrideVariable} must be an absolute path, but was '{overrideDir}'.");
+            }
+
             yield return Path.Combine(overrideDir, file);
         }
+#endif
 
-        var baseDir = AppContext.BaseDirectory;
         yield return Path.Combine(baseDir, file);
         yield return Path.Combine(baseDir, "runtimes", RuntimeInformation.RuntimeIdentifier, "native", file);
 
+#if DEBUG
         var dir = new DirectoryInfo(baseDir);
         var depth = 0;
         while (dir is not null && depth++ < 8)
@@ -88,15 +105,14 @@ internal static class NativeLibraryResolver
             if (File.Exists(Path.Combine(dir.FullName, ".git")) ||
                 File.Exists(Path.Combine(dir.FullName, "src", "Cargo.toml")))
             {
-#if DEBUG
                 yield return Path.Combine(dir.FullName, "src", "target", "debug", file);
-#endif
                 yield return Path.Combine(dir.FullName, "src", "target", "release", file);
                 yield break;
             }
 
             dir = dir.Parent;
         }
+#endif
     }
 
     private static string NativeFileName()
