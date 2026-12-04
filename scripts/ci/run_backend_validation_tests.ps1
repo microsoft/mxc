@@ -253,6 +253,7 @@ function Invoke-ProcessContainerStreamingTests {
         $requiredNodeTests = @(
             'public run captures output and the workload exit code',
             'public spawn returns an SDK process with live standard streams',
+            'public spawnWithPty supports interactive ProcessContainer I/O',
             'public tool discovery allows tool reads but denies sibling private files',
             'V1.Dev runJson captures output and exit status',
             'V1.Dev spawnJson supports bidirectional pipes',

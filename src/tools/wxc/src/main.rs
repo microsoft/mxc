@@ -3,6 +3,7 @@
 
 #[cfg(target_os = "windows")]
 mod audit;
+use std::ffi::OsString;
 #[cfg(target_os = "windows")]
 use std::fmt::Write;
 use std::process;
@@ -12,7 +13,9 @@ use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
 use mxc_sdk::mxc_common::audit::{AuditEvent, AuditEventName, RejectionReason};
-use mxc_sdk::mxc_common::config_parser::{CliTargetId, LoadOptions, ParseError, RequestInputError};
+use mxc_sdk::mxc_common::config_parser::{
+    self, CliTargetId, LoadOptions, ParseError, RequestInputError,
+};
 #[cfg(target_os = "windows")]
 use mxc_sdk::mxc_common::diagnostic::DiagnosticConfig;
 use mxc_sdk::mxc_common::error::WxcError;
@@ -42,6 +45,11 @@ struct Cli {
     /// Base64-encoded JSON config
     #[arg(long = "config-base64")]
     config_base64: Option<String>,
+
+    /// Read the base64-encoded JSON config from the MXC_CONFIG_BASE64
+    /// environment variable, keeping the request off the command line
+    #[arg(long = "config-env", conflicts_with_all = ["config", "config_base64"])]
+    config_env: bool,
 
     /// Enable debug/console output
     #[arg(long)]
@@ -171,6 +179,7 @@ struct Cli {
             "config_path",
             "config",
             "config_base64",
+            "config_env",
             "command",
             "experimental",
             "dry_run",
@@ -228,7 +237,7 @@ struct Cli {
 
 impl Cli {
     fn normalize_named_config_command(mut self) -> Self {
-        if self.config.is_some() || self.config_base64.is_some() {
+        if self.config.is_some() || self.config_base64.is_some() || self.config_env {
             if let Some(first) = self.config_path.take() {
                 self.command.insert(0, first);
             }
@@ -339,12 +348,20 @@ fn validate_audit_request(request: &ExecutionRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Read the request source (file path / base64 blob) once, returning the
-/// decoded JSON. Reused by `--probe` and the normal request loader so a single
-/// source is only read once per invocation.
-fn decode_config_input_once(cli: &Cli) -> Option<Result<String, RequestInputError>> {
+/// Read the request source (file path / base64 blob / environment) once,
+/// returning the decoded JSON. Reused by `--probe` and the normal request
+/// loader so a single source is only read once per invocation.
+fn decode_config_input_once(
+    cli: &Cli,
+    env_request: Option<OsString>,
+) -> Option<Result<String, RequestInputError>> {
+    if cli.config_env {
+        return Some(config_parser::decode_request_env_input(env_request));
+    }
     let (input, is_base64) = config_input(cli)?;
-    Some(mxc_sdk::mxc_common::config_parser::decode_request_input_classified(&input, is_base64))
+    Some(config_parser::decode_request_input_classified(
+        &input, is_base64,
+    ))
 }
 
 fn lifecycle_input_error(
@@ -858,12 +875,12 @@ fn config_input(cli: &Cli) -> Option<(String, bool)> {
 }
 
 /// Resolve the on-disk config path passed to `wxc-exec`, if any. Returns
-/// `None` when the config was supplied as `--config-base64` (no file path)
-/// or not at all. Used by `--audit` to thread `plm stop --config-path` so
+/// `None` when the config was supplied as `--config-base64` or `--config-env`
+/// (no file path) or not at all. Used by `--audit` to thread `plm stop --config-path` so
 /// findings can be merged back into the source policy.
 #[cfg(target_os = "windows")]
 fn config_file_path(cli: &Cli) -> Option<std::path::PathBuf> {
-    if cli.config_base64.is_some() {
+    if cli.config_base64.is_some() || cli.config_env {
         return None;
     }
     cli.config
@@ -954,6 +971,8 @@ fn install_executor_ctrl_handler() -> windows::core::Result<()> {
 }
 
 fn main() {
+    // SAFETY: first statement of `main`, before any thread is started.
+    let env_request = unsafe { config_parser::take_request_env_var() };
     let cli = parse_cli().normalize_named_config_command();
 
     if let Some(action) = cli.telemetry_consent {
@@ -963,8 +982,9 @@ fn main() {
         );
         process::exit(outcome.emit());
     }
-    // Decode the request source (file path / base64) once, up front.
-    let decoded_config: Option<Result<String, RequestInputError>> = decode_config_input_once(&cli);
+    // Decode the request source (file path / base64 / environment) once, up front.
+    let decoded_config: Option<Result<String, RequestInputError>> =
+        decode_config_input_once(&cli, env_request);
 
     // Propagate --force-reclaim via the environment so it reaches both the
     // in-process one-shot reconcile and the detached daemon. Set before any
@@ -1164,7 +1184,7 @@ fn main() {
             }
         },
         None => {
-            let message = "No config provided. Use a positional path, --config, or --config-base64";
+            let message = "No config provided. Use a positional path, --config, --config-base64, or --config-env";
             if let Some(operation) = cli.operation {
                 let error = lifecycle_input_error(
                     operation,
@@ -2547,6 +2567,51 @@ mod tests {
                 .unwrap(),
             "python --version"
         );
+    }
+
+    #[test]
+    fn cli_reads_config_env_from_the_taken_environment_value() {
+        let json = r#"{ "process": { "commandLine": "policy" } }"#;
+        let cli = parse_cli(&["wxc-exec", "--config-env", "--", "python"]);
+        assert!(cli.config_env);
+        assert_eq!(cli.config_path.as_deref(), None);
+        assert_eq!(cli.command, vec!["python".to_string()]);
+        assert_eq!(
+            decode_config_input_once(&cli, Some(encoded_policy(json).into()))
+                .unwrap()
+                .unwrap(),
+            json
+        );
+        assert!(matches!(
+            decode_config_input_once(&cli, None),
+            Some(Err(RequestInputError::Source(_)))
+        ));
+        assert!(matches!(
+            decode_config_input_once(&cli, Some("not base64!".into())),
+            Some(Err(RequestInputError::Decode(_)))
+        ));
+
+        let cli = parse_cli(&["wxc-exec", "policy.json"]);
+        assert!(
+            decode_config_input_once(&cli, Some(encoded_policy(json).into()))
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cli_rejects_config_env_with_other_named_config_inputs() {
+        for other in [["--config", "policy.json"], ["--config-base64", "e30="]] {
+            let error = Cli::try_parse_from(["wxc-exec", "--config-env", other[0], other[1]])
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        let error =
+            Cli::try_parse_from(["wxc-exec", "--telemetry-consent", "status", "--config-env"])
+                .err()
+                .unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

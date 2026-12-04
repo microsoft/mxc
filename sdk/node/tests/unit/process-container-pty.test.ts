@@ -103,7 +103,7 @@ describe('ProcessContainer node-pty binding', () => {
     });
   });
 
-  it('launches wxc-exec with the exact one-shot request as base64 JSON', async () => {
+  it('passes the exact one-shot request to wxc-exec through its environment', async () => {
     const pty = new FakePty();
     let executable = '';
     let args: string[] = [];
@@ -129,6 +129,8 @@ describe('ProcessContainer node-pty binding', () => {
       },
     } as const;
 
+    process.env.MXC_PTY_PARENT_MARKER = 'kept';
+    process.env.mxc_config_base64 = 'stale';
     try {
       const terminal = await spawnProcessContainerWithPty(
         request,
@@ -137,18 +139,25 @@ describe('ProcessContainer node-pty binding', () => {
         100,
       );
       assert.strictEqual(executable, 'C:\\mxc\\wxc-exec.exe');
-      assert.deepStrictEqual(args.slice(0, 1), ['--config-base64']);
+      assert.deepStrictEqual(args, ['--config-env', '--experimental']);
+      const env = options?.env ?? {};
       assert.deepStrictEqual(
-        JSON.parse(Buffer.from(args[1], 'base64').toString('utf8')),
+        JSON.parse(Buffer.from(env.MXC_CONFIG_BASE64 ?? '', 'base64').toString('utf8')),
         request,
       );
-      assert.strictEqual(args[2], '--experimental');
+      assert.strictEqual(env.MXC_PTY_PARENT_MARKER, 'kept');
+      assert.deepStrictEqual(
+        Object.keys(env).filter((name) => name.toUpperCase() === 'MXC_CONFIG_BASE64'),
+        ['MXC_CONFIG_BASE64'],
+      );
       assert.strictEqual(options?.rows, 30);
       assert.strictEqual(options?.cols, 100);
       assert.strictEqual(options?.useConpty, true);
       terminal.dispose();
       pty.exit(0);
     } finally {
+      delete process.env.MXC_PTY_PARENT_MARKER;
+      delete process.env.mxc_config_base64;
       _setProcessContainerPtyDependencies();
     }
   });
@@ -156,11 +165,13 @@ describe('ProcessContainer node-pty binding', () => {
   it('transports raw dev JSON byte-for-byte without stable mapping', async () => {
     const pty = new FakePty();
     let args: string[] = [];
+    let env: NodeJS.ProcessEnv = {};
     _setProcessContainerPtyDependencies({
       findExecutable: () => 'C:\\mxc\\wxc-exec.exe',
       loadNodePty: async () => ({
-        spawn: (_file, spawnArgs) => {
+        spawn: (_file, spawnArgs, spawnOptions) => {
           args = [...spawnArgs];
+          env = (spawnOptions as IWindowsPtyForkOptions).env ?? {};
           return pty;
         },
       }) as typeof import('node-pty'),
@@ -172,8 +183,11 @@ describe('ProcessContainer node-pty binding', () => {
           experimental: true, size: { rows: 30, columns: 90 },
         })
         : await spawnProcessContainerWithPtyJson(json, true, 30, 90);
-      assert.strictEqual(Buffer.from(args[1], 'base64').toString('utf8'), json);
-      assert.deepStrictEqual(args, ['--config-base64', args[1], '--experimental']);
+      assert.strictEqual(
+        Buffer.from(env.MXC_CONFIG_BASE64 ?? '', 'base64').toString('utf8'),
+        json,
+      );
+      assert.deepStrictEqual(args, ['--config-env', '--experimental']);
       terminal.dispose();
       pty.exit(0);
     } finally {
@@ -186,11 +200,13 @@ describe('ProcessContainer node-pty binding', () => {
   }, async () => {
     const pty = new FakePty();
     let args: string[] = [];
+    let env: NodeJS.ProcessEnv = {};
     _setProcessContainerPtyDependencies({
       findExecutable: () => 'C:\\mxc\\wxc-exec.exe',
       loadNodePty: async () => ({
-        spawn: (_file, spawnArgs) => {
+        spawn: (_file, spawnArgs, spawnOptions) => {
           args = [...spawnArgs];
+          env = (spawnOptions as IWindowsPtyForkOptions).env ?? {};
           return pty;
         },
       }) as typeof import('node-pty'),
@@ -200,10 +216,11 @@ describe('ProcessContainer node-pty binding', () => {
       const terminal = await spawnWithPtyJson(json, {
         size: { rows: 25, columns: 80 },
       });
-      assert.deepStrictEqual(args, [
-        '--config-base64',
+      assert.deepStrictEqual(args, ['--config-env']);
+      assert.strictEqual(
+        env.MXC_CONFIG_BASE64,
         Buffer.from(json, 'utf8').toString('base64'),
-      ]);
+      );
       terminal.dispose();
       pty.exit(0);
     } finally {
@@ -219,8 +236,9 @@ describe('ProcessContainer node-pty binding', () => {
     _setProcessContainerPtyDependencies({
       findExecutable: () => 'C:\\mxc\\wxc-exec.exe',
       loadNodePty: async () => ({
-        spawn: (_file, spawnArgs) => {
-          requests.push(Buffer.from(spawnArgs[1], 'base64').toString('utf8'));
+        spawn: (_file, _spawnArgs, spawnOptions) => {
+          const encoded = (spawnOptions as IWindowsPtyForkOptions).env?.MXC_CONFIG_BASE64 ?? '';
+          requests.push(Buffer.from(encoded, 'base64').toString('utf8'));
           const pty = new FakePty();
           processes.push(pty);
           return pty;
