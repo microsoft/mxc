@@ -214,6 +214,14 @@ stages:
       isOfficialBuild: ${{ parameters.isOfficialBuild }}
       ESRPInfo: ${{ parameters.ESRPInfo }}
 
+- stage: Python_SDK
+  displayName: Python SDK packages and tests
+  dependsOn: Build_Binaries
+  jobs:
+  - template: SDK.Python.Job.yml
+    parameters:
+      isOfficialBuild: ${{ parameters.isOfficialBuild }}
+
 - stage: Lint
   displayName: 'Lint'
   dependsOn: []

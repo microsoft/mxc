@@ -192,7 +192,7 @@ implementation.
 
 ```
 src/                Rust workspace (wxc-exec, lxc-exec, mxc-exec-mac, mxc_common, etc.)
-sdk/                TypeScript SDK (@microsoft/mxc-sdk)
+sdk/                Node, .NET, and Python SDKs
 docs/               Schema and configuration documentation
 tests/              Test collateral (examples, configs, scripts)
 schemas/            JSON schemas (stable + dev)

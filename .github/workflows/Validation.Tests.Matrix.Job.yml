@@ -77,7 +77,20 @@ jobs:
           Write-Host "Waiting $seconds second(s) before downloading prerequisites."
           Start-Sleep -Seconds $seconds
 
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: matrix.backend == 'process' || matrix.backend == 'isolation-session' || matrix.backend == 'wslc'
+        with:
+          python-version: '3.14'
+          architecture: ${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x64' }}
+      - name: Download Python wheel and offline test dependencies
+        if: matrix.backend == 'process' || matrix.backend == 'isolation-session' || matrix.backend == 'wslc'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-wheels-${{ matrix.target }}
+          path: artifacts/python-wheels
+
       - name: Prepare backend prerequisites
+        id: prepare
         timeout-minutes: 20
         shell: powershell
         run: |
@@ -100,6 +113,15 @@ jobs:
             Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'mxc-ci.log') -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test installed Python SDK
+        if: ${{ always() && !cancelled() && steps.prepare.outcome == 'success' && (matrix.backend == 'process' || matrix.backend == 'isolation-session' || matrix.backend == 'wslc') }}
+        shell: pwsh
+        run: |
+          $backend = '${{ matrix.backend }}'.Replace('isolation-session', 'isolation_session')
+          python scripts/ci/test-python-wheel.py --wheel-directory artifacts/python-wheels `
+            --offline --backend $backend --result "$env:RUNNER_TEMP/python-sdk-results.xml"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -113,6 +135,7 @@ jobs:
           path: |
             ${{ runner.temp }}/mxc-test-temp
             ${{ runner.temp }}/mxc-ci.log
+            ${{ runner.temp }}/python-sdk-results.xml
             !${{ runner.temp }}/**/*.vhd
             !${{ runner.temp }}/**/*.vhdx
             !${{ runner.temp }}/**/*.tar
@@ -212,6 +235,18 @@ jobs:
             'lxc.idmap = u 0 100000 65536' \
             'lxc.idmap = g 0 100000 65536' | sudo tee -a /etc/lxc/default.conf >/dev/null
 
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: matrix.backend == 'bubblewrap' || matrix.backend == 'lxc'
+        with:
+          python-version: '3.14'
+          architecture: ${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x64' }}
+      - name: Download Python wheel and offline test dependencies
+        if: matrix.backend == 'bubblewrap' || matrix.backend == 'lxc'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-wheels-${{ matrix.target }}
+          path: artifacts/python-wheels
+
       - name: Run backend tests
         timeout-minutes: 45
         shell: bash
@@ -225,6 +260,20 @@ jobs:
             bash scripts/ci/run_backend_validation_tests.sh \
               '${{ matrix.backend }}' "$GITHUB_WORKSPACE/artifacts/bin" 2>&1 |
               tee -a "$RUNNER_TEMP/mxc-ci.log"
+          fi
+
+      - name: Test installed Python SDK
+        if: ${{ always() && !cancelled() && (matrix.backend == 'bubblewrap' || matrix.backend == 'lxc') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          command=(python scripts/ci/test-python-wheel.py
+            --wheel-directory artifacts/python-wheels --offline
+            --backend '${{ matrix.backend }}' --result "$RUNNER_TEMP/python-sdk-results.xml")
+          if [[ '${{ matrix.backend }}' == lxc ]]; then
+            sudo --preserve-env=PATH "${command[@]}"
+          else
+            "${command[@]}"
           fi
 
       - name: Restore LXC configuration
@@ -262,8 +311,17 @@ jobs:
         with:
           name: logs-${{ inputs.plan }}-${{ matrix.os }}-${{ matrix.architecture }}-${{ matrix.backend }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/mxc-ci.log
+          # Python result XML is uploaded separately below.
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Upload Python results
+        if: ${{ always() && (matrix.backend == 'bubblewrap' || matrix.backend == 'lxc') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-${{ inputs.plan }}-${{ matrix.os }}-${{ matrix.architecture }}-${{ matrix.backend }}
+          path: ${{ runner.temp }}/python-sdk-results.xml
+          if-no-files-found: error
 
   macos:
     name: ${{ matrix.os }}, ${{ matrix.backend }}
@@ -285,6 +343,16 @@ jobs:
           name: ${{ matrix.artifact }}
           path: artifacts/bin
 
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+          architecture: arm64
+      - name: Download Python wheel and offline test dependencies
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-wheels-${{ matrix.target }}
+          path: artifacts/python-wheels
+
       - name: Delayed start
         if: matrix.startup_delay_seconds > 0
         shell: bash
@@ -305,6 +373,13 @@ jobs:
           bash scripts/ci/prepare-macos-host.sh \
             '${{ matrix.backend }}' "$GITHUB_WORKSPACE/artifacts/bin" 2>&1 |
             tee "$RUNNER_TEMP/mxc-ci.log"
+
+      - name: Test installed Python SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/ci/test-python-wheel.py --wheel-directory artifacts/python-wheels \
+            --offline --backend seatbelt --result "$RUNNER_TEMP/python-sdk-results.xml"
 
       - name: Run backend tests
         timeout-minutes: 60

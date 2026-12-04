@@ -1,0 +1,72 @@
+trigger: none
+pr: none
+name: $(SourceBranchName)_$(Date:yyyyMMdd)$(Rev:.r)
+
+parameters:
+- name: uploadServiceConnection
+  displayName: Approved Python package upload service connection
+  type: string
+- name: repositoryName
+  displayName: Repository name configured by the upload service connection
+  type: string
+
+resources:
+  repositories:
+  - repository: 1ESPipelineTemplates
+    type: git
+    name: 1ESPipelineTemplates/1ESPipelineTemplates
+    ref: refs/tags/release
+  pipelines:
+  - pipeline: MXC
+    source: MXC-Official-Build
+    trigger: none
+
+extends:
+  template: v1/1ES.Official.PipelineTemplate.yml@1ESPipelineTemplates
+  parameters:
+    pool:
+      name: Azure-Pipelines-1ESPT-ExDShared
+      image: windows-2022
+      os: windows
+    sdl:
+      sourceAnalysisPool:
+        name: Azure-Pipelines-1ESPT-ExDShared
+        image: windows-latest
+        os: windows
+    stages:
+    - stage: Publish_Python
+      variables:
+        release_environment: Production
+      jobs:
+      - job: PublishPython
+        displayName: Publish validated Python wheels
+        templateContext:
+          type: releaseJob
+          isProduction: true
+          inputs:
+          - input: pipelineArtifact
+            pipeline: MXC
+            artifactName: mxc-python-sdk-package
+            targetPath: $(Pipeline.Workspace)/python-release
+        steps:
+        - template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self
+        - task: UsePythonVersion@0
+          inputs:
+            versionSpec: '3.14'
+        - script: python -m pip install twine
+          displayName: Install Python publishing tool
+        - script: python check-python-release.py --directory .
+          workingDirectory: $(Pipeline.Workspace)/python-release
+          displayName: Validate package names, versions, and complete platform set
+        - task: TwineAuthenticate@1
+          inputs:
+            pythonUploadServiceConnection: ${{ parameters.uploadServiceConnection }}
+        - pwsh: |
+            $wheels = @(Get-ChildItem '$(Pipeline.Workspace)/python-release' -Filter '*.whl' |
+              Select-Object -ExpandProperty FullName)
+            python -m twine upload --non-interactive --config-file "$env:PYPIRC_PATH" `
+              --repository "$env:PYTHON_RELEASE_REPOSITORY" @wheels
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          env:
+            PYTHON_RELEASE_REPOSITORY: ${{ parameters.repositoryName }}
+          displayName: Publish using the approved service connection
