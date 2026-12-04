@@ -42,6 +42,10 @@ mod policy;
 #[cfg(target_os = "windows")]
 mod process;
 #[cfg(target_os = "windows")]
+mod process_legacy;
+#[cfg(target_os = "windows")]
+mod process_new;
+#[cfg(target_os = "windows")]
 mod process_options;
 #[cfg(target_os = "windows")]
 mod sandbox;

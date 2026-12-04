@@ -35,6 +35,7 @@ use super::pipe_relay::{
     create_relay_thread, drain_output_relays_within, OutputRelayDrain, PipeRelay,
 };
 use super::process::{ClosingProcess, StartedProcess};
+use super::process_legacy::StartedProcessLegacy;
 use super::process_options::{
     build_iso_process_options, with_service_timeout_grace, ProcessOptions,
 };
@@ -234,7 +235,7 @@ impl IsolationSessionManagerLegacy {
         &self,
         options: &ProcessOptions,
         logger: Option<&Logger>,
-    ) -> Result<StartedProcess, IsolationSessionError> {
+    ) -> Result<StartedProcessLegacy, IsolationSessionError> {
         let proc_options = build_iso_process_options(options)?;
 
         let result: IsoSessionProcessResult = owned_thread::wait_for(
@@ -265,7 +266,7 @@ impl IsolationSessionManagerLegacy {
             .Process()
             .map_err(|e| transport_err(op::RUN_PROCESS, "get Process failed", &e))?;
 
-        StartedProcess::new(process, AGENT_IDENTITY_MARKER, logger)
+        StartedProcessLegacy::new(process, AGENT_IDENTITY_MARKER, logger)
     }
 }
 
@@ -486,7 +487,7 @@ impl IsolationSessionManager for IsolationSessionManagerLegacy {
                 scope.stdin_canceller = canceller;
             }
 
-            let outcome = started.wait(options.timeout_ms, || scope.stop_stdin())?;
+            let outcome = started.wait(options.timeout_ms, &mut || scope.stop_stdin())?;
             scope.finish()?;
 
             Ok(outcome)
@@ -524,9 +525,9 @@ impl IsolationSessionManager for IsolationSessionManagerLegacy {
         // Read the handles before the closures take ownership. A zero means the
         // stream is genuinely absent, which is exactly the sentinel the
         // consumer already treats as "no stream".
-        let stdout = HANDLE(started.stdout as *mut std::ffi::c_void);
-        let stderr = HANDLE(started.stderr as *mut std::ffi::c_void);
-        let stdin = HANDLE(started.stdin as *mut std::ffi::c_void);
+        let stdout = HANDLE(started.stdout() as *mut std::ffi::c_void);
+        let stderr = HANDLE(started.stderr() as *mut std::ffi::c_void);
+        let stdin = HANDLE(started.stdin() as *mut std::ffi::c_void);
 
         // `IsoSessionProcess` answers `IAgileObject`, so the closures may hold it
         // on whatever thread runs them; the calls they make go through
@@ -607,7 +608,7 @@ impl<'a> RelayScope<'a> {
     /// Overall cap so a pathological one-byte-forever trickle still returns.
     const ABSOLUTE_CAP_MS: u64 = 60_000;
 
-    fn new(started: &'a StartedProcess, stop_event: HANDLE) -> Self {
+    fn new(started: &'a StartedProcessLegacy, stop_event: HANDLE) -> Self {
         Self {
             process: &started.process,
             close_lock: &started.close_lock,
