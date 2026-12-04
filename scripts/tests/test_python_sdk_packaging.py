@@ -1,0 +1,209 @@
+import importlib.util
+import struct
+import zipfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+package = load("python_package", "scripts/ci/package-python-sdk.py")
+release = load("python_release", "scripts/ci/check-python-release.py")
+versions = load("python_versions", "sdk/python/tools/sync_version.py")
+consumer = load("python_consumer", "scripts/ci/test-python-wheel.py")
+stage = load("python_stage", "sdk/python/tools/stage_runtime.py")
+
+
+def test_native_machine_validation_rejects_mislabeled_architecture(tmp_path):
+    library = tmp_path / "mxc_ffi.dll"
+    header = bytearray(128)
+    header[:2] = b"MZ"
+    struct.pack_into("<I", header, 60, 64)
+    header[64:68] = b"PE\0\0"
+    struct.pack_into("<H", header, 68, 0x8664)
+    library.write_bytes(header)
+    package.verify_machine(library, "x86_64-pc-windows-msvc")
+    with pytest.raises(ValueError, match="architecture"):
+        package.verify_machine(library, "aarch64-pc-windows-msvc")
+
+
+def test_staging_replaces_only_known_cross_platform_runtime_assets(
+    monkeypatch, tmp_path
+):
+    import sys
+    from types import SimpleNamespace
+
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    (source / "libmxc_ffi.so").write_bytes(b"linux-runtime")
+    (destination / "mxc_ffi.dll").write_bytes(b"old-windows-runtime")
+    (destination / "wslcsdk.dll").write_bytes(b"old-windows-dependency")
+    (destination / "unrelated.txt").write_text("keep")
+    monkeypatch.setattr(stage, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "stage_runtime.py",
+            "--native-dir",
+            str(source),
+            "--destination",
+            str(destination),
+        ],
+    )
+    stage.main()
+    assert (destination / "libmxc_ffi.so").read_bytes() == b"linux-runtime"
+    assert not (destination / "mxc_ffi.dll").exists()
+    assert not (destination / "wslcsdk.dll").exists()
+    assert (destination / "unrelated.txt").read_text() == "keep"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "",
+        '<testcase name="test_concrete_backend_modes[wslc]"><skipped/></testcase>',
+        '<testcase name="unrelated"/>',
+        '<testcase name="test_concrete_backend_modes[wslc]"/>',
+    ],
+)
+def test_required_lifecycle_gate_rejects_empty_skipped_or_partial_execution(
+    tmp_path, body
+):
+    report = tmp_path / "results.xml"
+    report.write_text(f"<testsuites><testsuite>{body}</testsuite></testsuites>")
+    with pytest.raises(RuntimeError, match="did not pass"):
+        consumer.verify_results(report, "wslc")
+
+
+def test_required_lifecycle_gate_accepts_both_required_public_api_scenarios(tmp_path):
+    report = tmp_path / "results.xml"
+    report.write_text(
+        '<testsuites><testsuite><testcase name="test_concrete_backend_modes[wslc]"/>'
+        '<testcase name="test_real_container_lifecycle[wslc]"/></testsuite></testsuites>',
+    )
+    consumer.verify_results(report, "wslc")
+
+
+def test_process_container_gate_requires_typed_async_and_dev_merged_scenarios(tmp_path):
+    report = tmp_path / "results.xml"
+    cases = ['<testcase name="test_concrete_backend_modes[processcontainer]"/>']
+    report.write_text(
+        "<testsuites><testsuite>" + "".join(cases) + "</testsuite></testsuites>"
+    )
+    with pytest.raises(RuntimeError, match="did not pass"):
+        consumer.verify_results(report, "processcontainer")
+    for name in (
+        "test_merged_pipes_preserve_stdin_write_order_and_eof",
+        "test_async_merged_pipes_return_combined_output",
+        "test_dev_merged_stdio_returns_one_ordered_output_pipe",
+    ):
+        cases.append(f'<testcase name="{name}"/>')
+    report.write_text(
+        "<testsuites><testsuite>" + "".join(cases) + "</testsuite></testsuites>"
+    )
+    consumer.verify_results(report, "processcontainer")
+
+
+def wheel(directory, platform, *, version="1.1.0", runtime=False):
+    normalized = "microsoft_mxc_nvx_runtime_win_amd64" if runtime else "microsoft_mxc"
+    project = normalized.replace("_", "-")
+    file = directory / f"{normalized}-{version}-py3-none-{platform}.whl"
+    with zipfile.ZipFile(file, "w") as archive:
+        archive.writestr(
+            f"{normalized}-{version}.dist-info/METADATA",
+            f"Metadata-Version: 2.4\nName: {project}\nVersion: {version}\n",
+        )
+        archive.writestr(
+            f"{normalized}-{version}.dist-info/WHEEL",
+            f"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: py3-none-{platform}\n",
+        )
+        if runtime:
+            archive.writestr(
+                "mxc_nvx_runtime/aci-edge-sandboxes/bundle-manifest.json", "{}"
+            )
+        else:
+            archive.writestr(f"mxc/_native/{release.PLATFORMS[platform]}", b"fixture")
+    return file
+
+
+def inventory(directory):
+    for platform in release.PLATFORMS:
+        wheel(directory, platform)
+    wheel(directory, "win_amd64", runtime=True)
+
+
+def test_release_requires_all_platforms_and_one_matching_version(tmp_path):
+    inventory(tmp_path)
+    assert release.verify(tmp_path) == "1.1.0"
+    next(tmp_path.glob("microsoft_mxc-*-py3-none-win_arm64.whl")).unlink()
+    with pytest.raises(ValueError, match="five"):
+        release.verify(tmp_path)
+    wheel(tmp_path, "win_arm64", version="1.2.0")
+    with pytest.raises(ValueError, match="version"):
+        release.verify(tmp_path)
+
+
+def test_release_rejects_optional_assets_in_base_wheel(tmp_path):
+    inventory(tmp_path)
+    file = next(tmp_path.glob("microsoft_mxc-*-py3-none-win_amd64.whl"))
+    with zipfile.ZipFile(file, "a") as archive:
+        archive.writestr("mxc/aci-edge-sandboxes/unexpected.dll", b"fixture")
+    with pytest.raises(ValueError, match="leaked"):
+        release.verify(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("product", "expected"),
+    [
+        ("1.2.3", "1.2.3"),
+        ("1.2.3-alpha", "1.2.3a0"),
+        ("1.2.3-alpha.2", "1.2.3a2"),
+        ("1.2.3-beta.1", "1.2.3b1"),
+        ("1.2.3-rc.3+Build-4", "1.2.3rc3+build.4"),
+    ],
+)
+def test_product_prereleases_map_to_python_package_versions(product, expected):
+    assert versions.package_version(product) == expected
+
+
+def test_python_ci_jobs_are_reachable_and_do_not_weaken_existing_gates():
+    def workflow(name):
+        return yaml.safe_load(
+            (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+        )
+
+    build = workflow("Build.yml")["jobs"]
+    scheduled = workflow("Validation.Tests.Scheduled.yml")["jobs"]
+    python = workflow("SDK.Python.Test.Job.yml")["jobs"]
+    assert build["sdk-python"]["needs"] == ["windows", "linux", "macos"]
+    assert "sdk-python" in scheduled["test-nightly"]["needs"]
+    assert "sdk-python" in scheduled["test-weekly"]["needs"]
+    assert {
+        row["target"] for row in python["wheels"]["strategy"]["matrix"]["include"]
+    } == (package.TARGETS.keys())
+    matrix = workflow("Validation.Tests.Matrix.Job.yml")["jobs"]
+    for family in ("windows", "linux", "macos"):
+        assert any(
+            step.get("name") == "Run backend tests" for step in matrix[family]["steps"]
+        )
+        assert any(
+            step.get("name") == "Test installed Python SDK"
+            for step in matrix[family]["steps"]
+        )
+    stages = yaml.safe_load(
+        (ROOT / ".azure-pipelines/templates/1ES.Build.Stages.yml").read_text(
+            encoding="utf-8"
+        )
+    )["stages"]
+    assert any(stage.get("stage") == "Python_SDK" for stage in stages)
