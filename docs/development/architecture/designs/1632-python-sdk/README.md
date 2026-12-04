@@ -43,6 +43,10 @@ error details remain available after native memory is freed.
 
 Provide captured execution, live standard streams, inherited stdio, PTY
 execution, and provision/start/execute/stop/deprovision with validation.
+Extended creation also supports `merged_pipes` on ProcessContainer: stdin
+remains writable, both outputs share `standard_output`, and `standard_error`
+is absent. Ordering follows writes to the shared pipe, not workload buffering.
+Other backends reject the mode before creating a container.
 Lifecycle capabilities remain backend-specific; Python introduces no no-op
 implementations. A container identifier is opaque and can be persisted.
 
@@ -61,7 +65,7 @@ WSLC's documented terminate/timeout container deletion behavior is unchanged.
 
 | Backend | Planned support | Required host features and checks | Discovery |
 | --- | --- | --- | --- |
-| ProcessContainer | Typed create-and-run, pipes and inherited stdio; no Python PTY | Windows PSEC capability probe | Native availability, tier, capabilities, warnings |
+| ProcessContainer | Typed create-and-run, separate/merged pipes and inherited stdio; no Python PTY | Windows PSEC capability probe | Native availability, tier, capabilities, warnings |
 | Bubblewrap | Typed create-and-run, pipes, inherited stdio and PTY | Linux namespaces and installed Bubblewrap | Native availability |
 | LXC | Typed create-and-run, pipes and PTY | Linux LXC installation and host privileges | Native availability |
 | Seatbelt | Typed create-and-run, pipes, inherited stdio and direct PTY | macOS Seatbelt | Native availability |

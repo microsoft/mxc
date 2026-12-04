@@ -69,6 +69,11 @@ class ContainerRequest:
 class RunOptions:
     telemetry: TelemetryConfig | None = None
 
+@dataclass(frozen=True, kw_only=True)
+class SpawnExtendedOptions:
+    telemetry: TelemetryConfig | None = None
+    stdio: Literal["pipes", "inherit", "merged_pipes"] = "pipes"
+
 def run(request: ContainerRequest, options: RunOptions | None = None) -> ExecutionResult: ...
 def spawn(request: ContainerRequest, options: SpawnOptions | None = None) -> MxcProcess: ...
 def spawn_with_extended_options(
@@ -181,6 +186,9 @@ versioned SDK surfaces; consent UI is supplied by the caller, not Python.
 
 - PTY/inherited-stdio differences are intentional and documented in the
   [backend support](README.md#execution-and-container-lifecycle-support).
+  `merged_pipes` mirrors Rust/.NET and the native C ABI on ProcessContainer;
+  Node V1 currently exposes only separate pipes and inherited streams.
+  The merged output is read from `standard_output`, with no `standard_error`.
 
 ## Compatibility and request mapping
 
