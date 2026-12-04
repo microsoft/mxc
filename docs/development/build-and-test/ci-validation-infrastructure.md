@@ -379,6 +379,10 @@ receiving a wrong lease duration, the regression requires another container to
 reserve an address, run its workload, and release its reservation without
 waiting for the first reservation's activation deadline.
 
+A network-manager fixture models a pending MAC rewrite for DHCP acquisition
+interfaces created without an explicit MAC address. The reservation must
+activate and the workload must run despite that host initialization behavior.
+
 The PR LXC workflow captures DHCP/ARP packets and samples published reservations,
 dnsmasq arguments and leases, container MAC/address settings, and host networking
 once per second during the Rust network suites. Packet capture uses two rotating
