@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import mxc.v1  # noqa: E402, F401
 from mxc._native import SIGNATURES  # noqa: E402
 
 
