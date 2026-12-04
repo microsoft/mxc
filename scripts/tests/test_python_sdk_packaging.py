@@ -280,13 +280,33 @@ def test_python_ci_jobs_are_reachable_and_do_not_weaken_existing_gates():
     } == (package.TARGETS.keys())
     matrix = workflow("Validation.Tests.Matrix.Job.yml")["jobs"]
     for family in ("windows", "linux", "macos"):
-        assert any(
-            step.get("name") == "Run backend tests" for step in matrix[family]["steps"]
+        steps = matrix[family]["steps"]
+        native = next(
+            index for index, step in enumerate(steps)
+            if step.get("name") == "Run backend tests"
         )
-        assert any(
-            step.get("name") == "Test installed Python SDK"
-            for step in matrix[family]["steps"]
+        setup = next(
+            index for index, step in enumerate(steps)
+            if step.get("uses", "").startswith("actions/setup-python@")
         )
+        download = next(
+            index for index, step in enumerate(steps)
+            if step.get("name") == "Download Python wheel and offline test dependencies"
+        )
+        python = next(
+            index for index, step in enumerate(steps)
+            if step.get("name") == "Test installed Python SDK"
+        )
+        assert native < setup < download < python, family
+        assert steps[native]["id"] == "native_tests"
+        for index in (setup, download, python):
+            condition = steps[index]["if"]
+            assert "always()" in condition and "!cancelled()" in condition
+            assert not steps[index].get("continue-on-error")
+        assert "steps.native_tests.outcome == 'success'" in steps[setup]["if"]
+        assert "steps.native_tests.outcome == 'failure'" in steps[setup]["if"]
+        assert "steps.python_setup.outcome == 'success'" in steps[download]["if"]
+        assert "steps.python_wheels.outcome == 'success'" in steps[python]["if"]
     stages = yaml.safe_load(
         (ROOT / ".azure-pipelines/templates/1ES.Build.Stages.yml").read_text(
             encoding="utf-8"

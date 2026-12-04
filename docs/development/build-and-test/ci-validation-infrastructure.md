@@ -27,6 +27,11 @@ execution and lifecycle cases must appear as passing JUnit cases; empty or
 all-skipped selections fail. No native compilation occurs on validation hosts.
 See the [Python runbook](python-sdk.md).
 
+Native backend preparation and tests run before Python-only setup, downloads,
+and validation. After successful prerequisites, Python validation still runs if
+the native test step fails. Python setup failures cannot suppress native suites;
+each suite's failure remains a job failure, and host cleanup runs afterward.
+
 - Validation tests **never build from source**. They download the artifacts
   produced by `Build.Windows.Job.yml` / `Build.Linux.Job.yml` /
   `Build.MacOS.Job.yml`, and for ProcessContainer, IsolationSession, WSLC,

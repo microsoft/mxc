@@ -111,7 +111,9 @@ stop is pending.
 - Scheduled GitHub validation reuses those wheels and offline dependencies
   in `Validation.Tests.Matrix.Job.yml`. ProcessContainer, IsolationSession,
   WSLC, Bubblewrap, LXC and Seatbelt hosts run required public Python scenarios.
-  Windows backend tests remain independent of Python test success.
+  Native backend tests run before Python-only setup. Python validation still
+  runs after native test failure when prerequisites succeeded; failures in
+  either suite remain failures of the job.
 
 - Azure: `Python_SDK` in `1ES.Build.Stages.yml` calls `SDK.Python.Job.yml` for
   quality, packaging, native consumers and the combined
