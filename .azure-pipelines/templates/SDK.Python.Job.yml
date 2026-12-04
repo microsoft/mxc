@@ -193,6 +193,7 @@ jobs:
       Get-ChildItem '$(Pipeline.Workspace)/python-wheels' -Recurse -Filter 'microsoft_mxc*.whl' |
         Copy-Item -Destination $destination
       Copy-Item scripts/ci/check-python-release.py $destination
+      Copy-Item sdk/python/requirements-ci.txt $destination
       python scripts/ci/check-python-release.py --directory $destination
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     displayName: Verify complete platform/version inventory

@@ -53,7 +53,7 @@ extends:
         - task: UsePythonVersion@0
           inputs:
             versionSpec: '3.14'
-        - script: python -m pip install twine
+        - script: python -m pip install -c "$(Pipeline.Workspace)/python-release/requirements-ci.txt" twine
           displayName: Install Python publishing tool
         - script: python check-python-release.py --directory .
           workingDirectory: $(Pipeline.Workspace)/python-release

@@ -313,3 +313,29 @@ def test_python_ci_jobs_are_reachable_and_do_not_weaken_existing_gates():
         )
     )["stages"]
     assert any(stage.get("stage") == "Python_SDK" for stage in stages)
+
+
+def test_release_publisher_uses_constraints_from_its_validated_payload():
+    template = yaml.safe_load(
+        (ROOT / ".azure-pipelines/templates/SDK.Python.Job.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assembly = next(
+        job for job in template["jobs"]
+        if job.get("job") == "assemble_python_release"
+    )
+    scripts = "\n".join(step.get("pwsh", "") for step in assembly["steps"])
+    assert "Copy-Item sdk/python/requirements-ci.txt $destination" in scripts
+    publication = yaml.safe_load(
+        (ROOT / ".azure-pipelines/1ES.Release.Python.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = publication["extends"]["parameters"]["stages"][0]["jobs"][0]["steps"]
+    install = next(
+        step["script"] for step in steps
+        if step.get("displayName") == "Install Python publishing tool"
+    )
+    assert "pip install -c" in install
+    assert "$(Pipeline.Workspace)/python-release/requirements-ci.txt" in install

@@ -134,6 +134,7 @@ match the SDK. It does not grant experimental authorization.
 separate runtime wheel, and one consistent package version. The manually
 queued `1ES.Release.Python.yml` consumes only the official build payload and
 uses the existing successful-source-build/tag gate before uploading.
+Publishing tools are installed using the constraints included in that payload.
 Maintainers must configure PyPI project ownership and an approved
 `TwineAuthenticate` upload service connection, then supply that connection and
 its repository name when queuing the release. There is no embedded credential,
