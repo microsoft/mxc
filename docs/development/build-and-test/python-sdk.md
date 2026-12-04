@@ -91,6 +91,9 @@ without copying Python sources or the checkout's pytest configuration.
 It removes native/source overrides and asserts that imports come from the
 installed environment. It also removes the packaged native library in a
 separate process and requires a loading failure.
+Consumer subprocesses use a 10-second WSLC daemon idle timeout and one-second
+polling so warm daemons release installed files before temporary-directory
+cleanup. These settings do not change the parent process or production defaults.
 
 Required lanes inspect JUnit cases, not just exit status: empty, skipped,
 failed, or renamed required scenarios fail. Tests exercise captured execution,

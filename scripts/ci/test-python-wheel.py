@@ -85,6 +85,8 @@ def main() -> None:
     env = dict(os.environ)
     for key in ("PYTHONPATH", "MXC_FFI_DIR", "MXC_BIN_DIR"):
         env.pop(key, None)
+    env["MXC_WSLC_DAEMON_IDLE_TIMEOUT_SECS"] = "10"
+    env["MXC_WSLC_DAEMON_IDLE_POLL_SECS"] = "1"
     backend = "processcontainer" if args.backend == "process" else args.backend
     if backend:
         env["MXC_PYTHON_BACKEND"] = backend

@@ -2,7 +2,9 @@ import ast
 import importlib.util
 import struct
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -63,6 +65,44 @@ def test_reference_preserves_async_methods_and_context_manager_protocol():
         and method.body[0].value.value is Ellipsis
         for method in methods.values()
     )
+
+
+def test_consumer_shortens_daemon_idle_before_starting_any_subprocess(
+    monkeypatch, tmp_path
+):
+    import os
+    import sys
+
+    wheels, root = tmp_path / "wheels", tmp_path / "consumer"
+    wheels.mkdir()
+    root.mkdir()
+    (wheels / "microsoft_mxc-1.2.0-py3-none-win_amd64.whl").touch()
+    timeout = "MXC_WSLC_DAEMON_IDLE_TIMEOUT_SECS"
+    poll = "MXC_WSLC_DAEMON_IDLE_POLL_SECS"
+    monkeypatch.setenv(timeout, "300")
+    monkeypatch.setenv(poll, "15")
+    monkeypatch.setattr(
+        sys, "argv",
+        ["test-python-wheel.py", "--wheel-directory", str(wheels), "--backend", "wslc"],
+    )
+    monkeypatch.setattr(consumer, "consumer_directory", lambda: nullcontext(root))
+    monkeypatch.setattr(
+        consumer.venv, "EnvBuilder",
+        lambda **kwargs: SimpleNamespace(create=lambda path: None),
+    )
+
+    class BeforeNativeCode(Exception):
+        pass
+
+    def run(command, **options):
+        environment = options["env"]
+        assert int(environment[timeout]) + int(environment[poll]) < 30
+        assert os.environ[timeout] == "300" and os.environ[poll] == "15"
+        raise BeforeNativeCode
+
+    monkeypatch.setattr(consumer.subprocess, "run", run)
+    with pytest.raises(BeforeNativeCode):
+        consumer.main()
 
 
 def test_native_machine_validation_rejects_mislabeled_architecture(tmp_path):
