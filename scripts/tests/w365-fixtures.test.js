@@ -359,7 +359,7 @@ test("Windows consumers retain compiled dependencies under separate test-variant
   ]) {
     const workflow = readFileSync(join(root, ".github", "workflows", file), "utf8");
     const cache = workflow.match(
-      /      - uses: Swatinem\/rust-cache@[^\r\n]+\r?\n([\s\S]*?)(?=\r?\n      - name:)/
+      /      - uses: \.\/\.github\/actions\/rust-cache\r?\n([\s\S]*?)(?=\r?\n      - name:)/
     );
     assert.ok(cache, file);
     assert.match(cache[1], /workspaces: src -> target/);
@@ -384,7 +384,8 @@ test("cached Windows producers regenerate Hyperlight assets after restore and be
     assert.equal(cleanup[1],
       "cargo clean --release --target ${{ matrix.target }} -p hyperlight-host");
     const position = workflow.indexOf(cleanup[0]);
-    assert.ok(workflow.lastIndexOf("uses: Swatinem/rust-cache") < position, file);
+    const cache = workflow.lastIndexOf("uses: ./.github/actions/rust-cache");
+    assert.ok(cache >= 0 && cache < position, file);
     assert.ok(workflow.indexOf(`      - name: ${buildName}`) > position, file);
   }
 });
