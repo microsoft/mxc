@@ -19,7 +19,10 @@ mkdir -p "$TESTDIR/ro" "$TESTDIR/rw" "$TESTDIR/denied" "$TESTDIR/rw/nested" "$TE
 echo "FS_SECRET_CONTENT" >"$TESTDIR/ro/secret.txt"
 echo "FS_SECRET_CONTENT" >"$TESTDIR/denied/secret.txt"
 echo "FS_SECRET_CONTENT" >"$TESTDIR/rw/nested/secret.txt"
-ln "$TESTDIR/denied/secret.txt" "$TESTDIR/alias/secret-link.txt"
+ln "$TESTDIR/denied/secret.txt" "$TESTDIR/alias/secret-link.txt" ||
+    fail "could not create the hard-link alias fixture"
+[ "$(stat -f '%d:%i' "$TESTDIR/denied/secret.txt")" = "$(stat -f '%d:%i' "$TESTDIR/alias/secret-link.txt")" ] ||
+    fail "the hard-link alias fixture is not the denied file"
 chmod -R a+rX "$TESTDIR"
 # The SIP probe's discretionary-permission control: granted by the profile,
 # refused by the mode.
@@ -73,13 +76,33 @@ expect_absent "a denied path cannot be renamed out of its subtree" "FS_DENIED_RE
 pass "the denied subtree is unchanged on the host"
 
 # A listed hard link to a denied file is the same file, so it is denied too,
-# however the denied path is spelled.
-for denied in "$TESTDIR/denied/secret.txt" "~/denied/secret.txt"; do
-    HOME="$TESTDIR" run_config "$(render seatbelt_fs_denied_hard_link_alias.json TESTDIR "$TESTDIR" DENIED_SECRET "$denied")"
-    expect_marker "the hard-link alias probe ran ($denied)" "FS_PROBE_DONE"
-    expect_absent "a hard link to a denied file is unreadable ($denied)" "FS_ALIAS_READ_SUCCEEDED"
-    expect_absent "a hard link to a denied file leaks no content ($denied)" "FS_SECRET_CONTENT"
+# whichever list names it and however the denied path is spelled.
+alias_as_readwrite='config["filesystem"]["readwritePaths"] = config["filesystem"].pop("readonlyPaths")'
+
+# Control: without the deny, the same workload reads and writes the alias.
+config="$(render seatbelt_fs_denied_hard_link_alias.json TESTDIR "$TESTDIR" DENIED_SECRET "")"
+edit_config "$config" "$alias_as_readwrite; del config['filesystem']['deniedPaths']"
+run_config "$config"
+expect_ok "without the deny, a hard-link alias is readable" "FS_ALIAS_READ_SUCCEEDED"
+expect_marker "without the deny, a hard-link alias is writable" "FS_ALIAS_WRITE_SUCCEEDED"
+grep -q FS_ALIAS_WRITTEN "$TESTDIR/denied/secret.txt" ||
+    fail "the control write did not reach the aliased file"
+echo "FS_SECRET_CONTENT" >"$TESTDIR/denied/secret.txt"
+
+for list in readonlyPaths readwritePaths; do
+    for denied in "$TESTDIR/denied/secret.txt" "~/denied/secret.txt"; do
+        config="$(render seatbelt_fs_denied_hard_link_alias.json TESTDIR "$TESTDIR" DENIED_SECRET "$denied")"
+        [ "$list" = readonlyPaths ] || edit_config "$config" "$alias_as_readwrite"
+        HOME="$TESTDIR" run_config "$config"
+        expect_marker "the hard-link alias probe ran ($list, $denied)" "FS_PROBE_DONE"
+        expect_absent "a hard link to a denied file is unreadable ($list, $denied)" "FS_ALIAS_READ_SUCCEEDED"
+        expect_absent "a hard link to a denied file leaks no content ($list, $denied)" "FS_SECRET_CONTENT"
+        expect_absent "a hard link to a denied file is not writable ($list, $denied)" "FS_ALIAS_WRITE_SUCCEEDED"
+    done
 done
+[ "$(cat "$TESTDIR/denied/secret.txt")" = "FS_SECRET_CONTENT" ] ||
+    fail "a denied file was modified through its hard-link alias"
+pass "a denied file is unchanged after the hard-link alias probes"
 
 run_config "$(render seatbelt_fs_ungranted_denied.json TESTDIR "$TESTDIR")"
 expect_marker "the ungranted-read probe ran" "FS_PROBE_DONE"

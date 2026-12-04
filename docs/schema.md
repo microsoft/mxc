@@ -525,14 +525,15 @@ child, remove its grant or add the child itself to `deniedPaths`.
 
 #### Filesystem probe timeouts
 
-Bubblewrap, LXC, and WSLC check filesystem policy just before enforcement.
-Listed aliases of the same object are tightened to the most restrictive intent
-(`denied` > `readonly` > `readwrite`), then delegation checks require read access
-for read-only grants and read/write access for writable grants. Missing paths
-are skipped; other access-check failures reject the request. Object identities
-that cannot be determined reject the request when denied paths are present,
-and otherwise produce a warning. These checks do not eliminate races between
-validation and mounting.
+Bubblewrap, LXC, WSLC, and Seatbelt check filesystem policy just before
+enforcement. Listed aliases of the same object are tightened to the most
+restrictive intent (`denied` > `readonly` > `readwrite`). Bubblewrap, LXC, and
+WSLC then run delegation checks that require read access for read-only grants
+and read/write access for writable grants. Missing paths are skipped; other
+access-check failures reject the request. Object identities that cannot be
+determined reject the request when denied paths are present, and otherwise
+produce a warning. These checks do not eliminate races between validation and
+mounting.
 
 Each policy-path probe has a **five-second deadline**, including time waiting
 for a worker. This also covers the parser's advisory existence probes on all

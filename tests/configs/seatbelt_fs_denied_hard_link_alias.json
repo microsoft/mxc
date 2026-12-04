@@ -3,7 +3,7 @@
     "version": "1.0.0",
     "containment": "seatbelt",
     "process": {
-        "commandLine": "(cat {{TESTDIR}}/alias/secret-link.txt 2>/dev/null && echo FS_ALIAS_READ_SUCCEEDED); echo FS_PROBE_DONE",
+        "commandLine": "(cat {{TESTDIR}}/alias/secret-link.txt 2>/dev/null && echo FS_ALIAS_READ_SUCCEEDED); ( (echo FS_ALIAS_WRITTEN >>{{TESTDIR}}/alias/secret-link.txt) 2>/dev/null && echo FS_ALIAS_WRITE_SUCCEEDED); echo FS_PROBE_DONE",
         "timeout": 10000
     },
     "filesystem": {
