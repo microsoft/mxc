@@ -22,10 +22,15 @@ The Rust V1 `spawn_with_extended_options` and
 `SpawnStdio::MergedPipes`. The C ABI uses
 `mxc_spawn_extended_json` with `MXC_SPAWN_STDIO_MERGED_PIPES` (`2`).
 Both child output handles refer to one pipe, read as stdout; stderr is absent.
+The child handles are independently owned: closing stdout does not close
+stderr, and closing stderr does not close stdout.
 Stdin and container cleanup responsibilities are unchanged. This mode needs
 only the normal ProcessContainer prerequisites above, not a newer PSEC API.
-Other backends reject it before container creation. The .NET and Node V1
-stdio options remain separate pipes or inherited streams.
+The .NET V1 `SpawnWithExtendedOptions` and
+`V1.Dev.MxcContainer.SpawnWithExtendedOptionsJson` accept
+`SpawnStdio.MergedPipes`, returning combined output through `StandardOutput`
+and null `StandardError`. Other backends reject it before container creation.
+Node V1 stdio options remain separate pipes or inherited streams.
 
 ## Learning Mode capture compatibility
 

@@ -361,6 +361,7 @@ $requiredProcessContainerTests = @(
     'dev_json_processcontainer_policy_feedback_restricts_current_request'
     'inherited_stdio_processcontainer_uses_caller_stdio'
     'merged_pipes_processcontainer_preserves_order_and_stdin_eof'
+    'merged_pipes_processcontainer_keeps_other_output_handle_open'
 )
 foreach ($test in $requiredProcessContainerTests) {
     Assert-Discovery "ProcessContainer $test" "(?m)^${test}: test\r?$" {
@@ -382,6 +383,9 @@ Assert-Discovery '.NET streaming tests' 'MxcProcessTests\.Streaming_WritesStdin_
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
 }
 Assert-Discovery '.NET native merged-pipes test' 'MxcProcessTests\.NativeMergedPipes_PreservesOrderAndStdinEof' {
+    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
+}
+Assert-Discovery '.NET public merged-pipes test' 'MxcProcessTests\.SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
 }
 Assert-Discovery '.NET exact-JSON creation tests' 'MxcProcessTests\.DevJson_CapturesOutputAndStreamsInput' {

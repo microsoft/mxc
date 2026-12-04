@@ -245,6 +245,7 @@ public static class MxcContainer
     {
         var (request, timeout) = DevJsonRequest.Prepare(json, nameof(SpawnWithExtendedOptionsJson));
         var waitClosesUntakenStdin = DevJsonRequest.TargetsWslc(request);
+        var stdio = (options?.Stdio ?? SpawnStdio.Pipes).ToNative();
         unsafe
         {
             fixed (byte* requestPtr = request)
@@ -254,7 +255,7 @@ public static class MxcContainer
                 var status = NativeMethods.mxc_spawn_extended_json(
                     requestPtr,
                     options?.Experimental == true ? 1 : 0,
-                    (int)(options?.Stdio ?? SpawnStdio.Pipes),
+                    stdio,
                     &handle,
                     &error);
                 if (status != (int)ErrorCode.Success)

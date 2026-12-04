@@ -55,16 +55,19 @@ try {
     )
     foreach ($case in 'complete', 'missing-class', 'missing-method', 'skipped-native',
         'missing-native-large', 'missing-native-duplicate', 'unrelated-skipped', 'skipped-streaming',
-        'unrelated-streaming-skipped', 'missing-merged', 'skipped-merged', 'failed-merged') {
+        'unrelated-streaming-skipped', 'missing-merged', 'skipped-merged', 'failed-merged',
+        'missing-managed-merged', 'skipped-managed-merged', 'failed-managed-merged') {
         $streamingResult = if ($case -eq 'skipped-streaming') { 'Skip' } else { 'Pass' }
         $rows = @("<test type='Ns.MxcProcessTests' method='DevJson_CapturesOutputAndStreamsInput' result='$streamingResult'/>")
-        if ($case -ne 'missing-merged') {
-            $mergedResult = switch ($case) {
-                'skipped-merged' { 'Skip' }
-                'failed-merged' { 'Fail' }
-                default { 'Pass' }
-            }
-            $rows += "<test type='Ns.MxcProcessTests' method='NativeMergedPipes_PreservesOrderAndStdinEof' result='$mergedResult'/>"
+        foreach ($merged in @(
+            @{ Method = 'NativeMergedPipes_PreservesOrderAndStdinEof'; Case = 'merged' },
+            @{ Method = 'SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof'; Case = 'managed-merged' }
+        )) {
+            if ($case -eq "missing-$($merged.Case)") { continue }
+            $mergedResult = if ($case -eq "skipped-$($merged.Case)") { 'Skip' }
+            elseif ($case -eq "failed-$($merged.Case)") { 'Fail' }
+            else { 'Pass' }
+            $rows += "<test type='Ns.MxcProcessTests' method='$($merged.Method)' result='$mergedResult'/>"
         }
         if ($case -eq 'unrelated-streaming-skipped') {
             $rows += "<test type='Ns.MxcProcessTests' method='AnotherStreamingTest' result='Skip'/>"
@@ -93,6 +96,7 @@ try {
             '<assemblies><assembly><collection>' + ($rows -join '') + '</collection></assembly></assemblies>')
         $failure = Get-XunitSuiteFailure -ResultXml $xunit -Classes 'MxcProcessTests' -RejectSkipped `
             -RequiredMethods @('DevJson_CapturesOutputAndStreamsInput',
+                'SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof',
                 'NativeMergedPipes_PreservesOrderAndStdinEof')
         if (-not $failure) {
             $failure = Get-XunitSuiteFailure -ResultXml $xunit -Classes 'DevEntryPointTests' `

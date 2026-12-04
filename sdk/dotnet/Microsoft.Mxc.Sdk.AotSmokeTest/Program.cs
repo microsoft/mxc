@@ -233,6 +233,12 @@ CheckRoundTrip(new Dev.PtyJsonOptions { Experimental = true, Size = initialPtySi
 CheckRoundTrip(new Dev.SpawnExtendedJsonOptions { Experimental = true, Stdio = SpawnStdio.Inherit },
     x => x.Experimental && x.Stdio == SpawnStdio.Inherit,
     "dev extended spawn options experimental authorization and stdio");
+CheckRoundTrip(new Dev.SpawnExtendedJsonOptions { Stdio = SpawnStdio.MergedPipes },
+    x => !x.Experimental && x.Stdio == SpawnStdio.MergedPipes,
+    "dev extended spawn options with merged pipes");
+CheckRoundTrip(new SpawnExtendedOptions { Stdio = SpawnStdio.MergedPipes },
+    x => x.Stdio == SpawnStdio.MergedPipes,
+    "extended spawn options with merged pipes");
 CheckRoundTrip(new TelemetryConfig(), x => x.Enabled is null, "omitted telemetry enabled");
 CheckRoundTrip(new TelemetryConfig { Enabled = false }, x => x.Enabled == false, "explicit disabled telemetry");
 foreach (var enabled in new bool?[] { null, true, false })

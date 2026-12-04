@@ -307,7 +307,10 @@ stdin, stdout, and stderr and supports ProcessContainer, Bubblewrap, and Seatbel
 and a shared stdout/stderr pipe read through `take_stdout()`; `take_stderr()`
 returns `None`. This is a launch option, not an MXC request JSON field, and
 works with every supported ProcessContainer request contract. Other backends
-return `ErrorCode::UnsupportedContainment` before creating a container.
+are rejected before creating a container. Experimental authorization is checked
+before stdio support: an experimental backend without opt-in returns
+`ErrorCode::BackendUnavailable`; otherwise an unsupported backend returns
+`ErrorCode::UnsupportedContainment`.
 
 Captured existing-container execution closes unused stdin automatically.
 With live execution, drop any stdin writer you take when the workload needs EOF.

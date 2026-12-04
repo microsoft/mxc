@@ -256,6 +256,99 @@ fn merged_pipes_processcontainer_preserves_order_and_stdin_eof() {
 
 #[test]
 #[ignore = "requires a PSEC-capable Windows host"]
+fn merged_pipes_processcontainer_keeps_other_output_handle_open() {
+    use mxc_sdk::v1::{spawn_with_extended_options, SpawnExtendedOptions, SpawnStdio};
+    use std::io::Read;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::WriteFile;
+    use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+
+    const CHILD: &str = "MXC_MERGED_PIPES_CLOSE_CHILD";
+    const MARKER: &[u8] = b"SURVIVING_OUTPUT_HANDLE\r\n";
+    if let Ok(closed) = std::env::var(CHILD) {
+        let (close, keep) = if closed == "stdout" {
+            (STD_OUTPUT_HANDLE, STD_ERROR_HANDLE)
+        } else {
+            assert_eq!(closed, "stderr");
+            (STD_ERROR_HANDLE, STD_OUTPUT_HANDLE)
+        };
+        // SAFETY: These are this fixture process's inherited standard handles.
+        // It exits immediately after closing one and writing through the other.
+        unsafe {
+            let close = GetStdHandle(close).expect("handle to close");
+            let keep = GetStdHandle(keep).expect("surviving handle");
+            assert_ne!(close, keep, "output handles must be independently owned");
+            CloseHandle(close).expect("close output handle");
+            let mut written = 0;
+            WriteFile(keep, Some(MARKER), Some(&mut written), None)
+                .expect("other output handle must remain writable");
+            assert_eq!(written as usize, MARKER.len());
+        }
+        std::process::exit(7);
+    }
+
+    let executable = std::env::current_exe().expect("test executable");
+    let workspace = tempfile::tempdir().expect("workspace");
+    for closed in ["stdout", "stderr"] {
+        let request = ContainerRequest {
+            containment: Containment::ProcessContainer(ProcessContainerConfig::default()),
+            working_directory: Some(workspace.path().to_string_lossy().into_owned()),
+            filesystem: Some(FilesystemPolicy {
+                readwrite_paths: vec![workspace.path().to_string_lossy().into_owned()],
+                readonly_paths: vec![
+                    std::env::var("SystemRoot").expect("Windows directory"),
+                    executable
+                        .parent()
+                        .expect("test directory")
+                        .to_string_lossy()
+                        .into_owned(),
+                ],
+                ..Default::default()
+            }),
+            environment: Some(vec![(CHILD.into(), closed.into())]),
+            inherit_default_environment: Some(true),
+            // The test executable imports shell32, which needs UI initialization.
+            ui: Some(mxc_sdk::v1::policy::UiPolicy {
+                disable: false,
+                ..Default::default()
+            }),
+            timeout_ms: Some(30_000),
+            ..ContainerRequest::new(format!(
+                "\"{}\" --exact merged_pipes_processcontainer_keeps_other_output_handle_open \
+                 --ignored --nocapture --test-threads=1",
+                executable.display()
+            ))
+        };
+        let mut options = SpawnExtendedOptions::default();
+        options.stdio = SpawnStdio::MergedPipes;
+        let mut process = spawn_with_extended_options(request, options).expect("spawn fixture");
+        drop(process.take_stdin());
+        assert!(process.take_stderr().is_none());
+        let mut stdout = process.take_stdout().expect("merged stdout");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = String::new();
+            let result = stdout.read_to_string(&mut output).map(|_| output);
+            let _ = sender.send(result);
+        });
+        let output = receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("output EOF before waiting for or dropping the sandbox")
+            .expect("read combined output");
+        assert_eq!(
+            process.wait().expect("wait"),
+            WaitResult::Exited(7),
+            "{closed}: {output}"
+        );
+        assert!(
+            output.contains("SURVIVING_OUTPUT_HANDLE"),
+            "{closed}: {output}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a PSEC-capable Windows host"]
 fn dev_json_processcontainer_capture_and_pipes() {
     use mxc_sdk::v1::dev::{self, JsonOptions};
     use std::io::{Read, Write};

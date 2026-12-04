@@ -797,8 +797,13 @@ pub enum SpawnStdio {
 stdout and stderr share one pipe. `MxcProcess::take_stdout()` reads that pipe;
 `take_stderr()` returns `None`. Output follows the order of writes to the
 shared pipe, not the order of application calls that may buffer output.
-Other backends return `ErrorCode::UnsupportedContainment` before creating a
-container. Unlike PTY output, this is an ordinary pipe with no terminal processing.
+Other backends are rejected before creating a container. JSON calls check
+experimental authorization before stdio support: an experimental backend without
+opt-in returns `ErrorCode::BackendUnavailable`; otherwise an unsupported backend
+returns `ErrorCode::UnsupportedContainment`.
+Unlike PTY output, this is an ordinary pipe with no terminal processing.
+The .NET V1 SDK exposes the same mode as `SpawnStdio.MergedPipes`; Node V1
+stdio options remain separate pipes or inherited streams.
 
 
 ## `mxc_sdk::v1::SpawnExtendedOptions`

@@ -17,14 +17,15 @@ use crate::learning_mode_windows::{
     EtlDenialAnalyzer, LearningModeApi, LearningModeError, LearningModeTraceSources,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_CALL_NOT_IMPLEMENTED, E_NOTIMPL, HANDLE,
-    HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, GetLastError, SetHandleInformation, DUPLICATE_SAME_ACCESS,
+    ERROR_CALL_NOT_IMPLEMENTED, E_NOTIMPL, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    CreateProcessW, GetCurrentProcess, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
     EXTENDED_STARTUPINFO_PRESENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOW,
 };
@@ -781,10 +782,30 @@ impl BaseContainerRunner {
                 };
                 h_stdin = stdin_read.get();
                 h_stdout = stdout_write.get();
-                // Merged: one pipe carries both streams, so the caller reads
-                // them in the order the child wrote them.
+                // Share the pipe, not the handle: the child may close either
+                // output handle while continuing to write through the other.
                 let stderr_read = if stdio == StdioMode::MergedPipes {
-                    h_stderr = h_stdout;
+                    let mut duplicate = HANDLE::default();
+                    // SAFETY: stdout_write keeps the source live, and duplicate
+                    // receives a new inheritable handle owned below.
+                    if let Err(e) = unsafe {
+                        DuplicateHandle(
+                            GetCurrentProcess(),
+                            h_stdout,
+                            GetCurrentProcess(),
+                            &mut duplicate,
+                            0,
+                            true,
+                            DUPLICATE_SAME_ACCESS,
+                        )
+                    } {
+                        return Err(ScriptResponse::error(&format!(
+                            "stderr pipe duplication: {e}"
+                        )));
+                    }
+                    let stderr_write = OwnedHandle::new(duplicate);
+                    h_stderr = stderr_write.get();
+                    capture_child_ends.push(stderr_write);
                     None
                 } else {
                     let (stderr_read, stderr_write) = match create_std_pipes(true) {
