@@ -13,6 +13,7 @@ use mxc_sdk::mxc_common;
 #[allow(dead_code)]
 #[path = "../../src/core/mxc_common/config_deserialize.rs"]
 mod config_deserialize;
+#[allow(dead_code)]
 #[path = "../../src/core/mxc_common/filesystem_probe.rs"]
 mod filesystem_probe;
 #[path = "../../src/core/mxc_common/module_lifetime.rs"]
@@ -21,6 +22,8 @@ mod module_lifetime;
 #[allow(dead_code)]
 #[path = "../../src/core/mxc_common/process_util.rs"]
 mod process_util;
+#[path = "../../src/core/mxc_common/worker_gate.rs"]
+mod worker_gate;
 
 #[no_mangle]
 unsafe extern "C" fn timed_out_worker(state: *const AtomicU8) -> bool {

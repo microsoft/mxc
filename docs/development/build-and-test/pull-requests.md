@@ -13,6 +13,42 @@ versioning, repository-consistency, and SDK jobs. Repository consistency also
 checks that `mxc-sdk` is the only Rust release crate and has a valid package
 name, version, description, repository, and license.
 
+`Build.Windows.Shared.Job.yml` builds Windows production binaries once per
+native architecture. Artifact validation and `Test.Windows.Job.yml` reuse its
+same-run Cargo snapshots in parallel. The unfiltered release workspace suites
+build their module-lifetime fixture, require its DLL and PDB, then run the
+x64-only minimal-feature NVX gate. Production failures, cancellations and skips
+fail the workspace aggregate, including reruns with retained artifacts.
+See [shared Windows builds](ci-validation-infrastructure.md#shared-windows-builds)
+for cache ownership, snapshot validation and local checks.
+
+Telemetry-component checks run alongside artifact validation after production.
+`windows / Windows validation` requires both artifact and telemetry validation
+before npm packaging or scheduled backend validation. Packaging does not wait
+for workspace or W365 fixture suites; those have separate required checks.
+
+Native W365 TLS fixtures run independently on Windows, Linux and macOS.
+`W365.Node.Fixture.Build.Job.yml` also builds one isolated Windows DLL for both
+Node 24 and 26 integration lanes. Each runs the complete fixture and rejects an
+unsuccessful producer; Unix lanes build their own fixtures. See
+[offline TLS fixtures](ci-validation-infrastructure.md#offline-tls-fixtures)
+for coverage, isolation, prerequisites and failure remedies.
+
+### Required status checks
+
+Merge workflow definitions before updating the repository ruleset. Require
+these aggregate checks alongside the existing required checks:
+
+- `windows-build / Shared Windows build`
+- `windows / Windows validation`
+- `windows-workspace-tests / Windows workspace tests`
+- `w365-fixture-tests / W365 fixtures`
+
+Until that update, a failed independent suite can fail the workflow without
+being independently merge-blocking.
+
+### Host-only validation
+
 Windows builds first run host-only regression checks for loopback command
 quoting and native-process output capture. These verify direct and
 shell-wrapped launches, normal stdout/stderr capture, and prompt failure when
@@ -21,12 +57,22 @@ regressions also reject empty selections and skipped SDK streaming cases.
 These checks do not require PSEC; scheduled ProcessContainer hosts execute the
 prebuilt public SDK streaming tests from the Windows SDK test bundle.
 
+The MicroVM infrastructure suite also packs real npm fixture archives and
+checks their file lists and contents. It invokes the configured npm CLI
+directly, resolving the Windows shim's prefix once rather than for every pack.
+Each pack retains a 30-second subprocess budget, including initial resolution,
+and failures report npm timing output. The watchdog owns the npm process,
+not an intermediate command shell.
+
 ### Telemetry component build checks
 
-The Windows workflow also runs a separate `Telemetry component` check on native
-x64 and arm64 hosts. It checks that the default release build loads the bundled
-signed DLL, an empty component path builds without routing, and a tampered DLL
-fails Authenticode verification. Each failure fails the check.
+`Build.Windows.Job.yml` runs native x64/ARM64 telemetry-component jobs alongside
+artifact validation after shared production. They verify bundled signed-DLL
+loading, empty-path builds and rejection of tampered DLLs, then run default-feature
+release consent/policy suites once per architecture. The final
+`windows / Windows validation` aggregate requires both telemetry and artifact
+success, including rejection of failed, cancelled or skipped dependencies.
+Telemetry checks are named `windows / Telemetry component (<arch>)`.
 
 Run locally on Windows from the repository root:
 
@@ -51,7 +97,9 @@ then closes its library handle, releases the blocked operation, and checks that
 the worker can finish. Removing the probe's module pin must fail this regression.
 It runs in a subprocess so an unload
 regression cannot crash the test runner. The full native Cargo test suites also
-build the fixture example and run this test on Windows and macOS. Both Linux
+run this test in the independent Windows workspace suites and the macOS build.
+Windows builds the fixture as part of its full workspace suite; macOS builds it
+before its suite. Both Linux
 matrix lanes explicitly build the fixture and run the test in their release
 profile with the lane's target.
 
@@ -103,7 +151,8 @@ calls the platform and backend discovery APIs without `MXC_FFI_DIR` and checks
 that its managed SDK assembly matches the package asset for its target
 framework. An unsupported-host result is valid; native loading, interop, and
 deserialization exceptions still fail the check. These package checks do not
-require an available containment backend.
+require an available containment backend. Each consumer also checks that
+execution fails when its packaged native library is removed.
 
 From `sdk/dotnet`, run:
 
@@ -122,8 +171,9 @@ First build the solution as above to restore its dependencies. The script
 packs the SDK in Release configuration, runs both temporary consumers, and
 removes their isolated package caches and output afterward. Use
 `-Configuration Debug` to pack a Debug build instead. It temporarily clears
-`MXC_FFI_DIR` and restores the caller's value when finished. Both .NET 8 and
-.NET 10 runtimes must be installed.
+`MXC_FFI_DIR` and restores the caller's value when finished. The temporary
+directory must be outside a checkout. Both .NET 8 and .NET 10 runtimes must be
+installed.
 
 ### Local Node SDK package validation
 
@@ -137,6 +187,9 @@ The integration jobs install a packed SDK rather than building `sdk/node/dist`
 in the checkout. Test-only private type imports must resolve from the installed
 package, matching the runtime helpers. The isolated check prevents local
 checkout build output from hiding missing package imports.
+
+The Windows Node SDK integration jobs run Node.js 24.21.0 and 26.13.0 in
+both GitHub Actions and Azure Pipelines.
 
 ### Linux LXC dispatch coverage
 
@@ -164,6 +217,13 @@ The Linux .NET SDK job also installs Bubblewrap and strictly runs
 backend availability gate turns a missing Bubblewrap prerequisite into a
 failure, and the exact-method filter plus result-count check ensures the
 regression itself ran and passed.
+
+### WSLC gateway image
+
+`wslc-gateway-image-check` rebuilds the committed WSLC gateway images on
+Windows x64 and fails if they don't match the source. Regenerate them with
+`scripts/build-wslc-gateway-image.ps1`; see
+[WSLC gateway image](wslc-gateway-image.md).
 
 ### Local Windows SDK proxy checks
 

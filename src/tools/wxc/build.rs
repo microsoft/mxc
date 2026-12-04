@@ -27,6 +27,40 @@ fn main() {
     // Re-run prerequisite checks when PATH changes (e.g., after installing Python).
     #[cfg(windows)]
     println!("cargo:rerun-if-env-changed=PATH");
+
+    delay_load_cold_dlls();
+}
+
+/// DLLs only some code paths or backends call into: binding them at startup costs every launch
+/// (shell32/ole32 also pull in user32/gdi32 and the win32k connection) even when unused.
+/// Delay-loaded, each binds on its first call. Kernel32, ntdll, advapi32 and
+/// commonly used API-sets stay static, as nearly every launch needs them.
+/// NOTE: The W365 executor crashes if Winsock (ws2_32.dll)is delay-loaded.
+const DELAY_LOADED_DLLS: &[&str] = &[
+    "shell32.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "combase.dll",
+    "tdh.dll",
+    "secur32.dll",
+    "crypt32.dll",
+    "userenv.dll",
+    // A static WinRT activation API-set import would load combase before main.
+    #[cfg(feature = "isolation_session")]
+    "api-ms-win-core-winrt-l1-1-0.dll",
+];
+
+fn delay_load_cold_dlls() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os != "windows" || target_env != "msvc" {
+        return;
+    }
+    // Bin only: a /DELAYLOAD on the test harness would warn for DLLs it never imports.
+    for dll in DELAY_LOADED_DLLS {
+        println!("cargo:rustc-link-arg-bin=wxc-exec=/DELAYLOAD:{dll}");
+    }
+    println!("cargo:rustc-link-arg-bin=wxc-exec=delayimp.lib");
 }
 
 /// Emit build warnings when E2E test prerequisites are missing or

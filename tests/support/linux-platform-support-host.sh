@@ -25,7 +25,7 @@ install_all_backends()
 {
     apt-get install -y --no-install-recommends \
         apparmor bridge-utils bubblewrap debootstrap dnsmasq-base iproute2 iptables \
-        lxc lxc-utils lxc-templates slirp4netns uidmap util-linux &&
+        lxc lxc-templates slirp4netns uidmap util-linux &&
         start_lxc
 }
 
@@ -49,7 +49,7 @@ apt-get update
 install_all_backends
 
 for scenario in neither bubblewrap lxc both missing-proxy-tools; do
-    apt-get remove -y bubblewrap lxc lxc-utils lxc-templates slirp4netns
+    apt-get remove -y bubblewrap lxc '?exact-name(lxc-utils)' lxc-templates slirp4netns
 
     case "$scenario" in
         neither)
@@ -58,10 +58,10 @@ for scenario in neither bubblewrap lxc both missing-proxy-tools; do
             apt-get install -y --no-install-recommends bubblewrap slirp4netns
             ;;
         lxc)
-            apt-get install -y --no-install-recommends lxc lxc-utils lxc-templates
+            apt-get install -y --no-install-recommends lxc lxc-templates
             ;;
         both)
-            apt-get install -y --no-install-recommends bubblewrap slirp4netns lxc lxc-utils lxc-templates
+            apt-get install -y --no-install-recommends bubblewrap slirp4netns lxc lxc-templates
             ;;
         missing-proxy-tools)
             apt-get install -y --no-install-recommends bubblewrap

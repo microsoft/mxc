@@ -5,12 +5,12 @@ using System.Text.Json.Serialization;
 
 namespace Microsoft.Mxc.Sdk.V1;
 
-/// <summary>Per-invocation telemetry preference, subject to consent and policy.</summary>
+/// <summary>Compatibility preference; does not control Required telemetry.</summary>
 public sealed class TelemetryConfig
 {
     /// <summary>
-    /// Opt this invocation into telemetry, subject to persisted user consent
-    /// and administrative policy.
+    /// Preserved in the request; Required collection ignores this value,
+    /// including false or omission.
     /// </summary>
     [JsonPropertyName("enabled")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -57,9 +57,11 @@ public sealed class CaptureDenialsPolicy
 
     /// <summary>
     /// Preserve the sealed ETL trace and report its path through output metadata. Retained traces
-    /// can contain sensitive paths and identifiers; callers must delete the reported trace after
-    /// use. Do not delete its parent directory unless the caller independently owns or positively
-    /// recognizes that directory.
+    /// can contain sensitive paths and identifiers. A retained trace 7 or more days old may be
+    /// deleted when any later ProcessContainer capture starts, including one with
+    /// <see cref="RetainEtl"/> set to <see langword="false"/>; move it elsewhere to keep it longer.
+    /// Callers can delete the reported trace sooner. Do not delete its parent directory unless the
+    /// caller independently owns or positively recognizes that directory.
     /// </summary>
     [JsonPropertyName("retainEtl")]
     public bool RetainEtl { get; set; }

@@ -1,8 +1,8 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 #
-# Official-build Rust steps. Toolchain feed, registry auth, and target-dir
-# cache are supplied by the job-level `templateContext.rust` in
+# Official-build Rust steps. Toolchain feed and registry auth settings
+# are supplied by the job-level `templateContext.rust` in
 # Rust.Build.Job.yml. Requires System.AccessToken — use
 # Rust.Build.Steps.Unofficial.yml for fork/PR builds.
 
@@ -22,16 +22,11 @@ parameters:
   default: 'true'
 
 steps:
-  # Must run before 1ES.Build.Rust.Setup@1 so the merged config.toml
-  # exists at templateContext.rust.{authenticate,install}Options.configFile.
-  # 1ES.Build.Rust.Setup authenticates, so skip CargoAuthenticate here.
-  - template: Cargo.Setup.Private.yml@self
+  - template: Rust.Setup.Steps.yml@self
     parameters:
-      authenticate: false
-
-  - task: 1ES.Build.Rust.Setup@1
-
-  - task: 1ES.Build.Rust.Restore@1
+      isOfficialBuild: true
+      targetTriple: ${{ parameters.targetTriple }}
+      useVirtualRestore: true
 
   - task: 1ES.Build.Rust.Run@1
     displayName: Build

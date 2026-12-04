@@ -41,11 +41,17 @@
 //! | `network_proxy.original_url` | A proxy URL can embed `user:password@`. The host and port *are* hashed. |
 //! | `capture_denials.output_path` | Only decides where the diagnostic JSON deliverable is written; not enforcement. `capture_denials.mode` remains hashed. |
 //! | `dry_run` | Invocation mode, not policy. |
+//! | `use_new_isosession` | Selects the IsolationSession backend implementation, not the sandbox policy. |
 //! | `experimental_enabled` | Authorizes selecting an experimental backend; it does not change the selected backend's enforcement. |
-//! | `source_contract` | External JSON provenance used only for diagnostics and telemetry. |
+//! | `source_contract` | Contract attribution used only for diagnostics and telemetry. |
+//! | `requested_sandbox_kind` | Caller-requested containment used only for telemetry attribution. |
 //!
 //! WSLC and Windows Sandbox configuration is hashed at the `wslc` and
 //! `windowsSandbox` root keys.
+//!
+//! In Seatbelt `captureDenials` `"allow"` mode, the hash also covers whether
+//! `keychainAccess` and each `ui` field were written, because an omitted
+//! setting reports access instead of denying it.
 //!
 //! `ContainerPolicy::network_proxy` is `#[serde(skip)]`, so the proxy's
 //! credential-bearing URL cannot reach the hash through the blanket policy
@@ -180,7 +186,9 @@ fn state_aware_config_projection(operation: &StateAwareOperation) -> Value {
             StateAwareProvision::IsolationSession(None)
             | StateAwareProvision::WindowsSandbox
             | StateAwareProvision::MicroVm(None)
-            | StateAwareProvision::Wslc(None),
+            | StateAwareProvision::Wslc(None)
+            // Pool/account coordinates are not containment policy.
+            | StateAwareProvision::W365Agents(_),
         ) => Value::Null,
 
         StateAwareOperation::ProvisionSession(Some(WslcProvisionSessionConfig {
@@ -242,6 +250,8 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         // External contract provenance is diagnostics/telemetry attribution,
         // not enforcement.
         source_contract: _excluded_source_contract,
+        // Requested containment is telemetry attribution, not the resolved policy.
+        requested_sandbox_kind: _excluded_requested_sandbox_kind,
         container_id,
         working_directory,
         script_timeout,
@@ -261,6 +271,7 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         test_feature: _excluded_test_feature,
         // Backend selection authorization is not an enforcement decision.
         experimental_enabled: _excluded_experimental_authorization,
+        use_new_isosession: _,
         // --- deliberately excluded; see the module docs ---
         // The command line is what runs, not the policy it runs under, and it
         // routinely embeds credentials.
@@ -323,10 +334,27 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         "lxc".into(),
         serde_json::to_value(lxc_config).unwrap_or(Value::Null),
     );
-    root.insert(
-        "seatbelt".into(),
-        serde_json::to_value(seatbelt).unwrap_or(Value::Null),
-    );
+    let mut seatbelt_value = serde_json::to_value(seatbelt).unwrap_or(Value::Null);
+    if let Value::Object(seatbelt_map) = &mut seatbelt_value {
+        if let Some(Value::Object(cd)) = seatbelt_map.get_mut("captureDenials") {
+            cd.remove("output_path");
+        }
+        hash_omitted_custom_defaults_as_deny(seatbelt_map);
+        // In allow mode, an omitted setting reports instead of denying.
+        if seatbelt_capture_allows(seatbelt) {
+            let ui = policy.ui_fields_specified;
+            seatbelt_map.insert(
+                "settingsWritten".into(),
+                serde_json::json!({
+                    "keychainAccess": seatbelt.as_ref().is_some_and(|c| c.keychain_access_specified),
+                    "uiDisable": ui.disable,
+                    "uiClipboard": ui.clipboard,
+                    "uiInjection": ui.injection,
+                }),
+            );
+        }
+    }
+    root.insert("seatbelt".into(), seatbelt_value);
     root.insert(
         "wslc".into(),
         serde_json::to_value(wslc).unwrap_or(Value::Null),
@@ -347,6 +375,34 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
     }
 
     Value::Object(root)
+}
+
+/// An omitted Seatbelt custom-list `default` denies, so hash it like `"deny"`.
+fn hash_omitted_custom_defaults_as_deny(seatbelt: &mut serde_json::Map<String, Value>) {
+    let mut blocks = Vec::new();
+    for (key, value) in seatbelt.iter_mut() {
+        match key.as_str() {
+            "customIoKits" | "customMachLookups" | "customPosixShm" => blocks.push(value),
+            "customMachRegisters" => {
+                if let Some(scopes) = value.as_object_mut() {
+                    blocks.extend(scopes.values_mut());
+                }
+            }
+            _ => {}
+        }
+    }
+    for block in blocks {
+        if let Some(default) = block.get_mut("default").filter(|d| d.is_null()) {
+            *default = Value::from("Deny");
+        }
+    }
+}
+
+fn seatbelt_capture_allows(seatbelt: &Option<crate::mxc_common::models::SeatbeltConfig>) -> bool {
+    seatbelt
+        .as_ref()
+        .and_then(|c| c.capture_denials.as_ref())
+        .is_some_and(|cd| cd.mode == crate::mxc_common::models::CaptureDenialsMode::Allow)
 }
 
 /// The enforcement-relevant, non-credential parts of the proxy configuration:
@@ -751,12 +807,98 @@ mod tests {
     }
 
     #[test]
+    fn seatbelt_capture_denials_output_path_does_not_change_the_hash() {
+        use crate::mxc_common::models::{CaptureDenialsConfig, CaptureDenialsMode, SeatbeltConfig};
+
+        let with_path = |output_path: Option<&str>, mode| {
+            let mut r = request();
+            r.seatbelt = Some(SeatbeltConfig {
+                capture_denials: Some(CaptureDenialsConfig {
+                    mode,
+                    output_path: output_path.map(str::to_string),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            policy_hash(&r)
+        };
+        let base = with_path(None, CaptureDenialsMode::Block);
+        assert_eq!(
+            base,
+            with_path(Some("/tmp/denials.json"), CaptureDenialsMode::Block)
+        );
+        assert_ne!(base, with_path(None, CaptureDenialsMode::Allow));
+    }
+
+    #[test]
+    fn seatbelt_allow_mode_hashes_whether_settings_were_written() {
+        use crate::mxc_common::models::{CaptureDenialsConfig, CaptureDenialsMode, SeatbeltConfig};
+
+        let hash = |mode, keychain: bool, clipboard: bool| {
+            let mut r = request();
+            r.policy.ui_fields_specified.clipboard = clipboard;
+            r.seatbelt = Some(SeatbeltConfig {
+                keychain_access_specified: keychain,
+                capture_denials: Some(CaptureDenialsConfig {
+                    mode,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            policy_hash(&r)
+        };
+        let omitted = hash(CaptureDenialsMode::Allow, false, false);
+        assert_ne!(omitted, hash(CaptureDenialsMode::Allow, true, false));
+        assert_ne!(omitted, hash(CaptureDenialsMode::Allow, false, true));
+        assert_eq!(
+            hash(CaptureDenialsMode::Block, false, false),
+            hash(CaptureDenialsMode::Block, true, true)
+        );
+    }
+
+    #[test]
+    fn seatbelt_omitted_custom_default_hashes_like_deny() {
+        use crate::mxc_common::models::{
+            SeatbeltConfig, SeatbeltCustomDefault, SeatbeltCustomMachRegisters,
+            SeatbeltCustomPosixShm, SeatbeltCustomRules, SeatbeltPosixShmAccess,
+        };
+
+        let hash = |rules: Option<SeatbeltCustomDefault>, shm| {
+            let rules = SeatbeltCustomRules {
+                default: rules,
+                ..Default::default()
+            };
+            let mut r = request();
+            r.seatbelt = Some(SeatbeltConfig {
+                custom_io_kits: Some(rules.clone()),
+                custom_mach_lookups: Some(rules.clone()),
+                custom_mach_registers: Some(SeatbeltCustomMachRegisters {
+                    global: Some(rules.clone()),
+                    local: Some(rules),
+                }),
+                custom_posix_shm: Some(SeatbeltCustomPosixShm {
+                    default: shm,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            policy_hash(&r)
+        };
+        let omitted = hash(None, None);
+        let deny = Some(SeatbeltCustomDefault::Deny);
+        assert_eq!(omitted, hash(deny, Some(SeatbeltPosixShmAccess::Deny)));
+        assert_ne!(omitted, hash(Some(SeatbeltCustomDefault::Allow), None));
+        assert_ne!(omitted, hash(None, Some(SeatbeltPosixShmAccess::Read)));
+    }
+
+    #[test]
     fn telemetry_settings_do_not_change_the_hash() {
         let baseline = policy_hash(&request());
         let mut changed = request();
+        changed.requested_sandbox_kind = Some("process");
+        assert_eq!(baseline, policy_hash(&changed));
         changed.telemetry = Some(crate::mxc_common::models::TelemetryConfig {
             enabled: Some(true),
-            requested_sandbox_kind: Some("process"),
         });
         assert_eq!(
             baseline,
@@ -803,6 +945,7 @@ mod tests {
         let baseline = policy_hash(&request());
         let mut changed = request();
         changed.dry_run = true;
+        changed.use_new_isosession = Some(true);
         changed.experimental_enabled = true;
         assert_eq!(baseline, policy_hash(&changed));
     }

@@ -27,6 +27,7 @@ import {
 } from './native-stdio.js';
 import {
   AbiErrorDetailType,
+  createAbiErrorDetail,
   decodeString,
   nativeStatusError,
   parseStringArray,
@@ -56,11 +57,13 @@ export interface LifecycleNativeFacade {
     outExit: number[],
     outRunning: number[],
     outTimedOut: number[],
+    error: AbiErrorDetail,
   ): number;
   wait(
     handle: Pointer,
     outExit: number[],
     outTimedOut: number[],
+    error: AbiErrorDetail,
     completion: NativeWaitCompletion,
   ): void;
   kill(handle: Pointer): number;
@@ -86,7 +89,7 @@ export interface StreamingNativeFacade extends LifecycleNativeFacade {
     error: AbiErrorDetail,
     completion: NativeSpawnCompletion,
   ): void;
-  spawnWithStdin(
+  spawnWithInheritedStdio(
     request: string,
     experimental: number,
     outHandle: Pointer[],
@@ -106,7 +109,14 @@ export interface StreamingNativeFacade extends LifecycleNativeFacade {
     error: AbiErrorDetail,
     completion: NativeSpawnCompletion,
   ): void;
-  stateAwareExecWithStdinAsync(
+  stateAwareExecBufferedAsync(
+    request: string,
+    experimental: number,
+    outHandle: Pointer[],
+    error: AbiErrorDetail,
+    completion: NativeSpawnCompletion,
+  ): void;
+  stateAwareExecForRunAsync(
     request: string,
     experimental: number,
     outHandle: Pointer[],
@@ -114,6 +124,8 @@ export interface StreamingNativeFacade extends LifecycleNativeFacade {
     completion: NativeSpawnCompletion,
   ): void;
 }
+
+const MXC_SPAWN_STDIO_INHERIT = 1;
 
 function bindStreamingNativeFacade(
   handle: NativeLibraryHandle,
@@ -152,16 +164,18 @@ function bindStreamingNativeFacade(
     ],
   });
 
-  const spawnWithStdinBinding = bindNativeFunction<KoffiFunc<(
+  const spawnExtendedBinding = bindNativeFunction<KoffiFunc<(
     request: string,
     experimental: number,
+    stdio: number,
     outHandle: Pointer[],
     error: AbiErrorDetail,
   ) => number>>(handle, {
-    symbol: 'mxc_spawn_with_stdin_json',
+    symbol: 'mxc_spawn_extended_json',
     result: 'int32_t',
     parameters: [
       'const char *',
+      'int32_t',
       'int32_t',
       koffi.out(koffi.pointer(AbiSandbox, 2)),
       koffi.out(koffi.pointer(AbiErrorDetailType)),
@@ -172,13 +186,15 @@ function bindStreamingNativeFacade(
     sandbox: Pointer,
     outExit: number[],
     outTimedOut: number[],
+    error: AbiErrorDetail,
   ) => number>>(handle, {
-    symbol: 'mxc_sandbox_wait',
+    symbol: 'mxc_sandbox_wait_with_error',
     result: 'int32_t',
     parameters: [
       sandboxPointer,
       koffi.out(koffi.pointer('int32_t')),
       koffi.out(koffi.pointer('int32_t')),
+      koffi.out(koffi.pointer(AbiErrorDetailType)),
     ],
   });
 
@@ -198,13 +214,16 @@ function bindStreamingNativeFacade(
     ],
   });
 
-  const stateAwareExecWithStdinBinding = bindNativeFunction<KoffiFunc<(
+  let stateAwareExecBufferedBinding: typeof stateAwareExecBinding | undefined;
+
+  // For run-to-completion helpers: a WSLC workload reads end-of-file on stdin.
+  const stateAwareExecForRunBinding = bindNativeFunction<KoffiFunc<(
     request: string,
     experimental: number,
     outHandle: Pointer[],
     error: AbiErrorDetail,
   ) => number>>(handle, {
-    symbol: 'mxc_exec_state_aware_with_stdin_json',
+    symbol: 'mxc_exec_state_aware_for_run_json',
     result: 'int32_t',
     parameters: [
       'const char *',
@@ -223,22 +242,41 @@ function bindStreamingNativeFacade(
       spawnAsyncBinding.async(request, experimental, outHandle, error, completion);
     },
 
-    spawnWithStdin(request, experimental, outHandle, error, completion) {
-      spawnWithStdinBinding.async(request, experimental, outHandle, error, completion);
+    spawnWithInheritedStdio(request, experimental, outHandle, error, completion) {
+      spawnExtendedBinding.async(
+        request,
+        experimental,
+        MXC_SPAWN_STDIO_INHERIT,
+        outHandle,
+        error,
+        completion,
+      );
     },
 
     stateAwareExec: stateAwareExecBinding,
     stateAwareExecAsync(request, experimental, outHandle, error, completion) {
       stateAwareExecBinding.async(request, experimental, outHandle, error, completion);
     },
-    stateAwareExecWithStdinAsync(request, experimental, outHandle, error, completion) {
-      stateAwareExecWithStdinBinding.async(
-        request,
-        experimental,
-        outHandle,
-        error,
-        completion,
-      );
+    stateAwareExecForRunAsync(request, experimental, outHandle, error, completion) {
+      stateAwareExecForRunBinding.async(request, experimental, outHandle, error, completion);
+    },
+    stateAwareExecBufferedAsync(request, experimental, outHandle, error, completion) {
+      stateAwareExecBufferedBinding ??= bindNativeFunction<KoffiFunc<(
+        request: string,
+        experimental: number,
+        outHandle: Pointer[],
+        error: AbiErrorDetail,
+      ) => number>>(handle, {
+        symbol: 'mxc_exec_state_aware_capture_json',
+        result: 'int32_t',
+        parameters: [
+          'const char *',
+          'int32_t',
+          koffi.out(koffi.pointer(AbiSandbox, 2)),
+          koffi.out(koffi.pointer(AbiErrorDetailType)),
+        ],
+      });
+      stateAwareExecBufferedBinding.async(request, experimental, outHandle, error, completion);
     },
     id: bindNativeFunction(handle, {
       symbol: 'mxc_sandbox_id',
@@ -262,18 +300,25 @@ function bindStreamingNativeFacade(
     }),
 
     tryWait: bindNativeFunction(handle, {
-      symbol: 'mxc_sandbox_try_wait',
+      symbol: 'mxc_sandbox_try_wait_with_error',
       result: 'int32_t',
       parameters: [
         sandboxPointer,
         koffi.out(koffi.pointer('int32_t')),
         koffi.out(koffi.pointer('int32_t')),
         koffi.out(koffi.pointer('int32_t')),
+        koffi.out(koffi.pointer(AbiErrorDetailType)),
       ],
     }),
 
-    wait(sandbox, outExit, outTimedOut, completion) {
-      waitAsyncBinding.async(sandbox, outExit, outTimedOut, completion);
+    wait(sandbox, outExit, outTimedOut, error, completion) {
+      waitAsyncBinding.async(
+        sandbox,
+        outExit,
+        outTimedOut,
+        error,
+        completion,
+      );
     },
 
     kill: bindNativeFunction(handle, {
@@ -323,14 +368,14 @@ function bindStreamingNativeFacade(
 }
 
 let sharedNative: StreamingNativeFacade | undefined;
-let stateAwareSandboxProcessFactory:
-  | ((
-      requestJson: string,
-      experimental: boolean,
-      timeoutMs?: number,
-      stdin?: boolean,
-    ) => MxcProcess)
-  | undefined;
+type StateAwareSandboxProcessFactory = (
+  requestJson: string,
+  experimental: boolean,
+  timeoutMs: number | undefined,
+  forRun: boolean,
+  output: 'stream' | 'buffered',
+) => MxcProcess;
+let stateAwareSandboxProcessFactory: StateAwareSandboxProcessFactory | undefined;
 let oneShotSyncProcessFactory:
   | ((request: OneShotRequest, experimental: boolean) => MxcProcess)
   | undefined;
@@ -338,7 +383,6 @@ let oneShotAsyncProcessFactory:
   | ((
       request: OneShotRequest,
       experimental: boolean,
-      stdin: boolean,
     ) => Promise<MxcProcess>)
   | undefined;
 
@@ -380,15 +424,25 @@ class KoffiLifecycleDriver implements NativeLifecycleDriver {
     this.pollExit[0] = 0;
     this.pollRunning[0] = 1;
     this.pollTimedOut[0] = 0;
-    throwIfFailed(
-      this.native.tryWait(
+    const error = createAbiErrorDetail();
+    try {
+      const status = this.native.tryWait(
         this.handle,
         this.pollExit,
         this.pollRunning,
         this.pollTimedOut,
-      ),
-      'polling sandbox process failed',
-    );
+        error,
+      );
+      if (status !== 0) {
+        throw nativeStatusError(
+          status,
+          error,
+          'polling sandbox process failed',
+        );
+      }
+    } finally {
+      this.native.freeError(error);
+    }
     return {
       exitCode: this.pollExit[0],
       running: this.pollRunning[0] !== 0,
@@ -400,21 +454,41 @@ class KoffiLifecycleDriver implements NativeLifecycleDriver {
     return new Promise((resolve, reject) => {
       const exit = [0];
       const timedOut = [0];
-      this.native.wait(this.handle, exit, timedOut, (error, status) => {
-        if (error !== null) {
-          reject(error);
-          return;
-        }
-        try {
-          throwIfFailed(status, 'waiting for sandbox process failed');
-          resolve({
-            exitCode: exit[0],
-            timedOut: timedOut[0] !== 0,
-          });
-        } catch (failure) {
-          reject(failure);
-        }
-      });
+      const detail = createAbiErrorDetail();
+      let freed = false;
+      const freeDetail = (): void => {
+        if (freed) return;
+        freed = true;
+        this.native.freeError(detail);
+      };
+      try {
+        this.native.wait(this.handle, exit, timedOut, detail, (error, status) => {
+          try {
+            if (error !== null) {
+              reject(error);
+              return;
+            }
+            if (status !== 0) {
+              throw nativeStatusError(
+                status,
+                detail,
+                'waiting for sandbox process failed',
+              );
+            }
+            resolve({
+              exitCode: exit[0],
+              timedOut: timedOut[0] !== 0,
+            });
+          } catch (failure) {
+            reject(failure);
+          } finally {
+            freeDetail();
+          }
+        });
+      } catch (failure) {
+        freeDetail();
+        reject(failure);
+      }
     });
   }
 
@@ -496,11 +570,20 @@ function takeSpawnedHandle(
   return handle;
 }
 
+/** A null `factory` means the process has no native stdio to transfer. */
 export function createNativeLifecycleDriver(
   native: LifecycleNativeFacade,
-  factory: NativeStreamFactory,
+  factory: NativeStreamFactory | null,
   handle: Pointer,
 ): NativeLifecycleDriver {
+  if (factory === null) {
+    try {
+      return new KoffiLifecycleDriver(native, handle, native.id(handle), null, null, null);
+    } catch (error) {
+      beginFailedSpawnCleanup(native, handle);
+      throw error;
+    }
+  }
   let streams: NativeStdioStreams | undefined;
   try {
     const stdio = {} as NativeStdioHandles;
@@ -536,14 +619,12 @@ export async function createStreamingDriver(
   native: StreamingNativeFacade,
   factory: NativeStreamFactory,
   experimental = false,
-  stdin = false,
 ): Promise<NativeLifecycleDriver> {
   return createStreamingDriverFromJson(
     JSON.stringify(request),
     native,
     factory,
     experimental,
-    stdin,
   );
 }
 
@@ -553,11 +634,39 @@ export async function createStreamingDriverFromJson(
   native: StreamingNativeFacade,
   factory: NativeStreamFactory,
   experimental = false,
-  stdin = false,
+): Promise<NativeLifecycleDriver> {
+  return createStreamingDriverWith(
+    requestJson,
+    native,
+    factory,
+    experimental,
+    native.spawn.bind(native),
+  );
+}
+
+export async function createInheritedStdioDriverFromJson(
+  requestJson: string,
+  native: StreamingNativeFacade,
+  experimental = false,
+): Promise<NativeLifecycleDriver> {
+  return createStreamingDriverWith(
+    requestJson,
+    native,
+    null,
+    experimental,
+    native.spawnWithInheritedStdio.bind(native),
+  );
+}
+
+async function createStreamingDriverWith(
+  requestJson: string,
+  native: StreamingNativeFacade,
+  factory: NativeStreamFactory | null,
+  experimental: boolean,
+  spawn: StreamingNativeFacade['spawn'],
 ): Promise<NativeLifecycleDriver> {
   const outHandle: Pointer[] = [null];
-  const error = {} as AbiErrorDetail;
-  const spawn = stdin ? native.spawnWithStdin.bind(native) : native.spawn.bind(native);
+  const error = createAbiErrorDetail();
   const status = await new Promise<number>((resolve, reject) => {
     spawn(
       requestJson,
@@ -585,7 +694,7 @@ export function createStreamingDriverSync(
   experimental = false,
 ): NativeLifecycleDriver {
   const outHandle: Pointer[] = [null];
-  const error = {} as AbiErrorDetail;
+  const error = createAbiErrorDetail();
   const status = native.spawnSync(
     JSON.stringify(request),
     experimental ? 1 : 0,
@@ -620,7 +729,6 @@ function ensureSupportedNodeVersion(): void {
 function spawnDriver(
   request: OneShotRequest,
   experimental: boolean,
-  stdin: boolean,
 ): Promise<NativeLifecycleDriver> {
   ensureSupportedNodeVersion();
   return createStreamingDriver(
@@ -628,19 +736,17 @@ function spawnDriver(
     getStreamingNative(),
     nodeStreamFactory,
     experimental,
-    stdin,
   );
 }
 
 export async function spawnBindingSandboxProcess(
   request: OneShotRequest,
   experimental = false,
-  stdin = false,
 ): Promise<MxcProcess> {
   if (oneShotAsyncProcessFactory !== undefined) {
-    return oneShotAsyncProcessFactory(request, experimental, stdin);
+    return oneShotAsyncProcessFactory(request, experimental);
   }
-  const driver = await spawnDriver(request, experimental, stdin);
+  const driver = await spawnDriver(request, experimental);
   return createSandboxProcess(driver, request.process.timeout);
 }
 
@@ -673,6 +779,31 @@ export async function spawnBindingSandboxProcessJson(
   return createSandboxProcess(driver, timeoutMs);
 }
 
+let inheritedStdioProcessFactory: typeof rawOneShotProcessFactory;
+
+/** @internal Replaces inherited-stdio process creation for unit tests. */
+export function _setBindingInheritedStdioProcessFactory(
+  factory?: typeof inheritedStdioProcessFactory,
+): void {
+  inheritedStdioProcessFactory = factory;
+}
+
+export async function spawnBindingInheritedStdioProcessJson(
+  requestJson: string,
+  experimental: boolean,
+  timeoutMs?: number,
+): Promise<MxcProcess> {
+  if (inheritedStdioProcessFactory !== undefined) {
+    return inheritedStdioProcessFactory(requestJson, experimental, timeoutMs);
+  }
+  const driver = await createInheritedStdioDriverFromJson(
+    requestJson,
+    getStreamingNative(),
+    experimental,
+  );
+  return createSandboxProcess(driver, timeoutMs);
+}
+
 export function spawnBindingSandboxProcessSync(
   request: OneShotRequest,
   experimental = false,
@@ -699,7 +830,6 @@ export function _setBindingSandboxProcessFactories(
   asyncFactory?: (
     request: OneShotRequest,
     experimental: boolean,
-    stdin: boolean,
   ) => Promise<MxcProcess>,
 ): void {
   oneShotSyncProcessFactory = syncFactory;
@@ -714,7 +844,7 @@ export function createStateAwareStreamingDriver(
   factory: NativeStreamFactory,
 ): NativeLifecycleDriver {
   const outHandle: Pointer[] = [null];
-  const error = {} as AbiErrorDetail;
+  const error = createAbiErrorDetail();
   const status = native.stateAwareExec(
     requestJson,
     experimental ? 1 : 0,
@@ -742,12 +872,7 @@ function createSandboxProcess(
 }
 
 export function _setStateAwareBindingSandboxProcessFactory(
-  factory?: (
-    requestJson: string,
-    experimental: boolean,
-    timeoutMs?: number,
-    stdin?: boolean,
-  ) => MxcProcess,
+  factory?: StateAwareSandboxProcessFactory,
 ): void {
   stateAwareSandboxProcessFactory = factory;
 }
@@ -762,6 +887,8 @@ export function spawnStateAwareBindingSandboxProcess(
       requestJson,
       experimental,
       timeoutMs,
+      false,
+      'stream',
     );
   }
 
@@ -781,13 +908,16 @@ export async function createStateAwareStreamingDriverAsync(
   experimental: boolean,
   native: StreamingNativeFacade,
   factory: NativeStreamFactory,
-  stdin = false,
+  forRun = false,
+  output: 'stream' | 'buffered' = 'stream',
 ): Promise<NativeLifecycleDriver> {
   const outHandle: Pointer[] = [null];
-  const error = {} as AbiErrorDetail;
-  const exec = stdin
-    ? native.stateAwareExecWithStdinAsync.bind(native)
-    : native.stateAwareExecAsync.bind(native);
+  const error = createAbiErrorDetail();
+  const exec = output === 'buffered'
+    ? native.stateAwareExecBufferedAsync.bind(native)
+    : forRun
+      ? native.stateAwareExecForRunAsync.bind(native)
+      : native.stateAwareExecAsync.bind(native);
   const status = await new Promise<number>((resolve, reject) => {
     exec(
       requestJson,
@@ -804,14 +934,16 @@ export async function createStateAwareStreamingDriverAsync(
   );
 }
 
+/** `forRun` starts the workload with the run-to-completion settings. */
 export async function spawnStateAwareBindingSandboxProcessAsync(
   requestJson: string,
   experimental: boolean,
   timeoutMs?: number,
-  stdin = false,
+  forRun = false,
+  output: 'stream' | 'buffered' = 'stream',
 ): Promise<MxcProcess> {
   if (stateAwareSandboxProcessFactory !== undefined) {
-    return stateAwareSandboxProcessFactory(requestJson, experimental, timeoutMs, stdin);
+    return stateAwareSandboxProcessFactory(requestJson, experimental, timeoutMs, forRun, output);
   }
   ensureSupportedNodeVersion();
   const driver = await createStateAwareStreamingDriverAsync(
@@ -819,7 +951,8 @@ export async function spawnStateAwareBindingSandboxProcessAsync(
     experimental,
     getStreamingNative(),
     nodeStreamFactory,
-    stdin,
+    forRun,
+    output,
   );
   return createSandboxProcess(driver, timeoutMs);
 }

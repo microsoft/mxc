@@ -33,8 +33,9 @@
 //! move that happens *before* any `&raw` is taken), after which callers keep it
 //! as a stationary local.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr, CString};
 use std::fmt::Write;
+use std::net::Ipv4Addr;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -42,14 +43,16 @@ use std::time::{Duration, Instant};
 
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::models::{PortMapping, ScriptResponse};
+use crate::mxc_common::mxc_error::ApiFailure;
 use crate::mxc_common::string_util::{to_wide, CoTaskMemPWSTR};
 
 use crate::wslc_common::daemon_protocol::ExecTerminal;
 
-use crate::wslc_common::error::WslcError;
+use crate::wslc_common::error::{sdk_api_failure, WslcError, WslcStepError};
 use crate::wslc_common::policy_mapping::VolumeMount;
 use crate::wslc_common::process_env::{self, EnvScope};
 use crate::wslc_common::sdk_init;
+use crate::wslc_common::session_resources;
 use crate::wslc_common::wslc_bindings::*;
 
 // ---------------------------------------------------------------------------
@@ -156,6 +159,21 @@ pub(crate) fn sdk_error(context: &str, hr: HRESULT, sdk_msg: &str) -> ScriptResp
     WslcError::sdk(context, hr, sdk_msg).into_response()
 }
 
+pub(crate) fn sdk_step_error(operation: &str, hr: HRESULT, sdk_msg: &str) -> WslcStepError {
+    sdk_step_error_with_context(operation, &format!("{operation} failed"), hr, sdk_msg)
+}
+
+pub(crate) fn sdk_step_error_with_context(
+    operation: &str,
+    context: &str,
+    hr: HRESULT,
+    sdk_msg: &str,
+) -> WslcStepError {
+    WslcError::sdk(context, hr, sdk_msg)
+        .into_step_error()
+        .with_api_failure(sdk_api_failure(operation, hr))
+}
+
 /// NUL-terminate `value` for a C string the WSLc SDK will read, rejecting an
 /// interior NUL instead of letting the SDK silently observe a truncated value.
 ///
@@ -257,6 +275,7 @@ pub struct IoContext {
     /// `Arc<IoContext>` is released on the same schedule as those buffers, so
     /// on the deliberate kill-path leak the sink (and its sender) is leaked too.
     sink: Option<OutputSink>,
+    capture: Capture,
 }
 
 /// Per-stream cap on captured stdout/stderr, in bytes. The WSLc SDK streams
@@ -286,6 +305,34 @@ fn append_capped(buf: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Capture {
+    Head,
+    Tail(usize),
+}
+
+impl Capture {
+    fn append(self, buf: &mut Vec<u8>, bytes: &[u8]) {
+        match self {
+            Capture::Head => append_capped(buf, bytes),
+            Capture::Tail(limit) => append_newest(buf, bytes, limit),
+        }
+    }
+}
+
+fn append_newest(buf: &mut Vec<u8>, bytes: &[u8], limit: usize) {
+    buf.extend_from_slice(bytes);
+    if buf.len() <= limit {
+        return;
+    }
+    let excess = buf.len() - limit;
+    let first_whole_line = buf[excess - 1..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(excess, |offset| excess + offset);
+    buf.drain(..first_whole_line);
+}
+
 /// Callback invoked by the WSLc SDK for stdout/stderr data.
 ///
 /// # Safety
@@ -310,14 +357,14 @@ unsafe extern "C" fn io_callback(
             Some(sink) => sink(OutStream::Stdout, bytes),
             None => {
                 let mut buf = ctx.stdout.lock().unwrap_or_else(|e| e.into_inner());
-                append_capped(&mut buf, bytes);
+                ctx.capture.append(&mut buf, bytes);
             }
         },
         WslcProcessIOHandle::WSLC_PROCESS_IO_HANDLE_STDERR => match ctx.sink.as_ref() {
             Some(sink) => sink(OutStream::Stderr, bytes),
             None => {
                 let mut buf = ctx.stderr.lock().unwrap_or_else(|e| e.into_inner());
-                append_capped(&mut buf, bytes);
+                ctx.capture.append(&mut buf, bytes);
             }
         },
         _ => {}
@@ -369,18 +416,36 @@ pub(crate) unsafe fn set_command_line_and_env(
     scope: EnvScope,
     env: &[String],
     script_code: &str,
-) -> Result<CommandLineBuffers, ScriptResponse> {
-    let argv_cstrings = process_env::argv_words(scope, env, script_code)
+) -> Result<CommandLineBuffers, WslcStepError> {
+    set_argv_and_env(
+        sdk,
+        settings,
+        &process_env::argv_words(scope, env, script_code),
+        &process_env::sdk_entries(scope, env),
+    )
+}
+
+/// Set `settings`' argv and the environment the SDK layers over the image's.
+///
+/// # Safety
+/// Same contract as [`set_command_line_and_env`].
+unsafe fn set_argv_and_env(
+    sdk: &WslcSdk,
+    settings: *mut WslcProcessSettings,
+    argv: &[String],
+    env: &[String],
+) -> Result<CommandLineBuffers, WslcStepError> {
+    let argv_cstrings = argv
         .iter()
         .map(|word| cstr_bytes("command", word))
         .collect::<Result<Vec<_>, _>>()?;
     let argv: Vec<PCSTR> = argv_cstrings.iter().map(|w| w.as_ptr() as PCSTR).collect();
     let hr = sdk.WslcSetProcessSettingsCmdLine(settings, argv.as_ptr(), argv.len());
     if hr != S_OK {
-        return Err(sdk_error("WslcSetProcessSettingsCmdLine failed", hr, ""));
+        return Err(sdk_step_error("WslcSetProcessSettingsCmdLine", hr, ""));
     }
 
-    let env_cstrings: Vec<Vec<u8>> = process_env::sdk_entries(scope, env)
+    let env_cstrings: Vec<Vec<u8>> = env
         .iter()
         .map(|e| cstr_bytes("environment variable", e))
         .collect::<Result<Vec<_>, _>>()?;
@@ -390,11 +455,7 @@ pub(crate) unsafe fn set_command_line_and_env(
         let hr =
             sdk.WslcSetProcessSettingsEnvVariables(settings, env_ptrs.as_ptr(), env_ptrs.len());
         if hr != S_OK {
-            return Err(sdk_error(
-                "WslcSetProcessSettingsEnvVariables failed",
-                hr,
-                "",
-            ));
+            return Err(sdk_step_error("WslcSetProcessSettingsEnvVariables", hr, ""));
         }
     }
 
@@ -479,8 +540,16 @@ impl ProcessSettings {
         scope: EnvScope,
         working_directory: &str,
         sink: Option<OutputSink>,
-    ) -> Result<Self, ScriptResponse> {
-        Self::build_inner(sdk, script_code, env, scope, working_directory, true, sink)
+    ) -> Result<Self, WslcStepError> {
+        Self::build_inner(
+            sdk,
+            &process_env::argv_words(scope, env, script_code),
+            &process_env::sdk_entries(scope, env),
+            working_directory,
+            true,
+            sink,
+            Capture::Head,
+        )
     }
 
     /// Like [`build`](Self::build) but registers no stdio callbacks and shares no
@@ -495,23 +564,45 @@ impl ProcessSettings {
         env: &[String],
         scope: EnvScope,
         working_directory: &str,
-    ) -> Result<Self, ScriptResponse> {
-        Self::build_inner(sdk, script_code, env, scope, working_directory, false, None)
+    ) -> Result<Self, WslcStepError> {
+        Self::build_inner(
+            sdk,
+            &process_env::argv_words(scope, env, script_code),
+            &process_env::sdk_entries(scope, env),
+            working_directory,
+            false,
+            None,
+            Capture::Head,
+        )
+    }
+
+    /// Run `argv` directly, without a shell, with `env` layered over the
+    /// image's environment. Output is captured into [`io_ctx`](Self::io_ctx).
+    ///
+    /// # Safety
+    /// Same contract as [`build`](Self::build).
+    pub(crate) unsafe fn build_argv(
+        sdk: &WslcSdk,
+        argv: &[String],
+        env: &[String],
+        capture: Capture,
+    ) -> Result<Self, WslcStepError> {
+        Self::build_inner(sdk, argv, env, "", true, None, capture)
     }
 
     unsafe fn build_inner(
         sdk: &WslcSdk,
-        script_code: &str,
+        argv: &[String],
         env: &[String],
-        scope: EnvScope,
         working_directory: &str,
         register_callbacks: bool,
         sink: Option<OutputSink>,
-    ) -> Result<Self, ScriptResponse> {
+        capture: Capture,
+    ) -> Result<Self, WslcStepError> {
         let mut raw = std::mem::zeroed::<WslcProcessSettings>();
         let hr = sdk.WslcInitProcessSettings(&mut raw);
         if hr != S_OK {
-            return Err(sdk_error("WslcInitProcessSettings failed", hr, ""));
+            return Err(sdk_step_error("WslcInitProcessSettings", hr, ""));
         }
 
         let io_ctx = Arc::new(IoContext {
@@ -519,6 +610,7 @@ impl ProcessSettings {
             stderr: Arc::new(Mutex::new(Vec::new())),
             exited: Arc::new((Mutex::new(false), Condvar::new())),
             sink,
+            capture,
         });
 
         // Callbacks are registered only for the streamed path; a detached init
@@ -540,12 +632,12 @@ impl ProcessSettings {
             if hr != S_OK {
                 // The SDK never took ownership; reclaim the reference now.
                 drop(Arc::from_raw(io_ctx_raw as *const IoContext));
-                return Err(sdk_error("WslcSetProcessSettingsCallbacks failed", hr, ""));
+                return Err(sdk_step_error("WslcSetProcessSettingsCallbacks", hr, ""));
             }
             sdk_io_ref = SdkIoRef(Some(io_ctx_raw as *const IoContext));
         }
 
-        let command = set_command_line_and_env(sdk, &mut raw, scope, env, script_code)?;
+        let command = set_argv_and_env(sdk, &mut raw, argv, env)?;
 
         // Working directory (an absolute in-container path, e.g. `/work`; empty =
         // container default). It is passed straight to the SDK; a non-absolute
@@ -556,13 +648,13 @@ impl ProcessSettings {
                 return Err(WslcError::Rejected(format!(
                     "working_directory must be an absolute in-container path (got {working_directory:?})"
                 ))
-                .into_response());
+                .into());
             }
             let c = cstr_bytes("working_directory", working_directory)?;
             let hr = sdk.WslcSetProcessSettingsWorkingDirectory(&mut raw, c.as_ptr() as PCSTR);
             if hr != S_OK {
-                return Err(sdk_error(
-                    "WslcSetProcessSettingsWorkingDirectory failed",
+                return Err(sdk_step_error(
+                    "WslcSetProcessSettingsWorkingDirectory",
                     hr,
                     "",
                 ));
@@ -610,24 +702,73 @@ impl ProcessSettings {
 // ContainerSettings builder
 // ---------------------------------------------------------------------------
 
+/// IPv4 `127.0.0.1` as a `sockaddr_in` (port, then address, in network order).
+/// `'static` because the SDK reads `windowsAddress` at `WslcCreateContainer`.
+static WINDOWS_LOOPBACK: sockaddr_storage = sockaddr_storage {
+    ss_family: 2, // AF_INET
+    __ss_pad1: [0, 0, 127, 0, 0, 1],
+    __ss_align: 0,
+    __ss_pad2: [0; 112],
+};
+
+/// The SDK form of `mappings`, bound to Windows `127.0.0.1` only.
+/// The parser rejects UDP today; the branch keeps this correct if an SDK
+/// update enables it.
+pub(crate) fn sdk_port_mappings(mappings: &[PortMapping]) -> Vec<WslcContainerPortMapping> {
+    mappings
+        .iter()
+        .map(|pm| WslcContainerPortMapping {
+            windowsPort: pm.windows_port,
+            containerPort: pm.container_port,
+            protocol: if pm.protocol == "udp" {
+                WslcPortProtocol::WSLC_PORT_PROTOCOL_UDP
+            } else {
+                WslcPortProtocol::WSLC_PORT_PROTOCOL_TCP
+            },
+            // The SDK only reads the address.
+            windowsAddress: ptr::from_ref(&WINDOWS_LOOPBACK).cast_mut(),
+        })
+        .collect()
+}
+
+/// How a container joins the network.
+#[derive(Clone, Copy, Debug)]
+pub enum ContainerNetworking<'a> {
+    /// No network interface.
+    None,
+    /// The session's shared NAT network.
+    Nat,
+    /// A network of its own, with NAT.
+    Network(&'a CStr),
+    /// Behind the built-in proxy, at a pinned address on its internal network.
+    Proxied {
+        name: &'a CStr,
+        network: &'a CStr,
+        address: Ipv4Addr,
+    },
+}
+
 /// A fully-populated `WslcContainerSettings` together with every heap buffer its
-/// pointers reference (image name, volume paths, port mappings). The init
-/// process is intentionally NOT set here — that is caller-specific (the one-shot
-/// path bakes the script as init; the daemon uses a keepalive init) and is
-/// applied by the caller before `WslcCreateContainer`.
+/// pointers reference (image name, volume paths, port mappings, networks). The
+/// init process is intentionally NOT set here — that is caller-specific (the
+/// one-shot path bakes the script as init; the daemon uses a keepalive init) and
+/// is applied by the caller before `WslcCreateContainer`.
 pub struct ContainerSettings {
     raw: WslcContainerSettings,
     _image_cstr: Vec<u8>,
     _wide_paths: Vec<(Vec<u16>, Vec<u8>)>,
     _volumes: Vec<WslcContainerVolume>,
     _port_mappings: Vec<WslcContainerPortMapping>,
+    _names: Vec<CString>,
+    _address: Option<Box<IN_ADDR>>,
+    _networks: Vec<WslcContainerNetwork>,
+    _capability_drops: Vec<PCSTR>,
 }
 
 impl ContainerSettings {
     /// Build container settings for `image` with the given volume `mounts`,
-    /// `port_mappings`, networking `net_mode`, and container `flags`. The caller
-    /// computes `net_mode`/`flags`/`mounts` from policy (identical to the
-    /// one-shot path) and applies the init process afterward.
+    /// `port_mappings`, `networking`, and container `flags`. The caller
+    /// computes them from policy and applies the init process afterward.
     ///
     /// # Safety
     /// `sdk` must hold valid, currently-loaded function pointers.
@@ -636,35 +777,21 @@ impl ContainerSettings {
         image: &str,
         mounts: &[VolumeMount],
         port_mappings: &[PortMapping],
-        net_mode: WslcContainerNetworkingMode,
+        networking: ContainerNetworking,
         flags: WslcContainerFlags,
         logger: &mut Logger,
-    ) -> Result<Self, ScriptResponse> {
+    ) -> Result<Self, WslcStepError> {
         let image_cstr = cstr_bytes("image", image)?;
         let mut raw = std::mem::zeroed::<WslcContainerSettings>();
         let hr = sdk.WslcInitContainerSettings(image_cstr.as_ptr() as PCSTR, &mut raw);
         if hr != S_OK {
-            return Err(sdk_error("WslcInitContainerSettings failed", hr, ""));
+            return Err(sdk_step_error("WslcInitContainerSettings", hr, ""));
         }
 
-        // Port mappings (host<->container). Empty list = no forwarding. The
-        // parser rejects UDP up front today; the explicit branch is retained so
-        // this keeps compiling if UDP is enabled after an SDK update.
+        // Port mappings (host<->container). Empty list = no forwarding.
         let mut port_vec: Vec<WslcContainerPortMapping> = Vec::new();
         if !port_mappings.is_empty() {
-            port_vec = port_mappings
-                .iter()
-                .map(|pm| WslcContainerPortMapping {
-                    windowsPort: pm.windows_port,
-                    containerPort: pm.container_port,
-                    protocol: if pm.protocol == "udp" {
-                        WslcPortProtocol::WSLC_PORT_PROTOCOL_UDP
-                    } else {
-                        WslcPortProtocol::WSLC_PORT_PROTOCOL_TCP
-                    },
-                    windowsAddress: ptr::null_mut(),
-                })
-                .collect();
+            port_vec = sdk_port_mappings(port_mappings);
 
             let hr = sdk.WslcSetContainerSettingsPortMappings(
                 &mut raw,
@@ -672,8 +799,8 @@ impl ContainerSettings {
                 port_vec.len() as u32,
             );
             if hr != S_OK {
-                return Err(sdk_error(
-                    "WslcSetContainerSettingsPortMappings failed",
+                return Err(sdk_step_error(
+                    "WslcSetContainerSettingsPortMappings",
                     hr,
                     "",
                 ));
@@ -714,7 +841,7 @@ impl ContainerSettings {
                 volumes.len() as u32,
             );
             if hr != S_OK {
-                return Err(sdk_error("WslcSetContainerSettingsVolumes failed", hr, ""));
+                return Err(sdk_step_error("WslcSetContainerSettingsVolumes", hr, ""));
             }
             let _ = writeln!(
                 logger,
@@ -723,19 +850,78 @@ impl ContainerSettings {
             );
         }
 
-        let hr = sdk.WslcSetContainerSettingsNetworkingMode(&mut raw, net_mode);
-        if hr != S_OK {
-            return Err(sdk_error(
-                "WslcSetContainerSettingsNetworkingMode failed",
-                hr,
-                "",
-            ));
+        let mut names = Vec::new();
+        let mut address = None;
+        let mut networks = Vec::new();
+        let mut capability_drops = Vec::new();
+        let mode = match networking {
+            ContainerNetworking::None => {
+                Some(WslcContainerNetworkingMode::WSLC_CONTAINER_NETWORKING_MODE_NONE)
+            }
+            ContainerNetworking::Nat => {
+                Some(WslcContainerNetworkingMode::WSLC_CONTAINER_NETWORKING_MODE_BRIDGED)
+            }
+            ContainerNetworking::Network(network) => {
+                names.push(network.to_owned());
+                networks.push(session_resources::network(&names[0], ptr::null()));
+                let _ = writeln!(logger, "[WSLC] Network: {}", network.to_string_lossy());
+                None
+            }
+            ContainerNetworking::Proxied {
+                name,
+                network,
+                address: ip,
+            } => {
+                names.extend([name.to_owned(), network.to_owned()]);
+                let hr = sdk.WslcSetContainerSettingsName(&mut raw, names[0].as_ptr());
+                if hr != S_OK {
+                    return Err(sdk_step_error("WslcSetContainerSettingsName", hr, ""));
+                }
+                let ip: &IN_ADDR = address.insert(Box::new(session_resources::in_addr_of(ip)));
+                networks.push(session_resources::network(&names[1], ip));
+                // Raw sockets could hand frames to the gateway outside the proxy.
+                capability_drops.push(c"NET_RAW".as_ptr());
+                let hr = sdk.WslcSetContainerSettingsCapabilityDrops(
+                    &mut raw,
+                    capability_drops.as_ptr(),
+                    capability_drops.len() as u32,
+                );
+                if hr != S_OK {
+                    return Err(sdk_step_error(
+                        "WslcSetContainerSettingsCapabilityDrops",
+                        hr,
+                        "",
+                    ));
+                }
+                let _ = writeln!(logger, "[WSLC] Networking: built-in proxy");
+                None
+            }
+        };
+        if let Some(mode) = mode {
+            let hr = sdk.WslcSetContainerSettingsNetworkingMode(&mut raw, mode);
+            if hr != S_OK {
+                return Err(sdk_step_error(
+                    "WslcSetContainerSettingsNetworkingMode",
+                    hr,
+                    "",
+                ));
+            }
+            let _ = writeln!(logger, "[WSLC] Networking mode: {:?}", mode);
         }
-        let _ = writeln!(logger, "[WSLC] Networking mode: {:?}", net_mode);
+        if !networks.is_empty() {
+            let hr = sdk.WslcSetContainerSettingsNetworks(
+                &mut raw,
+                networks.as_ptr(),
+                networks.len() as u32,
+            );
+            if hr != S_OK {
+                return Err(sdk_step_error("WslcSetContainerSettingsNetworks", hr, ""));
+            }
+        }
 
         let hr = sdk.WslcSetContainerSettingsFlags(&mut raw, flags);
         if hr != S_OK {
-            return Err(sdk_error("WslcSetContainerSettingsFlags failed", hr, ""));
+            return Err(sdk_step_error("WslcSetContainerSettingsFlags", hr, ""));
         }
 
         Ok(ContainerSettings {
@@ -744,6 +930,10 @@ impl ContainerSettings {
             _wide_paths: wide_paths,
             _volumes: volumes,
             _port_mappings: port_vec,
+            _names: names,
+            _address: address,
+            _networks: networks,
+            _capability_drops: capability_drops,
         })
     }
 
@@ -789,16 +979,16 @@ pub const KEEPALIVE_SCRIPT: &str = "while true; do sleep 86400; done";
 /// COM must already be initialised on the calling thread and the SDK DLL must be
 /// resolvable. The returned [`WslcSdk`] holds raw function pointers; keep it
 /// alive for the duration of all SDK use.
-pub unsafe fn load_sdk_checked(logger: &mut Logger) -> Result<WslcSdk, ScriptResponse> {
-    let sdk = WslcSdk::load().map_err(|e| WslcError::Unavailable(e).into_response())?;
+pub unsafe fn load_sdk_checked(logger: &mut Logger) -> Result<WslcSdk, WslcStepError> {
+    let sdk = WslcSdk::load().map_err(|e| WslcError::Unavailable(e).into_step_error())?;
 
     let mut missing = WslcComponentFlags::WSLC_COMPONENT_FLAG_NONE;
     let hr = sdk.WslcGetMissingComponents(&mut missing);
     if hr != S_OK {
-        return Err(sdk_error("WslcGetMissingComponents failed", hr, ""));
+        return Err(sdk_step_error("WslcGetMissingComponents", hr, ""));
     }
     if missing.any_missing() {
-        return Err(WslcError::Unavailable(sdk_init::prerequisite_error(missing)).into_response());
+        return Err(WslcError::Unavailable(sdk_init::prerequisite_error(missing)).into());
     }
     let _ = writeln!(logger, "[WSLC][daemon] Runtime check passed");
     Ok(sdk)
@@ -806,21 +996,122 @@ pub unsafe fn load_sdk_checked(logger: &mut Logger) -> Result<WslcSdk, ScriptRes
 
 #[derive(Debug)]
 pub struct SessionCreateFailure {
-    // Boxed to keep the error under clippy's `result_large_err` threshold.
-    pub response: Box<ScriptResponse>,
+    pub response: WslcStepError,
     pub store_may_be_held: bool,
 }
 
-impl From<ScriptResponse> for SessionCreateFailure {
-    fn from(response: ScriptResponse) -> Self {
+impl From<WslcStepError> for SessionCreateFailure {
+    fn from(response: WslcStepError) -> Self {
         Self {
-            response: Box::new(response),
+            response,
             store_may_be_held: false,
         }
     }
 }
 
-/// Create the shared daemon session (the WSL2 utility VM).
+/// Whether a session maps Windows loopback to
+/// [`HOST_LOOPBACK_NAME`](crate::wslc_gateway_policy::HOST_LOOPBACK_NAME),
+/// which needs WSL 3.0.5 or later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostLoopback {
+    Off,
+    /// Falls back to a session without it on an older WSL.
+    IfSupported,
+    Required,
+}
+
+/// The policy needs a session that reaches Windows loopback, and this WSL
+/// can't create one.
+pub fn host_loopback_unsupported() -> WslcStepError {
+    WslcError::Unavailable(
+        "WSLc: network.ingress.hostLoopback 'allow' and a runtimeConfig.networkProxy \
+         on Windows loopback need WSL 3.0.5 or later. Run `wsl --update`"
+            .to_string(),
+    )
+    .into_step_error()
+}
+
+/// Create a session. Returns it and whether it reaches Windows loopback.
+///
+/// # Safety
+/// `sdk` must hold valid function pointers and COM must be initialised on this
+/// thread.
+pub(crate) unsafe fn create_session(
+    sdk: &WslcSdk,
+    session_name: &str,
+    storage_path: &str,
+    sizing: SessionSizing,
+    mut host_loopback: HostLoopback,
+    logger: &mut Logger,
+) -> Result<(WslcSessionGuard, bool), WslcStepError> {
+    // The SDK reads these when the session is created.
+    let name_wide: Vec<u16> = to_wide(session_name);
+    let storage_wide: Vec<u16> = to_wide(storage_path);
+    let host_loopback_name = CString::new(crate::wslc_gateway_policy::HOST_LOOPBACK_NAME)
+        .expect("the host loopback name has no NUL");
+
+    loop {
+        let mut settings = std::mem::zeroed::<WslcSessionSettings>();
+        let hr =
+            sdk.WslcInitSessionSettings(name_wide.as_ptr(), storage_wide.as_ptr(), &mut settings);
+        if hr != S_OK {
+            return Err(sdk_step_error("WslcInitSessionSettings", hr, ""));
+        }
+        apply_session_sizing(sdk, &mut settings, sizing)?;
+        let with_host_loopback = host_loopback != HostLoopback::Off;
+        if with_host_loopback {
+            let hr =
+                sdk.WslcSetSessionSettingsHostLoopback(&mut settings, host_loopback_name.as_ptr());
+            if hr != S_OK {
+                return Err(sdk_step_error("WslcSetSessionSettingsHostLoopback", hr, ""));
+            }
+        }
+
+        let mut session: WslcSession = ptr::null_mut();
+        let mut err_msg = CoTaskMemPWSTR::null();
+        let hr = sdk.WslcCreateSession(&mut settings, &mut session, err_msg.as_mut_ptr());
+        if hr != S_OK {
+            host_loopback = host_loopback_for_retry(hr, host_loopback, &err_msg.to_string_lossy())?;
+            let _ = writeln!(
+                logger,
+                "[WSLC] This WSL can't map Windows loopback into session '{session_name}'; \
+                 creating it without"
+            );
+            continue;
+        }
+        if with_host_loopback {
+            let _ = writeln!(
+                logger,
+                "[WSLC] Session reaches Windows loopback as {}",
+                crate::wslc_gateway_policy::HOST_LOOPBACK_NAME
+            );
+        }
+        let guard = WslcSessionGuard::from_raw(
+            session,
+            sdk.terminate_session_fn(),
+            sdk.release_session_fn(),
+        );
+        return Ok((guard, with_host_loopback));
+    }
+}
+
+fn host_loopback_for_retry(
+    hr: HRESULT,
+    host_loopback: HostLoopback,
+    sdk_msg: &str,
+) -> Result<HostLoopback, WslcStepError> {
+    match host_loopback {
+        HostLoopback::IfSupported if hr == WSLC_E_RUNTIME_UPDATE_NEEDED => Ok(HostLoopback::Off),
+        HostLoopback::Required if hr == WSLC_E_RUNTIME_UPDATE_NEEDED => {
+            Err(host_loopback_unsupported()
+                .with_api_failure(sdk_api_failure("WslcCreateSession", hr)))
+        }
+        _ => Err(sdk_step_error("WslcCreateSession", hr, sdk_msg)),
+    }
+}
+
+/// Create a daemon session (a WSL2 utility VM) and confirm it can use its
+/// store. Returns it and whether it reaches Windows loopback.
 ///
 /// # Safety
 /// `sdk` must hold valid function pointers and COM must be initialised on this
@@ -831,35 +1122,17 @@ pub unsafe fn create_daemon_session(
     storage_path: &str,
     sizing: SessionSizing,
     logger: &mut Logger,
-) -> Result<WslcSessionGuard, SessionCreateFailure> {
-    // Both wide buffers must outlive `WslcCreateSession` (the SDK stores pointers
-    // into them at `WslcInitSessionSettings` time); they are function locals held
-    // through the create call below.
-    let name_wide: Vec<u16> = to_wide(session_name);
-    let storage_wide: Vec<u16> = to_wide(storage_path);
-
-    let mut settings = std::mem::zeroed::<WslcSessionSettings>();
-    let hr = sdk.WslcInitSessionSettings(name_wide.as_ptr(), storage_wide.as_ptr(), &mut settings);
-    if hr != S_OK {
-        return Err(sdk_error("WslcInitSessionSettings failed", hr, "").into());
-    }
-    apply_session_sizing(sdk, &mut settings, sizing)?;
-
-    let mut session: WslcSession = ptr::null_mut();
-    let mut err_msg = CoTaskMemPWSTR::null();
+) -> Result<(WslcSessionGuard, bool), SessionCreateFailure> {
     let started = Instant::now();
-    let hr = sdk.WslcCreateSession(&mut settings, &mut session, err_msg.as_mut_ptr());
+    let (guard, host_loopback) = create_session(
+        sdk,
+        session_name,
+        storage_path,
+        sizing,
+        HostLoopback::IfSupported,
+        logger,
+    )?;
     let created_in = started.elapsed();
-    if hr != S_OK {
-        let msg = err_msg.to_string_lossy();
-        return Err(sdk_error("WslcCreateSession failed", hr, &msg).into());
-    }
-
-    let guard = WslcSessionGuard::from_raw(
-        session,
-        sdk.terminate_session_fn(),
-        sdk.release_session_fn(),
-    );
 
     // Timed separately from the create: a host that cannot supply the session
     // accepts it here in under a second and spends minutes failing in the
@@ -890,12 +1163,12 @@ pub unsafe fn create_daemon_session(
             }
         };
         return Err(SessionCreateFailure {
-            response: Box::new(response),
+            response,
             store_may_be_held,
         });
     }
 
-    Ok(guard)
+    Ok((guard, host_loopback))
 }
 
 /// Apply a session's sizing and its boot deadline to `settings`.
@@ -909,13 +1182,13 @@ unsafe fn apply_session_sizing(
     sdk: &WslcSdk,
     settings: &mut WslcSessionSettings,
     sizing: SessionSizing,
-) -> Result<(), ScriptResponse> {
+) -> Result<(), WslcStepError> {
     check_sizing_against_host(sizing)?;
 
     if let Some(cpu) = sizing.cpu_count {
         let hr = sdk.WslcSetSessionSettingsCpuCount(settings, cpu);
         if hr != S_OK {
-            return Err(sdk_error("WslcSetSessionSettingsCpuCount failed", hr, ""));
+            return Err(sdk_step_error("WslcSetSessionSettingsCpuCount", hr, ""));
         }
     }
 
@@ -925,17 +1198,17 @@ unsafe fn apply_session_sizing(
                 "memory_mb {memory_mb} exceeds the {} MB the WSLc SDK accepts",
                 u32::MAX
             ))
-            .into_response()
+            .into_step_error()
         })?;
         let hr = sdk.WslcSetSessionSettingsMemory(settings, memory_mb);
         if hr != S_OK {
-            return Err(sdk_error("WslcSetSessionSettingsMemory failed", hr, ""));
+            return Err(sdk_step_error("WslcSetSessionSettingsMemory", hr, ""));
         }
     }
 
     let hr = sdk.WslcSetSessionSettingsTimeout(settings, SESSION_BOOT_TIMEOUT_MS);
     if hr != S_OK {
-        return Err(sdk_error("WslcSetSessionSettingsTimeout failed", hr, ""));
+        return Err(sdk_step_error("WslcSetSessionSettingsTimeout", hr, ""));
     }
 
     if sizing.gpu {
@@ -944,11 +1217,7 @@ unsafe fn apply_session_sizing(
             WslcSessionFeatureFlags::WSLC_SESSION_FEATURE_FLAG_ENABLE_GPU,
         );
         if hr != S_OK {
-            return Err(sdk_error(
-                "WslcSetSessionSettingsFeatureFlags failed",
-                hr,
-                "",
-            ));
+            return Err(sdk_step_error("WslcSetSessionSettingsFeatureFlags", hr, ""));
         }
     }
 
@@ -963,11 +1232,11 @@ pub fn release_daemon_session(
     session: WslcSessionGuard,
     session_name: &str,
     logger: &mut Logger,
-) -> Result<(), ScriptResponse> {
+) -> Result<(), WslcStepError> {
     let hr = session.release_checked();
     if hr != S_OK {
-        return Err(sdk_error(
-            "WslcTerminateSession failed",
+        return Err(sdk_step_error(
+            "WslcTerminateSession",
             hr,
             &format!(
                 "the WSL2 utility VM for session '{session_name}' may still be running, so its \
@@ -995,7 +1264,7 @@ pub unsafe fn validate_store_access(
     sdk: &WslcSdk,
     session: WslcSession,
     storage_path: &str,
-) -> Result<(), ScriptResponse> {
+) -> Result<(), WslcStepError> {
     list_stored_images(sdk, session)
         .map(|_| ())
         .map_err(|hr| store_access_failure(hr, storage_path))
@@ -1003,9 +1272,10 @@ pub unsafe fn validate_store_access(
 
 /// Render a failed store probe, telling a sharing violation apart from any
 /// other reason the store could not be read.
-fn store_access_failure(hr: HRESULT, storage_path: &str) -> ScriptResponse {
+fn store_access_failure(hr: HRESULT, storage_path: &str) -> WslcStepError {
     if hr == E_SHARING_VIOLATION {
-        sdk_error(
+        sdk_step_error_with_context(
+            "WslcListSessionImages",
             "WSLc store unavailable",
             hr,
             &format!(
@@ -1016,7 +1286,8 @@ fn store_access_failure(hr: HRESULT, storage_path: &str) -> ScriptResponse {
             ),
         )
     } else {
-        sdk_error(
+        sdk_step_error_with_context(
+            "WslcListSessionImages",
             "WslcListSessionImages failed",
             hr,
             &format!("could not read the image store at {storage_path}"),
@@ -1094,17 +1365,17 @@ pub unsafe fn create_daemon_container(
     image: &str,
     mounts: &[VolumeMount],
     port_mappings: &[PortMapping],
-    net_mode: WslcContainerNetworkingMode,
+    networking: ContainerNetworking,
     gpu: bool,
     keepalive: &mut ProcessSettings,
     logger: &mut Logger,
-) -> Result<WslcContainerGuard, ScriptResponse> {
+) -> Result<WslcContainerGuard, WslcStepError> {
     let mut container_settings = ContainerSettings::build(
         sdk,
         image,
         mounts,
         port_mappings,
-        net_mode,
+        networking,
         container_flags(gpu),
         logger,
     )?;
@@ -1112,8 +1383,8 @@ pub unsafe fn create_daemon_container(
     let hr =
         sdk.WslcSetContainerSettingsInitProcess(container_settings.raw_mut(), keepalive.raw_mut());
     if hr != S_OK {
-        return Err(sdk_error(
-            "WslcSetContainerSettingsInitProcess failed",
+        return Err(sdk_step_error(
+            "WslcSetContainerSettingsInitProcess",
             hr,
             "",
         ));
@@ -1129,7 +1400,7 @@ pub unsafe fn create_daemon_container(
     );
     if hr != S_OK {
         let msg = err_msg.to_string_lossy();
-        return Err(sdk_error("WslcCreateContainer failed", hr, &msg));
+        return Err(sdk_step_error("WslcCreateContainer", hr, &msg));
     }
     let _ = writeln!(logger, "[WSLC][daemon] Container created");
 
@@ -1149,7 +1420,7 @@ pub unsafe fn start_daemon_container(
     sdk: &WslcSdk,
     container: WslcContainer,
     logger: &mut Logger,
-) -> Result<(), ScriptResponse> {
+) -> Result<(), WslcStepError> {
     let mut err_msg = CoTaskMemPWSTR::null();
     let hr = sdk.WslcStartContainer(
         container,
@@ -1158,7 +1429,7 @@ pub unsafe fn start_daemon_container(
     );
     if hr != S_OK {
         let msg = err_msg.to_string_lossy();
-        return Err(sdk_error("WslcStartContainer failed", hr, &msg));
+        return Err(sdk_step_error("WslcStartContainer", hr, &msg));
     }
     let _ = writeln!(logger, "[WSLC][daemon] Container started");
     Ok(())
@@ -1296,6 +1567,34 @@ fn natural_exit_confirmed(exit_wait: ExitWait, callback_confirmed: bool) -> bool
         || (matches!(exit_wait, ExitWait::NoEvent) && callback_confirmed)
 }
 
+#[cfg(any(test, all(feature = "test-support", debug_assertions)))]
+const TEST_EXIT_CODE_FAILURE_SCRIPT: &str = "true # mxc-test-force-wslc-get-exit-code-failure";
+
+#[cfg(any(test, all(feature = "test-support", debug_assertions)))]
+fn forced_exit_code_result(
+    script_code: &str,
+    natural_exit_confirmed: bool,
+    result: HRESULT,
+) -> HRESULT {
+    if result == S_OK && natural_exit_confirmed && script_code == TEST_EXIT_CODE_FAILURE_SCRIPT {
+        E_FAIL
+    } else {
+        result
+    }
+}
+
+pub(crate) fn test_exit_code_result(
+    script_code: &str,
+    natural_exit_confirmed: bool,
+    result: HRESULT,
+) -> HRESULT {
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    let result = forced_exit_code_result(script_code, natural_exit_confirmed, result);
+
+    let _ = (script_code, natural_exit_confirmed);
+    result
+}
+
 fn classify_completion(exit_wait: ExitWait, confirmed: bool, exit_code: i32) -> ProcessCompletion {
     if natural_exit_confirmed(exit_wait, confirmed) {
         return ProcessCompletion::Confirmed(ExecTerminal::Exited(exit_code));
@@ -1315,6 +1614,23 @@ fn classify_completion(exit_wait: ExitWait, confirmed: bool, exit_code: i32) -> 
     }
 }
 
+fn unconfirmed_api_failure(
+    completion: ProcessCompletion,
+    kill_hr: HRESULT,
+    exit_code_hr: HRESULT,
+) -> Option<Box<ApiFailure>> {
+    if completion != ProcessCompletion::TerminationUnconfirmed {
+        return None;
+    }
+    [
+        ("WslcSignalProcess", kill_hr),
+        ("WslcGetProcessExitCode", exit_code_hr),
+    ]
+    .into_iter()
+    .find(|&(_, hr)| hr != S_OK)
+    .map(|(operation, hr)| Box::new(sdk_api_failure(operation, hr)))
+}
+
 /// Result of a daemon `exec`, including captured output retained by callbacks.
 #[derive(Debug)]
 pub struct ExecOutcome {
@@ -1323,7 +1639,11 @@ pub struct ExecOutcome {
     pub stderr: Vec<u8>,
     /// Specific post-process-creation failure that made termination
     /// unobservable. The daemon uses this context when quarantining.
-    pub post_launch_error: Option<ScriptResponse>,
+    pub post_launch_error: Option<WslcStepError>,
+
+    /// For an unconfirmed termination, the first SDK call that failed while
+    /// stopping the process or reading its exit code.
+    pub unconfirmed_api_failure: Option<Box<ApiFailure>>,
 
     /// The process's stdin, still open because its termination was not
     /// confirmed.
@@ -1356,7 +1676,7 @@ pub unsafe fn exec_in_container(
     sink: Option<OutputSink>,
     stdin: Option<StdinConsumer>,
     logger: &mut Logger,
-) -> Result<ExecOutcome, ScriptResponse> {
+) -> Result<ExecOutcome, WslcStepError> {
     // `process_settings` owns every buffer the SDK reads at
     // `WslcCreateContainerProcess` time plus the I/O-capture context; it is held
     // as a stationary local until after the process exits below.
@@ -1368,7 +1688,7 @@ pub unsafe fn exec_in_container(
             WslcProcessFlags::WSLC_PROCESS_FLAG_STDIN,
         );
         if hr != S_OK {
-            return Err(sdk_error("WslcSetProcessSettingsFlags failed", hr, ""));
+            return Err(sdk_step_error("WslcSetProcessSettingsFlags", hr, ""));
         }
     }
 
@@ -1382,7 +1702,7 @@ pub unsafe fn exec_in_container(
     );
     if hr != S_OK {
         let msg = err_msg.to_string_lossy();
-        return Err(sdk_error("WslcCreateContainerProcess failed", hr, &msg));
+        return Err(sdk_step_error("WslcCreateContainerProcess", hr, &msg));
     }
     let process_guard = WslcProcessGuard::from_raw(process, sdk.release_process_fn());
     // The process now owns the SDK's IoContext reference; `exit_callback` will
@@ -1397,16 +1717,18 @@ pub unsafe fn exec_in_container(
             Err(error) => {
                 // A process holding a stdin nobody writes or closes would never
                 // see end-of-file, so it is killed rather than left to run.
-                let _ =
+                let kill_hr =
                     sdk.WslcSignalProcess(process_guard.as_raw(), WslcSignal::WSLC_SIGNAL_SIGKILL);
                 if wait_for_exit_callback(process_settings.io_ctx()) {
                     return Err(error);
                 }
+                let completion = ProcessCompletion::TerminationUnconfirmed;
                 return Ok(ExecOutcome {
-                    completion: ProcessCompletion::TerminationUnconfirmed,
+                    completion,
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                     post_launch_error: Some(error),
+                    unconfirmed_api_failure: unconfirmed_api_failure(completion, kill_hr, S_OK),
                     held_stdin: None,
                 });
             }
@@ -1420,7 +1742,8 @@ pub unsafe fn exec_in_container(
             completion: ProcessCompletion::TerminationUnconfirmed,
             stdout: Vec::new(),
             stderr: Vec::new(),
-            post_launch_error: Some(sdk_error("WslcGetProcessExitEvent failed", hr, "")),
+            post_launch_error: Some(sdk_step_error("WslcGetProcessExitEvent", hr, "")),
+            unconfirmed_api_failure: None,
             held_stdin: Some(stdin_guard),
         });
     }
@@ -1446,6 +1769,7 @@ pub unsafe fn exec_in_container(
         ExitWait::Interrupted(interruption) => Some(interruption),
         _ => None,
     };
+    let mut kill_hr = S_OK;
     if let Some(interruption) = interruption {
         if forwards_stdin {
             stdin_guard.freeze();
@@ -1466,7 +1790,7 @@ pub unsafe fn exec_in_container(
             );
 
             // Kill only this process; the keepalive init keeps the container up.
-            let kill_hr =
+            kill_hr =
                 sdk.WslcSignalProcess(process_guard.as_raw(), WslcSignal::WSLC_SIGNAL_SIGKILL);
             if kill_hr != S_OK {
                 let _ = writeln!(
@@ -1497,16 +1821,21 @@ pub unsafe fn exec_in_container(
     }
 
     let mut exit_code: i32 = -1;
-    let hr = sdk.WslcGetProcessExitCode(process_guard.as_raw(), &mut exit_code);
-    if hr != S_OK {
-        if natural_exit_confirmed(exit_wait, confirmed) {
-            return Err(sdk_error("WslcGetProcessExitCode failed", hr, ""));
+    let natural_exit_confirmed = natural_exit_confirmed(exit_wait, confirmed);
+    let exit_code_hr = test_exit_code_result(
+        script_code,
+        natural_exit_confirmed,
+        sdk.WslcGetProcessExitCode(process_guard.as_raw(), &mut exit_code),
+    );
+    if exit_code_hr != S_OK {
+        if natural_exit_confirmed {
+            return Err(sdk_step_error("WslcGetProcessExitCode", exit_code_hr, ""));
         }
         let _ = writeln!(
             logger,
             "[WSLC][daemon] Warning: WslcGetProcessExitCode failed while termination was \
              unconfirmed (hr=0x{:08X})",
-            hr as u32
+            exit_code_hr as u32
         );
     }
 
@@ -1572,6 +1901,7 @@ pub unsafe fn exec_in_container(
         stdout,
         stderr,
         post_launch_error: None,
+        unconfirmed_api_failure: unconfirmed_api_failure(completion, kill_hr, exit_code_hr),
         held_stdin,
     })
 }
@@ -1625,7 +1955,7 @@ unsafe fn attach_stdin(
     sdk: &WslcSdk,
     process: WslcProcess,
     consumer: StdinConsumer,
-) -> Result<Box<dyn StdinControl>, ScriptResponse> {
+) -> Result<Box<dyn StdinControl>, WslcStepError> {
     use std::os::windows::io::FromRawHandle;
 
     let mut handle: HANDLE = ptr::null_mut();
@@ -1635,13 +1965,18 @@ unsafe fn attach_stdin(
         &mut handle,
     );
     if hr != S_OK || handle.is_null() {
-        return Err(sdk_error("WslcGetProcessIOHandle(stdin) failed", hr, ""));
+        return Err(sdk_step_error_with_context(
+            "WslcGetProcessIOHandle",
+            "WslcGetProcessIOHandle(stdin) failed",
+            hr,
+            "",
+        ));
     }
 
     // SAFETY: the SDK transfers ownership of the returned handle to the caller.
     let stdin = std::fs::File::from_raw_handle(handle);
     consumer(stdin).map_err(|error| {
-        WslcError::Runtime(format!("could not start forwarding stdin: {error}")).into_response()
+        WslcError::Runtime(format!("could not start forwarding stdin: {error}")).into_step_error()
     })
 }
 
@@ -1654,7 +1989,7 @@ pub unsafe fn stop_daemon_container(
     sdk: &WslcSdk,
     container: WslcContainer,
     logger: &mut Logger,
-) -> Result<(), ScriptResponse> {
+) -> Result<(), WslcStepError> {
     let mut err_msg = CoTaskMemPWSTR::null();
     let hr = sdk.WslcStopContainer(
         container,
@@ -1664,7 +1999,7 @@ pub unsafe fn stop_daemon_container(
     );
     if hr != S_OK {
         let msg = err_msg.to_string_lossy();
-        return Err(sdk_error("WslcStopContainer failed", hr, &msg));
+        return Err(sdk_step_error("WslcStopContainer", hr, &msg));
     }
     let _ = writeln!(logger, "[WSLC][daemon] Container stopped");
     Ok(())
@@ -1678,7 +2013,7 @@ pub unsafe fn delete_daemon_container(
     sdk: &WslcSdk,
     container: WslcContainer,
     logger: &mut Logger,
-) -> Result<(), ScriptResponse> {
+) -> Result<(), WslcStepError> {
     let mut err_msg = CoTaskMemPWSTR::null();
     let hr = sdk.WslcDeleteContainer(
         container,
@@ -1687,7 +2022,7 @@ pub unsafe fn delete_daemon_container(
     );
     if hr != S_OK {
         let msg = err_msg.to_string_lossy();
-        return Err(sdk_error("WslcDeleteContainer failed", hr, &msg));
+        return Err(sdk_step_error("WslcDeleteContainer", hr, &msg));
     }
     let _ = writeln!(logger, "[WSLC][daemon] Container deleted");
     Ok(())
@@ -1698,11 +2033,68 @@ mod tests {
     use super::*;
     use crate::mxc_common::models::FailurePhase;
 
+    #[test]
+    fn test_exit_code_failure_requires_the_exact_successful_natural_exit() {
+        let access_denied = 0x8007_0005_u32 as HRESULT;
+        assert_eq!(
+            forced_exit_code_result(TEST_EXIT_CODE_FAILURE_SCRIPT, true, S_OK),
+            E_FAIL
+        );
+        assert_eq!(
+            forced_exit_code_result(TEST_EXIT_CODE_FAILURE_SCRIPT, true, access_denied),
+            access_denied
+        );
+        assert_eq!(
+            forced_exit_code_result(TEST_EXIT_CODE_FAILURE_SCRIPT, false, S_OK),
+            S_OK
+        );
+        assert_eq!(
+            forced_exit_code_result(
+                "true # mxc-test-force-wslc-get-exit-code-failure ",
+                true,
+                S_OK
+            ),
+            S_OK
+        );
+    }
+
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    #[test]
+    fn the_exit_code_failure_marker_fails_the_call_with_test_support() {
+        assert_eq!(
+            test_exit_code_result(TEST_EXIT_CODE_FAILURE_SCRIPT, true, S_OK),
+            E_FAIL
+        );
+    }
+
+    #[cfg(not(all(feature = "test-support", debug_assertions)))]
+    #[test]
+    fn the_exit_code_failure_marker_is_inert_without_test_support() {
+        assert_eq!(
+            test_exit_code_result(TEST_EXIT_CODE_FAILURE_SCRIPT, true, S_OK),
+            S_OK
+        );
+    }
+
     /// A modest machine: 16 GB and 8 logical processors.
     const TEST_HOST: HostCapacity = HostCapacity {
         total_memory_mb: 16 * 1024,
         logical_cpus: 8,
     };
+
+    #[test]
+    fn port_mappings_bind_windows_ipv4_loopback() {
+        let mapping = PortMapping {
+            windows_port: 8080,
+            container_port: 80,
+            protocol: "tcp".to_string(),
+        };
+        let sdk = sdk_port_mappings(&[mapping]);
+        // SAFETY: points at the 'static WINDOWS_LOOPBACK.
+        let address = unsafe { &*sdk[0].windowsAddress };
+        assert_eq!(address.ss_family, 2);
+        assert_eq!(address.__ss_pad1, [0, 0, 127, 0, 0, 1]);
+    }
 
     #[test]
     fn a_processor_count_the_host_cannot_supply_is_refused() {
@@ -1826,6 +2218,24 @@ mod tests {
         );
         assert!(!resp.error_message.contains("already held"));
         assert!(resp.error_message.contains(r"C:\slots\slot-0"));
+    }
+
+    #[test]
+    fn a_failed_sdk_call_keeps_its_message_and_names_the_call() {
+        let error = sdk_step_error(
+            "WslcStartContainer",
+            0x8007_2740_u32 as HRESULT,
+            "Only one usage of each socket address is normally permitted.",
+        );
+
+        assert_eq!(
+            error.error_message,
+            "WslcStartContainer failed: Only one usage of each socket address is normally \
+             permitted. (HRESULT 0x80072740)"
+        );
+        let failure = error.api_failure.as_deref().expect("api failure");
+        assert_eq!(failure.operation, "WslcStartContainer");
+        assert_eq!(failure.native_code.as_deref(), Some("0x80072740"));
     }
 
     #[test]
@@ -1962,6 +2372,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unconfirmed_run_names_its_first_failed_kill_or_exit_code_call() {
+        let unconfirmed = ProcessCompletion::TerminationUnconfirmed;
+        let kill_failed = 0x8007_001f_u32 as HRESULT;
+        let kill_failure = ApiFailure::new("WslcSignalProcess").with_native_code("0x8007001f");
+        let exit_code_failure =
+            ApiFailure::new("WslcGetProcessExitCode").with_native_code("0x80004005");
+
+        assert_eq!(
+            unconfirmed_api_failure(unconfirmed, kill_failed, E_FAIL).as_deref(),
+            Some(&kill_failure)
+        );
+        assert_eq!(
+            unconfirmed_api_failure(unconfirmed, S_OK, E_FAIL).as_deref(),
+            Some(&exit_code_failure)
+        );
+        assert_eq!(unconfirmed_api_failure(unconfirmed, S_OK, S_OK), None);
+        assert_eq!(
+            unconfirmed_api_failure(
+                ProcessCompletion::Confirmed(ExecTerminal::TimedOut),
+                kill_failed,
+                E_FAIL,
+            ),
+            None,
+            "a confirmed timeout must stay a timeout"
+        );
+    }
+
     /// A streaming caller reads its bytes from the sink, so a second capped
     /// copy would double the daemon's per-exec output memory.
     #[test]
@@ -1975,6 +2413,7 @@ mod tests {
             sink: Some(Box::new(move |kind, bytes| {
                 seen.lock().unwrap().push((kind, bytes.to_vec()));
             })),
+            capture: Capture::Head,
         });
 
         let payload = b"streamed-not-captured";
@@ -2008,6 +2447,7 @@ mod tests {
             stderr: Arc::new(Mutex::new(Vec::new())),
             exited: Arc::new((Mutex::new(false), Condvar::new())),
             sink: None,
+            capture: Capture::Head,
         };
         let cancellation = AtomicBool::new(true);
 
@@ -2023,11 +2463,102 @@ mod tests {
             stderr: Arc::new(Mutex::new(Vec::new())),
             exited: Arc::new((Mutex::new(true), Condvar::new())),
             sink: None,
+            capture: Capture::Head,
         };
         let cancellation = AtomicBool::new(false);
 
         let result = unsafe { wait_for_exit_event(ptr::null_mut(), &io_ctx, None, &cancellation) };
 
         assert_eq!(result, ExitWait::NoEvent);
+    }
+
+    #[test]
+    fn an_older_wsl_gets_one_retry_without_host_loopback_only_when_it_is_optional() {
+        let old_wsl = WSLC_E_RUNTIME_UPDATE_NEEDED;
+        let refused = sdk_api_failure("WslcCreateSession", old_wsl);
+
+        let retry = host_loopback_for_retry(old_wsl, HostLoopback::IfSupported, "")
+            .expect("an optional host loopback is dropped for an older WSL");
+        assert_eq!(retry, HostLoopback::Off);
+        let refused_again = host_loopback_for_retry(old_wsl, retry, "")
+            .expect_err("the retry without host loopback is the last attempt");
+        assert_eq!(refused_again.failure_phase, FailurePhase::LaunchFailed);
+        assert_eq!(refused_again.api_failure.as_deref(), Some(&refused));
+
+        let required = host_loopback_for_retry(old_wsl, HostLoopback::Required, "")
+            .expect_err("a required host loopback is never dropped");
+        assert_eq!(required.failure_phase, FailurePhase::BackendUnavailable);
+        assert!(
+            required.error_message.contains("wsl --update"),
+            "{}",
+            required.error_message
+        );
+        assert_eq!(required.api_failure.as_deref(), Some(&refused));
+    }
+
+    #[test]
+    fn other_session_failures_are_returned_whatever_host_loopback_asks() {
+        for host_loopback in [
+            HostLoopback::Off,
+            HostLoopback::IfSupported,
+            HostLoopback::Required,
+        ] {
+            let error = host_loopback_for_retry(E_FAIL, host_loopback, "no VM")
+                .expect_err("only an older WSL is retried");
+            assert_eq!(
+                error.failure_phase,
+                FailurePhase::LaunchFailed,
+                "{host_loopback:?}"
+            );
+            assert!(
+                error.error_message.contains("no VM"),
+                "{}",
+                error.error_message
+            );
+            assert_eq!(
+                error.api_failure.as_deref(),
+                Some(&sdk_api_failure("WslcCreateSession", E_FAIL))
+            );
+        }
+    }
+
+    #[test]
+    fn sustained_output_keeps_only_the_newest_whole_lines_under_a_tail_capture() {
+        let io_ctx = Arc::new(IoContext {
+            stdout: Arc::new(Mutex::new(Vec::new())),
+            stderr: Arc::new(Mutex::new(Vec::new())),
+            exited: Arc::new((Mutex::new(false), Condvar::new())),
+            sink: None,
+            capture: Capture::Tail(64),
+        });
+        let raw = Arc::into_raw(Arc::clone(&io_ctx));
+
+        // SAFETY: `raw` is a live `Arc<IoContext>` pointer and each line is
+        // valid for its full length.
+        unsafe {
+            for i in 0..1000 {
+                let line = format!("DENY  request {i}\n");
+                io_callback(
+                    WslcProcessIOHandle::WSLC_PROCESS_IO_HANDLE_STDOUT,
+                    line.as_ptr(),
+                    line.len() as u32,
+                    raw as *mut c_void,
+                );
+                let kept = io_ctx.stdout.lock().unwrap().len();
+                assert!(kept <= 64, "{kept} bytes kept after line {i}");
+            }
+            drop(Arc::from_raw(raw));
+        }
+
+        let kept = String::from_utf8(io_ctx.stdout.lock().unwrap().clone()).unwrap();
+        assert!(kept.starts_with("DENY  "), "{kept:?}");
+        assert!(kept.ends_with("DENY  request 999\n"), "{kept:?}");
+    }
+
+    #[test]
+    fn a_tail_capture_keeps_the_newest_bytes_of_a_line_longer_than_its_limit() {
+        let mut buf = Vec::new();
+        Capture::Tail(4).append(&mut buf, b"abcdefgh");
+        assert_eq!(buf, b"efgh");
     }
 }

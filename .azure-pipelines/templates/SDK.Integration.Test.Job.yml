@@ -16,7 +16,7 @@ parameters:
       nodeVersion: '24.21.0'
     - name: windows_node26
       os: windows
-      nodeVersion: '26.8.0'
+      nodeVersion: '26.13.0'
     - name: linux
       os: linux
       nodeVersion: '24.x'
@@ -50,8 +50,7 @@ jobs:
     variables:
       integrationDirectory: $(Build.SourcesDirectory)/sdk/node/tests/integration
       sdkPkgDirectory: $(Build.SourcesDirectory)/sdk-pkg
-      # Cache npm package downloads across runs (see Package.NpmSdk.Job.yml).
-      npm_config_cache: $(Pipeline.Workspace)/.npm
+      fixtureNativeDirectory: $(Pipeline.Workspace)/mxc-node-fixture-${{ target.os }}
 
     steps:
       - checkout: self
@@ -60,14 +59,6 @@ jobs:
         displayName: Use Node.js ${{ target.nodeVersion }}
         inputs:
           version: ${{ target.nodeVersion }}
-
-      - task: Cache@2
-        displayName: Cache npm
-        inputs:
-          key: 'npm | "$(Agent.OS)" | sdk/node/tests/integration/package-lock.json'
-          restoreKeys: |
-            npm | "$(Agent.OS)"
-          path: $(npm_config_cache)
 
       - task: DownloadPipelineArtifact@2
         displayName: Download SDK package
@@ -81,9 +72,6 @@ jobs:
           SourceFolder: '$(Build.SourcesDirectory)/.azure-pipelines/.npm'
           Contents: '.npmrc'
           TargetFolder: '$(integrationDirectory)'
-          # Overwrite the repo's committed .npmrc (install-links=true) with the
-          # Azure feed/auth .npmrc. The integration job installs the SDK from a
-          # packed tarball, so it does not need install-links.
           overWrite: true
 
       - task: NpmAuthenticate@0
@@ -93,8 +81,10 @@ jobs:
 
       - pwsh: |
           $sdkTgz = (Get-Item "$(sdkPkgDirectory)/*.tgz").FullName
-          npm ci
+          npm ci --install-links
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm install $sdkTgz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         workingDirectory: $(integrationDirectory)
         displayName: Install dependencies and SDK from artifact
 
@@ -102,15 +92,113 @@ jobs:
         workingDirectory: $(integrationDirectory)
         displayName: npm run build
 
+      - task: DownloadPipelineArtifact@2
+        displayName: Download W365 Node fixture native library
+        inputs:
+          artifact: mxc-node-fixture-${{ target.os }}
+          path: $(fixtureNativeDirectory)
+
+      - pwsh: ./scripts/ci/run-w365-node-fixture.ps1 -NativeDirectory '$(fixtureNativeDirectory)'
+        workingDirectory: $(Build.SourcesDirectory)
+        displayName: Test W365 Dev JSON with an isolated native TLS fixture
+
       - ${{ if eq(target.os, 'linux') }}:
         - script: |
+            set -euo pipefail
             sudo apt-get update -qq
-            sudo apt-get install -y -qq lxc lxc-utils dnsmasq-base iptables bubblewrap slirp4netns iproute2
+            sudo apt-get install -y -qq lxc uidmap dnsmasq-base iptables bubblewrap slirp4netns iproute2
           displayName: Install LXC, Bubblewrap, and slirp4netns
 
-        - script: sudo --preserve-env=TF_BUILD env "PATH=$PATH" MXC_SKIP_LXC_NETWORK_TESTS=1 MXC_DEBUG=${{ parameters.debug }} MXC_PLATFORM_SUPPORT_HOST_TESTS=1 npm test
+        - script: |
+            set -euo pipefail
+            sudo apparmor_parser -rT /etc/apparmor.d/lxc-containers
+            sudo systemctl daemon-reload
+            sudo systemctl start lxc-net
+            sudo systemctl is-active --quiet lxc-net
+          displayName: Start LXC services
+
+        - script: |
+            set -euo pipefail
+            sudo -n env TF_BUILD="$TF_BUILD" \
+              python3 scripts/ci/bwrap-root-ids.py setup --disposable-ci-host \
+              --backup-directory "$(Agent.TempDirectory)/mxc-bwrap-root-ids"
+          workingDirectory: $(Build.SourcesDirectory)
+          displayName: Reserve Bubblewrap root IDs on the disposable CI host
+
+        - script: |
+            set -euo pipefail
+            backup_dir="$(Agent.TempDirectory)/mxc-lxc-$(Build.BuildId)-$(System.JobAttempt)"
+            mkdir -m 700 "$backup_dir"
+            for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+              if sudo test -e "$file" || sudo test -L "$file"; then
+                sudo cp -a "$file" "$backup_dir/$(basename "$file")"
+              fi
+            done
+            sudo stat -c '%a' /var/lib/lxc > "$backup_dir/lxc-directory-mode"
+            touch "$backup_dir/complete"
+
+            for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+              if sudo test -L "$file"; then
+                sudo cp -aL "$file" "$backup_dir/config"
+                sudo mv -fT "$backup_dir/config" "$file"
+              fi
+            done
+
+            # Select root's first allocation of at least 65,536 IDs, the range MXC uses.
+            uid_base=$(sudo awk -F: '($1 == "root" || $1 == "0") && $3 >= 65536 { print $2; exit }' /etc/subuid)
+            gid_base=$(sudo awk -F: '($1 == "root" || $1 == "0") && $3 >= 65536 { print $2; exit }' /etc/subgid)
+            if [ -z "$uid_base" ] || [ -z "$gid_base" ]; then
+              echo "root has no reserved subordinate UID and GID range for LXC; run the 'Reserve Bubblewrap root IDs' step first" >&2
+              exit 1
+            fi
+
+            # Mapped container root needs traversal, not directory listing.
+            sudo chmod o+x /var/lib/lxc
+            sudo touch /etc/lxc/default.conf
+
+            # Remove active mappings before adding the test-only UID/GID range.
+            sudo sed -i '/^[[:space:]]*lxc\.idmap[[:space:]]*=/d' /etc/lxc/default.conf
+            printf '%s\n' \
+              "lxc.idmap = u 0 $uid_base 65536" \
+              "lxc.idmap = g 0 $gid_base 65536" | sudo tee -a /etc/lxc/default.conf >/dev/null
+          displayName: Configure unprivileged LXC
+
+        - script: |
+            set -euo pipefail
+            sudo env "PATH=$PATH" \
+              MXC_SKIP_LXC_NETWORK_TESTS=1 \
+              MXC_PLATFORM_SUPPORT_HOST_TESTS=1 \
+              MXC_DEBUG=${{ parameters.debug }} npm test
           workingDirectory: $(integrationDirectory)
           displayName: npm test (sudo, with LXC)
+
+        - script: |
+            set -euo pipefail
+            backup_dir="$(Agent.TempDirectory)/mxc-lxc-$(Build.BuildId)-$(System.JobAttempt)"
+            if [ -f "$backup_dir/complete" ]; then
+              status=0
+              for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+                backup="$backup_dir/$(basename "$file")"
+                if sudo test -e "$backup" || sudo test -L "$backup"; then
+                  sudo cp -a --remove-destination "$backup" "$file" || status=1
+                else
+                  sudo rm -f "$file" || status=1
+                fi
+              done
+              sudo chmod "$(cat "$backup_dir/lxc-directory-mode")" /var/lib/lxc || status=1
+              exit "$status"
+            fi
+          condition: always()
+          displayName: Restore LXC configuration
+
+        - script: |
+            set -euo pipefail
+            sudo -n env TF_BUILD="$TF_BUILD" \
+              python3 scripts/ci/bwrap-root-ids.py restore --disposable-ci-host \
+              --backup-directory "$(Agent.TempDirectory)/mxc-bwrap-root-ids"
+          workingDirectory: $(Build.SourcesDirectory)
+          condition: always()
+          displayName: Restore Bubblewrap root ID configuration
 
       - ${{ if eq(target.os, 'windows') }}:
         - script: npm test
@@ -119,6 +207,8 @@ jobs:
           env:
             MXC_DEBUG: ${{ parameters.debug }}
             MXC_SKIP_OS_BUILD_DEPENDENT_TESTS: '1'
+            MXC_SDK_PACKAGE_DIR: $(sdkPkgDirectory)
+            MXC_NVX_PACKAGE_DIR: $(sdkPkgDirectory)/nvx
 
       - ${{ if eq(target.os, 'macos') }}:
         # Restore execute bit on the mac binary; pipeline artifact

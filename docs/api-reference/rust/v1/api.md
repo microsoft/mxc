@@ -9,7 +9,7 @@ Callers do not supply JSON or a schema version.
 The separate [V1.Dev exact-JSON API](https://github.com/microsoft/mxc/blob/main/docs/api-reference/rust/v1/dev.md)
 accepts caller-authored requests
 for create-and-run execution and container lifecycle operations.
-Attached execution is not exposed by the V1 SDK.
+Attached execution in an existing container is not exposed by the V1 SDK.
 
 ## Choosing a launch operation
 
@@ -17,8 +17,9 @@ Attached execution is not exposed by the V1 SDK.
 |---|---|---|---|
 | Capture stdout and stderr | `v1::run` | `v1::container::run_in_container` | `ExecutionResult` |
 | Live standard pipes | `v1::spawn` | `v1::container::spawn_in_container` | `MxcProcess` |
-| Live standard pipes with a writable WSLC stdin | `v1::spawn_with_stdin` | `v1::container::spawn_in_container_with_stdin` | `MxcProcess` |
+| Live stdout and stderr in one pipe (ProcessContainer) | `v1::spawn_with_extended_options` with `SpawnStdio::MergedPipes` | — | `MxcProcess` |
 | Interactive terminal | `v1::spawn_with_pty` | `v1::container::spawn_in_container_with_pty` | `MxcPtyProcess` |
+| The caller's own stdin, stdout, and stderr | `v1::spawn_with_extended_options` with `SpawnStdio::Inherit` | — | `MxcProcess` |
 
 Creation takes `ContainerRequest` and operation options. Existing-container
 execution takes the `ContainerId` returned by provision, `ExecutionRequest`,
@@ -31,6 +32,20 @@ attaching the workload to the host process's global console streams.
 Read the terminal output concurrently rather than only after `wait`. On macOS
 a workload cannot exit while its terminal output is still unread, so a caller
 that waits first without reading can block indefinitely.
+
+`spawn_with_extended_options` takes extensible options. Its default
+`SpawnStdio::Pipes` behaves exactly like `spawn`. `SpawnStdio::Inherit`
+attaches the workload to whatever the calling process's stdin, stdout, and
+stderr already are, such as a console, pseudo-console, or pipes the caller set
+up. MXC allocates no pipes or PTY, so the caller keeps ownership of its
+terminal handling. Inherit is supported by ProcessContainer, Bubblewrap, and
+Seatbelt.
+
+`SpawnStdio::MergedPipes` creates a writable stdin and one shared stdout/stderr
+pipe on ProcessContainer. Read the combined output from `take_stdout()`;
+`take_stderr()` returns `None`. Writes to the shared pipe retain their order;
+MXC cannot remove buffering performed by the workload itself. Other backends
+return `ErrorCode::UnsupportedContainment` before creating a container.
 
 ## Discovery and validation
 
@@ -195,6 +210,11 @@ Detect MXC support on the current host.
 
 On Windows, ProcessContainer requires native PSEC support. Other supported
 backends are detected independently; the host is unsupported when none are available.
+MicroVM is reported when available, but execution requires the development
+JSON API; typed V1 requests cannot select it. Availability is advisory.
+
+For what IsolationSession availability depends on, see
+[IsolationSession availability](https://github.com/microsoft/mxc/blob/main/docs/backends/isolation-session/availability.md).
 
 ```rust
 pub fn platform_support() -> PlatformSupport;
@@ -234,45 +254,25 @@ options: RunInContainerOptions,
 
 ## `mxc_sdk::v1::spawn`
 
-Spawn a [ContainerRequest] and return its live process. A WSLC workload reads
-end-of-file on stdin.
+Spawn a [ContainerRequest] and return its live process. On WSLC,
+`MxcProcess::take_stdin` returns a writable stdin. Close or drop it to give the
+workload end-of-file. Waiting closes an untaken stdin.
 
 ```rust
 pub fn spawn(request: ContainerRequest, options: SpawnOptions) -> Result<MxcProcess, Error>;
 ```
 
 
-## `mxc_sdk::v1::spawn_with_stdin`
-
-Spawn a [ContainerRequest] with a writable stdin, which `MxcProcess::take_stdin`
-returns.
-
-```rust
-pub fn spawn_with_stdin(request: ContainerRequest, options: SpawnOptions) -> Result<MxcProcess, Error>;
-```
-
-
 ## `mxc_sdk::v1::container::spawn_in_container`
 
-Spawn a workload in an existing container and return its live process. A WSLC
-workload reads end-of-file on stdin.
+Spawn a workload in an existing container and return its live process. On WSLC,
+`MxcProcess::take_stdin` returns a writable stdin. Close or drop it to give the
+workload end-of-file. Waiting closes an untaken stdin. Killing a WSLC process
+that is still running, or reaching its timeout, deletes its container about a
+minute later, because MXC does not signal a WSLC process that has stdin.
 
 ```rust
 pub fn spawn_in_container(
-container_id: &ContainerId,
-request: ExecutionRequest,
-options: SpawnInContainerOptions,
-) -> Result<MxcProcess, Error>;
-```
-
-
-## `mxc_sdk::v1::container::spawn_in_container_with_stdin`
-
-Spawn a workload in an existing container with a writable stdin, which
-`MxcProcess::take_stdin` returns.
-
-```rust
-pub fn spawn_in_container_with_stdin(
 container_id: &ContainerId,
 request: ExecutionRequest,
 options: SpawnInContainerOptions,
@@ -292,9 +292,32 @@ options: SpawnWithPtyOptions,
 ```
 
 
+## `mxc_sdk::v1::spawn_with_extended_options`
+
+Spawn a [ContainerRequest] with stdio and other controls chosen in `SpawnExtendedOptions`.
+
+With `SpawnStdio::Inherit` the returned `MxcProcess` has no streams to take;
+use it to wait for or kill the process. Backends other than ProcessContainer,
+Bubblewrap, and Seatbelt reject `Inherit` with `ErrorCode::UnsupportedContainment`.
+
+With `SpawnStdio::MergedPipes`, ProcessContainer connects both output handles
+to one pipe returned by `take_stdout()`, and `take_stderr()` returns `None`.
+Stdin and process ownership are unchanged. Other backends reject the mode with
+`ErrorCode::UnsupportedContainment` before creating a container.
+
+```rust
+pub fn spawn_with_extended_options(
+request: ContainerRequest,
+options: SpawnExtendedOptions,
+) -> Result<MxcProcess, Error>;
+```
+
+
 ## `mxc_sdk::v1::telemetry::get_consent`
 
-Return the consent state currently effective for telemetry authorization.
+Return effective optional-telemetry consent. This state and consent-management
+operations do not control Required collection for supported contracts.
+See [Telemetry](../../../telemetry.md).
 
 ```rust
 pub fn get_consent() -> ConsentState;

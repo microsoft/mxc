@@ -7,10 +7,13 @@ import type { ExecutionResult } from '../types.js';
 import type { MxcProcess } from '../container-process.js';
 import type { MxcPtyProcess, MxcPtySize } from '../mxc-pty-process.js';
 import { MxcError } from '../errors.js';
+import { spawnStdio } from '../container.js';
+import type { SpawnStdio } from '../operation-options.js';
 import { captureProcessOutput } from '../capture.js';
 import { diagLog } from '../../diagnostic.js';
 import { runRawOneShotJsonAsync, type BindingRunResult } from '../../bindings/run.js';
 import {
+  spawnBindingInheritedStdioProcessJson,
   spawnBindingSandboxProcessJson,
   spawnStateAwareBindingSandboxProcessAsync,
 } from '../../bindings/streaming.js';
@@ -20,6 +23,44 @@ import {
 } from '../../bindings/pty.js';
 import { spawnProcessContainerWithPtyJson } from '../../bindings/process-container-pty.js';
 import { runBindingStateAwareRequestAsync } from '../../bindings/state-aware.js';
+import { prepareBindingPolicyJsonAsync } from '../../bindings/policy-preparation.js';
+import { serializePolicyFailures, type PolicyFailures } from './policy-failures.js';
+import {
+  checkPolicyPreparationRequest,
+  parsePreparedPolicyRequest,
+  type PolicyPreparationOptions,
+  type PreparedPolicyRequest,
+} from './policy-preparation.js';
+
+export {
+  PolicyFailureNativeCodes,
+  PolicyFailureOutcomes,
+  PolicyFailureClasses,
+  PolicyFailureReasons,
+  PolicyFailureActions,
+  PolicyFailureResourceKinds,
+  PolicyFailureValueKinds,
+  PolicyFailureAccessValues,
+  PolicyFailureFlags,
+  PolicyFailureVersions,
+  parsePolicyFailures,
+  serializePolicyFailures,
+  mergePolicyFailures,
+  policyFailuresFromError,
+  type PolicyFailures,
+  type PolicyFailureResult,
+  type PolicyFailureDetail,
+} from './policy-failures.js';
+
+export {
+  parsePreparedPolicyRequest,
+  serializePreparedPolicyRequest,
+  type PolicyPreparationOptions,
+  type PreparedPolicyRequest,
+  type PolicyPreparationChange,
+  type JsonPointer,
+  type JsonValue,
+} from './policy-preparation.js';
 
 /** Authorization supplied independently of the JSON contract version. */
 export interface JsonOptions {
@@ -31,19 +72,31 @@ export interface PtyJsonOptions extends JsonOptions {
   size?: MxcPtySize;
 }
 
+/** Invocation controls for spawnWithExtendedOptionsJson. */
+export interface SpawnExtendedJsonOptions extends JsonOptions {
+  /** Defaults to `'pipes'`, which behaves like `spawnJson`. */
+  stdio?: SpawnStdio;
+}
+
 type Phase = 'provision' | 'start' | 'exec' | 'stop' | 'deprovision';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function checkOptions(name: string, options: JsonOptions, pty = false): void {
+function checkOptions(
+  name: string,
+  options: JsonOptions,
+  pty = false,
+  extended = false,
+): void {
   if (!isRecord(options)) {
     throw new MxcError('malformed_request', `${name} options must be an object`);
   }
   for (const [key, value] of Object.entries(options)) {
     if (key === 'experimental' && (value === undefined || typeof value === 'boolean')) continue;
     if (pty && key === 'size') continue;
+    if (extended && key === 'stdio') continue;
     throw new MxcError('malformed_request', `${name} does not support option '${key}'`);
   }
 }
@@ -80,9 +133,12 @@ function requestInfo(
     );
   }
   const timeout = isRecord(request.process) ? request.process.timeout : undefined;
+  // W365's native deadline includes output drain; a managed kill would cut it short.
+  const backendOwnsTimeout = phase === 'exec'
+    && typeof request.sandboxId === 'string' && request.sandboxId.startsWith('w365:');
   return {
     containment: request.containment,
-    timeoutMs: typeof timeout === 'number' && Number.isInteger(timeout)
+    timeoutMs: !backendOwnsTimeout && typeof timeout === 'number' && Number.isInteger(timeout)
       && timeout >= 0 && timeout <= 0xffff_ffff ? timeout : undefined,
   };
 }
@@ -144,6 +200,38 @@ export async function spawnJson(json: string, options: JsonOptions = {}): Promis
   return spawnBindingSandboxProcessJson(json, options.experimental === true, timeoutMs);
 }
 
+/** Prepare a candidate without creating a container or changing either input. */
+export async function preparePolicyJson(
+  requestJson: string,
+  failures: PolicyFailures,
+  options: PolicyPreparationOptions = {},
+): Promise<PreparedPolicyRequest> {
+  checkOptions('preparePolicyJson', options);
+  checkPolicyPreparationRequest(requestJson);
+  const json = await prepareBindingPolicyJsonAsync(
+    requestJson, serializePolicyFailures(failures), options.experimental === true,
+  );
+  try {
+    return parsePreparedPolicyRequest(json);
+  } catch {
+    throw new MxcError('backend_error', 'native policy preparation returned a malformed result');
+  }
+}
+
+/** Spawn a one-shot request with stdio chosen in the options. */
+export async function spawnWithExtendedOptionsJson(
+  json: string,
+  options: SpawnExtendedJsonOptions = {},
+): Promise<MxcProcess> {
+  checkOptions('spawnWithExtendedOptionsJson', options, false, true);
+  const stdio = spawnStdio('spawnWithExtendedOptionsJson', options.stdio);
+  const { timeoutMs } = requestInfo(json, 'spawnWithExtendedOptionsJson');
+  const spawn = stdio === 'pipes'
+    ? spawnBindingSandboxProcessJson
+    : spawnBindingInheritedStdioProcessJson;
+  return spawn(json, options.experimental === true, timeoutMs);
+}
+
 /** Spawn a one-shot request with a PTY. */
 export async function spawnWithPtyJson(
   json: string,
@@ -171,7 +259,7 @@ export async function runInContainerJson(
   checkOptions('runInContainerJson', options);
   const { timeoutMs } = requestInfo(json, 'runInContainerJson', 'exec');
   const proc = await spawnStateAwareBindingSandboxProcessAsync(
-    json, options.experimental === true, timeoutMs,
+    json, options.experimental === true, timeoutMs, true, 'buffered',
   );
   let failed = false;
   try {

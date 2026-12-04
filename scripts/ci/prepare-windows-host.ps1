@@ -52,8 +52,9 @@ function Assert-RequiredFile {
         Exit-WithError "Missing binaries: $($missing -join ', ')"
     }
 
-    $leaves = $RelativePath | ForEach-Object { Split-Path $_ -Leaf }
-    Get-ChildItem $BinaryDirectory -Include $leaves -Recurse | Format-Table FullName, Length
+    # A recursive scan fails on bundled npm paths over MAX_PATH in Windows PowerShell.
+    $RelativePath | ForEach-Object { Get-Item -LiteralPath (Join-Path $BinaryDirectory $_) } |
+        Format-Table FullName, Length
 }
 
 # Read a Windows optional feature's state without throwing, so both the
@@ -576,8 +577,8 @@ function Initialize-MicroVmHost {
 # missing. Container images are pulled by the suite itself
 # (tests/scripts/run_wslc_all_tests.ps1).
 function Initialize-WslcHost {
-    # wslcsdk.dll ships beside wxc-exec.exe only in a --features wslc build.
-    Assert-RequiredFile @('wxc-exec.exe', 'wslcsdk.dll')
+    # These ship beside wxc-exec.exe only in a --features wslc build.
+    Assert-RequiredFile @('wxc-exec.exe', 'wslcsdk.dll', 'mxc-wslc-gateway.tar')
 
     Assert-RequiredFeature -Name 'Microsoft-Windows-Subsystem-Linux', 'VirtualMachinePlatform' `
         -Remedy 'WSL2 must be baked into the runner image; enabling these features requires a host reboot this job cannot take.'

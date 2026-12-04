@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { spawn, ChildProcess, execSync } from 'child_process';
+import { spawn, ChildProcess, execSync, execFileSync } from 'child_process';
 import assert from 'node:assert';
 import type { TestContext } from 'node:test';
 import path from 'path';
@@ -138,6 +138,7 @@ export const EXPECTED_MACOS_BINARIES = [
 const OPTIONAL_BINARIES = [
   'wslcsdk.dll',          // Only built with --with-wslc
   'wxc-wslc-daemon.exe',  // Only built with --with-wslc
+  'mxc-wslc-gateway.tar', // Only built with --with-wslc
   'nanvixd.exe',           // Only built with --with-microvm
   'nanvix_rootfs.img',     // Only built with --with-microvm
   'python3.initrd',        // Only built with --with-microvm
@@ -407,6 +408,31 @@ export function createTempDir(prefix: string = 'mxc-test', parentDirectory: stri
   const dir = path.join(tmpBase, `${prefix}-${Date.now()}`);
   fs.mkdirSync(dir);
   return dir;
+}
+
+/** Keep Windows fixtures private even when their parent grants AppContainer access. */
+export function createPrivateWindowsTempDir(prefix: string, parentDirectory: string): string {
+  const directory = createTempDir(prefix, parentDirectory);
+  try {
+    const systemDirectory = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+    execFileSync(path.join(systemDirectory, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
+      '-NoProfile', '-NonInteractive', '-Command',
+      "$ErrorActionPreference = 'Stop'; " +
+      '$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; ' +
+      '$acl = [Security.AccessControl.DirectorySecurity]::new(); ' +
+      '$acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$sid)", ' +
+      '[Security.AccessControl.AccessControlSections]::Access); ' +
+      '[IO.Directory]::SetAccessControl($env:MXC_PRIVATE_FIXTURE, $acl)',
+    ], {
+      env: { ...process.env, MXC_PRIVATE_FIXTURE: directory },
+      windowsHide: true,
+      timeout: 30000,
+    });
+    return directory;
+  } catch (error) {
+    fs.rmSync(directory, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 // Python helpers

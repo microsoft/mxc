@@ -7,7 +7,9 @@ import { describe, it } from 'node:test';
 import {
   createStateAwareStreamingDriver,
   createStateAwareStreamingDriverAsync,
+  createInheritedStdioDriverFromJson,
   createStreamingDriver,
+  createStreamingDriverFromJson,
   type StreamingNativeFacade,
 } from '../../src/bindings/streaming.js';
 import {
@@ -16,6 +18,12 @@ import {
   type NodeStreamDependencies,
   type NativeStreamFactory,
 } from '../../src/bindings/native-stdio.js';
+import {
+  createAbiErrorDetail,
+  type AbiErrorDetail,
+} from '../../src/bindings/native-error.js';
+import { PolicyFailureVersions } from '../../src/v1/dev/policy-failures.js';
+import { MxcError } from '../../src/v1/errors.js';
 
 class FakeNative implements StreamingNativeFacade {
   readonly handle = {};
@@ -25,6 +33,7 @@ class FakeNative implements StreamingNativeFacade {
   spawnStatus = 0;
   spawnRequest: string | undefined;
   spawnExperimental: number | undefined;
+  spawnError: Partial<AbiErrorDetail> | undefined;
   spawnCount = 0;
   deferSpawn = false;
   spawnFailure: Error | undefined;
@@ -38,6 +47,12 @@ class FakeNative implements StreamingNativeFacade {
   waitCount = 0;
   freeCount = 0;
   freeErrorCount = 0;
+  readonly freedErrors: AbiErrorDetail[] = [];
+  tryWaitStatus = 0;
+  waitStatus = 0;
+  readonly tryWaitDetails: AbiErrorDetail[] = [];
+  readonly waitDetails: AbiErrorDetail[] = [];
+  private readonly freedErrorIdentities = new Set<AbiErrorDetail>();
   warningsStatus = 0;
   outputMetadataStatus = 0;
   deferWait = false;
@@ -45,6 +60,7 @@ class FakeNative implements StreamingNativeFacade {
     | {
       exit: number[];
       timedOut: number[];
+      error: AbiErrorDetail;
       completion: (error: Error | null, status: number) => void;
     }
     | undefined;
@@ -53,8 +69,9 @@ class FakeNative implements StreamingNativeFacade {
   stderrHandle: number | bigint = 13;
   stateAwareRequest: string | undefined;
   stateAwareExperimental: number | undefined;
-  stateAwareWithStdin = false;
-  spawnWithStdinCount = 0;
+  stateAwareForRunCount = 0;
+  stateAwareBuffered = false;
+  spawnWithInheritedStdioCount = 0;
 
   spawnSync(
     _request: string,
@@ -70,11 +87,12 @@ class FakeNative implements StreamingNativeFacade {
     request: string,
     experimental: number,
     outHandle: unknown[],
-    _error: unknown,
+    error: AbiErrorDetail,
     completion: (error: Error | null, status: number) => void,
   ): void {
     this.spawnRequest = request;
     this.spawnExperimental = experimental;
+    Object.assign(error, this.spawnError);
     this.spawnCount += 1;
     if (this.spawnFailure !== undefined) {
       const failure = this.spawnFailure;
@@ -100,14 +118,14 @@ class FakeNative implements StreamingNativeFacade {
     pending.completion(null, this.spawnStatus);
   }
 
-  spawnWithStdin(
+  spawnWithInheritedStdio(
     request: string,
     experimental: number,
     outHandle: unknown[],
-    error: unknown,
+    error: AbiErrorDetail,
     completion: (error: Error | null, status: number) => void,
   ): void {
-    this.spawnWithStdinCount += 1;
+    this.spawnWithInheritedStdioCount += 1;
     this.spawn(request, experimental, outHandle, error, completion);
   }
 
@@ -115,12 +133,34 @@ class FakeNative implements StreamingNativeFacade {
     request: string,
     experimental: number,
     outHandle: unknown[],
-    error: unknown,
+    error: AbiErrorDetail,
     completion: (error: Error | null, status: number) => void,
   ): void {
     this.stateAwareRequest = request;
     this.stateAwareExperimental = experimental;
     this.spawn(request, experimental, outHandle, error, completion);
+  }
+
+  stateAwareExecForRunAsync(
+    request: string,
+    experimental: number,
+    outHandle: unknown[],
+    error: AbiErrorDetail,
+    completion: (error: Error | null, status: number) => void,
+  ): void {
+    this.stateAwareForRunCount += 1;
+    this.stateAwareExecAsync(request, experimental, outHandle, error, completion);
+  }
+
+  stateAwareExecBufferedAsync(
+    request: string,
+    experimental: number,
+    outHandle: unknown[],
+    error: AbiErrorDetail,
+    completion: (error: Error | null, status: number) => void,
+  ): void {
+    this.stateAwareBuffered = true;
+    this.stateAwareExecAsync(request, experimental, outHandle, error, completion);
   }
 
   stateAwareExec(
@@ -133,17 +173,6 @@ class FakeNative implements StreamingNativeFacade {
     this.stateAwareExperimental = experimental;
     outHandle[0] = this.handle;
     return this.spawnStatus;
-  }
-
-  stateAwareExecWithStdinAsync(
-    request: string,
-    experimental: number,
-    outHandle: unknown[],
-    error: unknown,
-    completion: (error: Error | null, status: number) => void,
-  ): void {
-    this.stateAwareWithStdin = true;
-    this.stateAwareExecAsync(request, experimental, outHandle, error, completion);
   }
 
   id(): number {
@@ -173,28 +202,34 @@ class FakeNative implements StreamingNativeFacade {
     exit: number[],
     running: number[],
     timedOut: number[],
+    error: AbiErrorDetail,
   ): number {
+    this.tryWaitDetails.push(error);
     exit[0] = 0;
     running[0] = 1;
     timedOut[0] = 0;
-    return 0;
+    this.fillWaitError(error, this.tryWaitStatus);
+    return this.tryWaitStatus;
   }
 
   wait(
     _handle: unknown,
     exit: number[],
     timedOut: number[],
+    error: AbiErrorDetail,
     completion: (error: Error | null, status: number) => void,
   ): void {
     this.waitCount += 1;
+    this.waitDetails.push(error);
+    this.fillWaitError(error, this.waitStatus);
     if (this.deferWait) {
-      this.pendingWait = { exit, timedOut, completion };
+      this.pendingWait = { exit, timedOut, error, completion };
       return;
     }
     queueMicrotask(() => {
       exit[0] = 0;
       timedOut[0] = 0;
-      completion(null, 0);
+      completion(null, this.waitStatus);
     });
   }
 
@@ -204,7 +239,7 @@ class FakeNative implements StreamingNativeFacade {
     this.pendingWait = undefined;
     pending!.exit[0] = exitCode;
     pending!.timedOut[0] = timedOut ? 1 : 0;
-    pending!.completion(null, 0);
+    pending!.completion(null, this.waitStatus);
   }
 
   kill(): number {
@@ -232,12 +267,26 @@ class FakeNative implements StreamingNativeFacade {
     queueMicrotask(() => completion(null));
   }
 
-  freeError(): void {
+  freeError(error: AbiErrorDetail): void {
+    assert.strictEqual(this.freedErrorIdentities.has(error), false, 'error detail freed twice');
+    this.freedErrorIdentities.add(error);
     this.freeErrorCount += 1;
+    this.freedErrors.push({ ...error });
+    Object.assign(error, createAbiErrorDetail());
   }
 
   freeString(value: unknown): void {
     this.freedStrings.push(value);
+  }
+
+  private fillWaitError(error: AbiErrorDetail, status: number): void {
+    assert.deepStrictEqual(error, createAbiErrorDetail());
+    if (status === 0) return;
+    error.message = Buffer.from('test process wait failed\0');
+    error.operation = Buffer.from('TestSandbox.Wait\0');
+    error.nativeCode = Buffer.from('0x80004005\0');
+    error.remediation = Buffer.from('Retry the test process wait.\0');
+    error.detailsJson = Buffer.from('{"phase":"wait"}\0');
   }
 }
 
@@ -272,15 +321,42 @@ class FakeStreams implements NativeStreamFactory {
 }
 
 describe('native streaming binding ownership', () => {
+  it('preserves structured creation errors and frees their JSON only with the out-error', async () => {
+    const request = ' { "version":"1.1.0-alpha","process":{"commandLine":"echo"} } ';
+    for (const json of [
+      `{"policyFailures":{"formatVersion":${PolicyFailureVersions.Format},"results":[]},"backendDetail":"retained"}`,
+      '{',
+    ]) {
+      const native = new FakeNative();
+      native.spawnStatus = 11;
+      native.spawnError = { detailsJson: Buffer.from(json + '\0') };
+      await assert.rejects(
+        createStreamingDriverFromJson(request, native, new FakeStreams(), true),
+        json === '{'
+          ? { code: 'backend_error', message: 'native runtime returned malformed error details' }
+          : { code: 'policy_validation', details: { ffiStatus: 11, ...JSON.parse(json) } },
+      );
+      assert.strictEqual(native.spawnRequest, request);
+      assert.strictEqual(native.spawnExperimental, 1);
+      assert.strictEqual(native.spawnCount, 1);
+      assert.strictEqual(native.spawnWithInheritedStdioCount, 0);
+      assert.strictEqual(native.freeErrorCount, 1);
+      assert.strictEqual(native.freeCount, 0);
+      assert.deepStrictEqual(native.freedStrings, []);
+      assert.strictEqual(native.freedErrors[0].detailsJson, native.spawnError.detailsJson);
+    }
+  });
+
   it('awaits native state-aware spawn without using synchronous dispatch', async () => {
     const native = new FakeNative();
     native.deferSpawn = true;
     const requestJson = '{"phase":"exec","sandboxId":"iso:abc"}';
+    const streams = new FakeStreams();
     const pending = createStateAwareStreamingDriverAsync(
       requestJson,
       true,
       native,
-      new FakeStreams(),
+      streams,
     );
 
     assert.strictEqual(native.pendingSpawns.length, 1);
@@ -290,15 +366,15 @@ describe('native streaming binding ownership', () => {
 
     const driver = await pending;
     assert.strictEqual(driver.id, 23);
-    assert.strictEqual(native.stateAwareWithStdin, false);
+    assert.deepStrictEqual(streams.writableHandles, [11]);
     await driver.free();
     assert.strictEqual(native.freeCount, 1);
+    assert.strictEqual(native.stateAwareForRunCount, 0);
   });
 
-  it('dispatches a state-aware exec with stdin through its own native entry point', async () => {
+  it('starts a captured state-aware exec through the for-run entry point', async () => {
     const native = new FakeNative();
     const requestJson = '{"phase":"exec","sandboxId":"wslc:abc"}';
-
     const driver = await createStateAwareStreamingDriverAsync(
       requestJson,
       false,
@@ -307,7 +383,7 @@ describe('native streaming binding ownership', () => {
       true,
     );
 
-    assert.strictEqual(native.stateAwareWithStdin, true);
+    assert.strictEqual(native.stateAwareForRunCount, 1);
     assert.strictEqual(native.stateAwareRequest, requestJson);
     assert.strictEqual(native.stateAwareExperimental, 0);
     await driver.free();
@@ -337,39 +413,37 @@ describe('native streaming binding ownership', () => {
       process: { commandLine: 'echo exact-json' },
     };
 
+    const streams = new FakeStreams();
     const driver = await createStreamingDriver(
       request,
       native,
-      new FakeStreams(),
+      streams,
     );
 
     assert.strictEqual(native.spawnRequest, JSON.stringify(request));
     assert.strictEqual(native.spawnExperimental, 0);
     assert.strictEqual(native.spawnCount, 1);
-    assert.strictEqual(native.spawnWithStdinCount, 0);
+    assert.deepStrictEqual(streams.writableHandles, [11]);
     await driver.free();
   });
 
-  it('dispatches a one-shot spawn with stdin through its own native entry point', async () => {
+  it('dispatches an inherited-stdio spawn through its own native entry point', async () => {
     const native = new FakeNative();
-    const request = {
-      version: '1.0.0' as const,
-      containment: 'wslc' as const,
-      sandboxId: 'node-exact-spawn-stdin',
-      process: { commandLine: 'cat' },
-    };
+    native.takeStatus = 4;
+    const requestJson = '{"version":"1.1.0-alpha","process":{"commandLine":"exit 0"}}';
 
-    const driver = await createStreamingDriver(
-      request,
+    const driver = await createInheritedStdioDriverFromJson(
+      requestJson,
       native,
-      new FakeStreams(),
-      false,
       true,
     );
 
-    assert.strictEqual(native.spawnWithStdinCount, 1);
-    assert.strictEqual(native.spawnRequest, JSON.stringify(request));
-    assert.strictEqual(native.spawnExperimental, 0);
+    assert.strictEqual(native.spawnWithInheritedStdioCount, 1);
+    assert.strictEqual(native.spawnRequest, requestJson);
+    assert.strictEqual(native.spawnExperimental, 1);
+    assert.strictEqual(driver.standardInput, null);
+    assert.strictEqual(driver.standardOutput, null);
+    assert.strictEqual(driver.standardError, null);
     await driver.free();
   });
 
@@ -392,6 +466,14 @@ describe('native streaming binding ownership', () => {
     assert.deepStrictEqual(streams.readableHandles, [12, 13]);
     await driver.free();
     assert.strictEqual(native.freeCount, 1);
+  });
+
+  it('dispatches buffered lifecycle execution to the capture ABI entry point', async () => {
+    const native = new FakeNative();
+    const factory = new FakeStreams();
+    const driver = await createStateAwareStreamingDriverAsync('request', false, native, factory, false, 'buffered');
+    assert.strictEqual(native.stateAwareBuffered, true);
+    await driver.free();
   });
 
   it('passes disabled experimental authorization as zero', async () => {
@@ -482,8 +564,82 @@ describe('native streaming binding ownership', () => {
     native.completeWait(31, true);
 
     assert.deepStrictEqual(await wait, { exitCode: 31, timedOut: true });
+    assert.strictEqual(native.freeErrorCount, 1);
     await driver.free();
     assert.strictEqual(native.freeCount, 1);
+  });
+
+  it('decodes and frees a structured polling failure', async () => {
+    const native = new FakeNative();
+    native.tryWaitStatus = 4;
+    const driver = await createStreamingDriver(
+      {} as never,
+      native,
+      new FakeStreams(),
+    );
+
+    assert.throws(
+      () => driver.poll(),
+      (error: unknown) => {
+        assert.ok(error instanceof MxcError);
+        assert.strictEqual(error.code, 'backend_unavailable');
+        assert.strictEqual(error.message, 'test process wait failed');
+        assert.strictEqual(error.operation, 'TestSandbox.Wait');
+        assert.strictEqual(error.nativeCode, '0x80004005');
+        assert.strictEqual(error.remediation, 'Retry the test process wait.');
+        assert.deepStrictEqual(error.details, { phase: 'wait', ffiStatus: 4 });
+        return true;
+      },
+    );
+    assert.strictEqual(native.tryWaitDetails.length, 1);
+    assert.strictEqual(native.freeErrorCount, 1);
+    await driver.free();
+  });
+
+  it('decodes and frees a structured blocking-wait failure', async () => {
+    const native = new FakeNative();
+    native.waitStatus = 4;
+    const driver = await createStreamingDriver(
+      {} as never,
+      native,
+      new FakeStreams(),
+    );
+
+    await assert.rejects(
+      driver.wait(),
+      (error: unknown) => {
+        assert.ok(error instanceof MxcError);
+        assert.strictEqual(error.code, 'backend_unavailable');
+        assert.strictEqual(error.message, 'test process wait failed');
+        assert.strictEqual(error.operation, 'TestSandbox.Wait');
+        assert.strictEqual(error.nativeCode, '0x80004005');
+        assert.strictEqual(error.remediation, 'Retry the test process wait.');
+        assert.deepStrictEqual(error.details, { phase: 'wait', ffiStatus: 4 });
+        return true;
+      },
+    );
+    assert.strictEqual(native.waitDetails.length, 1);
+    assert.strictEqual(native.freeErrorCount, 1);
+    await driver.free();
+  });
+
+  it('uses and frees a fresh error detail for each wait operation', async () => {
+    const native = new FakeNative();
+    const driver = await createStreamingDriver(
+      {} as never,
+      native,
+      new FakeStreams(),
+    );
+
+    driver.poll();
+    driver.poll();
+    await driver.wait();
+
+    assert.strictEqual(native.tryWaitDetails.length, 2);
+    assert.notStrictEqual(native.tryWaitDetails[0], native.tryWaitDetails[1]);
+    assert.notStrictEqual(native.tryWaitDetails[1], native.waitDetails[0]);
+    assert.strictEqual(native.freeErrorCount, 3);
+    await driver.free();
   });
 
   it('treats platform-specific missing endpoint sentinels as absent', async () => {

@@ -305,10 +305,10 @@ Backend and phase semantics are validated by the native engine.
 | `run` | `ContainerRequest`, `RunOptions?` | `Promise<ExecutionResult>` |
 | `spawn` | `ContainerRequest`, `SpawnOptions?` | `Promise<MxcProcess>` |
 | `spawnWithPty` | `ContainerRequest`, `SpawnWithPtyOptions?` (includes `size`) | `Promise<MxcPtyProcess>` |
+| `spawnWithExtendedOptions` | `ContainerRequest`, `SpawnExtendedOptions?` (includes `stdio`) | `Promise<MxcProcess>` |
 | `provisionContainer` | `ProvisionRequest`, `ProvisionOptions?` | `Promise<ProvisionResult>` |
 | `startContainer` | `ContainerId`, `StartOptions?` | `Promise<LifecycleResult>` |
 | `spawnInContainer` | `ContainerId`, `ExecutionRequest`, `SpawnInContainerOptions?` | `Promise<MxcProcess>` |
-| `spawnInContainerWithStdin` | `ContainerId`, `ExecutionRequest`, `SpawnInContainerOptions?` | `Promise<MxcProcess>` |
 | `runInContainer` | `ContainerId`, `ExecutionRequest`, `RunInContainerOptions?` | `Promise<ExecutionResult>` |
 | `spawnInContainerWithPty` | `ContainerId`, `ExecutionRequest`, `SpawnInContainerWithPtyOptions?` (includes `size`) | `Promise<MxcPtyProcess>` |
 | `stopContainer` | `ContainerId`, `StopOptions?` | `Promise<LifecycleResult>` |
@@ -323,10 +323,10 @@ administrative restriction. Options do not change the owned wire contract.
 and `validateProcess` use native dry-run validation and return no execution
 result. There is no `dryRun` execution option or public attached-exec API.
 Captured and streaming execution are asynchronous. Live processes own wait,
-kill, and disposal.
-IsolationSession provides stdin, stdout, and stderr. WSLC provides stdout and
-stderr; only `spawnInContainerWithStdin` also gives it a writable stdin, as
-`spawnWithStdin` does for create-and-run execution.
+kill, and disposal. A failure reported after exec admission but before MXC can
+confirm the terminal result is an operation failure, not an exit result.
+IsolationSession and WSLC provide stdin, stdout, and stderr for live piped
+execution. Captured execution gives the workload end-of-file on stdin.
 
 ### 6.3 Example
 
@@ -685,9 +685,11 @@ The three optional named fields carry structured failure detail. `operation` and
 | `nativeCode` | The underlying platform status as a string. An HRESULT such as `0x80070490` on Windows; the field is platform-neutral, so another backend can carry an errno or equivalent. |
 | `remediation` | An actionable "how to fix it" hint, when the failure has one. |
 
-**Availability.** These fields are currently populated only by **IsolationSession
-state-aware** operations. Other backends may adopt them — treat all three as optional on
-every backend, and branch program logic on `code` first.
+**Availability.** IsolationSession container lifecycle operations may populate all
+three fields. WSLc container lifecycle operations populate `operation` for failures
+reported by the WSLc SDK and `nativeCode` when the SDK supplies an HRESULT. Other
+backends may adopt them — treat all three as optional on every backend, and branch
+program logic on `code` first.
 
 **Stability.** Unlike `code`, which is a closed and versioned enum, the *values* of `operation` and `nativeCode` are **best-effort diagnostics and may change without a schema version bump**. They are derived from the underlying platform API — for IsolationSession, from the projected WinRT class and method names — which MXC does not own and cannot version. Consumers should aggregate on them for telemetry and log them for diagnosis, but branch program logic on `code`, and should not treat a particular `operation` value as a guarantee. (MXC's own end-to-end tests do pin exact values; that is deliberate — they verify MXC's mapping, and move with it in the same change.)
 
@@ -953,6 +955,19 @@ enumerated codes surface as `backend_error` with structured information in `deta
 Process-runtime kill conditions (a script exceeding its `timeout`, a backend forcibly
 terminating a process) are not represented as typed wire-format errors. They surface as
 sentinel exit codes from the exec process, matching the existing one-shot convention.
+
+A backend can also fail while observing the process after admission. Captured
+execution and the .NET and Node live-process wait APIs preserve the resulting
+error code, message, operation, native code, and remediation instead of
+reporting a successful exit. PTY processes do not preserve these fields. Rust
+`MxcProcess::try_wait`, `wait`, and
+`wait_with_output` retain their existing `std::io::Error` contracts and
+message text. Their `*_detailed` counterparts return `mxc_sdk::v1::Error` with
+the structured fields intact.
+
+Once a live-process handle has observed a terminal failure, later wait calls
+replay that failure. The failure does not prove that the process exited, so the
+handle retains its termination path for an explicit kill or disposal cleanup.
 
 ### 8.2 Details payload
 

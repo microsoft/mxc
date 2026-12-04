@@ -206,7 +206,9 @@ impl From<MxcError> for Error {
 sets `details` to `None`. Conversions to and from the internal error preserve
 structured details, including their JSON value type. Use
 `error.details.as_deref()` to borrow the value. `Display` omits details and
-`Debug` redacts them; do not log sensitive values.
+`Debug` redacts only `details`; other fields, such as the message, remain
+visible, so do not log sensitive values. A Windows ProcessContainer
+creation refusal can carry structured policy failures in `details`.
 
 
 ## `mxc_sdk::v1::ErrorCode`
@@ -310,9 +312,8 @@ pub struct LifecycleResult {
 
 ## `mxc_sdk::v1::MxcProcess`
 
-A live container process, returned by `v1::spawn`, `v1::spawn_with_stdin`,
-`v1::container::spawn_in_container`, and
-`v1::container::spawn_in_container_with_stdin`.
+A live container process, returned by `v1::spawn` and
+`v1::container::spawn_in_container`.
 
 ```rust
 pub struct MxcProcess {
@@ -329,13 +330,22 @@ impl MxcProcess {
   pub fn stdout_closer(&self) -> Option<StreamCloser>;
   pub fn stderr_closer(&self) -> Option<StreamCloser>;
   pub fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
+  pub fn try_wait_detailed(&mut self) -> Result<Option<WaitResult>, Error>;
   pub fn id(&self) -> u32;
   pub fn kill(&mut self) -> std::io::Result<()>;
   pub fn kill_for_timeout(&mut self) -> std::io::Result<()>;
   pub fn wait(&mut self) -> std::io::Result<WaitResult>;
+  pub fn wait_detailed(&mut self) -> Result<WaitResult, Error>;
   pub fn wait_with_output(mut self) -> std::io::Result<ExecutionResult>;
+  pub fn wait_with_output_detailed(self) -> Result<ExecutionResult, Error>;
 }
 ```
+
+
+The detailed wait methods preserve structured backend failures that occur
+after process admission. The existing methods retain their `std::io::Error`
+contracts and render the same message text. A cached terminal failure is
+replayed on later waits and does not prove that the process exited.
 
 
 ## `mxc_sdk::v1::MxcPtyProcess`
@@ -612,7 +622,7 @@ impl ExecutionRequest {
 
 ## `mxc_sdk::v1::TelemetryConfig`
 
-Per-invocation telemetry preference, subject to consent and policy.
+Compatibility preference; does not control Required telemetry.
 
 ```rust
 pub struct TelemetryConfig {
@@ -768,6 +778,50 @@ pub struct SpawnWithPtyOptions {
 ```
 
 
+## `mxc_sdk::v1::SpawnStdio`
+
+How `spawn_with_extended_options` connects the workload's stdin, stdout, and stderr.
+
+This enum is `#[non_exhaustive]` so it can gain modes in V1.
+
+```rust
+#[non_exhaustive]
+pub enum SpawnStdio {
+  Pipes, // default
+  Inherit,
+  MergedPipes,
+}
+```
+
+`MergedPipes` is supported only by ProcessContainer. Stdin is writable and
+stdout and stderr share one pipe. `MxcProcess::take_stdout()` reads that pipe;
+`take_stderr()` returns `None`. Output follows the order of writes to the
+shared pipe, not the order of application calls that may buffer output.
+Other backends are rejected before creating a container. JSON calls check
+experimental authorization before stdio support: an experimental backend without
+opt-in returns `ErrorCode::BackendUnavailable`; otherwise an unsupported backend
+returns `ErrorCode::UnsupportedContainment`.
+Unlike PTY output, this is an ordinary pipe with no terminal processing.
+The .NET V1 SDK exposes the same mode as `SpawnStdio.MergedPipes`; Node V1
+stdio options remain separate pipes or inherited streams.
+
+
+## `mxc_sdk::v1::SpawnExtendedOptions`
+
+Invocation controls for `spawn_with_extended_options`.
+
+This struct is `#[non_exhaustive]` so it can gain fields in V1. Construct it
+from `Default::default()` and assign fields rather than using a struct literal.
+
+```rust
+#[non_exhaustive]
+pub struct SpawnExtendedOptions {
+  pub telemetry: Option<TelemetryConfig>,
+  pub stdio: SpawnStdio,
+}
+```
+
+
 ## `mxc_sdk::v1::StartOptions`
 
 Invocation controls for starting a container.
@@ -871,7 +925,10 @@ pub enum WaitResult {
 
 ## `mxc_sdk::v1::configs::CaptureDenials`
 
-ProcessContainer denial-capture settings.
+ProcessContainer denial-capture settings. A retained ETL (`retain_etl`) 7 or
+more days old may be deleted when any later ProcessContainer capture starts,
+including one with `retain_etl` set to `false`. Move a trace elsewhere to keep
+it longer.
 
 ```rust
 pub struct CaptureDenials {

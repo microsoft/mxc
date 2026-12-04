@@ -9,7 +9,9 @@ use crate::mxc_common::logger::Logger;
 use crate::mxc_common::models::{
     CaptureDenialsConfig, CaptureDenialsMode, ContainerPolicy, ContainmentBackend,
     ExecutionRequest, HyperlightConfig, LifecycleConfig, LxcConfig, PortMapping, SeatbeltConfig,
-    TelemetryConfig, TestFeatureConfig, UiPolicy, WindowsSandboxConfig, WslcConfig,
+    SeatbeltCustomDefault, SeatbeltCustomMachRegisters, SeatbeltCustomPosixShm,
+    SeatbeltCustomRules, SeatbeltPosixShmAccess, TelemetryConfig, TestFeatureConfig,
+    UiFieldsSpecified, UiPolicy, WindowsSandboxConfig, WslcConfig,
 };
 use crate::mxc_common::mxc_error::MxcError;
 use crate::mxc_common::network_parser::{parse_network_policy, NetworkSections};
@@ -300,17 +302,6 @@ fn development_network_migration(contract: &str, path: Option<&str>) -> Option<&
         ("WSLC provision", Some("network.proxy")) => {
             Some("move the proxy URL to top-level runtimeConfig.networkProxy on the exec phase")
         }
-        ("WSLC provision", Some("network.defaultPolicy" | "network.allowLocalNetwork")) => Some(
-            "set network.egress.default, network.ingress.default, and \
-             network.ingress.hostLoopback consistently to 'allow' or 'deny'",
-        ),
-        ("WSLC provision", Some("network.enforcementMode")) => Some(
-            "remove network.enforcementMode; WSLc selects its all-or-nothing network mechanism",
-        ),
-        ("WSLC provision", Some("network.allowedHosts" | "network.blockedHosts")) => Some(
-            "WSLc does not support hostname or destination filtering; use an all-'allow' or \
-             all-'deny' directional posture",
-        ),
         (_, Some("network.defaultPolicy")) => {
             Some("use network.egress.default ('allow' or 'deny')")
         }
@@ -441,7 +432,7 @@ fn parse_exact_v0_9(json: &str, logger: &mut Logger) -> Result<MxcRequest, Parse
             .map_err(ParseError::OneShot),
         crate::mxc_common::config_contract_adapters::v0_9::AdaptedConfigRequest::StateAware(
             input,
-        ) => normalize_state_aware(input, logger, true)
+        ) => normalize_state_aware(input, logger)
             .map(MxcRequest::StateAware)
             .map_err(|error| {
                 ParseError::StateAware(MxcError::malformed_request(error.to_string()))
@@ -534,7 +525,7 @@ fn parse_exact_v1_0(json: &str, logger: &mut Logger) -> Result<MxcRequest, Parse
             .map_err(ParseError::OneShot),
         crate::mxc_common::config_contract_adapters::v1_0::AdaptedConfigRequest::StateAware(
             input,
-        ) => normalize_state_aware(input, logger, true)
+        ) => normalize_state_aware(input, logger)
             .map(MxcRequest::StateAware)
             .map_err(|error| {
                 ParseError::StateAware(MxcError::malformed_request(error.to_string()))
@@ -578,6 +569,10 @@ fn deserialize_development_request(
                     deserialize_development_root(json, "WSLC provision", "1.1", true)
                         .map(ProvisionRequest::Wslc)
                 }
+                Containment::W365Agents => {
+                    deserialize_development_root(json, "W365 Agents provision", "1.1", true)
+                        .map(ProvisionRequest::W365Agents)
+                }
             }?;
             Ok(Request::Provision(request))
         }
@@ -614,7 +609,7 @@ fn parse_exact_development(json: &str, logger: &mut Logger) -> Result<MxcRequest
         }
         crate::mxc_common::config_contract_adapters::dev::AdaptedConfigRequest::StateAware(
             input,
-        ) => normalize_state_aware(input, logger, true)
+        ) => normalize_state_aware(input, logger)
             .map(MxcRequest::StateAware)
             .map_err(|error| ParseError::StateAware(error.into_state_aware())),
     }
@@ -1254,7 +1249,7 @@ fn validate_single_backend_section(
         None => format!(
             "Multiple containment backends configured: 'containment' is '{containment_wire}' \
              (no per-backend section is defined for this backend), but the config includes \
-             backend section(s): {}. Only one backend section is allowed; remove the unused \
+             unrelated backend section(s): {}. Only one backend section is allowed; remove the unused \
              section(s).",
             extras.join(", "),
         ),
@@ -1272,13 +1267,82 @@ fn make_seatbelt_config(sb: wire::Seatbelt) -> SeatbeltConfig {
         nested_pty,
         keychain_access,
         extra_mach_lookups,
+        custom_io_kits,
+        custom_mach_registers,
+        custom_mach_lookups,
+        custom_posix_shm,
+        capture_denials,
     } = sb;
+    // outputPath may start with `~`; the backend expands and validates it.
+    let capture_denials = capture_denials.map(
+        |wire::SeatbeltCaptureDenials {
+             mode,
+             output_path,
+             retain_etl,
+         }| CaptureDenialsConfig {
+            mode: match mode {
+                Some(wire::CaptureDenialsMode::Allow) => CaptureDenialsMode::Allow,
+                Some(wire::CaptureDenialsMode::Block) | None => CaptureDenialsMode::Block,
+            },
+            output_path,
+            retain_etl: retain_etl.unwrap_or(false),
+        },
+    );
     SeatbeltConfig {
         profile_override,
         gui_access: gui_access.unwrap_or(false),
         nested_pty: nested_pty.unwrap_or(true),
         keychain_access: keychain_access.unwrap_or(false),
+        keychain_access_specified: keychain_access.is_some(),
         extra_mach_lookups: extra_mach_lookups.unwrap_or_default(),
+        custom_io_kits: custom_io_kits.map(make_seatbelt_custom_rules),
+        custom_mach_registers: custom_mach_registers.map(
+            |wire::SeatbeltCustomMachRegisters { global, local }| SeatbeltCustomMachRegisters {
+                global: global.map(make_seatbelt_custom_rules),
+                local: local.map(make_seatbelt_custom_rules),
+            },
+        ),
+        custom_mach_lookups: custom_mach_lookups.map(make_seatbelt_custom_rules),
+        custom_posix_shm: custom_posix_shm.map(
+            |wire::SeatbeltCustomPosixShm {
+                 default,
+                 read,
+                 read_write,
+                 create,
+                 own,
+                 deny,
+             }| SeatbeltCustomPosixShm {
+                default: default.map(|access| match access {
+                    wire::SeatbeltPosixShmAccess::Deny => SeatbeltPosixShmAccess::Deny,
+                    wire::SeatbeltPosixShmAccess::Read => SeatbeltPosixShmAccess::Read,
+                    wire::SeatbeltPosixShmAccess::ReadWrite => SeatbeltPosixShmAccess::ReadWrite,
+                    wire::SeatbeltPosixShmAccess::Create => SeatbeltPosixShmAccess::Create,
+                    wire::SeatbeltPosixShmAccess::Own => SeatbeltPosixShmAccess::Own,
+                }),
+                read: read.unwrap_or_default(),
+                read_write: read_write.unwrap_or_default(),
+                create: create.unwrap_or_default(),
+                own: own.unwrap_or_default(),
+                deny: deny.unwrap_or_default(),
+            },
+        ),
+        capture_denials,
+    }
+}
+
+fn make_seatbelt_custom_rules(rules: wire::SeatbeltCustomRules) -> SeatbeltCustomRules {
+    let wire::SeatbeltCustomRules {
+        default,
+        allow,
+        deny,
+    } = rules;
+    SeatbeltCustomRules {
+        default: default.map(|default| match default {
+            wire::SeatbeltCustomDefault::Allow => SeatbeltCustomDefault::Allow,
+            wire::SeatbeltCustomDefault::Deny => SeatbeltCustomDefault::Deny,
+        }),
+        allow: allow.unwrap_or_default(),
+        deny: deny.unwrap_or_default(),
     }
 }
 
@@ -1300,6 +1364,7 @@ fn state_aware_containment_from_id(sandbox_id: &str) -> Option<wire::Containment
         "wsb" => Some(wire::Containment::WindowsSandbox),
         "iso" => Some(wire::Containment::IsolationSession),
         "microvm" => Some(wire::Containment::Microvm),
+        "w365" => Some(wire::Containment::W365Agents),
         _ => None,
     }
 }
@@ -1317,61 +1382,24 @@ fn requested_sandbox_kind(c: Option<&wire::Containment>) -> &'static str {
         Some(wire::Containment::Seatbelt) => "seatbelt",
         Some(wire::Containment::IsolationSession) => "isolation_session",
         Some(wire::Containment::Bubblewrap) => "bubblewrap",
+        Some(wire::Containment::W365Agents) => "w365_agents",
     }
 }
 
-/// Validates a caller-specified `processContainer.captureDenials.outputPath`: it
-/// must be an absolute path whose parent directory already exists (the runner
-/// writes the JSON denials output file there after the workload exits). The
-/// path itself must not be an existing directory. A relative path, directory
-/// path, or missing parent yields an actionable error.
-fn validate_capture_denials_output_path(path: &str, logger: &mut Logger) -> Result<(), WxcError> {
-    let candidate = std::path::Path::new(path);
-    if !candidate.is_absolute() {
-        let msg = format!(
-            "processContainer.captureDenials.outputPath must be an absolute path: '{path}'"
-        );
+/// Logs and rejects an invalid `captureDenials.outputPath` (`field` names it).
+fn validate_capture_denials_output_path(
+    field: &str,
+    path: &str,
+    logger: &mut Logger,
+) -> Result<(), WxcError> {
+    crate::learning_mode_core::capture_output::validate_output_path(
+        field,
+        std::path::Path::new(path),
+    )
+    .map_err(|msg| {
         logger.log_line(&msg);
-        return Err(WxcError::ConfigParse(msg));
-    }
-    match candidate.parent() {
-        // A filesystem root ("/", "C:\\") has either no parent (`None`) or an
-        // empty parent, and cannot name a trace file.
-        None => {
-            let msg = format!(
-                "processContainer.captureDenials.outputPath must name a file, not a \
-                 directory root: '{path}'"
-            );
-            logger.log_line(&msg);
-            Err(WxcError::ConfigParse(msg))
-        }
-        Some(parent) if parent.as_os_str().is_empty() => {
-            let msg = format!(
-                "processContainer.captureDenials.outputPath must name a file, not a \
-                 directory root: '{path}'"
-            );
-            logger.log_line(&msg);
-            Err(WxcError::ConfigParse(msg))
-        }
-        Some(parent) if !parent.is_dir() => {
-            let msg = format!(
-                "processContainer.captureDenials.outputPath parent directory does not \
-                 exist: '{}'",
-                parent.display()
-            );
-            logger.log_line(&msg);
-            Err(WxcError::ConfigParse(msg))
-        }
-        Some(_) if candidate.is_dir() => {
-            let msg = format!(
-                "processContainer.captureDenials.outputPath must name a file, not an \
-                 existing directory: '{path}'"
-            );
-            logger.log_line(&msg);
-            Err(WxcError::ConfigParse(msg))
-        }
-        _ => Ok(()),
-    }
+        WxcError::ConfigParse(msg)
+    })
 }
 
 fn normalize_common_request_ir(
@@ -1403,6 +1431,15 @@ fn normalize_common_request_ir(
 
     let source_contract = cfg.source_contract;
     let container_id = cfg.container_id.unwrap_or_default();
+    // JSON may legally carry `\u0000`. `string_util::to_wide` truncates at that
+    // NUL, so a value used as a session or profile name would collapse to its
+    // prefix. This is the single funnel for every entry point. Do not echo the
+    // raw id; the NUL would also truncate logs.
+    if container_id.contains('\0') {
+        return Err(WxcError::ConfigParse(
+            "containerId must not contain null bytes".to_string(),
+        ));
+    }
 
     // Process section: required for one-shot and state-aware exec; optional for
     // non-exec state-aware phases (require_process == false).
@@ -1519,7 +1556,11 @@ fn normalize_common_request_ir(
         // eagerly so a bad path fails at parse time rather than deep in the runner.
         if let Some(cd) = ac.capture_denials {
             if let Some(path) = cd.output_path.as_deref() {
-                validate_capture_denials_output_path(path, logger)?;
+                validate_capture_denials_output_path(
+                    "processContainer.captureDenials.outputPath",
+                    path,
+                    logger,
+                )?;
             }
             let mode = match cd.mode {
                 Some(wire::CaptureDenialsMode::Allow) => CaptureDenialsMode::Allow,
@@ -1686,7 +1727,6 @@ fn normalize_common_request_ir(
     let seatbelt = cfg.seatbelt.map(make_seatbelt_config);
     let telemetry = cfg.telemetry.map(|raw| TelemetryConfig {
         enabled: raw.enabled,
-        requested_sandbox_kind: Some(requested_sandbox_kind(cfg.containment.as_ref())),
     });
 
     // UI section. Capture presence before the typed mapping consumes `ui`:
@@ -1696,6 +1736,11 @@ fn normalize_common_request_ir(
     // "caller said nothing". Twin of `network_specified`.
     policy.ui_specified = cfg.ui.is_some();
     if let Some(raw_ui) = cfg.ui {
+        policy.ui_fields_specified = UiFieldsSpecified {
+            disable: raw_ui.disable.is_some(),
+            clipboard: raw_ui.clipboard.is_some(),
+            injection: raw_ui.injection.is_some(),
+        };
         let clipboard = raw_ui.clipboard.map(Into::into).unwrap_or_default();
         policy.ui = UiPolicy {
             disable: raw_ui.disable.unwrap_or(true),
@@ -1706,6 +1751,7 @@ fn normalize_common_request_ir(
 
     Ok(ExecutionRequest {
         source_contract: Some(source_contract),
+        requested_sandbox_kind: Some(requested_sandbox_kind(cfg.containment.as_ref())),
         container_id,
         env,
         inherit_default_env,
@@ -1725,18 +1771,18 @@ fn normalize_common_request_ir(
         microvm_image: cfg.microvm.map(|config| config.image),
         microvm_memory_mib,
         experimental_enabled: false,
+        use_new_isosession: None,
         dry_run: false,
     })
 }
 
-/// Normalize checked exact input without retaining source or backend JSON.
+/// Normalize checked lifecycle input without retaining request JSON.
 fn normalize_state_aware(
     input: StateAwareInput,
     logger: &mut Logger,
-    preserve_source_contract: bool,
 ) -> Result<ParsedStateAwareRequest, WxcError> {
     let (common, operation) = input.into_parts();
-    let mut request = normalize_state_aware_common(
+    let request = normalize_state_aware_common(
         common,
         NormalizationContext {
             phase: operation.phase(),
@@ -1748,6 +1794,7 @@ fn normalize_state_aware(
                     StateAwareProvision::WindowsSandbox => wire::Containment::WindowsSandbox,
                     StateAwareProvision::MicroVm(_) => wire::Containment::Microvm,
                     StateAwareProvision::Wslc(_) => wire::Containment::Wslc,
+                    StateAwareProvision::W365Agents(_) => wire::Containment::W365Agents,
                 }),
                 StateAwareOperation::Start { .. }
                 | StateAwareOperation::Exec { .. }
@@ -1758,20 +1805,17 @@ fn normalize_state_aware(
         },
         logger,
     )?;
-    if !preserve_source_contract {
-        request.source_contract = None;
-    }
     Ok(ParsedStateAwareRequest::new(request, operation))
 }
 
-/// Normalize trusted typed Rust SDK lifecycle input without JSON parsing or
-/// external exact-contract attribution.
+/// Normalize trusted typed Rust SDK lifecycle input, preserving its selected
+/// contract for diagnostics and telemetry without JSON parsing.
 #[doc(hidden)]
 pub fn normalize_sdk_state_aware_request(
     input: crate::mxc_common::sdk_input::SdkStateAwareInput,
     logger: &mut Logger,
 ) -> Result<ParsedStateAwareRequest, WxcError> {
-    normalize_state_aware(input.into_normalization_input()?, logger, false)
+    normalize_state_aware(input.into_normalization_input()?, logger)
 }
 
 /// Temporary routing view; production derives it exclusively from the operation.
@@ -1906,8 +1950,8 @@ mod tests {
     fn microvm_rejects_process_container_sections_but_accepts_a_minimal_request() {
         const ERROR: &str = "Configuration parse error: Multiple containment backends configured: \
             'containment' is 'microvm' (no per-backend section is defined for this backend), but \
-            the config includes backend section(s): processContainer. Only one backend section is \
-            allowed; remove the unused section(s).";
+            the config includes unrelated backend section(s): processContainer. Only one backend \
+            section is allowed; remove the unused section(s).";
 
         for process_container in [r#"{}"#, r#"{"leastPrivilege":false}"#] {
             let json = format!(
@@ -1979,6 +2023,40 @@ mod tests {
         parse_exact_mxc_request_json(json, &mut test_logger())
     }
 
+    #[test]
+    fn requested_containment_does_not_depend_on_telemetry_presence() {
+        for version in ["0.9.0-alpha", "1.0.0", "1.1.0-alpha"] {
+            for telemetry in [
+                None,
+                Some(serde_json::json!({})),
+                Some(serde_json::json!({"enabled": false})),
+            ] {
+                let mut json = serde_json::json!({
+                    "version": version,
+                    "containment": "process",
+                    "process": {"commandLine": "echo hello"}
+                });
+                if let Some(telemetry) = &telemetry {
+                    json["telemetry"] = telemetry.clone();
+                }
+                let MxcRequest::OneShot(request) =
+                    load_mxc_request_from_json(&json.to_string(), &mut test_logger()).unwrap()
+                else {
+                    panic!("expected a create-and-run request");
+                };
+                assert_eq!(request.requested_sandbox_kind, Some("process"));
+                assert_eq!(request.telemetry.is_some(), telemetry.is_some());
+                assert_eq!(
+                    request.telemetry.as_ref().and_then(|value| value.enabled),
+                    telemetry
+                        .as_ref()
+                        .and_then(|value| value.get("enabled"))
+                        .and_then(serde_json::Value::as_bool)
+                );
+            }
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq)]
     struct ProxySnapshot {
         address: Option<String>,
@@ -1994,6 +2072,8 @@ mod tests {
         network_mode_specified: bool,
         runtime_network_proxy_specified: bool,
         ui_specified: bool,
+        ui_fields_specified: UiFieldsSpecified,
+        keychain_access_specified: Option<bool>,
         requested_sandbox_kind: Option<&'static str>,
     }
 
@@ -2014,10 +2094,12 @@ mod tests {
                 network_mode_specified: request.policy.network_mode_specified,
                 runtime_network_proxy_specified: request.policy.runtime_network_proxy_specified,
                 ui_specified: request.policy.ui_specified,
-                requested_sandbox_kind: request
-                    .telemetry
+                ui_fields_specified: request.policy.ui_fields_specified,
+                keychain_access_specified: request
+                    .seatbelt
                     .as_ref()
-                    .and_then(|telemetry| telemetry.requested_sandbox_kind),
+                    .map(|seatbelt| seatbelt.keychain_access_specified),
+                requested_sandbox_kind: request.requested_sandbox_kind,
             }
         }
     }
@@ -2040,6 +2122,7 @@ mod tests {
         WindowsSandbox,
         MicroVm(Option<Option<u32>>),
         Wslc(Option<(Option<String>, Option<String>)>),
+        W365Agents(Option<Option<crate::mxc_common::models::W365AgentsProvisionConfig>>),
     }
 
     impl From<&MxcRequest> for RequestSnapshot {
@@ -2068,6 +2151,9 @@ mod tests {
                                 ProvisionSnapshot::Wslc(config.as_ref().map(|config| {
                                     (config.image.clone(), config.image_tar_path.clone())
                                 }))
+                            }
+                            StateAwareProvision::W365Agents(config) => {
+                                ProvisionSnapshot::W365Agents(config.clone())
                             }
                         }),
                         _ => None,
@@ -2356,16 +2442,145 @@ mod tests {
             (missing.as_path(), "parent directory does not exist"),
             (directory.path(), "existing directory"),
         ] {
-            let error =
-                validate_capture_denials_output_path(&path.to_string_lossy(), &mut test_logger())
-                    .unwrap_err();
+            let error = validate_capture_denials_output_path(
+                "f",
+                &path.to_string_lossy(),
+                &mut test_logger(),
+            )
+            .unwrap_err();
             assert!(error.to_string().contains(message), "{path:?}: {error}");
         }
         validate_capture_denials_output_path(
+            "f",
             &directory.path().join("capture.json").to_string_lossy(),
             &mut test_logger(),
         )
         .expect("valid absolute output file");
+    }
+
+    #[test]
+    fn development_seatbelt_capture_denials_maps_to_config() {
+        let json = r#"{
+            "version": "1.1.0-alpha",
+            "containment": "seatbelt",
+            "seatbelt": {"captureDenials": {"mode": "allow"}},
+            "process": {"commandLine": "echo dev"}
+        }"#;
+        let MxcRequest::OneShot(request) = parse_exact_for_test(json).unwrap() else {
+            panic!("expected one-shot request");
+        };
+        let capture = request.seatbelt.unwrap().capture_denials.unwrap();
+        assert_eq!(capture.mode, CaptureDenialsMode::Allow);
+        assert_eq!(capture.output_path, None);
+
+        // The backend expands `~` and validates the path, so parsing keeps it as written.
+        let tilde = r#"{
+            "version": "1.1.0-alpha",
+            "containment": "seatbelt",
+            "seatbelt": {"captureDenials": {"outputPath": "~/denials.json"}},
+            "process": {"commandLine": "echo dev"}
+        }"#;
+        let MxcRequest::OneShot(request) = parse_exact_for_test(tilde).unwrap() else {
+            panic!("expected one-shot request");
+        };
+        let capture = request.seatbelt.unwrap().capture_denials.unwrap();
+        assert_eq!(capture.output_path.as_deref(), Some("~/denials.json"));
+    }
+
+    #[test]
+    fn development_seatbelt_custom_rules_map_to_config() {
+        let json = r#"{
+            "version": "1.1.0-alpha",
+            "containment": "seatbelt",
+            "seatbelt": {
+                "customIoKits": {"default": "deny", "allow": ["AGXDeviceUserClient"]},
+                "customMachLookups": {"default": "allow", "deny": ["com.example.*"]},
+                "customMachRegisters": {"local": {}},
+                "customPosixShm": {"default": "readWrite", "create": ["/myapp.*"], "own": ["/myapp.tmp"]}
+            },
+            "process": {"commandLine": "echo dev"}
+        }"#;
+        let MxcRequest::OneShot(request) = parse_exact_for_test(json).unwrap() else {
+            panic!("expected one-shot request");
+        };
+        let seatbelt = request.seatbelt.unwrap();
+        let io_kits = seatbelt.custom_io_kits.unwrap();
+        assert_eq!(io_kits.default, Some(SeatbeltCustomDefault::Deny));
+        assert_eq!(io_kits.allow, ["AGXDeviceUserClient"]);
+        assert!(io_kits.deny.is_empty());
+        let lookups = seatbelt.custom_mach_lookups.unwrap();
+        assert_eq!(lookups.default, Some(SeatbeltCustomDefault::Allow));
+        assert_eq!(lookups.deny, ["com.example.*"]);
+        let registers = seatbelt.custom_mach_registers.unwrap();
+        assert!(registers.global.is_none());
+        // An omitted default stays unset; the backend applies it.
+        assert_eq!(registers.local.unwrap().default, None);
+        let shm = seatbelt.custom_posix_shm.unwrap();
+        assert_eq!(shm.default, Some(SeatbeltPosixShmAccess::ReadWrite));
+        assert!(shm.read.is_empty() && shm.read_write.is_empty());
+        assert_eq!(shm.create, ["/myapp.*"]);
+        assert_eq!(shm.own, ["/myapp.tmp"]);
+        assert!(shm.deny.is_empty());
+
+        // Empty blocks are kept. `customPosixShm: {}` replaces guiAccess's grant
+        // with nothing; `customMachRegisters: {}` sets no scope, so it replaces nothing.
+        let json = r#"{
+            "version": "1.1.0-alpha",
+            "containment": "seatbelt",
+            "seatbelt": {"customMachRegisters": {}, "customPosixShm": {}},
+            "process": {"commandLine": "echo dev"}
+        }"#;
+        let MxcRequest::OneShot(request) = parse_exact_for_test(json).unwrap() else {
+            panic!("expected one-shot request");
+        };
+        let seatbelt = request.seatbelt.unwrap();
+        let registers = seatbelt.custom_mach_registers.unwrap();
+        assert!(registers.global.is_none() && registers.local.is_none());
+        assert_eq!(seatbelt.custom_posix_shm.unwrap(), Default::default());
+        assert!(seatbelt.custom_io_kits.is_none() && seatbelt.custom_mach_lookups.is_none());
+    }
+
+    #[test]
+    fn development_parser_records_which_lockdown_settings_were_written() {
+        let parse = |fields: &str| {
+            let json = format!(
+                r#"{{"version": "1.1.0-alpha", "containment": "seatbelt", {fields}
+                    "process": {{"commandLine": "echo dev"}}}}"#
+            );
+            match parse_exact_for_test(&json).unwrap() {
+                MxcRequest::OneShot(request) => request,
+                MxcRequest::StateAware(_) => panic!("expected one-shot request"),
+            }
+        };
+
+        let written =
+            parse(r#""ui": {"clipboard": "none"}, "seatbelt": {"keychainAccess": false},"#);
+        assert_eq!(
+            written.policy.ui_fields_specified,
+            UiFieldsSpecified {
+                disable: false,
+                clipboard: true,
+                injection: false,
+            }
+        );
+        assert!(written.seatbelt.unwrap().keychain_access_specified);
+
+        let lockdown = parse(r#""ui": {"disable": true, "injection": false}, "seatbelt": {},"#);
+        assert_eq!(
+            lockdown.policy.ui_fields_specified,
+            UiFieldsSpecified {
+                disable: true,
+                clipboard: false,
+                injection: true,
+            }
+        );
+
+        let omitted = parse(r#""seatbelt": {},"#);
+        assert_eq!(
+            omitted.policy.ui_fields_specified,
+            UiFieldsSpecified::default()
+        );
+        assert!(!omitted.seatbelt.unwrap().keychain_access_specified);
     }
 
     #[test]
@@ -4733,6 +4948,39 @@ mod tests {
         let mut logger = test_logger();
         load_mxc_request_from_json(state_aware, &mut logger)
             .expect("0.9 state-aware inheritance should parse");
+    }
+
+    #[test]
+    fn container_id_embedded_nul_is_rejected_on_every_entry_point() {
+        let one_shot = "{\n            \"version\": \"1.0.0\",\n            \"containerId\": \"alpha\\u0000evil\",\n            \"process\": {\"commandLine\": \"echo hi\"}\n        }";
+        let one_shot_error = load_mxc_request_from_json(one_shot, &mut test_logger()).unwrap_err();
+        assert!(
+            one_shot_error
+                .message()
+                .contains("containerId must not contain null bytes"),
+            "got {one_shot_error:?}"
+        );
+        assert!(
+            !one_shot_error.message().contains('\0'),
+            "diagnostic must not echo the raw NUL id"
+        );
+
+        let v09 = "{\n            \"version\": \"0.9.0-alpha\",\n            \"containerId\": \"alpha\\u0000evil\",\n            \"process\": {\"commandLine\": \"echo hi\"}\n        }";
+        let v09_error = load_mxc_request_from_json(v09, &mut test_logger()).unwrap_err();
+        assert!(
+            v09_error
+                .message()
+                .contains("containerId must not contain null bytes"),
+            "got {v09_error:?}"
+        );
+
+        let distinct = "{\n            \"version\": \"1.0.0\",\n            \"containerId\": \"alpha-evil\",\n            \"process\": {\"commandLine\": \"echo hi\"}\n        }";
+        let MxcRequest::OneShot(request) =
+            load_mxc_request_from_json(distinct, &mut test_logger()).unwrap()
+        else {
+            panic!("expected one-shot request");
+        };
+        assert_eq!(request.container_id, "alpha-evil");
     }
 
     #[test]

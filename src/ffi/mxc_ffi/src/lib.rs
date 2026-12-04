@@ -92,6 +92,8 @@ mod error_detail;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../mxc-sdk/tests/support/linux_host_tests.rs"]
 mod linux_host_tests;
+#[cfg(test)]
+mod policy_preparation_tests;
 mod pty;
 mod state_aware;
 mod streaming;
@@ -227,6 +229,15 @@ pub const MXC_STATUS_PANIC: i32 = 102;
 /// Consent reads do not return this status; an unexpected panic is reported as
 /// [`MXC_STATUS_PANIC`].
 pub const MXC_STATUS_CONSENT_WRITE_FAILED: i32 = 103;
+
+/// `stdio` value for [`mxc_spawn_extended_json`]: new pipes, as with `mxc_spawn_json`.
+pub const MXC_SPAWN_STDIO_PIPES: i32 = 0;
+/// `stdio` value for [`mxc_spawn_extended_json`]: the calling process's own stdin, stdout, and stderr.
+pub const MXC_SPAWN_STDIO_INHERIT: i32 = 1;
+/// `stdio` value for [`mxc_spawn_extended_json`]: new pipes with stderr merged
+/// into stdout, preserving write order. The native stderr handle is absent.
+/// ProcessContainer only; other backends refuse it.
+pub const MXC_SPAWN_STDIO_MERGED_PIPES: i32 = 2;
 
 /// Map an [`ErrorCode`] to its stable FFI status code.
 pub(crate) fn status_from_error_code(code: ErrorCode) -> i32 {
@@ -416,6 +427,85 @@ fn run_json_inner(request_json_utf8: *const c_char, experimental: bool) -> MxcRu
         None => return MxcRunResult::error(MXC_STATUS_INVALID_UTF8, "request JSON is not UTF-8"),
     };
     execute_output(run_json(request_json, experimental))
+}
+
+/// Prepare a restrictive candidate request and structured changes without
+/// creating an environment or executing a workload.
+///
+/// `experimental` authorizes experimental backends independently of the JSON
+/// contract version. On success, `*out_json` is owned UTF-8 JSON released with
+/// [`mxc_string_free`]. On failure it stays null and `error`, when supplied,
+/// receives owned detail released with [`mxc_error_detail_free`].
+///
+/// # Safety
+/// - Both input pointers must be null or valid NUL-terminated C strings.
+/// - `out_json` must point to writable fresh pointer-sized storage.
+/// - `error` must be null or point to writable fresh [`MxcErrorDetail`] storage.
+#[no_mangle]
+pub unsafe extern "C" fn mxc_prepare_policy_json(
+    request_json_utf8: *const c_char,
+    policy_failures_json_utf8: *const c_char,
+    experimental: i32,
+    out_json: *mut *mut c_char,
+    error: *mut MxcErrorDetail,
+) -> i32 {
+    if !out_json.is_null() {
+        // SAFETY: writable pointer-sized storage is guaranteed by the caller.
+        unsafe { *out_json = ptr::null_mut() };
+    }
+    if !error.is_null() {
+        // SAFETY: writable fresh detail storage is guaranteed by the caller.
+        unsafe { ptr::write(error, MxcErrorDetail::none()) };
+    }
+    if out_json.is_null() {
+        return MXC_STATUS_NULL_ARGUMENT;
+    }
+    let outcome = catch_unwind(|| {
+        prepare_policy_json_inner(
+            request_json_utf8,
+            policy_failures_json_utf8,
+            experimental != 0,
+        )
+    })
+    .unwrap_or_else(|panic| {
+        report_panic("mxc_prepare_policy_json", &*panic);
+        Err((
+            MXC_STATUS_PANIC,
+            MxcErrorDetail::from_message("the mxc engine panicked"),
+        ))
+    });
+    write_json_outcome(outcome, out_json, error)
+}
+
+fn prepare_policy_json_inner(
+    request_json_utf8: *const c_char,
+    policy_failures_json_utf8: *const c_char,
+    experimental: bool,
+) -> Result<*mut c_char, (i32, MxcErrorDetail)> {
+    if request_json_utf8.is_null() || policy_failures_json_utf8.is_null() {
+        return Err((
+            MXC_STATUS_NULL_ARGUMENT,
+            MxcErrorDetail::from_message("policy preparation requires both JSON inputs"),
+        ));
+    }
+    // SAFETY: both entrypoint inputs are valid C strings, borrowed synchronously.
+    let request = unsafe { cstr_to_str(request_json_utf8) };
+    let failures = unsafe { cstr_to_str(policy_failures_json_utf8) };
+    let (Some(request), Some(failures)) = (request, failures) else {
+        return Err((
+            MXC_STATUS_INVALID_UTF8,
+            MxcErrorDetail::from_message("policy preparation JSON is not UTF-8"),
+        ));
+    };
+    let failures = mxc_sdk::__ffi::decode_policy_failures_json(failures).map_err(json_error)?;
+    let mut options = mxc_sdk::v1::dev::PolicyPreparationOptions::default();
+    options.experimental = experimental;
+    let prepared =
+        mxc_sdk::v1::dev::prepare_policy_json(request, &failures, options).map_err(json_error)?;
+    prepared
+        .to_json()
+        .map(|json| alloc_cstring(json.as_bytes()))
+        .map_err(json_error)
 }
 
 fn execute_output(output: Result<ExecutionResult, Error>) -> MxcRunResult {
@@ -615,11 +705,10 @@ pub unsafe extern "C" fn mxc_probe_request_json_with_error(
             ))
         });
 
-    write_probe_outcome(outcome, out_json_utf8, out_error)
+    write_json_outcome(outcome, out_json_utf8, out_error)
 }
 
-#[cfg(target_os = "windows")]
-fn write_probe_outcome(
+fn write_json_outcome(
     outcome: Result<*mut c_char, (i32, MxcErrorDetail)>,
     out_json_utf8: *mut *mut c_char,
     out_error: *mut MxcErrorDetail,
@@ -665,9 +754,9 @@ fn probe_request_json_inner(
         Some(request_json) => parse_exact_probe_request(request_json)
             .and_then(|request| mxc_engine::probe_execution_request(Some(&request))),
     }
-    .map_err(probe_error)?;
+    .map_err(json_error)?;
 
-    serialize_probe_output(&output).map_err(probe_error)
+    serialize_probe_output(&output).map_err(json_error)
 }
 
 #[cfg(target_os = "windows")]
@@ -716,8 +805,7 @@ fn serialize_probe_output(output: &ProbeOutput) -> Result<*mut c_char, Error> {
         })
 }
 
-#[cfg(target_os = "windows")]
-fn probe_error(error: Error) -> (i32, MxcErrorDetail) {
+fn json_error(error: Error) -> (i32, MxcErrorDetail) {
     (
         status_from_error_code(error.code),
         MxcErrorDetail::from_error(&error),
@@ -728,6 +816,66 @@ fn serialize_owned_json(value: &impl serde::Serialize) -> *mut c_char {
     serde_json::to_vec(value)
         .map(|json| alloc_cstring(&json))
         .unwrap_or(ptr::null_mut())
+}
+
+/// Register an absolute runtime directory for the process.
+///
+/// # Safety
+/// Both strings must be null or valid NUL-terminated strings. `out_error` must
+/// be null or point to fresh writable error-detail storage.
+#[no_mangle]
+pub unsafe extern "C" fn mxc_register_runtime_directory(
+    backend_utf8: *const c_char,
+    directory_utf8: *const c_char,
+    out_error: *mut MxcErrorDetail,
+) -> i32 {
+    if !out_error.is_null() {
+        unsafe { ptr::write(out_error, MxcErrorDetail::none()) };
+    }
+    let outcome = catch_unwind(|| {
+        if backend_utf8.is_null() || directory_utf8.is_null() {
+            return Err((
+                MXC_STATUS_NULL_ARGUMENT,
+                MxcErrorDetail::from_message("backend and directory are required"),
+            ));
+        }
+        let backend = unsafe { cstr_to_str(backend_utf8) }.ok_or_else(|| {
+            (
+                MXC_STATUS_INVALID_UTF8,
+                MxcErrorDetail::from_message("backend is not UTF-8"),
+            )
+        })?;
+        let directory = unsafe { cstr_to_str(directory_utf8) }.ok_or_else(|| {
+            (
+                MXC_STATUS_INVALID_UTF8,
+                MxcErrorDetail::from_message("directory is not UTF-8"),
+            )
+        })?;
+        mxc_sdk::__ffi::register_runtime_directory(backend, directory).map_err(|error| {
+            (
+                status_from_error_code(error.code),
+                MxcErrorDetail::from_error(&error),
+            )
+        })
+    })
+    .unwrap_or_else(|panic| {
+        report_panic("mxc_register_runtime_directory", &*panic);
+        Err((
+            MXC_STATUS_PANIC,
+            MxcErrorDetail::from_message("the mxc engine panicked"),
+        ))
+    });
+    match outcome {
+        Ok(()) => MXC_STATUS_SUCCESS,
+        Err((status, mut detail)) => {
+            if out_error.is_null() {
+                detail.free_strings();
+            } else {
+                unsafe { ptr::write(out_error, detail) };
+            }
+            status
+        }
+    }
 }
 
 /// Return the library version as a static, NUL-terminated C string.
@@ -1091,6 +1239,80 @@ pub unsafe extern "C" fn mxc_telemetry_get_policy(out_utf8: *mut *mut c_char) ->
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    fn runtime_registration_ffi_is_idempotent_and_rejects_conflicts() {
+        use super::*;
+        const CHILD: &str = "MXC_TEST_RUNTIME_REGISTRATION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("tests::runtime_registration_ffi_is_idempotent_and_rejects_conflicts")
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let backend = CString::new("microvm").unwrap();
+        let current = std::env::current_dir().unwrap();
+        let path = CString::new(current.to_str().unwrap()).unwrap();
+        let other = CString::new(current.parent().unwrap().to_str().unwrap()).unwrap();
+        let mut detail = MxcErrorDetail::none();
+        let status =
+            unsafe { mxc_register_runtime_directory(backend.as_ptr(), path.as_ptr(), &mut detail) };
+        if !mxc_sdk::__ffi::MICROVM_RUNTIME_COMPILED {
+            assert_eq!(status, MXC_STATUS_BACKEND_UNAVAILABLE);
+            unsafe { mxc_error_detail_free(&mut detail) };
+            return;
+        }
+        assert_eq!(status, MXC_STATUS_SUCCESS);
+        assert_eq!(
+            unsafe { mxc_register_runtime_directory(backend.as_ptr(), path.as_ptr(), &mut detail) },
+            MXC_STATUS_SUCCESS
+        );
+        assert_eq!(
+            unsafe {
+                mxc_register_runtime_directory(backend.as_ptr(), other.as_ptr(), &mut detail)
+            },
+            MXC_STATUS_POLICY_VALIDATION
+        );
+        assert!(!detail.message_utf8.is_null());
+        unsafe { mxc_error_detail_free(&mut detail) };
+    }
+
+    #[test]
+    fn runtime_registration_reports_invalid_arguments_and_backend() {
+        use super::*;
+        let mut detail = MxcErrorDetail::none();
+        let directory = CString::new("relative").unwrap();
+        let backend = CString::new("unknown").unwrap();
+        let status = unsafe {
+            mxc_register_runtime_directory(backend.as_ptr(), directory.as_ptr(), &mut detail)
+        };
+        assert_eq!(status, MXC_STATUS_UNSUPPORTED_CONTAINMENT);
+        assert!(!detail.message_utf8.is_null());
+        unsafe { mxc_error_detail_free(&mut detail) };
+        assert_eq!(
+            unsafe { mxc_register_runtime_directory(ptr::null(), directory.as_ptr(), &mut detail) },
+            MXC_STATUS_NULL_ARGUMENT
+        );
+        unsafe { mxc_error_detail_free(&mut detail) };
+        let invalid = [0xffu8, 0];
+        assert_eq!(
+            unsafe {
+                mxc_register_runtime_directory(
+                    invalid.as_ptr().cast(),
+                    directory.as_ptr(),
+                    &mut detail,
+                )
+            },
+            MXC_STATUS_INVALID_UTF8
+        );
+        unsafe { mxc_error_detail_free(&mut detail) };
+    }
+
     use super::*;
 
     fn run_with(request_json: &str) -> MxcRunResult {

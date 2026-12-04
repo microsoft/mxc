@@ -142,13 +142,15 @@ ETL location.
 
 Streaming SDK callers must complete the process with `wait` or
 `wait_with_output`. Abandoning the process without a terminal wait discards the
-internal trace. Retained ETL can contain sensitive paths and identifiers; the
-caller is responsible for deleting it when it is no longer needed.
+internal trace. Retained ETL can contain sensitive paths and identifiers. To
+save disk space, MXC tries to delete a retained `capture.etl` that is 7 or more
+days old when any later capture starts; move it to a different location to keep
+it longer.
 
 The checked-in
 [`tests/examples/29_capture_denials.json`](../../../tests/examples/29_capture_denials.json)
 is a minimal block-mode example. See
-[Logging access denied](../../logging-access-denied.md#relationship-to-denial-capture)
+[Learning mode](../../learning-mode.md#relationship-to-denial-capture)
 for the output schemas, bounds, host-selection behavior, and SDK metadata
 surfaces.
 

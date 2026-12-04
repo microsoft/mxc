@@ -25,7 +25,7 @@ export interface CaptureDenials {
    */
   outputPath?: string;
   /**
-   * Whether to retain the sealed ETL trace after analysis. Retained traces can contain sensitive resource paths and identifiers; callers are responsible for deleting them.
+   * Whether to retain the sealed ETL trace after analysis. Retained traces can contain sensitive resource paths and identifiers. When any later capture starts, MXC may delete retained traces that are 7 or more days old; move a trace elsewhere to keep it longer.
    */
   retainEtl?: boolean;
 }
@@ -707,11 +707,31 @@ export interface RuntimeConfig {
  */
 export interface Seatbelt {
   /**
-   * Additional Mach service global names the process may resolve.
+   * Records sandbox denials to a JSON report.
+   */
+  captureDenials?: SeatbeltCaptureDenials;
+  /**
+   * IOKit user-client classes the process may open. When present, this replaces guiAccess's IOKit grant.
+   */
+  customIoKits?: SeatbeltCustomRules;
+  /**
+   * Mach service global names the process may resolve. When present, this replaces guiAccess's Mach lookup grant.
+   */
+  customMachLookups?: SeatbeltCustomRules;
+  /**
+   * Mach service names the process may register. Each present scope (`global` or `local`) replaces guiAccess's registration grant for it.
+   */
+  customMachRegisters?: SeatbeltCustomMachRegisters;
+  /**
+   * POSIX shared memory names the process may use. When present, this replaces guiAccess's shared memory grant.
+   */
+  customPosixShm?: SeatbeltCustomPosixShm;
+  /**
+   * Additional Mach service global names the process may resolve. Deprecated: use `customMachLookups.allow`.
    */
   extraMachLookups?: string[];
   /**
-   * Whether GUI application access is allowed.
+   * Allows all Mach lookups and registrations, IOKit user clients, and POSIX shared memory, plus writes to the system temp folders. This includes system services that can make network requests for the sandbox. Deprecated: use the `custom*` Mach, IOKit, and shared memory lists.
    */
   guiAccess?: boolean;
   /**
@@ -727,6 +747,90 @@ export interface Seatbelt {
    */
   profileOverride?: string;
 }
+
+/**
+ * macOS Seatbelt denial-capture settings.
+ */
+export interface SeatbeltCaptureDenials {
+  /**
+   * How each ungranted access is handled while it is recorded.
+   */
+  mode?: CaptureDenialsMode;
+  /**
+   * Optional absolute file path for the denial report; may start with `~/`.
+   */
+  outputPath?: string;
+  /**
+   * Whether to keep the run's raw `log stream` lines as `.seatbelt.log` next to the report. The trace can contain sensitive paths; callers are responsible for deleting it.
+   */
+  retainEtl?: boolean;
+}
+
+export type SeatbeltCustomDefault = "allow" | "deny";
+
+/**
+ * Mach service registration rules, by name scope.
+ */
+export interface SeatbeltCustomMachRegisters {
+  /**
+   * Names registered with launchd, visible to other processes.
+   */
+  global?: SeatbeltCustomRules;
+  /**
+   * Per-process names, shown as `(per-pid)` in denial reports.
+   */
+  local?: SeatbeltCustomRules;
+}
+
+/**
+ * POSIX shared memory rules, by access. An entry ending in `*` matches every name with that prefix. Each listed name gets exactly its list's access; a longer entry wins over a shorter prefix. `deny` entries win over every other list.
+ */
+export interface SeatbeltCustomPosixShm {
+  /**
+   * Names the process may read, write, and create.
+   */
+  create?: string[];
+  /**
+   * Access for unlisted names. Defaults to `deny`.
+   */
+  default?: SeatbeltPosixShmAccess;
+  /**
+   * Names to deny.
+   */
+  deny?: string[];
+  /**
+   * Names the process may read, write, create, and delete.
+   */
+  own?: string[];
+  /**
+   * Names the process may only read.
+   */
+  read?: string[];
+  /**
+   * Existing names the process may read and write.
+   */
+  readWrite?: string[];
+}
+
+/**
+ * Allow and deny lists for one kind of Seatbelt name. An entry ending in `*` matches every name with that prefix. `deny` entries win over `allow`.
+ */
+export interface SeatbeltCustomRules {
+  /**
+   * Names to allow.
+   */
+  allow?: string[];
+  /**
+   * Access for unlisted names. Defaults to `deny`.
+   */
+  default?: SeatbeltCustomDefault;
+  /**
+   * Names to deny, including names MXC allows by default.
+   */
+  deny?: string[];
+}
+
+export type SeatbeltPosixShmAccess = "deny" | "read" | "readWrite" | "create" | "own";
 
 export type StartPhase = "start";
 
@@ -782,6 +886,16 @@ export interface StateAwareMicroVm {
    * Optional provision-phase settings.
    */
   provision?: MicroVmProvision;
+}
+
+/**
+ * A closed W365 settings object containing only checkout settings.
+ */
+export interface StateAwareW365AgentsProvision {
+  /**
+   * Optional provision settings; an empty wrapper remains distinct from omission.
+   */
+  provision?: W365AgentsProvision;
 }
 
 /**
@@ -876,6 +990,64 @@ export interface Ui {
 export type UiClipboard = "none" | "read" | "write" | "all";
 
 export type Version = "1.1.0-alpha";
+
+export type W365AgentsContainment = "w365_agents";
+
+export type W365AgentsGuid = string;
+
+/**
+ * W365 checkout settings. Defaults and resolved service validation belong to the backend.
+ */
+export interface W365AgentsProvision {
+  /**
+   * Required pool identifier; no automatic pool selection.
+   */
+  poolId: W365AgentsGuid;
+  /**
+   * Optional user object identifier.
+   */
+  userObjectId?: W365AgentsGuid;
+  /**
+   * Optional user type.
+   */
+  userType?: W365AgentsUserType;
+}
+
+/**
+ * The complete development W365 provision request, excluding unenforceable local policy.
+ */
+export interface W365AgentsProvisionRequest {
+  /**
+   * Optional editor schema reference.
+   */
+  $schema?: string;
+  /**
+   * Optional annotation.
+   */
+  _comment?: unknown;
+  /**
+   * W365 containment marker.
+   */
+  containment: W365AgentsContainment;
+  /**
+   * Provision phase marker.
+   */
+  phase: ProvisionPhase;
+  /**
+   * Optional telemetry settings.
+   */
+  telemetry?: Telemetry;
+  /**
+   * Development contract version.
+   */
+  version: Version;
+  /**
+   * Optional provision settings; missing configuration is not defaulted by parsing.
+   */
+  w365Agents?: StateAwareW365AgentsProvision;
+}
+
+export type W365AgentsUserType = "Local" | "HumanUser" | "Agentic";
 
 export type WindowsSandboxContainment = "windows_sandbox";
 
@@ -988,6 +1160,10 @@ export interface WslcProvisionRequest {
    */
   phase: ProvisionPhase;
   /**
+   * Optional runtime settings fixed at provision time.
+   */
+  runtimeConfig?: RuntimeConfig;
+  /**
    * Optional telemetry configuration.
    */
   telemetry?: Telemetry;
@@ -1041,4 +1217,4 @@ export interface WslcProvisionSessionRequest {
 /**
  * Exact mutable MXC development configuration contract.
  */
-export type MXCConfiguration = OneShotRequest | WslcDeprovisionSessionRequest | DeprovisionRequest | StopRequest | ExecRequest | StartRequest | WslcProvisionRequest | MicroVmProvisionRequest | IsolationSessionProvisionRequest | WindowsSandboxProvisionRequest | WslcProvisionSessionRequest;
+export type MXCConfiguration = OneShotRequest | WslcDeprovisionSessionRequest | DeprovisionRequest | StopRequest | ExecRequest | StartRequest | W365AgentsProvisionRequest | WslcProvisionRequest | MicroVmProvisionRequest | IsolationSessionProvisionRequest | WindowsSandboxProvisionRequest | WslcProvisionSessionRequest;

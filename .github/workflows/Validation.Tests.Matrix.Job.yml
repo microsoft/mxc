@@ -47,21 +47,21 @@ jobs:
           persist-credentials: false
 
       - name: Download ${{ matrix.target }} artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.artifact }}
           path: artifacts/bin
 
       - name: Download Windows SDK test bundle
-        if: matrix.backend == 'isolation-session' || matrix.backend == 'process' || matrix.backend == 'wslc'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: matrix.backend == 'isolation-session' || matrix.backend == 'process' || matrix.backend == 'wslc' || matrix.backend == 'microvm'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-sdk-test-bundle-${{ matrix.target }}
           path: artifacts/bin/windows-sdk-bundle
 
       - name: Download local-only telemetry test executor
         if: matrix.backend == 'isolation-session'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: telemetry-test-executor-${{ matrix.target }}
           path: artifacts/bin/telemetry-test
@@ -88,20 +88,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run backend tests
-        timeout-minutes: 60
+        timeout-minutes: ${{ matrix.backend == 'isolation-session' && 120 || 60 }}
         shell: pwsh
         run: |
           & ./scripts/ci/run_backend_validation_tests.ps1 `
             -Backend '${{ matrix.backend }}' `
             -BinaryDirectory (Join-Path $env:GITHUB_WORKSPACE 'artifacts\bin') `
             -Architecture '${{ matrix.architecture }}' `
-            -TempDirectory (Join-Path $env:RUNNER_TEMP 'mxc-test-temp') *>&1 |
+            -TempDirectory (Join-Path $env:RUNNER_TEMP 'mxc-test-temp') `
+            -AllowMachineMutation *>&1 |
             Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'mxc-ci.log') -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-${{ inputs.plan }}-${{ matrix.os }}-${{ matrix.architecture }}-${{ matrix.backend }}-${{ github.run_attempt }}
           # The run step points the suites' TEMP at mxc-test-temp, so suite
@@ -139,7 +140,7 @@ jobs:
           persist-credentials: false
 
       - name: Download ${{ matrix.target }} artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.artifact }}
           path: artifacts/bin
@@ -165,6 +166,52 @@ jobs:
             '${{ matrix.backend }}' "$GITHUB_WORKSPACE/artifacts/bin" 2>&1 |
             tee -a "$RUNNER_TEMP/mxc-ci.log"
 
+      - name: Reserve Bubblewrap root IDs on the disposable CI host
+        if: matrix.backend == 'bubblewrap'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            python3 scripts/ci/bwrap-root-ids.py setup --disposable-ci-host \
+            --backup-directory "$RUNNER_TEMP/mxc-bwrap-root-ids" 2>&1 |
+            tee -a "$RUNNER_TEMP/mxc-ci.log"
+
+      - name: Configure unprivileged LXC
+        if: matrix.backend == 'lxc'
+        shell: bash
+        run: |
+          set -euo pipefail
+          backup_dir="$RUNNER_TEMP/mxc-lxc-${{ github.run_id }}-${{ github.run_attempt }}"
+          mkdir -m 700 "$backup_dir"
+          for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+            if sudo test -e "$file" || sudo test -L "$file"; then
+              sudo cp -a "$file" "$backup_dir/$(basename "$file")"
+            fi
+          done
+          touch "$backup_dir/complete"
+
+          for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+            if sudo test -L "$file"; then
+              sudo cp -aL "$file" "$backup_dir/config"
+              sudo mv -fT "$backup_dir/config" "$file"
+            fi
+          done
+
+          for file in /etc/subuid /etc/subgid; do
+            sudo touch "$file"
+            if ! sudo grep -Fxq 'root:100000:65536' "$file"; then
+              printf '%s\n' 'root:100000:65536' | sudo tee -a "$file" >/dev/null
+            fi
+          done
+
+          sudo touch /etc/lxc/default.conf
+
+          # Remove active mappings before adding the test-only UID/GID range.
+          sudo sed -i '/^[[:space:]]*lxc\.idmap[[:space:]]*=/d' /etc/lxc/default.conf
+          printf '%s\n' \
+            'lxc.idmap = u 0 100000 65536' \
+            'lxc.idmap = g 0 100000 65536' | sudo tee -a /etc/lxc/default.conf >/dev/null
+
       - name: Run backend tests
         timeout-minutes: 45
         shell: bash
@@ -180,9 +227,38 @@ jobs:
               tee -a "$RUNNER_TEMP/mxc-ci.log"
           fi
 
+      - name: Restore LXC configuration
+        if: always() && matrix.backend == 'lxc'
+        shell: bash
+        run: |
+          set -euo pipefail
+          backup_dir="$RUNNER_TEMP/mxc-lxc-${{ github.run_id }}-${{ github.run_attempt }}"
+          if [ -f "$backup_dir/complete" ]; then
+            status=0
+            for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+              backup="$backup_dir/$(basename "$file")"
+              if sudo test -e "$backup" || sudo test -L "$backup"; then
+                sudo cp -a --remove-destination "$backup" "$file" || status=1
+              else
+                sudo rm -f "$file" || status=1
+              fi
+            done
+            exit "$status"
+          fi
+
+      - name: Restore Bubblewrap root ID configuration
+        if: always() && matrix.backend == 'bubblewrap'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            python3 scripts/ci/bwrap-root-ids.py restore --disposable-ci-host \
+            --backup-directory "$RUNNER_TEMP/mxc-bwrap-root-ids" 2>&1 |
+            tee -a "$RUNNER_TEMP/mxc-ci.log"
+
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-${{ inputs.plan }}-${{ matrix.os }}-${{ matrix.architecture }}-${{ matrix.backend }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/mxc-ci.log
@@ -204,7 +280,7 @@ jobs:
           persist-credentials: false
 
       - name: Download ${{ matrix.target }} artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.artifact }}
           path: artifacts/bin
@@ -242,7 +318,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-${{ inputs.plan }}-${{ matrix.os }}-${{ matrix.architecture }}-${{ matrix.backend }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/mxc-ci.log

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 use crate::mxc_common::error::WxcError;
-use crate::mxc_common::mxc_error::MxcErrorCode;
+use crate::mxc_common::mxc_error::{ErrorEnvelope, MxcError, MxcErrorCode};
 
 /// Selects which containment backend to use for script execution.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -44,6 +44,9 @@ pub enum ContainmentBackend {
     /// Uses `bwrap` to create namespace-isolated processes without root
     /// privileges. Selected on the wire as `"bubblewrap"`.
     Bubblewrap,
+    /// Experimental remote Windows 365 checkout lifecycle.
+    #[serde(rename = "w365_agents")]
+    W365Agents,
 }
 
 impl ContainmentBackend {
@@ -60,6 +63,7 @@ impl ContainmentBackend {
             ContainmentBackend::IsolationSession => "isolation_session",
             ContainmentBackend::Seatbelt => "seatbelt",
             ContainmentBackend::Bubblewrap => "bubblewrap",
+            ContainmentBackend::W365Agents => "w365_agents",
         }
     }
 
@@ -75,6 +79,7 @@ impl ContainmentBackend {
             ContainmentBackend::Seatbelt => Some("seatbelt"),
             ContainmentBackend::IsolationSession => Some("isolationSession"),
             ContainmentBackend::Hyperlight => Some("hyperlight"),
+            ContainmentBackend::W365Agents => Some("w365Agents"),
             ContainmentBackend::Bubblewrap
             | ContainmentBackend::MicroVm
             | ContainmentBackend::Vm => None,
@@ -127,6 +132,7 @@ impl From<crate::mxc_common::wire::Containment> for ContainmentBackend {
             W::Seatbelt => Self::Seatbelt,
             W::IsolationSession => Self::IsolationSession,
             W::Bubblewrap => Self::Bubblewrap,
+            W::W365Agents => Self::W365Agents,
         }
     }
 }
@@ -168,6 +174,11 @@ pub struct SeatbeltConfig {
     #[serde(rename = "keychainAccess", default)]
     pub keychain_access: bool,
 
+    /// Whether the request supplied `keychainAccess`. captureDenials
+    /// `"allow"` mode keeps the Keychain deny only when it was supplied.
+    #[serde(skip)]
+    pub keychain_access_specified: bool,
+
     /// Additional Mach service global-names to allow `mach-lookup` for.
     /// Escape hatch for callers that need to talk to a system service
     /// the baseline doesn't cover (e.g. opt-in agent integrations).
@@ -179,6 +190,34 @@ pub struct SeatbeltConfig {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub extra_mach_lookups: Vec<String>,
+
+    /// IOKit user-client class rules. When present, they replace guiAccess's
+    /// IOKit grant.
+    #[serde(rename = "customIoKits", skip_serializing_if = "Option::is_none")]
+    pub custom_io_kits: Option<SeatbeltCustomRules>,
+
+    /// Mach registration rules. Each present scope replaces guiAccess's
+    /// registration grant for that scope.
+    #[serde(
+        rename = "customMachRegisters",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_mach_registers: Option<SeatbeltCustomMachRegisters>,
+
+    /// Mach lookup rules. When present, they replace guiAccess's Mach lookup
+    /// grant.
+    #[serde(rename = "customMachLookups", skip_serializing_if = "Option::is_none")]
+    pub custom_mach_lookups: Option<SeatbeltCustomRules>,
+
+    /// POSIX shared memory rules. When present, they replace guiAccess's
+    /// shared memory grant.
+    #[serde(rename = "customPosixShm", skip_serializing_if = "Option::is_none")]
+    pub custom_posix_shm: Option<SeatbeltCustomPosixShm>,
+
+    /// Records sandbox denials through the unified log while the workload
+    /// runs. On macOS, `retain_etl` keeps the raw log as `.seatbelt.log`.
+    #[serde(rename = "captureDenials", skip_serializing_if = "Option::is_none")]
+    pub capture_denials: Option<CaptureDenialsConfig>,
 }
 
 fn default_nested_pty() -> bool {
@@ -192,9 +231,68 @@ impl Default for SeatbeltConfig {
             gui_access: false,
             nested_pty: true,
             keychain_access: false,
+            keychain_access_specified: false,
             extra_mach_lookups: Vec::new(),
+            custom_io_kits: None,
+            custom_mach_registers: None,
+            custom_mach_lookups: None,
+            custom_posix_shm: None,
+            capture_denials: None,
         }
     }
+}
+
+/// Access for names that no Seatbelt custom rule entry matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SeatbeltCustomDefault {
+    /// Every name not denied is allowed.
+    Allow,
+    /// Unlisted names are denied.
+    Deny,
+}
+
+/// Seatbelt allow and deny lists for one kind of name. An entry ending in
+/// `*` matches every name with that prefix; `deny` entries win.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeatbeltCustomRules {
+    /// `None` when the request omitted it; the backend applies the default.
+    pub default: Option<SeatbeltCustomDefault>,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+/// Seatbelt Mach registration rules for global and per-process names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeatbeltCustomMachRegisters {
+    pub global: Option<SeatbeltCustomRules>,
+    pub local: Option<SeatbeltCustomRules>,
+}
+
+/// Access to a Seatbelt POSIX shared memory name. Each level includes the
+/// ones before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SeatbeltPosixShmAccess {
+    Deny,
+    Read,
+    ReadWrite,
+    Create,
+    Own,
+}
+
+/// Seatbelt POSIX shared memory rules. Each list sets the access for its
+/// names; `deny` entries win.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SeatbeltCustomPosixShm {
+    /// `None` when the request omitted it; the backend applies the default.
+    pub default: Option<SeatbeltPosixShmAccess>,
+    pub read: Vec<String>,
+    pub read_write: Vec<String>,
+    pub create: Vec<String>,
+    pub own: Vec<String>,
+    pub deny: Vec<String>,
 }
 
 /// Configuration specific to the Windows Sandbox backend.
@@ -260,6 +358,14 @@ impl MicroVmProvisionConfig {
         }
         Ok(())
     }
+}
+
+/// Passive W365 provision inputs; defaults and enforcement belong to the backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct W365AgentsProvisionConfig {
+    pub pool_id: String,
+    pub user_type: Option<String>,
+    pub user_object_id: Option<String>,
 }
 
 /// Runtime-owned state-aware provision config for the WSLc backend.
@@ -623,6 +729,14 @@ impl Default for UiPolicy {
     }
 }
 
+/// Which fields of the `ui` section were present in the request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiFieldsSpecified {
+    pub disable: bool,
+    pub clipboard: bool,
+    pub injection: bool,
+}
+
 /// BaseProcessContainer-specific UI configuration (Windows only).
 /// Parsed from `processContainer.ui` in the JSON config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -725,6 +839,11 @@ pub struct ContainerPolicy {
     /// was honored anywhere; it means only that the caller supplied one.
     #[serde(skip)]
     pub ui_specified: bool,
+    /// Which `ui` fields the caller supplied. Seatbelt's captureDenials
+    /// `"allow"` mode enforces only the UI denies the caller wrote.
+    /// Parse-derived, never on the wire.
+    #[serde(skip)]
+    pub ui_fields_specified: UiFieldsSpecified,
     /// BaseProcessContainer-specific UI config (Windows only, from processContainer.ui).
     pub base_process_ui: BaseProcessUiConfig,
     /// Windows denial capture (from `processContainer.captureDenials`). When
@@ -752,8 +871,9 @@ pub struct CaptureDenialsConfig {
     /// falls back to a managed per-run temporary file and prints its path on
     /// stderr.
     pub output_path: Option<String>,
-    /// Whether to preserve the sealed ETL trace after analysis. Defaults to
-    /// `false`, which deletes the internal trace. Retention is honored only by
+    /// Whether to preserve the sealed ETL trace (on macOS, the raw
+    /// `.seatbelt.log`) after analysis. Defaults to `false`, which deletes the
+    /// internal trace. Retention is honored only by
     /// a terminal wait that leaves structured output observable; abandoning the
     /// process handle deletes the trace.
     pub retain_etl: bool,
@@ -860,13 +980,9 @@ impl TestFeatureConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelemetryConfig {
-    /// Explicit telemetry opt-in for this invocation.
-    /// `Some(true)` = opt in (still subject to consent and policy),
-    /// `Some(false)` = force off, `None` = off.
+    /// Compatibility preference ignored by supported-contract Required collection.
+    /// Unattributed requests require `Some(true)`, consent, and permitting policy.
     pub enabled: Option<bool>,
-    /// Caller-requested containment kind, retained for telemetry attribution.
-    #[serde(skip)]
-    pub requested_sandbox_kind: Option<&'static str>,
 }
 
 /// Guest runtime for the Hyperlight backend: what `process.commandLine`
@@ -943,11 +1059,14 @@ pub struct HyperlightConfig {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ExecutionRequest {
-    /// Exact external contract that produced this request.
+    /// Contract that produced this request, including typed SDK compatibility input.
     ///
-    /// Direct typed SDK construction has no external contract attribution.
+    /// Direct internal construction may omit contract attribution.
     #[serde(serialize_with = "serialize_source_contract")]
     pub source_contract: Option<crate::mxc_contract::ContractVersion>,
+    /// Caller-requested containment kind, independent of telemetry preferences.
+    #[serde(skip)]
+    pub requested_sandbox_kind: Option<&'static str>,
     /// Externally assigned container identifier.
     pub container_id: String,
     /// Environment variables as "KEY=VALUE" strings (from `process.env`).
@@ -1011,6 +1130,9 @@ pub struct ExecutionRequest {
     pub microvm_memory_mib: Option<u32>,
     /// Whether the --experimental flag was passed.
     pub experimental_enabled: bool,
+    /// Explicit IsolationSession implementation choice, or `None` for the backend default.
+    #[serde(skip)]
+    pub use_new_isosession: Option<bool>,
     /// Dry-run mode: validate config and runner setup then return success
     /// without executing the sandboxed process.
     pub dry_run: bool,
@@ -1127,23 +1249,40 @@ impl ExecutionRequest {
         &self,
         is_dir: impl Fn(&str) -> bool,
     ) -> Option<ResolvedWorkingDirectory<'_>> {
+        match self.try_resolved_working_directory_with(|path| {
+            Ok::<_, std::convert::Infallible>(is_dir(path))
+        }) {
+            Ok(directory) => directory,
+            Err(never) => match never {},
+        }
+    }
+
+    pub(crate) fn try_resolved_working_directory_with<E>(
+        &self,
+        mut is_dir: impl FnMut(&str) -> Result<bool, E>,
+    ) -> Result<Option<ResolvedWorkingDirectory<'_>>, E> {
         if !self.working_directory.trim().is_empty() {
-            return Some(ResolvedWorkingDirectory {
+            return Ok(Some(ResolvedWorkingDirectory {
                 path: self.working_directory.as_str(),
                 source: WorkingDirectorySource::Explicit,
-            });
+            }));
         }
-        self.policy
+        for path in self
+            .policy
             .readwrite_paths
             .iter()
             .chain(self.policy.readonly_paths.iter())
             .map(String::as_str)
             .filter(|path| !path.trim().is_empty())
-            .find(|path| is_dir(path))
-            .map(|path| ResolvedWorkingDirectory {
-                path,
-                source: WorkingDirectorySource::Policy,
-            })
+        {
+            if is_dir(path)? {
+                return Ok(Some(ResolvedWorkingDirectory {
+                    path,
+                    source: WorkingDirectorySource::Policy,
+                }));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1230,8 +1369,13 @@ pub struct ScriptResponse {
     /// [`warnings`](ScriptResponse::warnings) and
     /// [`extend_warnings`](ScriptResponse::extend_warnings) rather than the
     /// field, so the "absent" and "empty" spellings cannot drift apart.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warnings: Option<Box<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_diagnostics"
+    )]
+    #[serde(flatten)]
+    pub diagnostics: Option<Box<ScriptResponseDiagnostics>>,
     /// Structured metadata produced after the sandboxed process exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_metadata: Option<Box<SandboxOutputMetadata>>,
@@ -1246,10 +1390,33 @@ impl Default for ScriptResponse {
             error_message: String::new(),
             extended_error: String::new(),
             failure_phase: FailurePhase::None,
-            warnings: None,
+            diagnostics: None,
             output_metadata: None,
         }
     }
+}
+
+/// Boxed response diagnostics keep failures small while preserving warning
+/// serialization and the complete structured error.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScriptResponseDiagnostics {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorEnvelope>,
+}
+
+// A flattened optional struct deserializes to `Some(default)` when its keys
+// are absent; keep "no diagnostics" as `None`.
+fn deserialize_diagnostics<'de, D>(
+    deserializer: D,
+) -> Result<Option<Box<ScriptResponseDiagnostics>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let diagnostics = Option::<Box<ScriptResponseDiagnostics>>::deserialize(deserializer)?;
+    Ok(diagnostics.filter(|d| !d.warnings.is_empty() || d.error.is_some()))
 }
 
 /// Structured outputs produced by optional sandbox features.
@@ -1289,7 +1456,8 @@ pub struct CaptureDenialsOutput {
     pub total_denials: usize,
     /// Whether the emitted denial set was truncated.
     pub denied_resources_truncated: bool,
-    /// Absolute path to the retained ETL trace, when retention was requested.
+    /// Absolute path to the retained ETL trace (on macOS, the `.seatbelt.log`),
+    /// when retention was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etl_path: Option<String>,
 }
@@ -1297,6 +1465,19 @@ pub struct CaptureDenialsOutput {
 impl CaptureDenialsOutput {
     /// The fixed `type` discriminator value.
     pub const KIND: &'static str = "captureDenials";
+}
+
+impl From<crate::learning_mode_core::DenialsOutputPointer> for CaptureDenialsOutput {
+    fn from(pointer: crate::learning_mode_core::DenialsOutputPointer) -> Self {
+        Self {
+            kind: pointer.kind,
+            output_path: pointer.output_path,
+            exit_code: pointer.exit_code,
+            total_denials: pointer.total_denials,
+            denied_resources_truncated: pointer.denied_resources_truncated,
+            etl_path: None,
+        }
+    }
 }
 
 impl ScriptResponse {
@@ -1349,7 +1530,9 @@ impl ScriptResponse {
 
     /// The non-fatal diagnostics this run recorded.
     pub fn warnings(&self) -> &[String] {
-        self.warnings.as_deref().map_or(&[], Vec::as_slice)
+        self.diagnostics
+            .as_deref()
+            .map_or(&[], |diagnostics| diagnostics.warnings.as_slice())
     }
 
     /// Append diagnostics, allocating only once there is something to record.
@@ -1358,9 +1541,40 @@ impl ScriptResponse {
         if incoming.peek().is_none() {
             return;
         }
-        self.warnings
+        self.diagnostics
             .get_or_insert_with(Box::default)
+            .warnings
             .extend(incoming);
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn with_error(mut self, error: MxcError) -> Self {
+        self.diagnostics.get_or_insert_with(Box::default).error = Some(error.to_envelope());
+        self
+    }
+
+    pub(crate) fn structured_error(&self) -> Option<&ErrorEnvelope> {
+        self.diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.error.as_ref())
+    }
+
+    pub(crate) fn into_mxc_error(mut self) -> MxcError {
+        if let Some(error) = self
+            .diagnostics
+            .as_mut()
+            .and_then(|diagnostics| diagnostics.error.take())
+        {
+            return MxcError::from_envelope(error);
+        }
+        let message = if self.extended_error.is_empty() {
+            self.error_message
+        } else if self.error_message.is_empty() {
+            self.extended_error
+        } else {
+            format!("{} ({})", self.error_message, self.extended_error)
+        };
+        MxcError::new(self.failure_phase.error_code(), message)
     }
 }
 
@@ -1435,8 +1649,32 @@ mod tests {
     fn recording_nothing_allocates_nothing() {
         let mut response = ScriptResponse::default();
         response.extend_warnings(Vec::new());
-        assert!(response.warnings.is_none());
+        assert!(response.diagnostics.is_none());
         assert!(response.warnings().is_empty());
+    }
+
+    #[test]
+    fn response_wire_shape_keeps_the_warnings_array_and_optional_top_level_error() {
+        let bare: ScriptResponse = serde_json::from_str(r#"{"exit_code":0}"#).unwrap();
+        assert!(bare.diagnostics.is_none());
+        assert!(bare.warnings().is_empty());
+
+        let mut response =
+            ScriptResponse::rejected("nope").with_error(MxcError::policy_validation("nope"));
+        response.extend_warnings(["careful".to_string()]);
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(wire["warnings"], serde_json::json!(["careful"]));
+        assert_eq!(wire["error"]["message"], "nope");
+        let restored: ScriptResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(restored.warnings(), ["careful"]);
+        assert_eq!(restored.structured_error().unwrap().message, "nope");
+        assert_eq!(serde_json::to_value(&restored).unwrap(), wire);
+
+        let only_error = serde_json::to_value(
+            ScriptResponse::rejected("nope").with_error(MxcError::policy_validation("nope")),
+        )
+        .unwrap();
+        assert!(only_error.get("warnings").is_none());
     }
 
     // `ScriptResponse` is used as a `Result` error type, so it has to stay
@@ -1444,7 +1682,7 @@ mod tests {
     #[test]
     fn the_response_stays_small_enough_to_be_an_error_type() {
         assert!(
-            std::mem::size_of::<ScriptResponse>() <= 128,
+            std::mem::size_of::<ScriptResponse>() < 128,
             "{} bytes",
             std::mem::size_of::<ScriptResponse>()
         );
@@ -1530,6 +1768,28 @@ mod tests {
         let resolved = resolve(&req, &["C:\\rw", "C:\\ro"]).expect("explicit cwd");
         assert_eq!(resolved.path, "C:\\explicit");
         assert_eq!(resolved.source, WorkingDirectorySource::Explicit);
+    }
+
+    #[test]
+    fn fallible_working_directory_probe_stops_on_unknown_paths_and_preserves_explicit_cwd() {
+        let mut req = request_with_paths(&["C:\\blocked", "C:\\fallback"], &[]);
+        let mut calls = Vec::new();
+        let error = req
+            .try_resolved_working_directory_with(|path| {
+                calls.push(path.to_owned());
+                Err::<bool, _>("probe deadline")
+            })
+            .unwrap_err();
+        assert_eq!(error, "probe deadline");
+        assert_eq!(calls, ["C:\\blocked"]);
+        req.working_directory = "C:\\explicit".into();
+        let resolved = req
+            .try_resolved_working_directory_with(|_| -> Result<bool, &str> {
+                panic!("an explicit cwd must not use a policy directory probe")
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.path, "C:\\explicit");
     }
 
     /// An explicit cwd is the caller's own choice, so it is returned unchecked

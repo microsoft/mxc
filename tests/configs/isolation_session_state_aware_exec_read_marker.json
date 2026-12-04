@@ -4,7 +4,7 @@
     "phase": "exec",
     "sandboxId": "{{SANDBOX_ID}}",
     "process": {
-        "commandLine": "type %TEMP%\\sa-multi-exec.txt",
+        "commandLine": "(if defined TEMP (echo TEMP=\"%TEMP%\") else (echo TEMP-UNDEFINED)) 1>&2& (if exist \"%TEMP%\\\" (echo TEMP-DIR=present) else (echo TEMP-DIR=absent)) 1>&2& (if exist \"%TEMP%\\sa-multi-exec.txt\" (echo MARKER-FILE=present) else (echo MARKER-FILE=absent)) 1>&2& type \"%TEMP%\\sa-multi-exec.txt\"",
         "timeout": 30000
     }
 }

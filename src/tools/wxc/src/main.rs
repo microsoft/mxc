@@ -51,6 +51,11 @@ struct Cli {
     #[arg(long)]
     experimental: bool,
 
+    /// Use the new IsolationSession implementation for this invocation (default: legacy).
+    /// Requires --experimental; has no effect on other backends or on --probe.
+    #[arg(long, requires = "experimental")]
+    use_new_isosession: bool,
+
     /// Parse and validate config then exit without executing
     #[arg(long = "dry-run")]
     dry_run: bool,
@@ -533,11 +538,7 @@ fn run_state_aware_main(
         .as_ref()
         .map(|b| b.wire_name())
         .unwrap_or("unknown");
-    let requested_sandbox_kind = parsed
-        .request()
-        .telemetry
-        .as_ref()
-        .and_then(|config| config.requested_sandbox_kind);
+    let requested_sandbox_kind = parsed.request().requested_sandbox_kind;
 
     let correlation = telemetry::correlation_state::pre_dispatch_vector(
         telemetry_active,
@@ -707,6 +708,7 @@ fn run_state_aware_main(
             eprintln!("\n{}", json);
             process::exit(exit_code);
         }
+        StateAwareExit::UndeliverableExecError(exit_code) => process::exit(exit_code),
     }
 }
 
@@ -723,6 +725,8 @@ enum StateAwareExit {
     Error(String, i32),
     /// Print this JSON error envelope to stderr, then exit with the code's status.
     ExecError(String, i32),
+    /// Stderr could not drain; another diagnostic write would block exit again.
+    UndeliverableExecError(i32),
 }
 
 /// Map a dispatch outcome to its terminal exit action. Pure — it neither prints
@@ -744,7 +748,14 @@ fn finalize_state_aware_outcome(
             // so an envelope appended there would corrupt both. A dry run
             // streams nothing and keeps its envelope on stdout.
             if phase == "exec" && !dry_run {
-                StateAwareExit::ExecError(json, exit_code)
+                if e.details
+                    .as_ref()
+                    .is_some_and(|details| details["hostStderrUnavailable"] == true)
+                {
+                    StateAwareExit::UndeliverableExecError(exit_code)
+                } else {
+                    StateAwareExit::ExecError(json, exit_code)
+                }
             } else {
                 StateAwareExit::Error(json, exit_code)
             }
@@ -966,12 +977,8 @@ fn main() {
     // `getPlatformSupport()` on every first call. It does not spawn a
     // sandbox.
     //
-    // It does activate WinRT: `isolation_session_available()` resolves the
-    // IsolationSession activation factory. That probe owns and releases its
-    // own COM apartment, so it neither needs nor disturbs the process-wide
-    // init below — this ordering is not a claim that the probe is COM-free.
-    //
-    // Run before COM initialization and console-handler installation.
+    // The IsolationSession probe can activate WinRT and manages its own COM
+    // apartment. Run before console-handler installation.
     if cli.probe {
         let request = if let Some(decoded) = decoded_config.as_ref() {
             // Parse using the existing pipeline but route logger output to
@@ -1017,19 +1024,7 @@ fn main() {
         return;
     }
 
-    // Initialize COM/WinRT for backends that use WinRT APIs (Isolation Session).
-    // COINIT_MULTITHREADED is benign for backends that don't use COM.
-    //
-    // SAFETY: `CoInitializeEx` is sound to call once at process start before
-    // any WinRT or COM activation. `pvReserved` must be `None` per the API
-    // contract. The return value is intentionally ignored — repeat-init
-    // outcomes (`S_FALSE`, `RPC_E_CHANGED_MODE`) are benign here.
-    let _ = unsafe {
-        windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_MULTITHREADED,
-        )
-    };
+    // Backend and shared Windows code initialize COM only where required.
 
     #[cfg(target_os = "windows")]
     if let Err(error) = install_executor_ctrl_handler() {
@@ -1140,8 +1135,7 @@ fn main() {
         }
     }
 
-    // --probe is handled at the top of `main` (before COM init) for
-    // SDK first-call latency. See note there.
+    // --probe is handled at the top of `main` for SDK first-call latency.
 
     // Initialize diagnostics before unpacking the input so lifecycle source
     // and decode failures use the same envelope contract as parser failures.
@@ -1231,6 +1225,7 @@ fn main() {
             &mut logger,
         );
         parsed.set_experimental_enabled(cli.experimental);
+        parsed.set_use_new_isosession(cli.use_new_isosession);
         parsed.set_dry_run(cli.dry_run);
         run_state_aware_main(parsed, cli.dry_run, telemetry_active, &mut logger)
     }
@@ -1270,6 +1265,7 @@ fn main() {
 
     let mut request = request;
     request.experimental_enabled = cli.experimental;
+    request.use_new_isosession = Some(cli.use_new_isosession);
     request.dry_run = cli.dry_run;
 
     // ── Telemetry init ──────────────────────────────────────────────
@@ -1297,10 +1293,7 @@ fn main() {
         learning_mode,
         &mut logger,
     );
-    let requested_sandbox_kind = request
-        .telemetry
-        .as_ref()
-        .and_then(|config| config.requested_sandbox_kind);
+    let requested_sandbox_kind = request.requested_sandbox_kind;
 
     // Install a crash-telemetry panic hook once telemetry is active, chaining
     // the previously-installed hook so the default stderr backtrace still
@@ -1668,6 +1661,24 @@ mod tests {
 
     fn encoded_policy(json: &str) -> String {
         base64_encode(json.as_bytes())
+    }
+
+    #[test]
+    fn cli_requires_experimental_to_select_new_isosession() {
+        let err = Cli::try_parse_from(["wxc-exec", "policy.json", "--use-new-isosession"])
+            .err()
+            .expect("selection without experimental opt-in must fail");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(!parse_cli(&["wxc-exec", "policy.json", "--experimental"]).use_new_isosession);
+        assert!(
+            parse_cli(&[
+                "wxc-exec",
+                "policy.json",
+                "--experimental",
+                "--use-new-isosession"
+            ])
+            .use_new_isosession
+        );
     }
 
     #[test]

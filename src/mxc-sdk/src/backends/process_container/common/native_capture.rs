@@ -66,6 +66,14 @@ impl CaptureSession {
     ///   so it is not leaked.
     pub fn begin(sandbox_specification: &[u8], flags: u32) -> Result<Self, LearningModeError> {
         let environment = secenv::create(sandbox_specification, flags)?;
+        Self::begin_with_environment(environment)
+    }
+
+    pub(crate) fn begin_with_environment(
+        environment: ProcessSecurityEnvironment,
+    ) -> Result<Self, LearningModeError> {
+        #[cfg(test)]
+        secenv::record_injected_creation_effect("trace");
         // SAFETY: `environment` was just created and remains live until this
         // session closes it.
         let trace = unsafe { start_trace(environment.raw()) };
@@ -123,8 +131,8 @@ impl CaptureSession {
 
     /// Event sources collected by the native trace.
     ///
-    /// Callers can use this to distinguish a legacy access-only trace from an
-    /// option-aware trace that also collected network decisions.
+    /// Callers can use this to distinguish an access-only fallback trace from an
+    /// option-aware trace with verified support for network decisions.
     #[must_use]
     pub fn trace_sources(&self) -> LearningModeTraceSources {
         self.trace

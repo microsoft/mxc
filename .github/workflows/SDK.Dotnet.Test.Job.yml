@@ -5,16 +5,22 @@ on:
 
 jobs:
   sdk-dotnet-tests:
-    name: SDK .NET Tests (${{ matrix.os_label }})
+    name: SDK .NET Tests (${{ matrix.name_label }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os_label: windows
+            name_label: windows
             runner: windows-latest
           - os_label: linux
-            runner: ubuntu-latest
+            name_label: linux-ubuntu24.04
+            runner: ubuntu-24.04
+          - os_label: linux
+            name_label: linux-ubuntu26.04
+            runner: ubuntu-26.04
           - os_label: macos
+            name_label: macos
             runner: macos-26
     runs-on: ${{ matrix.runner }}
     defaults:
@@ -23,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: |
             8.0.x
@@ -35,13 +41,49 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: cp src/rust-toolchain.toml rust-toolchain.toml
 
-      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           override: false
           rustflags: ''
 
       - name: Build .NET SDK
         run: dotnet build Microsoft.Mxc.Sdk.slnx
+
+      - name: Install LXC
+        if: matrix.os_label == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Runner images can carry package indexes referencing versions the
+          # mirrors have already dropped, so a single update is a flaky gate.
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 update; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to refresh Linux package indexes after $attempt attempts"
+              exit 1
+            fi
+            sleep 5
+          done
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y \
+            lxc lxc-templates iptables debootstrap uidmap bridge-utils busybox-static apparmor
+
+          # Load the LXC AppArmor profiles before starting containers.
+          sudo apparmor_parser -rT /etc/apparmor.d/lxc-containers
+          sudo systemctl daemon-reload
+          sudo systemctl start lxc-net
+          sudo systemctl is-active --quiet lxc-net
+
+      - name: Prepare root sandbox identities on the disposable CI host
+        if: matrix.os_label == 'linux'
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            python3 scripts/ci/bwrap-root-ids.py setup --disposable-ci-host --configure-lxc \
+            --backup-directory "$RUNNER_TEMP/mxc-bwrap-root-ids"
 
       # `--no-build` reuses the compile above rather than repeating it.
       #
@@ -80,25 +122,51 @@ jobs:
             Write-Host "$framework`: $($Matches[1]) tests passed"
           }
 
-      - name: Install LXC
+      - name: Restore root sandbox identity configuration
+        if: always() && matrix.os_label == 'linux'
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            python3 scripts/ci/bwrap-root-ids.py restore --disposable-ci-host \
+            --backup-directory "$RUNNER_TEMP/mxc-bwrap-root-ids"
+
+      - name: Configure unprivileged LXC
         if: matrix.os_label == 'linux'
         shell: bash
         run: |
           set -euo pipefail
-          # Runner images can carry package indexes referencing versions the
-          # mirrors have already dropped, so a single update is a flaky gate.
-          for attempt in 1 2 3; do
-            if sudo apt-get -o Acquire::Retries=3 update; then
-              break
+          backup_dir="$RUNNER_TEMP/mxc-lxc-${{ github.run_id }}-${{ github.run_attempt }}"
+          mkdir -m 700 "$backup_dir"
+          for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+            if sudo test -e "$file" || sudo test -L "$file"; then
+              sudo cp -a "$file" "$backup_dir/$(basename "$file")"
             fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::Failed to refresh Linux package indexes after $attempt attempts"
-              exit 1
-            fi
-            sleep 5
           done
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y \
-            lxc lxc-templates lxc-utils iptables debootstrap uidmap bridge-utils
+          touch "$backup_dir/complete"
+
+          for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+            if sudo test -L "$file"; then
+              sudo cp -aL "$file" "$backup_dir/config"
+              sudo mv -fT "$backup_dir/config" "$file"
+            fi
+          done
+
+          for file in /etc/subuid /etc/subgid; do
+            sudo touch "$file"
+            if ! sudo grep -Fxq 'root:100000:65536' "$file"; then
+              printf '%s\n' 'root:100000:65536' | sudo tee -a "$file" >/dev/null
+            fi
+          done
+
+          sudo touch /etc/lxc/default.conf
+
+          # Remove active mappings before adding the test-only UID/GID range.
+          sudo sed -i '/^[[:space:]]*lxc\.idmap[[:space:]]*=/d' /etc/lxc/default.conf
+          printf '%s\n' \
+            'lxc.idmap = u 0 100000 65536' \
+            'lxc.idmap = g 0 100000 65536' | sudo tee -a /etc/lxc/default.conf >/dev/null
 
       # The policy these tests use permits no network, so the container starts
       # with no interface and the runner's Docker-set FORWARD policy cannot
@@ -134,6 +202,25 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Restore LXC configuration
+        if: always() && matrix.os_label == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          backup_dir="$RUNNER_TEMP/mxc-lxc-${{ github.run_id }}-${{ github.run_attempt }}"
+          if [ -f "$backup_dir/complete" ]; then
+            status=0
+            for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+              backup="$backup_dir/$(basename "$file")"
+              if sudo test -e "$backup" || sudo test -L "$backup"; then
+                sudo cp -a --remove-destination "$backup" "$file" || status=1
+              else
+                sudo rm -f "$file" || status=1
+              fi
+            done
+            exit "$status"
+          fi
 
       # This regression requires Linux and a usable Bubblewrap. Install it in
       # the Linux lane and make an unavailable backend fail instead of skip.

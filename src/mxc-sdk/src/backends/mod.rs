@@ -5,6 +5,9 @@ pub mod bubblewrap {
     pub mod common;
 }
 
+mod w365agents;
+pub(crate) use w365agents::Runner as W365AgentsRunner;
+
 pub mod hyperlight {
     pub mod common;
 }
@@ -43,7 +46,10 @@ pub mod windows_sandbox {
 pub mod wslc {
     #[cfg(feature = "wslc")]
     pub mod common;
+    #[cfg(feature = "wslc")]
+    pub mod gateway_policy;
 }
 
+#[cfg(target_os = "linux")]
 #[path = "Interfaces/ibackend.rs"]
 pub(crate) mod ibackend;

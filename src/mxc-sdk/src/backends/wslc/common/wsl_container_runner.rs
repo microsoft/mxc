@@ -16,7 +16,7 @@
 //! [`crate::wslc_common::sandbox`]. They differ only in where the SDK's I/O callbacks send
 //! their bytes — see `IoSink`.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr, CString};
 use std::fmt::Write;
 use std::io::Read;
 use std::ptr;
@@ -29,18 +29,28 @@ use crate::mxc_common::mxc_error::MxcError;
 use crate::mxc_common::process_util::InterruptiblePipeWriter;
 use crate::mxc_common::sandbox_process::{StdioMode, StreamCloser};
 use crate::mxc_common::script_runner::ScriptRunner;
-use crate::mxc_common::string_util::{to_wide, CoTaskMemPWSTR};
+use crate::mxc_common::string_util::CoTaskMemPWSTR;
 use crate::mxc_common::validator::validate_network_policy_support;
 
-use crate::wslc_common::container_steps::{self, sdk_error, SESSION_BOOT_TIMEOUT_MS};
-use crate::wslc_common::error::WslcError;
+use crate::wslc_common::container_steps::{
+    self, sdk_error, ContainerNetworking, ContainerSettings, HostLoopback,
+};
+use crate::wslc_common::egress_gateway;
+use crate::wslc_common::error::{sdk_api_failure, WslcError, WslcStepError};
 use crate::wslc_common::image;
 use crate::wslc_common::policy;
 use crate::wslc_common::policy_mapping;
 use crate::wslc_common::process_env;
 use crate::wslc_common::sdk_init;
+use crate::wslc_common::session_resources;
 use crate::wslc_common::stream_buffer::{stream_pair, StreamReader, StreamWriter};
 use crate::wslc_common::wslc_bindings::*;
+
+fn sdk_wait_error(operation: &str, hr: HRESULT, sdk_msg: &str) -> WslcStepError {
+    WslcError::sdk(format!("{operation} failed"), hr, sdk_msg)
+        .into_step_error()
+        .with_api_failure(sdk_api_failure(operation, hr))
+}
 
 /// Where the bytes the WSLC SDK hands us in its stdout/stderr callbacks go.
 ///
@@ -252,6 +262,9 @@ impl IoContext {
             }
             OutputMode::Stream(StdioMode::Pty(_)) => {
                 unreachable!("PTY mode is rejected before WSLC I/O setup")
+            }
+            OutputMode::Stream(StdioMode::MergedPipes) => {
+                unreachable!("merged stdio is rejected before WSLC I/O setup")
             }
         };
         (
@@ -479,6 +492,10 @@ impl WSLContainerRunner {
         }
     }
 
+    fn network_mode(&self, request: &ExecutionRequest) -> Result<policy::NetworkMode, MxcError> {
+        policy::network_mode(request, !self.config.port_mappings.is_empty())
+    }
+
     fn validate_target_os(&self) -> Result<(), ScriptResponse> {
         if self.config.target_os == "linux" {
             return Ok(());
@@ -494,7 +511,15 @@ impl WSLContainerRunner {
 }
 
 impl ScriptRunner for WSLContainerRunner {
+    /// Reject policies WSLc cannot enforce, before any container is created.
+    /// Mirrors the config parser so requests reaching the engine directly
+    /// (an already-built `ExecutionRequest`, bypassing the parser) fail here
+    /// instead of late in `execute` on the broken in-container iptables path.
+    /// An embedded NUL in `containerId` is rejected here too, before
+    /// session-name conversion can truncate it and before a dry-run can
+    /// report success.
     fn validate_runner(&self, request: &ExecutionRequest) -> Result<(), ScriptResponse> {
+        reject_embedded_nul_container_id(&request.container_id)?;
         self.validate_target_os()?;
         reject_unsupported_lifecycle(request)?;
 
@@ -503,18 +528,13 @@ impl ScriptRunner for WSLContainerRunner {
         policy_mapping::container_working_directory(&request.working_directory)
             .map_err(|msg| WslcError::Rejected(msg).into_response())?;
         policy::reject_ui_policy(request).map_err(as_wslc_rejection)?;
-        policy::reject_port_mappings_without_bridged_network(
-            request,
-            "wslc.portMappings",
-            !self.config.port_mappings.is_empty(),
-        )
-        .map_err(as_wslc_rejection)?;
         // The shared validator returns an untagged response; retag it so its
         // rejections reach SDK callers as `policy_validation` like the checks above.
         validate_network_policy_support(request, policy::network_policy_support())
             .map_err(|resp| WslcError::Rejected(resp.error_message).into_response())?;
-        policy::validate_directional_network(request).map_err(as_wslc_rejection)?;
+        let network_mode = self.network_mode(request).map_err(as_wslc_rejection)?;
         policy::reject_proxy_credentials_in_argv(request).map_err(as_wslc_rejection)?;
+        resolve_custom_proxy(&network_mode)?;
         Ok(())
     }
 
@@ -529,9 +549,36 @@ fn as_wslc_rejection(err: MxcError) -> ScriptResponse {
     WslcError::Rejected(err.message).into_response()
 }
 
+fn resolve_custom_proxy(
+    network_mode: &policy::NetworkMode,
+) -> Result<Option<crate::wslc_gateway_policy::CustomProxy>, ScriptResponse> {
+    match network_mode {
+        policy::NetworkMode::Proxied(egress) => {
+            egress_gateway::resolve_custom_proxy(egress).map_err(WslcStepError::into_response)
+        }
+        policy::NetworkMode::None | policy::NetworkMode::Bridged => Ok(None),
+    }
+}
+
 /// The first line [`WSLContainerRunner::start_container`] writes, before any
 /// SDK call. Tests assert its absence to prove a rejection aborted early.
 pub(crate) const START_CONTAINER_BANNER: &str = "[WSLC] Starting WSL Container runner";
+
+/// Refuse an embedded NUL before it can become a WSLc session name.
+///
+/// `string_util::to_wide` truncates at the first NUL, so `alpha\0evil` and
+/// `alpha` would otherwise name the same session. The parser rejects this for
+/// JSON entry points; this covers an already-built `ExecutionRequest`. Do not
+/// echo the raw id — the NUL would also truncate logs.
+fn reject_embedded_nul_container_id(container_id: &str) -> Result<(), ScriptResponse> {
+    if container_id.contains('\0') {
+        return Err(
+            WslcError::Rejected("containerId must not contain null bytes".to_string())
+                .into_response(),
+        );
+    }
+    Ok(())
+}
 
 /// Refuses the `lifecycle` settings the one-shot surface cannot honour.
 ///
@@ -581,10 +628,15 @@ fn resolve_session_name(container_id: &str) -> String {
 }
 
 impl WSLContainerRunner {
-    /// Configure session settings and create the session.
-    /// Returns the session guard (RAII).
-    /// Keeps owned string data alive through session creation.
-    ///
+    fn storage_path(&self) -> String {
+        self.config.storage_path.clone().unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join("mxc-wslc-sessions")
+                .to_string_lossy()
+                .to_string()
+        })
+    }
+
     /// # Safety
     /// `sdk` must contain valid, currently-loaded function pointers.
     /// COM must already be initialized on this thread.
@@ -592,88 +644,29 @@ impl WSLContainerRunner {
         &self,
         sdk: &'static WslcSdk,
         request: &ExecutionRequest,
+        session_name: &str,
+        network_mode: &policy::NetworkMode,
         logger: &mut Logger,
-    ) -> Result<WslcSessionGuard, ScriptResponse> {
-        let session_name_str = resolve_session_name(&request.container_id);
-        let session_name: Vec<u16> = to_wide(&session_name_str);
-        let storage_path_str = self.config.storage_path.clone().unwrap_or_else(|| {
-            std::env::temp_dir()
-                .join("mxc-wslc-sessions")
-                .to_string_lossy()
-                .to_string()
-        });
-        let storage_path_wide: Vec<u16> = to_wide(&storage_path_str);
-
-        let mut settings = std::mem::zeroed::<WslcSessionSettings>();
-        let hr = sdk.WslcInitSessionSettings(
-            session_name.as_ptr(),
-            storage_path_wide.as_ptr(),
-            &mut settings,
-        );
-        if hr != S_OK {
-            return Err(sdk_error("WslcInitSessionSettings failed", hr, ""));
-        }
-
-        // Repeated from `validate_runner` so a caller reaching `execute`
-        // directly cannot skip it.
-        container_steps::check_sizing_against_host(self.session_sizing())?;
-
-        if let Some(cpu) = self.config.cpu_count {
-            let hr = sdk.WslcSetSessionSettingsCpuCount(&mut settings, cpu);
-            if hr != S_OK {
-                return Err(sdk_error("WslcSetSessionSettingsCpuCount failed", hr, ""));
-            }
-        }
-        if let Some(mem_mb) = self.config.memory_mb {
-            let mem_mb = match u32::try_from(mem_mb) {
-                Ok(v) => v,
-                Err(_) => {
-                    return Err(WslcError::Rejected(format!(
-                        "Invalid config: memory_mb value {} exceeds maximum {} MB",
-                        mem_mb,
-                        u32::MAX
-                    ))
-                    .into_response());
-                }
-            };
-            let hr = sdk.WslcSetSessionSettingsMemory(&mut settings, mem_mb);
-            if hr != S_OK {
-                return Err(sdk_error("WslcSetSessionSettingsMemory failed", hr, ""));
-            }
-        }
-        let hr = sdk.WslcSetSessionSettingsTimeout(&mut settings, SESSION_BOOT_TIMEOUT_MS);
-        if hr != S_OK {
-            return Err(sdk_error("WslcSetSessionSettingsTimeout failed", hr, ""));
-        }
-        if self.config.gpu {
-            let hr = sdk.WslcSetSessionSettingsFeatureFlags(
-                &mut settings,
-                WslcSessionFeatureFlags::WSLC_SESSION_FEATURE_FLAG_ENABLE_GPU,
-            );
-            if hr != S_OK {
-                return Err(sdk_error(
-                    "WslcSetSessionSettingsFeatureFlags failed",
-                    hr,
-                    "",
-                ));
-            }
-        }
-
-        // Create session while string data is still alive
-        let mut session: WslcSession = ptr::null_mut();
-        let mut err_msg = CoTaskMemPWSTR::null();
-        let hr = sdk.WslcCreateSession(&mut settings, &mut session, err_msg.as_mut_ptr());
-        if hr != S_OK {
-            let msg = err_msg.to_string_lossy();
-            return Err(sdk_error("WslcCreateSession failed", hr, &msg));
-        }
-        let _ = writeln!(logger, "[WSLC] Session created: {session_name_str}");
-
-        Ok(WslcSessionGuard::from_raw(
-            session,
-            sdk.terminate_session_fn(),
-            sdk.release_session_fn(),
-        ))
+    ) -> Result<(WslcSessionGuard, bool), ScriptResponse> {
+        // Backstop for a direct `execute` that skipped `validate_runner`.
+        reject_embedded_nul_container_id(&request.container_id)?;
+        let host_loopback = if network_mode.session_host_loopback() {
+            HostLoopback::Required
+        } else if *network_mode == policy::NetworkMode::Bridged {
+            HostLoopback::IfSupported
+        } else {
+            HostLoopback::Off
+        };
+        let (session, host_loopback) = container_steps::create_session(
+            sdk,
+            session_name,
+            &self.storage_path(),
+            self.session_sizing(),
+            host_loopback,
+            logger,
+        )?;
+        let _ = writeln!(logger, "[WSLC] Session created: {session_name}");
+        Ok((session, host_loopback))
     }
 
     /// Wait for process exit with timeout enforcement.
@@ -690,7 +683,7 @@ impl WSLContainerRunner {
         exit_event: HANDLE,
         abort_event: HANDLE,
         logger: &mut Logger,
-    ) -> Result<(i32, WaitOutcome), ScriptResponse> {
+    ) -> Result<(i32, WaitOutcome), WslcStepError> {
         let sdk = started.sdk;
         let process_guard = &started.process_guard;
         let container_guard = &started.container_guard;
@@ -735,7 +728,7 @@ impl WSLContainerRunner {
                         0,
                     );
                 }
-                Err(message) => return Err(WslcError::Runtime(message).into_response()),
+                Err(message) => return Err(WslcError::Runtime(message).into_step_error()),
             }
         }
         let exit_seen = std::time::Instant::now();
@@ -799,9 +792,13 @@ impl WSLContainerRunner {
         io_ctx.close_streams();
 
         let mut exit_code: i32 = -1;
-        let hr = sdk.WslcGetProcessExitCode(process_guard.as_raw(), &mut exit_code);
+        let natural_exit_confirmed = exit_signalled || confirmed;
+        let hr = started.test_exit_code_result(
+            natural_exit_confirmed,
+            sdk.WslcGetProcessExitCode(process_guard.as_raw(), &mut exit_code),
+        );
         if hr != S_OK && stopped.is_none() {
-            return Err(sdk_error("WslcGetProcessExitCode failed", hr, ""));
+            return Err(sdk_wait_error("WslcGetProcessExitCode", hr, ""));
         }
         let outcome = match (stopped, confirmed) {
             // Reported only on positive evidence the process ended: the exit
@@ -817,7 +814,7 @@ impl WSLContainerRunner {
                      SDK's exit callback did not fire, so the container may still be running"
                         .to_string(),
                 )
-                .into_response());
+                .into_step_error());
             }
             (Some(StopReason::ForwardingFailure), _) => {
                 let confirmed = confirmed || started.exit_signalled();
@@ -954,19 +951,18 @@ impl WSLContainerRunner {
         };
 
         // -- Init: COM + SDK + preflight --
+        let network_mode = self.network_mode(request).map_err(as_wslc_rejection)?;
+        // Resolved again so this run relays to an address checked just now.
+        let custom_proxy = resolve_custom_proxy(&network_mode)?;
         let sdk = sdk_init::init_and_load_sdk(logger)?;
 
         // -- Session (configure + create in one step to keep string data alive) --
-        let session_guard = self.create_session(sdk, request, logger)?;
+        let session_name = resolve_session_name(&request.container_id);
+        let (session_guard, host_loopback) =
+            self.create_session(sdk, request, &session_name, &network_mode, logger)?;
 
         // -- Image resolution --
-        // An isolated sandbox gets no registry fetch on its behalf; the pull
-        // would run on the host's network before the container exists.
-        let registry = if policy::network_is_isolated(request) {
-            image::RegistryAccess::Denied
-        } else {
-            image::RegistryAccess::Allowed
-        };
+        let registry = network_mode.registry_access();
         let resolved = image::resolve_image(
             sdk,
             session_guard.as_raw(),
@@ -983,8 +979,30 @@ impl WSLContainerRunner {
             if !image::wait_for_pulls_in_flight(PULL_DRAIN_TIMEOUT) {
                 std::mem::forget(session_guard);
             }
-            return Err(e);
+            return Err(e.into_response());
         }
+
+        let gateway = match &network_mode {
+            policy::NetworkMode::Proxied(egress) => {
+                for warning in egress.warning_lines() {
+                    logger.warning_line(&warning);
+                }
+                let storage_path = self.storage_path();
+                egress_gateway::sweep_leftovers(sdk, session_guard.as_raw(), &storage_path, logger)
+                    .map_err(|e| WslcError::Host(e).into_response())?;
+                Some(egress_gateway::Gateway::start(
+                    sdk,
+                    session_guard.as_raw(),
+                    &storage_path,
+                    &session_name,
+                    egress,
+                    custom_proxy,
+                    &self.config.port_mappings,
+                    logger,
+                )?)
+            }
+            policy::NetworkMode::None | policy::NetworkMode::Bridged => None,
+        };
 
         // -- Process settings --
         // String data (script_cstr, env_cstrings, _cwd_cstr) must stay alive
@@ -1033,7 +1051,9 @@ impl WSLContainerRunner {
         // belongs to the proxy. Inject HTTP(S)_PROXY after scrubbing caller
         // proxy variables.
         // See crate::mxc_common::proxy_env.
-        let effective_env: Vec<String> = if request.policy.network_proxy.is_enabled() {
+        let effective_env: Vec<String> = if let Some(gateway) = &gateway {
+            gateway.workload_env(request.env_entries(), process_env::EnvScope::of(request))
+        } else if request.policy.network_proxy.is_enabled() {
             // A directly constructed request must retain its proxy URL so the
             // guest receives a routable endpoint instead of an empty setting.
             let proxy_url = match request
@@ -1059,10 +1079,7 @@ impl WSLContainerRunner {
                 "[WSLC] Cooperative network proxy configured: {}",
                 crate::mxc_common::proxy_env::redact_proxy_url(&proxy_url)
             );
-            crate::mxc_common::proxy_env::apply_cooperative_proxy_env(
-                request.env_entries(),
-                &proxy_url,
-            )
+            process_env::with_proxy(request.env_entries(), &proxy_url, host_loopback)
         } else {
             request.env_entries().to_vec()
         };
@@ -1102,67 +1119,7 @@ impl WSLContainerRunner {
         }
 
         // -- Container settings --
-        // Volume and image string data must stay alive until WslcCreateContainer.
-        let image_name = &self.config.image;
-        let image_cstr = format!("{}\0", image_name);
-        let mut container_settings = std::mem::zeroed::<WslcContainerSettings>();
-        let hr = sdk.WslcInitContainerSettings(
-            image_cstr.as_bytes().as_ptr() as PCSTR,
-            &mut container_settings,
-        );
-        if hr != S_OK {
-            return Err(sdk_error("WslcInitContainerSettings failed", hr, ""));
-        }
-
-        // -- Port mappings (host<->container) --
-        // Apply before networking mode so the SDK has the complete picture
-        // when the container is created. Empty list = no forwarding (default).
-        // The parser rejects `"udp"` up front: the C header declares
-        // `WSLC_PORT_PROTOCOL_UDP = 1` but the shipped runtime returns
-        // `E_NOTIMPL` when UDP is actually requested. The protocol match below
-        // therefore only ever sees `"tcp"` today, but the explicit branch is
-        // retained so this code keeps compiling cleanly if/when the parser
-        // starts accepting UDP after an SDK update.
-        // Built at function scope: these arrays must outlive
-        // `WslcCreateContainer` below, which is the call that actually consumes
-        // the pointers handed to `WslcSetContainerSettingsPortMappings`.
-        let mappings: Vec<WslcContainerPortMapping> = self
-            .config
-            .port_mappings
-            .iter()
-            .map(|pm| WslcContainerPortMapping {
-                windowsPort: pm.windows_port,
-                containerPort: pm.container_port,
-                protocol: if pm.protocol == "udp" {
-                    WslcPortProtocol::WSLC_PORT_PROTOCOL_UDP
-                } else {
-                    WslcPortProtocol::WSLC_PORT_PROTOCOL_TCP
-                },
-                // Default bind address (typically loopback/0.0.0.0 per
-                // SDK config). Not exposed in the MXC config today.
-                windowsAddress: ptr::null_mut(),
-            })
-            .collect();
-        if !mappings.is_empty() {
-            let hr = sdk.WslcSetContainerSettingsPortMappings(
-                &mut container_settings,
-                mappings.as_ptr(),
-                mappings.len() as u32,
-            );
-            if hr != S_OK {
-                return Err(sdk_error(
-                    "WslcSetContainerSettingsPortMappings failed",
-                    hr,
-                    "",
-                ));
-            }
-            let _ = writeln!(
-                logger,
-                "[WSLC] {} port mapping(s) configured",
-                mappings.len()
-            );
-        }
-        let mounts = match policy_mapping::build_volume_mounts(
+        let mut mounts = match policy_mapping::build_volume_mounts(
             &request.policy.readwrite_paths,
             &request.policy.readonly_paths,
         ) {
@@ -1172,56 +1129,17 @@ impl WSLContainerRunner {
                 return Err(WslcError::Rejected(e).into_response());
             }
         };
-
-        // Keep owned data alive for volume pointers
-        let wide_paths: Vec<(Vec<u16>, Vec<u8>)> = mounts
-            .iter()
-            .map(|m| {
-                let win: Vec<u16> = to_wide(&m.windows_path);
-                let ctr: Vec<u8> = format!("{}\0", m.container_path).into_bytes();
-                (win, ctr)
-            })
-            .collect();
-
-        // Built at function scope alongside `wide_paths`: these structs point
-        // into `wide_paths` and must outlive `WslcCreateContainer` below.
-        let volumes: Vec<WslcContainerVolume> = wide_paths
-            .iter()
-            .zip(mounts.iter())
-            .map(|((win, ctr), m)| WslcContainerVolume {
-                windowsPath: win.as_ptr(),
-                containerPath: ctr.as_ptr() as PCSTR,
-                readOnly: if m.read_only { 1 } else { 0 },
-            })
-            .collect();
-        if !volumes.is_empty() {
-            let hr = sdk.WslcSetContainerSettingsVolumes(
-                &mut container_settings,
-                volumes.as_ptr(),
-                volumes.len() as u32,
-            );
-            if hr != S_OK {
-                return Err(sdk_error("WslcSetContainerSettingsVolumes failed", hr, ""));
+        // Behind the built-in proxy, the gateway owns the port mappings.
+        let (networking, port_mappings) = match (&gateway, &network_mode) {
+            (Some(gateway), _) => {
+                mounts.push(gateway.resolv_conf_mount());
+                (gateway.workload_networking(), &[][..])
             }
-            let _ = writeln!(
-                logger,
-                "[WSLC] {} volume mount(s) configured",
-                volumes.len()
-            );
-        }
-
-        let is_default_block = policy::network_is_isolated(request);
-        let net_mode = policy_mapping::map_network_policy(is_default_block);
-        let hr = sdk.WslcSetContainerSettingsNetworkingMode(&mut container_settings, net_mode);
-        if hr != S_OK {
-            return Err(sdk_error(
-                "WslcSetContainerSettingsNetworkingMode failed",
-                hr,
-                "",
-            ));
-        }
-        let _ = writeln!(logger, "[WSLC] Networking mode: {:?}", net_mode);
-
+            (None, policy::NetworkMode::None) => {
+                (ContainerNetworking::None, &self.config.port_mappings[..])
+            }
+            (None, _) => (ContainerNetworking::Nat, &self.config.port_mappings[..]),
+        };
         let mut flags = WslcContainerFlags::WSLC_CONTAINER_FLAG_NONE;
         if request.lifecycle.destroy_on_exit {
             flags |= WslcContainerFlags::WSLC_CONTAINER_FLAG_AUTO_REMOVE;
@@ -1229,13 +1147,20 @@ impl WSLContainerRunner {
         if self.config.gpu {
             flags |= WslcContainerFlags::WSLC_CONTAINER_FLAG_ENABLE_GPU;
         }
-        let hr = sdk.WslcSetContainerSettingsFlags(&mut container_settings, flags);
-        if hr != S_OK {
-            return Err(sdk_error("WslcSetContainerSettingsFlags failed", hr, ""));
-        }
+        let mut container_settings = ContainerSettings::build(
+            sdk,
+            &self.config.image,
+            &mounts,
+            port_mappings,
+            networking,
+            flags,
+            logger,
+        )?;
 
-        let hr =
-            sdk.WslcSetContainerSettingsInitProcess(&mut container_settings, &mut process_settings);
+        let hr = sdk.WslcSetContainerSettingsInitProcess(
+            container_settings.raw_mut(),
+            &mut process_settings,
+        );
         if hr != S_OK {
             return Err(sdk_error(
                 "WslcSetContainerSettingsInitProcess failed",
@@ -1249,7 +1174,7 @@ impl WSLContainerRunner {
         let mut err_msg = CoTaskMemPWSTR::null();
         let hr = sdk.WslcCreateContainer(
             session_guard.as_raw(),
-            &container_settings,
+            container_settings.raw(),
             &mut container,
             err_msg.as_mut_ptr(),
         );
@@ -1278,9 +1203,10 @@ impl WSLContainerRunner {
         // `io_ctx_guard`) *before* the session is terminated and the DLL
         // unloaded — so a late callback could dereference freed memory. Every
         // failure past this point therefore quiesces the container first.
-        let post_start = Self::attach_init_process(sdk, &container_guard);
-        let process_guard = match post_start {
-            Ok(guard) => guard,
+        let post_start = Self::container_id(sdk, &container_guard)
+            .and_then(|id| Ok((id, Self::attach_init_process(sdk, &container_guard)?)));
+        let (container_id, process_guard) = match post_start {
+            Ok(started) => started,
             Err(e) => {
                 Self::quiesce_started_container(
                     sdk,
@@ -1315,6 +1241,8 @@ impl WSLContainerRunner {
         Ok(StartedContainer {
             process_guard,
             container_guard,
+            container_id,
+            gateway,
             session_guard,
             io_ctx_guard,
             io_ctx,
@@ -1332,6 +1260,8 @@ impl WSLContainerRunner {
             settled: AtomicBool::new(false),
             destroy_on_exit: request.lifecycle.destroy_on_exit,
             timeout_ms: wait_timeout_ms(request),
+            #[cfg(all(feature = "test-support", debug_assertions))]
+            test_script_code: request.script_code.clone().into_boxed_str(),
         })
     }
 
@@ -1355,6 +1285,22 @@ impl WSLContainerRunner {
         }
         // SAFETY: the SDK transfers ownership of the returned handle to the caller.
         Ok(std::fs::File::from_raw_handle(handle))
+    }
+
+    /// # Safety
+    /// `sdk` must hold valid function pointers and `container` a live handle.
+    unsafe fn container_id(
+        sdk: &'static WslcSdk,
+        container: &WslcContainerGuard,
+    ) -> Result<CString, ScriptResponse> {
+        let mut id = [0u8; WSLC_CONTAINER_ID_BUFFER_SIZE as usize];
+        let hr = sdk.WslcGetContainerID(container.as_raw(), id.as_mut_ptr().cast());
+        if hr != S_OK {
+            return Err(sdk_error("WslcGetContainerID failed", hr, ""));
+        }
+        CStr::from_bytes_until_nul(&id)
+            .map(CStr::to_owned)
+            .map_err(|_| sdk_error("WslcGetContainerID returned no terminator", hr, ""))
     }
 
     /// Take the container's init process handle. Split out so every failure
@@ -1502,7 +1448,7 @@ impl WSLContainerRunner {
                 // context and unloading the DLL under live callbacks, so settle
                 // the container first.
                 started.quiesce(logger);
-                e
+                e.into_response()
             }
         };
 
@@ -1846,8 +1792,11 @@ impl StreamCloser for SharedStdinClosers {
 pub(crate) struct StartedContainer {
     process_guard: WslcProcessGuard,
     container_guard: WslcContainerGuard,
-    /// Held for its `Drop`, which terminates and releases the WSLC session.
-    #[allow(dead_code, reason = "RAII guard: terminates the session on drop")]
+    /// Looks the container up in the session after its handle disconnects.
+    container_id: CString,
+    /// The built-in proxy, removed before the session ends.
+    gateway: Option<egress_gateway::Gateway>,
+    /// Terminates and releases the WSLC session on drop.
     session_guard: WslcSessionGuard,
     /// Held for its `Drop`, which reclaims the `Arc<IoContext>` reference handed
     /// to the SDK by raw pointer.
@@ -1883,6 +1832,8 @@ pub(crate) struct StartedContainer {
     pub(crate) destroy_on_exit: bool,
     /// Wait deadline in milliseconds; `u32::MAX` waits forever.
     pub(crate) timeout_ms: u32,
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    test_script_code: Box<str>,
 }
 
 impl Drop for StartedContainer {
@@ -1906,12 +1857,47 @@ impl Drop for StartedContainer {
 }
 
 impl StartedContainer {
+    /// Check a stop or delete result; `Ok(true)` means the service already
+    /// removed the auto-remove container. The service disconnects the handle
+    /// when it does, but so does a crashed service, so the session must
+    /// confirm the container is gone.
+    ///
+    /// # Safety
+    /// The caller must be in a COM apartment.
+    unsafe fn teardown_step(
+        &self,
+        call: &str,
+        hr: HRESULT,
+        err_msg: &CoTaskMemPWSTR,
+    ) -> Result<bool, String> {
+        if hr == S_OK {
+            return Ok(false);
+        }
+        let failed = format!(
+            "{call} failed: {} (HRESULT 0x{:08X})",
+            err_msg.to_string_lossy(),
+            hr as u32
+        );
+        if hr != RPC_E_DISCONNECTED && hr != WSLC_E_CONTAINER_NOT_FOUND {
+            return Err(failed);
+        }
+        match session_resources::open_container(
+            self.sdk,
+            self.session_guard.as_raw(),
+            &self.container_id,
+        ) {
+            Ok(None) => Ok(true),
+            Ok(Some(_)) => Err(format!("{failed}; the container still exists")),
+            Err(e) => Err(format!("{failed}; {e}")),
+        }
+    }
+
     /// Wait for the init process to exit, enforcing the request's timeout
     /// (stopping the container when it fires). Returns `(exit_code, timed_out)`.
     pub(crate) fn wait_for_exit(
         &self,
         logger: &mut Logger,
-    ) -> Result<(i32, WaitOutcome), ScriptResponse> {
+    ) -> Result<(i32, WaitOutcome), WslcStepError> {
         self.wait_for_exit_or_abort(ptr::null_mut(), logger)
     }
 
@@ -1919,15 +1905,30 @@ impl StartedContainer {
         &self,
         abort_event: HANDLE,
         logger: &mut Logger,
-    ) -> Result<(i32, WaitOutcome), ScriptResponse> {
+    ) -> Result<(i32, WaitOutcome), WslcStepError> {
         // The handle is `Send`, so this may run on a thread that never entered
         // the apartment `init_and_load_sdk` established; join it for the call.
-        let _com = ComApartment::enter().map_err(|e| WslcError::Host(e).into_response())?;
-        let exit_event = self
-            .exit_event()
-            .map_err(|e| WslcError::Runtime(e).into_response())?;
+        let _com = ComApartment::enter().map_err(|e| WslcError::Host(e).into_step_error())?;
+        let exit_event = self.exit_event()?;
         // SAFETY: `self` owns live process / container handles and a live SDK.
         unsafe { WSLContainerRunner::wait_for_process(self, exit_event, abort_event, logger) }
+    }
+
+    fn test_exit_code_result(&self, natural_exit_confirmed: bool, result: HRESULT) -> HRESULT {
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        {
+            container_steps::test_exit_code_result(
+                &self.test_script_code,
+                natural_exit_confirmed,
+                result,
+            )
+        }
+
+        #[cfg(not(all(feature = "test-support", debug_assertions)))]
+        {
+            let _ = natural_exit_confirmed;
+            result
+        }
     }
 
     pub(crate) fn add_stdin_closer(&self, closer: Box<dyn StreamCloser>) {
@@ -1954,7 +1955,7 @@ impl StartedContainer {
         use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
         use windows::Win32::System::Threading::GetCurrentProcess;
 
-        let event = self.exit_event()?;
+        let event = self.exit_event().map_err(|error| error.error_message)?;
         if event.is_null() {
             return Ok(None);
         }
@@ -1981,12 +1982,12 @@ impl StartedContainer {
     }
 
     /// The process's exit event, or a null handle if the SDK has none.
-    fn exit_event(&self) -> Result<HANDLE, String> {
+    fn exit_event(&self) -> Result<HANDLE, WslcStepError> {
         let mut cached = lock(&self.exit_event);
         if let Some(event) = *cached {
             return Ok(event as HANDLE);
         }
-        let _com = ComApartment::enter()?;
+        let _com = ComApartment::enter().map_err(|e| WslcError::Host(e).into_step_error())?;
         let mut event: HANDLE = ptr::null_mut();
 
         // SAFETY: `self` owns a live process handle and SDK.
@@ -1995,10 +1996,7 @@ impl StartedContainer {
                 .WslcGetProcessExitEvent(self.process_guard.as_raw(), &mut event)
         };
         if hr != S_OK {
-            return Err(format!(
-                "WslcGetProcessExitEvent failed: HRESULT 0x{:08X}",
-                hr as u32
-            ));
+            return Err(sdk_wait_error("WslcGetProcessExitEvent", hr, ""));
         }
         *cached = Some(event as usize);
         Ok(event)
@@ -2114,31 +2112,38 @@ impl StartedContainer {
                     10,
                     err_msg.as_mut_ptr(),
                 );
-                if hr != S_OK {
-                    let msg = err_msg.to_string_lossy();
-                    failure = Some(format!(
-                        "WslcStopContainer failed: {msg} (HRESULT 0x{:08X})",
-                        hr as u32
-                    ));
-                }
+                let stopped = self.teardown_step("WslcStopContainer", hr, &err_msg);
                 drop(err_msg);
+                let removed = matches!(stopped, Ok(true));
+                if removed {
+                    let _ = writeln!(logger, "[WSLC] Container already removed by the service");
+                }
+                if let Err(e) = stopped {
+                    failure = Some(e);
+                }
 
                 // Attempted even after a failed stop: the delete is forced, so
                 // it is the better chance of not leaking the container.
-                let mut err_msg = CoTaskMemPWSTR::null();
-                let hr = self.sdk.WslcDeleteContainer(
-                    self.container_guard.as_raw(),
-                    WslcDeleteContainerFlags::WSLC_DELETE_CONTAINER_FLAG_FORCE,
-                    err_msg.as_mut_ptr(),
-                );
-                if hr != S_OK && failure.is_none() {
-                    let msg = err_msg.to_string_lossy();
-                    failure = Some(format!(
-                        "WslcDeleteContainer failed: {msg} (HRESULT 0x{:08X})",
-                        hr as u32
-                    ));
+                if !removed {
+                    let mut err_msg = CoTaskMemPWSTR::null();
+                    let hr = self.sdk.WslcDeleteContainer(
+                        self.container_guard.as_raw(),
+                        WslcDeleteContainerFlags::WSLC_DELETE_CONTAINER_FLAG_FORCE,
+                        err_msg.as_mut_ptr(),
+                    );
+                    if let Err(e) = self.teardown_step("WslcDeleteContainer", hr, &err_msg) {
+                        failure.get_or_insert(e);
+                    }
+                    drop(err_msg);
                 }
-                drop(err_msg);
+            }
+        }
+        if let Some(gateway) = &self.gateway {
+            if let Err(e) = gateway.teardown(logger) {
+                failure = Some(match failure {
+                    Some(first) => format!("{first}; {e}"),
+                    None => e,
+                });
             }
         }
 
@@ -2232,17 +2237,16 @@ impl StartedContainer {
     ///
     /// # Safety
     /// Requires a live process handle and SDK, which `self` owns.
-    pub(crate) unsafe fn exit_code(&self) -> Result<i32, String> {
-        let _com = ComApartment::enter()?;
+    pub(crate) unsafe fn confirmed_exit_code(&self) -> Result<i32, WslcStepError> {
+        let _com = ComApartment::enter().map_err(|e| WslcError::Host(e).into_step_error())?;
         let mut exit_code: i32 = -1;
-        let hr = self
-            .sdk
-            .WslcGetProcessExitCode(self.process_guard.as_raw(), &mut exit_code);
+        let hr = self.test_exit_code_result(
+            true,
+            self.sdk
+                .WslcGetProcessExitCode(self.process_guard.as_raw(), &mut exit_code),
+        );
         if hr != S_OK {
-            return Err(format!(
-                "WslcGetProcessExitCode failed (HRESULT 0x{:08X})",
-                hr as u32
-            ));
+            return Err(sdk_wait_error("WslcGetProcessExitCode", hr, ""));
         }
         Ok(exit_code)
     }
@@ -2432,42 +2436,6 @@ mod tests {
     }
 
     #[test]
-    fn both_surfaces_reject_directional_host_filtering() {
-        let request = ExecutionRequest {
-            containment: crate::mxc_common::models::ContainmentBackend::Wslc,
-            policy: crate::mxc_common::models::ContainerPolicy {
-                network_egress: Some(crate::mxc_common::models::NetworkEgressPolicy {
-                    allow: vec![Default::default()],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let one_shot = WSLContainerRunner::new(&WslcConfig::default())
-            .validate_runner(&request)
-            .unwrap_err();
-        assert_eq!(
-            one_shot.failure_phase,
-            crate::mxc_common::models::FailurePhase::Rejected
-        );
-        assert!(one_shot.error_message.contains("network.egress"));
-
-        let state_aware =
-            crate::wslc_common::policy::validate_provision_policy(&request).unwrap_err();
-        assert_eq!(
-            state_aware.code,
-            crate::mxc_common::mxc_error::MxcErrorCode::PolicyValidation
-        );
-        assert!(
-            state_aware.message.contains("allow/deny rules"),
-            "got: {}",
-            state_aware.message
-        );
-    }
-
-    #[test]
     fn validate_runner_tags_shared_validator_rejections() {
         // The shared network validator builds untagged responses; WSLc retags them
         // so callers get `policy_validation` rather than an opaque backend error.
@@ -2475,13 +2443,10 @@ mod tests {
             containment: crate::mxc_common::models::ContainmentBackend::Wslc,
             ..Default::default()
         };
-        request.policy.network_egress = Some(crate::mxc_common::models::NetworkEgressPolicy {
-            default: crate::mxc_common::models::NetworkAction::Allow,
-            ..Default::default()
-        });
+        request.policy.allowed_proxy_peer = Some("Contoso.Proxy_123".to_string());
         let runner = WSLContainerRunner::new(&WslcConfig::default());
         let err = runner.validate_runner(&request).unwrap_err();
-        assert!(err.error_message.contains("network.egress.default"));
+        assert!(err.error_message.contains("allowedProxyPeer"));
         assert_eq!(
             err.failure_phase,
             crate::mxc_common::models::FailurePhase::Rejected
@@ -2640,7 +2605,7 @@ mod tests {
     }
 
     #[test]
-    fn one_shot_rejects_port_mappings_under_isolated_networking() {
+    fn one_shot_proxies_port_mappings_under_isolated_networking() {
         let config = WslcConfig {
             port_mappings: vec![crate::mxc_common::models::PortMapping {
                 windows_port: 8080,
@@ -2654,18 +2619,12 @@ mod tests {
             ..Default::default()
         };
 
-        let err = WSLContainerRunner::new(&config)
-            .validate_runner(&request)
-            .unwrap_err();
-        assert_eq!(
-            err.failure_phase,
-            crate::mxc_common::models::FailurePhase::Rejected
-        );
-        assert!(
-            err.error_message.contains("wslc.portMappings"),
-            "the message must name the one-shot list; got: {}",
-            err.error_message
-        );
+        let runner = WSLContainerRunner::new(&config);
+        runner.validate_runner(&request).unwrap();
+        assert!(matches!(
+            runner.network_mode(&request).unwrap(),
+            policy::NetworkMode::Proxied(_)
+        ));
     }
 
     #[test]
@@ -2751,6 +2710,92 @@ mod tests {
                 crate::mxc_common::models::FailurePhase::Rejected
             );
         }
+    }
+
+    fn request_with_container_id(container_id: &str) -> ExecutionRequest {
+        ExecutionRequest {
+            containment: crate::mxc_common::models::ContainmentBackend::Wslc,
+            script_code: "echo hi".to_string(),
+            container_id: container_id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// An embedded NUL must fail at `validate_runner`, not only inside
+    /// `create_session`. Session-name conversion truncates at the first NUL,
+    /// so the check has to run before a dry-run can report success.
+    #[test]
+    fn validate_runner_rejects_embedded_nul_container_id() {
+        let runner = WSLContainerRunner::new(&WslcConfig::default());
+        assert!(
+            runner
+                .validate_runner(&request_with_container_id("alpha"))
+                .is_ok(),
+            "a containerId without a NUL must stay accepted"
+        );
+
+        let err = runner
+            .validate_runner(&request_with_container_id("alpha\0evil"))
+            .expect_err("an embedded NUL must be rejected");
+        assert!(
+            err.error_message
+                .contains("containerId must not contain null bytes"),
+            "got: {}",
+            err.error_message
+        );
+        assert!(
+            !err.error_message.contains("alpha"),
+            "the raw id must not be echoed: {}",
+            err.error_message
+        );
+        assert_eq!(
+            err.failure_phase,
+            crate::mxc_common::models::FailurePhase::Rejected
+        );
+    }
+
+    /// Dry-run returns success as soon as `validate_runner` passes, so a NUL
+    /// id must fail there rather than look like a validated request.
+    #[test]
+    fn dry_run_rejects_embedded_nul_container_id_before_container_start() {
+        let mut clean = request_with_container_id("alpha");
+        clean.dry_run = true;
+        let mut clean_logger = Logger::new(Mode::Buffer);
+        let mut runner = WSLContainerRunner::new(&WslcConfig::default());
+        let clean_response = ScriptRunner::run(&mut runner, &clean, &mut clean_logger);
+        assert_eq!(clean_response.exit_code, 0);
+        assert!(
+            !clean_logger.get_buffer().contains(START_CONTAINER_BANNER),
+            "a passing dry-run must not start a container; logger: {}",
+            clean_logger.get_buffer()
+        );
+
+        let mut request = request_with_container_id("alpha\0evil");
+        request.dry_run = true;
+        let mut logger = Logger::new(Mode::Buffer);
+        let response = ScriptRunner::run(&mut runner, &request, &mut logger);
+        // Follow the shared refusal exit code: -1 on this branch, 1 after the
+        // CI merge picks up main's `Rejected` phase mapping.
+        assert_eq!(
+            response.exit_code,
+            WslcError::Rejected(String::new()).into_response().exit_code
+        );
+        assert!(
+            response
+                .error_message
+                .contains("containerId must not contain null bytes"),
+            "got: {}",
+            response.error_message
+        );
+        assert_eq!(
+            response.failure_phase,
+            crate::mxc_common::models::FailurePhase::Rejected
+        );
+        assert!(
+            !logger.get_buffer().contains(START_CONTAINER_BANNER),
+            "dry-run must reject before `start_container`; logger: {}",
+            logger.get_buffer()
+        );
     }
 
     /// A rejection must abort the request rather than tear a container down
@@ -3274,7 +3319,7 @@ mod tests {
             sdk_init::prerequisite_error(WslcComponentFlags::WSLC_COMPONENT_FLAG_WSL_PACKAGE);
 
         assert!(message.contains("WslPackage"));
-        assert!(message.contains("3.0.3"));
+        assert!(message.contains("3.0.5"));
         assert!(message.contains("wsl --update"));
         assert!(!message.contains("--pre-release"));
         assert!(!message.contains("Virtual Machine Platform"));

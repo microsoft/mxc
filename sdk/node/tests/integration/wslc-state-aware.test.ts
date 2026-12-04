@@ -22,7 +22,6 @@ import {
 import {
   deprovisionContainer,
   spawnInContainer,
-  spawnInContainerWithStdin,
   runInContainer,
   provisionContainer,
   startContainer,
@@ -33,6 +32,8 @@ import { safeDeprovision } from './test-helpers.js';
 import * as dev from '@microsoft/mxc-sdk/v1/dev';
 
 const wslcImage = process.env.MXC_WSLC_TEST_IMAGE ?? 'alpine:latest';
+const forcedWaitFailureCommand =
+  'true # mxc-test-force-wslc-get-exit-code-failure';
 
 // WSLC tests require a Windows machine with WSL2 and WSLC SDK installed.
 // Opt-in via MXC_ENABLE_WSLC_TESTS=1 since most CI agents lack the runtime.
@@ -74,6 +75,43 @@ function collectBytes(stream: NodeJS.ReadableStream | null): Promise<Buffer> {
   });
 }
 
+function assertForcedWaitFailure(error: unknown): boolean {
+  assert.ok(error instanceof MxcError);
+  assert.equal(error.code, 'backend_error');
+  assert.equal(
+    error.message,
+    'exec failed: WslcGetProcessExitCode failed: HRESULT 0x80004005',
+  );
+  assert.equal(error.operation, 'WslcGetProcessExitCode');
+  assert.equal(error.nativeCode, '0x80004005');
+  assert.equal(error.remediation, undefined);
+  return true;
+}
+
+async function withStartedContainer(
+  action: (containerId: ContainerId) => Promise<void>,
+): Promise<void> {
+  const { containerId } = await provisionContainer({
+    containment: 'wslc',
+    image: wslcImage,
+  });
+  let started = false;
+  try {
+    await startContainer(containerId);
+    started = true;
+    await action(containerId);
+  } finally {
+    if (started) {
+      try {
+        await stopContainer(containerId);
+      } catch (error) {
+        console.error(`Cleanup stop failed for ${containerId}: ${error}`);
+      }
+    }
+    await safeDeprovision(containerId);
+  }
+}
+
 describe('WSLC state-aware lifecycle E2E', {
   skip: !isWslcAvailable
     ? 'WSLC tests require MXC_ENABLE_WSLC_TESTS=1 on Windows with WSL2 and WSLC SDK'
@@ -105,21 +143,23 @@ describe('WSLC state-aware lifecycle E2E', {
       started = true;
       assert.deepEqual(reply(await dev.validateProcessJson(exec('touch /tmp/dev-must-not-run'))), {});
       const captured = await dev.runInContainerJson(exec(
-        "test ! -e /tmp/dev-must-not-run || exit 99; cat; printf 'DEV_WSLC_OUT\\n'; printf 'DEV_WSLC_ERR\\n' >&2; exit 7"));
+        "test ! -e /tmp/dev-must-not-run || exit 99; readlink /proc/self/fd/0; cat; printf 'DEV_WSLC_OUT\\n'; printf 'DEV_WSLC_ERR\\n' >&2; exit 7"));
       assert.equal(captured.exitCode, 7);
       assert.equal(captured.timedOut, false);
-      assert.match(captured.stdout, /DEV_WSLC_OUT/);
+      assert.match(captured.stdout, /^\/dev\/null\nDEV_WSLC_OUT/, 'a captured run starts without a stdin pipe');
       assert.match(captured.stderr, /DEV_WSLC_ERR/);
 
       const proc = await dev.spawnInContainerJson(exec("cat; echo DEV_WSLC_PIPE; exit 9"));
       try {
-        assert.equal(proc.standardInput, null);
+        const stdin = proc.standardInput;
+        assert.ok(stdin !== null, 'spawnInContainerJson exposes stdin');
         const stdout = collect(proc.standardOutput);
         const stderr = collect(proc.standardError);
+        stdin.end('DEV_WSLC_INPUT\n');
         const result = await proc.wait();
         assert.equal(result.exitCode, 9);
         assert.equal(result.timedOut, false);
-        assert.match(await stdout, /DEV_WSLC_PIPE/);
+        assert.match(await stdout, /DEV_WSLC_INPUT[\s\S]*DEV_WSLC_PIPE/);
         assert.equal(await stderr, '');
       } finally {
         proc.dispose();
@@ -173,11 +213,9 @@ describe('WSLC state-aware lifecycle E2E', {
         const streamed = await spawnInContainer(containerId, { command: 'echo NODE_WSLC_STREAM_FIRST; sleep 2; ' +
               'echo NODE_WSLC_STREAM_LAST; echo NODE_WSLC_STREAM_ERR >&2' });
         try {
-          assert.equal(
-            streamed.standardInput,
-            null,
-            'spawnInContainer gives a WSLC command no stdin',
-          );
+          const stdin = streamed.standardInput;
+          assert.ok(stdin !== null, 'spawnInContainer exposes stdin');
+          stdin.end();
           const stdoutPromise = collect(streamed.standardOutput, (chunk) => {
             if (
               firstChunkAt === undefined &&
@@ -210,10 +248,10 @@ describe('WSLC state-aware lifecycle E2E', {
 
         const payload = Buffer.alloc(64 * 1024);
         for (let i = 0; i < payload.length; i++) payload[i] = i % 256;
-        const echoed = await spawnInContainerWithStdin(containerId, { command: 'cat', timeoutMs: 60_000 });
+        const echoed = await spawnInContainer(containerId, { command: 'cat', timeoutMs: 60_000 });
         try {
           const stdin = echoed.standardInput;
-          assert.ok(stdin !== null, 'spawnInContainerWithStdin exposes stdin');
+          assert.ok(stdin !== null, 'spawnInContainer exposes stdin');
           const stdoutPromise = collectBytes(echoed.standardOutput);
           stdin.end(payload);
           const [result, stdout] = await Promise.all([echoed.wait(), stdoutPromise]);
@@ -224,11 +262,38 @@ describe('WSLC state-aware lifecycle E2E', {
           echoed.dispose();
         }
 
-        const readsStdin = await runInContainer(containerId, { command: "sh -c 'cat; echo RUN_SAW_EOF'",
-          timeoutMs: 60_000 });
+        const readsToEnd = await spawnInContainer(containerId, {
+          command: "sh -c 'cat; echo SPAWN_SAW_EOF'",
+          timeoutMs: 60_000,
+        });
+        try {
+          const stdin = readsToEnd.standardInput;
+          assert.ok(stdin !== null, 'spawnInContainer exposes stdin');
+          stdin.end('SPAWN_INPUT\n');
+          const stdout = await collect(readsToEnd.standardOutput);
+          const result = await readsToEnd.wait();
+          assert.equal(result.timedOut, false, 'ending stdin must let the command finish');
+          assert.equal(result.exitCode, 0);
+          assert.equal(
+            stdout.trim(),
+            'SPAWN_INPUT\nSPAWN_SAW_EOF',
+            'output must reach its end before any wait once stdin is ended',
+          );
+        } finally {
+          readsToEnd.dispose();
+        }
+
+        const readsStdin = await runInContainer(containerId, {
+          command: "sh -c 'readlink /proc/self/fd/0; cat; echo RUN_SAW_EOF'",
+          timeoutMs: 60_000,
+        });
         assert.equal(readsStdin.timedOut, false, 'a captured run has no input to wait for');
         assert.equal(readsStdin.exitCode, 0);
-        assert.equal(readsStdin.stdout.trim(), 'RUN_SAW_EOF');
+        assert.equal(
+          readsStdin.stdout.trim(),
+          '/dev/null\nRUN_SAW_EOF',
+          'a captured run starts without a stdin pipe',
+        );
 
         const timeoutStart = performance.now();
         const timed = await spawnInContainer(containerId, { command: 'sleep 10',
@@ -267,6 +332,52 @@ timeoutMs: 750 });
           await safeDeprovision(containerId);
         }
       }
+    },
+  );
+
+  it(
+    'captured exec preserves structured post-admission wait failures',
+    { timeout: 180_000 },
+    async () => {
+      await withStartedContainer(async (containerId) => {
+        await assert.rejects(
+          runInContainer(containerId, {
+            command: forcedWaitFailureCommand,
+            timeoutMs: 60_000,
+          }),
+          assertForcedWaitFailure,
+        );
+
+        const recovered = await runInContainer(containerId, {
+          command: 'echo CAPTURED-RECOVERED',
+          timeoutMs: 60_000,
+        });
+        assert.equal(recovered.stdout.trim(), 'CAPTURED-RECOVERED');
+      });
+    },
+  );
+
+  it(
+    'process wait preserves structured post-admission wait failures',
+    { timeout: 180_000 },
+    async () => {
+      await withStartedContainer(async (containerId) => {
+        const process = await spawnInContainer(containerId, {
+          command: forcedWaitFailureCommand,
+          timeoutMs: 60_000,
+        });
+        try {
+          await assert.rejects(process.wait(), assertForcedWaitFailure);
+        } finally {
+          process.dispose();
+        }
+
+        const recovered = await runInContainer(containerId, {
+          command: 'echo PROCESS-RECOVERED',
+          timeoutMs: 60_000,
+        });
+        assert.equal(recovered.stdout.trim(), 'PROCESS-RECOVERED');
+      });
     },
   );
 });

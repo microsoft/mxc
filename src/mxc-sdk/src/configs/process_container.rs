@@ -33,6 +33,9 @@ pub struct CaptureDenials {
     /// directory must already exist.
     pub output_path: Option<String>,
     /// Preserve the sealed ETL trace and report its path in output metadata.
+    /// A retained trace 7 or more days old may be deleted when any later
+    /// ProcessContainer capture starts, including one with `retain_etl` set to
+    /// `false`; move it elsewhere to keep it longer.
     pub retain_etl: bool,
 }
 
@@ -189,7 +192,10 @@ mod tests {
         .expect("ProcessContainer request should build");
 
         let inner = &request.inner;
-        assert_eq!(inner.source_contract, None);
+        assert_eq!(
+            inner.source_contract,
+            Some(crate::mxc_contract::ContractVersion::V1_0_0)
+        );
         assert_eq!(inner.containment, ContainmentBackend::ProcessContainer);
         assert!(!inner.policy.least_privilege_mode);
         assert!(inner

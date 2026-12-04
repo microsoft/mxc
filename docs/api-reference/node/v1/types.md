@@ -418,7 +418,14 @@ export interface LxcConfig {
 ## `@microsoft/mxc-sdk/v1::MxcError`
 
 Typed error thrown by the MXC SDK in response to a native JSON error object.
-
+Native status decoding preserves backend-specific `details` together with
+`details.ffiStatus`. `details` can contain policy resource paths.
+`console.log` and `util.inspect`
+use the SDK's custom inspector and omit `details`, even with `getters` enabled.
+`JSON.stringify(error)`, object copies, `util.inspect` with both
+`customInspect: false` and `getters: true`, and Node's uncaught-error printer
+when `util.inspect.defaultOptions.getters` is enabled include it. Filter
+`details` before logging or serializing an error.
 ```typescript
 export class MxcError extends Error {
   readonly code: ErrorCode;
@@ -467,6 +474,13 @@ export class MxcProcess {
   dispose(): void;
 }
 ```
+
+
+`wait()` rejects with `MxcError` when MXC cannot obtain a terminal process
+result after admission. The rejection preserves `code`, `message`,
+`operation`, `nativeCode`, and `remediation`; it is not converted into an exit
+result. Its `details` carry only the native status code (`ffiStatus`), not
+backend details. `MxcPtyProcess` does not preserve these fields.
 
 
 ## `@microsoft/mxc-sdk/v1::MxcPtyProcess`
@@ -625,7 +639,10 @@ export interface ProbeOutput {
 
 ## `@microsoft/mxc-sdk/v1::ProcessContainerConfig`
 
-ProcessContainer configuration for the Windows process-level backend.
+ProcessContainer configuration for the Windows process-level backend. A
+retained ETL (`captureDenials.retainEtl`) 7 or more days old may be deleted when
+any later ProcessContainer capture starts, including one without `retainEtl`.
+Move a trace elsewhere to keep it longer.
 
 ```typescript
 export interface ProcessContainerConfig {
@@ -824,6 +841,30 @@ export interface SpawnWithPtyOptions {
 ```
 
 
+## `@microsoft/mxc-sdk/v1::SpawnStdio`
+
+How `spawnWithExtendedOptions` connects the workload's standard streams.
+
+```typescript
+export type SpawnStdio = 'pipes' | 'inherit';
+```
+
+Node V1 does not expose the merged-output pipe mode available in the Rust and
+.NET SDKs and the C ABI. Use `'pipes'` for separate standard streams or
+`'inherit'` for the calling process's streams.
+
+## `@microsoft/mxc-sdk/v1::SpawnExtendedOptions`
+
+Invocation controls for spawnWithExtendedOptions.
+
+```typescript
+export interface SpawnExtendedOptions {
+  telemetry?: TelemetryConfig;
+  stdio?: SpawnStdio; // defaults to 'pipes'
+}
+```
+
+
 
 ## `@microsoft/mxc-sdk/v1::StartOptions`
 
@@ -852,7 +893,7 @@ export interface StopOptions {
 
 ## `@microsoft/mxc-sdk/v1::TelemetryConfig`
 
-Telemetry configuration for TraceLogging ETW support.
+Compatibility preference; does not control Required telemetry.
 
 ```typescript
 export interface TelemetryConfig {

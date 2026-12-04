@@ -9,16 +9,19 @@
     and restores all process/machine state in finally.
 
 .PARAMETER IsolationSessionLifecycle
-    Captures two real IsolationSession lifecycles through the existing lifecycle
+    Captures three real IsolationSession lifecycles through the existing lifecycle
     suite instead of the create-and-run smoke request. Requires an available
     IsolationSession backend and Administrator; missing prerequisites fail.
     The executor must be a local-only debug build with test-support and
     isolation_session features.
 
+.PARAMETER UseNewIsoSession
+    Run workload and lifecycle commands with --experimental --use-new-isosession.
+
 .PARAMETER CheckKeywords
     Requires a local-only debug test-support executor built with
     MXC_TELEMETRY_TEST_KEYWORDS=1. Checks actual Critical Data/Performance and
-    Measures/Usage metadata for development/published contracts, including failures.
+    Required event metadata for all supported contracts, including failures.
 #>
 
 [CmdletBinding()]
@@ -26,9 +29,11 @@ param(
     [string]$BinDir,
     [switch]$SkipClean,
     [switch]$IsolationSessionLifecycle,
-    [switch]$CheckKeywords
+    [switch]$CheckKeywords,
+    [switch]$UseNewIsoSession
 )
 
+$isoSessionArgs = @(if ($UseNewIsoSession) { '--experimental', '--use-new-isosession' })
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\TelemetryEtwAssertions.ps1')
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -163,30 +168,42 @@ $etlFile = Join-Path $etlDir 'mxc_trace.etl'
 $xmlFile = Join-Path $etlDir 'mxc_trace.xml'
 $sessionName = "MxcTelemetryTest_$runId"
 $traceStarted = $false
+# Every executor's handle stays open until the trace is checked: the assertions
+# match events to executors by process ID, and Windows does not reuse a process
+# ID while a handle to the process is open.
+$executors = [Collections.Generic.List[Diagnostics.Process]]::new()
+
+# Process.Start keeps the handle it creates the process with. Start-Process can
+# return without one, and an executor that exits before a handle is opened
+# frees its process ID.
+function Start-Executor {
+    param([string]$RequestFile)
+
+    $arguments = ($isoSessionArgs + @('--debug', "`"$RequestFile`"")) -join ' '
+    $start = [Diagnostics.ProcessStartInfo]::new($wxcExe, $arguments)
+    $start.UseShellExecute = $false
+    $process = [Diagnostics.Process]::Start($start)
+    $executors.Add($process)
+    $process
+}
 
 function Invoke-TraceRequest {
     param([hashtable]$Request, [switch]$RequireFailure)
 
     $requestFile = Join-Path $tempDir ("request-" + [guid]::NewGuid().ToString('N') + '.json')
     $Request | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $requestFile
-    $proc = Start-Process -FilePath $wxcExe -ArgumentList '--debug', "`"$requestFile`"" -PassThru -NoNewWindow
-    try {
-        # Caching the handle keeps ExitCode readable after the process exits.
-        $null = $proc.Handle
-        if (-not $proc.WaitForExit(60000)) {
-            Stop-Process -Id $proc.Id -Force
-            $proc.WaitForExit()
-            throw 'wxc-exec timed out after 60 seconds.'
-        }
-        if ($RequireFailure -and $proc.ExitCode -eq 0) { throw 'The deliberate backend failure unexpectedly succeeded.' }
-        [pscustomobject]@{
-            ProcessId = $proc.Id
-            ContractVersion = $Request.version
-            RequireProcessExit = -not $RequireFailure -and $proc.ExitCode -eq 0
-            RequireError = [bool]$RequireFailure
-        }
-    } finally {
-        $proc.Dispose()
+    $proc = Start-Executor $requestFile
+    if (-not $proc.WaitForExit(60000)) {
+        Stop-Process -Id $proc.Id -Force
+        $proc.WaitForExit()
+        throw 'wxc-exec timed out after 60 seconds.'
+    }
+    if ($RequireFailure -and $proc.ExitCode -eq 0) { throw 'The deliberate backend failure unexpectedly succeeded.' }
+    [pscustomobject]@{
+        ProcessId = $proc.Id
+        ContractVersion = $Request.version
+        RequireProcessExit = -not $RequireFailure -and $proc.ExitCode -eq 0
+        RequireError = [bool]$RequireFailure
     }
 }
 
@@ -237,7 +254,8 @@ try {
         $manifestFile = Join-Path $tempDir 'lifecycle-invocations.json'
         $global:LASTEXITCODE = 0
         & (Join-Path $PSScriptRoot 'run_isolation_session_state_aware_tests.ps1') `
-            -WxcExePath $wxcExe -TelemetryResultsPath $manifestFile -TelemetryKeywords:$CheckKeywords
+            -WxcExePath $wxcExe -TelemetryResultsPath $manifestFile -TelemetryKeywords:$CheckKeywords `
+            -TelemetryExecutors $executors -UseNewIsoSession:$UseNewIsoSession
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $manifestFile)) {
             throw 'IsolationSession lifecycle telemetry scenario did not complete.'
         }
@@ -246,18 +264,17 @@ try {
         if ($remainingRecords.Count -ne 0) { throw 'Deprovision left lifecycle correlation records behind.' }
     } elseif ($CheckKeywords) {
         $invocations = @(
-            foreach ($version in @('1.0.0', '1.1.0-alpha')) {
+            foreach ($version in @('0.9.0-alpha', '1.0.0', '1.1.0-alpha')) {
                 $request = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json -AsHashtable
                 $request.version = $version
                 $null = $request.Remove('$schema')
+                $null = $request.Remove('telemetry')
                 Invoke-TraceRequest -Request $request
             }
         )
     } else {
         $executionTimeoutSeconds = 60
-        $proc = Start-Process -FilePath $wxcExe -ArgumentList '--debug', $configFile -PassThru -NoNewWindow
-        # Caching the handle keeps ExitCode readable after the process exits.
-        $null = $proc.Handle
+        $proc = Start-Executor $configFile
         if (-not $proc.WaitForExit($executionTimeoutSeconds * 1000)) {
             Stop-Process -Id $proc.Id -Force
             $proc.WaitForExit()
@@ -268,14 +285,12 @@ try {
     }
     $failureInvocations = @(
         if ($CheckKeywords) {
-            foreach ($version in @('1.0.0', '1.1.0-alpha')) {
-                # Required diagnostics ignore the request flag; published
-                # contracts still need the explicit opt-in.
+            foreach ($version in @('0.9.0-alpha', '1.0.0', '1.1.0-alpha')) {
                 Invoke-TraceRequest -RequireFailure -Request @{
                     version = $version
                     containment = 'bubblewrap'
                     process = @{ commandLine = 'true' }
-                    telemetry = @{ enabled = ($version -ne '1.1.0-alpha') }
+                    telemetry = @{ enabled = $false }
                 }
             }
         }
@@ -285,8 +300,7 @@ try {
             Set-Content -LiteralPath (Join-Path $tempDir 'failure-invocations.json')
     }
 
-    # Required diagnostics ignore consent, the request flag and administrative
-    # policy; published contracts still need consent.
+    # Required diagnostics ignore consent, the request flag and administrative policy.
     $gatingCases = @()
     if ($CheckKeywords) {
         function Set-GatingState([string]$Consent, $Policy) {
@@ -303,25 +317,25 @@ try {
             if ($null -eq $Policy) { Remove-ItemProperty -Path $policyPath -Name AllowTelemetry -ErrorAction SilentlyContinue }
             else { Set-ItemProperty -Path $policyPath -Name AllowTelemetry -Value $Policy -Type DWord }
         }
-        foreach ($case in @(
-            @{ Name = 'development, consent denied'; Version = '1.1.0-alpha'; Consent = 'denied'; Policy = 3; Emits = $true },
-            @{ Name = 'development, consent absent'; Version = '1.1.0-alpha'; Consent = 'absent'; Policy = 3; Emits = $true },
-            @{ Name = 'development, no policy'; Version = '1.1.0-alpha'; Consent = 'denied'; Policy = $null; Emits = $true },
-            @{ Name = 'development, policy 1'; Version = '1.1.0-alpha'; Consent = 'denied'; Policy = 1; Emits = $true },
-            @{ Name = 'development, policy 0'; Version = '1.1.0-alpha'; Consent = 'granted'; Policy = 0; Emits = $true },
-            @{ Name = 'development, unsupported policy'; Version = '1.1.0-alpha'; Consent = 'granted'; Policy = 7; Emits = $true },
-            @{ Name = 'published, consent denied'; Version = '1.0.0'; Consent = 'denied'; Policy = 3; Emits = $false },
-            @{ Name = 'published, consent absent'; Version = '1.0.0'; Consent = 'absent'; Policy = 3; Emits = $false }
-        )) {
-            Set-GatingState $case.Consent $case.Policy
-            $gatingCases += [pscustomobject]@{
-                Name = $case.Name
-                Emits = $case.Emits
-                Invocation = Invoke-TraceRequest -RequireFailure -Request @{
-                    version = $case.Version
-                    containment = 'bubblewrap'
-                    process = @{ commandLine = 'true' }
-                    telemetry = @{ enabled = $true }
+        foreach ($version in @('0.9.0-alpha', '1.0.0', '1.1.0-alpha')) {
+            foreach ($case in @(
+                @{ Name = 'consent denied'; Consent = 'denied'; Policy = 3 },
+                @{ Name = 'consent absent'; Consent = 'absent'; Policy = 3 },
+                @{ Name = 'no policy'; Consent = 'denied'; Policy = $null },
+                @{ Name = 'policy 1'; Consent = 'denied'; Policy = 1 },
+                @{ Name = 'policy 0'; Consent = 'granted'; Policy = 0 },
+                @{ Name = 'unsupported policy'; Consent = 'granted'; Policy = 7 }
+            )) {
+                Set-GatingState $case.Consent $case.Policy
+                $gatingCases += [pscustomobject]@{
+                    Name = "$version, $($case.Name)"
+                    Emits = $true
+                    Invocation = Invoke-TraceRequest -RequireFailure -Request @{
+                        version = $version
+                        containment = 'bubblewrap'
+                        process = @{ commandLine = 'true' }
+                        telemetry = @{ enabled = $false }
+                    }
                 }
             }
         }
@@ -339,6 +353,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Failed to decode ETW trace.' }
     if (-not (Test-Path $xmlFile)) { throw 'tracerpt did not produce XML.' }
     $xml = Get-Content $xmlFile -Raw
+    $recorded = @($invocations; $failureInvocations; ($gatingCases | ForEach-Object Invocation))
+    Assert-DistinctExecutorProcessIds -Invocations $recorded
+    Assert-ExecutorsHeld -Invocations $recorded -HeldProcessIds @($executors | ForEach-Object Id)
     Assert-TelemetryExecutionTrace -XmlText $xml -ProviderGuid $providerGuid `
         -Invocations $invocations -RequireLifecycles:$IsolationSessionLifecycle -CheckKeywords:$CheckKeywords
     if ($CheckKeywords) {
@@ -361,6 +378,7 @@ try {
     Write-Host 'PASSED: isolated MXC ETW capture smoke test' -ForegroundColor Green
 } finally {
     if ($traceStarted) { logman stop $sessionName -ets 2>$null | Out-Null }
+    foreach ($executor in $executors) { $executor.Dispose() }
     if ($null -eq $originalOverride) { Remove-Item "Env:$overrideName" -ErrorAction SilentlyContinue }
     else { Set-Item "Env:$overrideName" $originalOverride }
     if ($null -eq $originalOverrideOwner) { Remove-Item "Env:$overrideOwnerName" -ErrorAction SilentlyContinue }

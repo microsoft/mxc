@@ -11,7 +11,7 @@ framework behind the App Sandbox that every Mac App Store app uses.
 |---|---|
 | **Binary** | `mxc-exec-mac` |
 | **Config value** | `"containment": "seatbelt"` |
-| **Schema** | `1.0.0`. |
+| **Schema** | `1.0.0` or later. |
 | **Requires** | macOS 15 (Sequoia) or later. No root, no daemon, no install. |
 | **Isolation** | Process tree (no named container, no lifecycle, nothing to clean up) |
 | **Enforced by** | The macOS kernel, via a generated profile |
@@ -19,7 +19,7 @@ framework behind the App Sandbox that every Mac App Store app uses.
 MXC translates your JSON policy into a Seatbelt profile and applies it with
 `sandbox_init()` between `fork()` and `exec()`. The profile is passed as a
 string — no temp files. The child keeps the parent's Mach bootstrap namespace,
-which is what lets GUI apps run under the sandbox when `guiAccess` is enabled.
+which is what lets GUI apps reach the system services they need.
 The sandbox lives exactly as long as the process tree it wraps.
 
 ## Quick start
@@ -79,6 +79,7 @@ remains deny rather than inheriting ingress allow.
 | Proxy peer identity pinning | ❌ | Rejected — not supported |
 | Named containers, attach, lifecycle | ❌ | Not applicable — process-scoped |
 | Caller-controlled PTY | ✅ | Incompatible with `guiAccess` |
+| SDK inherited stdio (`spawn_with_extended_options` with `SpawnStdio::Inherit`) | ✅ | Keeps the caller's terminal session; the only SDK mode that accepts `guiAccess` |
 
 The short version: **Seatbelt gives you an on/off switch for outbound network
 plus a loopback exception. It has no concept of "this host but not that one."**
@@ -345,11 +346,11 @@ combined with `runtimeConfig.networkProxy`.
 
 ## UI policy
 
-| Policy | Generated rule |
-|---|---|
-| `ui.disable: true` (default) | Denies mach-lookup of `com.apple.windowserver.active`, `com.apple.windowserver.session`, and `com.apple.coreservices.launchservicesd` |
-| `ui.clipboard: "none"` (default) | Denies mach-lookup of `com.apple.pasteboard.1` |
-| `ui.injection: false` (default) | Denies `iokit-open` of `IOHIDLibUserClient` |
+| Setting | Default value | Other values |
+|---|---|---|
+| `ui.disable` | `true`: denies mach-lookup of `com.apple.windowserver.active`, `com.apple.windowserver.session`, and `com.apple.coreservices.launchservicesd` | `false`: allows mach-lookup of those services |
+| `ui.clipboard` | `"none"`: denies mach-lookup of every name starting with `com.apple.pasteboard.` | `"all"`: allows mach-lookup of `com.apple.pasteboard.1` |
+| `ui.injection` | `false`: denies `iokit-open` of `IOHIDLibUserClient` | `true`: adds no rule. HID access comes from `guiAccess` or a `customIoKits.allow` entry |
 
 ## Seatbelt-specific options
 
@@ -358,23 +359,35 @@ Set under a top-level `"seatbelt"` key.
 | Option | Type | Default | What it does |
 |---|---|---|---|
 | `nestedPty` | bool | `true` | Lets the inner process allocate and use its own ptys, without granting access to unrelated host terminals. Needed by anything that spawns a shell — test runners, `git`, `gh`, REPLs, agent tools. Set `false` for a tighter sandbox. |
-| `guiAccess` | bool | `false` | Adds Mach/IOKit rules so GUI apps can create windows, and widens the filesystem — see below. **Requires UI to be enabled**, which is spelled `ui.disable: false` (there is no `ui.enable`). |
 | `keychainAccess` | bool | `false` | Opens the sandbox enough for `keytar` / Security.framework to reach the Keychain. Opt in only if genuinely needed. |
 | `profileOverride` | string | unset | Replaces the generated profile with raw TinyScheme. **All `filesystem`/`network`/`ui` policy is ignored for profile generation.** MXC still appends the two [process cleanup](#process-cleanup) rules, and rejects an override that contains their `com.microsoft.mxc.run.` names. Last resort. |
-| `extraMachLookups` | string[] | `[]` | Additional Mach services the sandbox may look up, as exact `global-name` values. The escape hatch for an app that needs one XPC service without resorting to `profileOverride`. Names starting with `com.microsoft.mxc.run.` are rejected. |
+| `customMachLookups` | object | unset | **Requires config version `1.1.0-alpha`.** Mach services the sandbox may look up. See [Custom Mach, IOKit, and shared memory lists](#custom-mach-iokit-and-shared-memory-lists). |
+| `customMachRegisters` | object | unset | **Requires config version `1.1.0-alpha`.** Mach services the sandbox may register, split into `global` and `local` names. See [Custom Mach, IOKit, and shared memory lists](#custom-mach-iokit-and-shared-memory-lists). |
+| `customIoKits` | object | unset | **Requires config version `1.1.0-alpha`.** IOKit user-client classes the sandbox may open. See [Custom Mach, IOKit, and shared memory lists](#custom-mach-iokit-and-shared-memory-lists). |
+| `customPosixShm` | object | unset | **Requires config version `1.1.0-alpha`.** POSIX shared memory regions the sandbox may read, write, or create. See [Custom Mach, IOKit, and shared memory lists](#custom-mach-iokit-and-shared-memory-lists). |
+| `captureDenials` | object | unset | **Requires config version `1.1.0-alpha`.** Records what the sandbox blocked into a JSON report. See [Learning mode](#learning-mode-capturedenials). |
+| `extraMachLookups` | string[] | `[]` | **Deprecated in `1.1.0-alpha`: use `customMachLookups.allow`.** Additional Mach services the sandbox may look up, as exact `global-name` values. An entry for a Keychain server is granted even without `keychainAccess`. |
+| `guiAccess` | bool | `false` | **Deprecated in `1.1.0-alpha`: Replace with [Custom Mach, IOKit, and shared memory lists](#custom-mach-iokit-and-shared-memory-lists).** Allows every Mach lookup / registration, IOKit user client, and POSIX shared memory region, and adds additional filesystem grants (see below). This includes system services that can make network requests for the sandbox. **Requires UI to be enabled**. |
 
 <details>
 <summary><code>guiAccess</code> — exactly what it opens</summary>
 
-All `mach-lookup` (an allowlist would be fragile — the services GUI frameworks
-need vary by macOS release), plus `mach-register`, `iokit-open` for GPU/Metal,
-`pseudo-tty` with `/dev/ptmx` and sandbox-authorized `/dev/ttys*` devices, and
-POSIX shared memory. PTY allocation remains enabled even when `nestedPty` is
-`false`.
+Every `mach-lookup`, `mach-register`, `iokit-open`, and POSIX shared memory
+operation, with no name limits. This includes system services that can make
+network requests for the sandbox. A `customMachLookups`, `customIoKits`, or
+`customPosixShm` block replaces the matching grant. `customMachRegisters`
+replaces the registration grant only for each scope (`global` or `local`) it
+sets: `{}` keeps both grants, so set both scopes to replace both.
 
 It also grants read **and** write across all of `/private/tmp` and
-`/private/var/folders`, regardless of your `filesystem` policy. Deny rules are
-emitted last, so a `deniedPaths` entry still overrides this grant.
+`/private/var/folders`. `readonlyPaths` entries at or inside those folders
+still apply, and a read-only parent such as `/private` doesn't block them.
+`deniedPaths` entries always apply.
+
+Settings always win over `guiAccess`, whether written or left at their default:
+`nestedPty` alone controls PTY creation, `keychainAccess` controls the
+Keychain, and the `ui` settings control WindowServer, the pasteboard, and HID
+input.
 
 </details>
 
@@ -387,9 +400,98 @@ Mach lookup for `com.apple.SecurityServer`, `com.apple.securityd`,
 the `com.apple.lsd.*` family (matched by anchored regex — Seatbelt has no glob
 in `global-name`). Read access to `/private/var/db/mds` and
 `/private/var/protected/trustd`. Read+write on `~/Library/Keychains` and
-`/private/var/folders`. System keychain stores are already covered by the
-baseline `/Library` and `/System` allows.
+`/private/var/folders`; the same `readonlyPaths` and `deniedPaths` rules as
+`guiAccess` apply to these folders. System keychain stores are already covered
+by the baseline `/Library` and `/System` allows.
 </details>
+
+## Learning mode (`captureDenials`)
+
+Learning mode shows what a workload tried to do that the policy did not
+allow, so you can decide what to grant. The config must use version
+`1.1.0-alpha`. The typed v1 SDK settings send `1.0.0` requests, so they can't
+turn this on yet. Use `mxc-exec-mac`, or send a `1.1.0-alpha` request through
+the V1.Dev JSON API for [Rust](../../api-reference/rust/v1/dev.md),
+[.NET](../../api-reference/dotnet/v1/dev.md), or
+[Node](../../api-reference/node/v1/dev.md).
+
+```json
+"seatbelt": {
+    "captureDenials": {
+        "mode": "block",
+        "outputPath": "~/mxc/denials.json"
+    }
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `mode` | `"block"` | `"block"`: blocked accesses stay blocked and are recorded. `"allow"`: accesses the policy would block by default are allowed and recorded, and MXC prints a warning. This includes a written `egress` or `ingress` `default: "deny"` and custom list defaults. Settings left out of the config, such as `keychainAccess` or `ui.clipboard`, also don't block. Still enforced: `deniedPaths`, `ingress.hostLoopback: "deny"`, `nestedPty`, customMach/IoKit/POSIX `deny` entries, `customPosixShm` list levels, and explicit `keychainAccess` and `ui` settings.|
+| `outputPath` | a temp file | Absolute path, or one starting with `~/`. The parent directory must exist. |
+| `retainEtl` | `false` | Keeps the raw `log stream` output next to the report as `.seatbelt.log`, readable only by you. The pointer line's `etlPath` names it. The field shares its name with Windows; the file isn't an ETL. |
+
+MXC adds a per-run ID to the file name (`denials.json` becomes
+`denials.<pid>_<id>.json`). Names without an extension get `.json` first.
+MXC writes a `.verbose.json` file next to it and
+prints the actual path on stderr as a JSON line:
+
+```json
+{"type":"captureDenials","outputPath":"/Users/me/mxc/denials.53120_9f2c….json","exitCode":0,"totalDenials":4,"deniedResourcesTruncated":false}
+```
+
+The report uses the [same format as Windows](../../learning-mode.md#output-file-the-caller-consumes),
+with these macOS differences:
+
+- `resource` is an absolute path for `file`. Other types use
+  `<operation>:<target>`, for example `network-outbound:remote:*:443` or
+  `mach-lookup:com.apple.CARenderServer`.
+
+- Verbose signatures use `providerGuid` `com.apple.security.sandbox`, event
+  ID `0`, and the Seatbelt operation (for example `file-read-data`) as
+  `eventName`. Any `target` that contains `/` becomes `<REDACTED>`, except
+  shared memory names, which are kept so you can use them in
+  `customPosixShm`. Other values are kept, and values over 256 characters are
+  cut short. There is no account-name replacement or digest.
+
+`deniedResourcesTruncated: true` means some denials may be missing. Delete the
+report, its `.verbose.json` file, and any `.seatbelt.log` when you're done.
+
+**Mach, IOKit, and shared memory requests**: Names granted by `guiAccess` or a custom `default: "allow"` aren't
+denials; they appear only in the verbose file as `"decision": "allowGrant"`.
+
+`mxc-exec-mac --audit config.json` is a shortcut that runs the
+config with `captureDenials` in `"allow"` mode and writes the report to a temp
+file.
+
+**Limits**
+
+MXC counts repeated denials as they arrive instead of storing each one, so a
+workload that hits the same denial many times doesn't push other denials out
+of the report. The report lists at most 10,000 different denials, and the
+verbose file at most 4,096 groups; extra groups are only counted. MXC skips
+any log line over 64 KiB and sets `processedEventsTruncated` in the verbose
+file. Reaching the 10,000-denial limit or skipping a line marks the report as
+truncated. MXC stops writing `.seatbelt.log` at 1 GiB, keeps the file, and
+adds a warning; the report and verbose file are not affected.
+
+**Limitations**
+
+- It can't be combined with `profileOverride`. MXC finds this run's entries
+  by tagging the rules in its generated profile, and it doesn't rewrite a
+  custom profile.
+
+- macOS hides the remote address in network reports (`remote:*:443`), so only
+  the port is known.
+
+- Reads of paths that don't exist aren't reported.
+
+- Paths longer than about 900 bytes aren't reported, and the report isn't
+  marked truncated. macOS limits each report to about 1 KB. The access is
+  still blocked in `block` mode and allowed in `allow` mode.
+
+- MXC reads the reports with `log stream`. If it can't collect every report
+  before the workload exits, the verbose file sets `processedEventsTruncated`
+  to `true`. Accounts that can't run `log stream` haven't been tested.
 
 ## Process environment
 
@@ -450,6 +552,117 @@ out-of-policy `cwd` makes callers that resolve relative paths (`git`, Python's
 fail with `Operation not permitted`. Grant the working directory in
 `readwritePaths` or `readonlyPaths`.
 
+## Custom Mach, IOKit, and shared memory lists
+
+These `1.1.0-alpha` settings let you grant only the Mach services, IOKit
+classes, and POSIX shared memory regions an app needs.
+
+```json
+"seatbelt": {
+    "customMachLookups": {
+        "default": "deny",
+        "allow": ["com.apple.CARenderServer", "com.apple.fonts*"],
+        "deny": []
+    },
+    "customMachRegisters": {
+        "global": { "allow": ["com.example.MyApp.*"] },
+        "local": { "default": "allow" }
+    },
+    "customIoKits": {
+        "allow": ["AGXDeviceUserClient", "IOSurfaceRootUserClient"]
+    },
+    "customPosixShm": {
+        "read": ["apple.shm.notification_center"],
+        "own": ["/com.example.MyApp.*"]
+    }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `default` | `"deny"` (default) denies names not in `allow`. MXC's built-in grants and enabled settings still apply. `"allow"` grants every name except the `deny` list; avoid it unless absolutely necessary. |
+| `allow` | Names to grant. An entry ending in `*` matches every name with that prefix. A bare `*` is rejected; use `default: "allow"`. |
+| `deny` | Names to block. Deny entries win over `allow`, over `default: "allow"`, and over MXC's built-in grants. |
+
+`customMachRegisters` has two optional blocks. `global` covers names published
+through launchd for other processes to look up. `local` covers names visible
+only inside the process; denial reports show them as `(per-pid)`.
+`customIoKits` entries must be class names (letters, digits, and `_`).
+
+`customPosixShm` replaces `allow` with four access lists. Its `default` is
+`"deny"` or one of the same access levels:
+
+| List | Grants |
+|---|---|
+| `read` | Open read-only. |
+| `readWrite` | Open read-write. Opening with `O_CREAT` needs `create`, even if the region exists. |
+| `create` | Read, write, and create. |
+| `own` | Read, write, create, and delete. |
+
+Each listed name gets exactly its list's access, even under a broader
+`default`. When entries overlap, the longer one wins: with `own: ["/app.*"]`
+and `read: ["/app.config"]`, `/app.config` is read-only. An entry can be in
+only one access list; `deny` wins over all of them. Write each name exactly as
+the app passes it to `shm_open`, including any leading `/`. Names are limited
+to 31 bytes.
+
+MXC rejects a config when:
+
+- a custom block is combined with `profileOverride`;
+- `customMachLookups` is combined with `extraMachLookups`;
+- a `customMachLookups` entry starts with `com.microsoft.mxc.run.`, which MXC
+  reserves for [process cleanup](#process-cleanup);
+- an `allow` entry names only something a setting denies, whether set or
+  omitted (for
+  example `com.apple.SecurityServer` without `keychainAccess`, or
+  `IOHIDLibUserClient` with `ui.injection: false`). Change that setting instead.
+- a `deny` entry would block something an explicit setting grants (for example
+  the pasteboard with `ui.clipboard` enabled, `IOHIDLibUserClient` with
+  `guiAccess` and `ui.injection: true`, or a Keychain helper such as
+  `com.apple.trustd` with `keychainAccess: true`).
+
+### Discovering what custom grants are needed
+
+Use [`captureDenials`](#learning-mode-capturedenials) in `"allow"` mode to learn what an app uses.
+
+1. Ensure the config `version` is at or above `1.1.0-alpha` and add empty custom blocks with
+   learning mode in `"allow"` mode. Remove `guiAccess` if it's set:
+
+   ```json
+   "seatbelt": {
+       "customMachLookups": {},
+       "customMachRegisters": { "global": {}, "local": {} },
+       "customIoKits": {},
+       "customPosixShm": {},
+       "captureDenials": { "mode": "allow", "outputPath": "~/mxc/denials.json" }
+   }
+   ```
+
+2. Run the app and use every feature you need.
+
+3. Copy each `resource` in the report into the matching list:
+
+   | Report entry | Add the name to |
+   |---|---|
+   | `mach-lookup:NAME` | `customMachLookups.allow` (drop any ` (xpc)` suffix) |
+   | `mach-register:NAME (per-pid)` | `customMachRegisters.local.allow` |
+   | `mach-register:NAME` | `customMachRegisters.global.allow` |
+   | `iokit-open-user-client:CLASS` | `customIoKits.allow` |
+   | `ipc-posix-shm-read-*:NAME` | `customPosixShm.read` |
+   | `ipc-posix-shm-write-data:NAME` | `customPosixShm.readWrite` |
+   | `ipc-posix-shm-write-create:NAME` | `customPosixShm.create` |
+   | `ipc-posix-shm-write-unlink:NAME` | `customPosixShm.own` |
+   | A file path | `readonlyPaths` or `readwritePaths` |
+
+   Leave out names a setting controls, such as the pasteboard
+   (`ui.clipboard`), Keychain servers (`keychainAccess`), and
+   `IOHIDLibUserClient` (`ui.injection`). MXC rejects them in an `allow` list;
+   change the setting instead if the app needs them.
+
+4. Set `captureDenials` to `"block"` mode and run the app again. If something
+   fails, add the newly reported names and repeat. Remove `captureDenials`
+   once the app works.
+
 ## Process cleanup
 
 A run ends when its main process (the `/bin/sh` that runs your command) exits,
@@ -483,8 +696,9 @@ profile too.
 
 `--debug` prints these rules after the end of the generated profile, not inside
 it, so the profile can be copied into `profileOverride` without them. MXC
-rejects a `profileOverride` or `extraMachLookups` entry that uses the
-`com.microsoft.mxc.run.` prefix, because the rules MXC adds would override it.
+rejects a `profileOverride`, `extraMachLookups`, or `customMachLookups` entry
+that uses the `com.microsoft.mxc.run.` prefix, because the rules MXC adds would
+override it.
 
 MXC freezes every matching process before killing any, so a process cannot
 restart one that was just killed. It scans again until two scans in a row find
@@ -502,8 +716,7 @@ running without special privileges.
   normal exit, wait still returns the exit code and the failure is listed in
   the process warnings. After a timeout or kill, the call reports an error.
 - Programs that macOS starts on the workload's behalf, such as an app opened
-  with `open` when `guiAccess` is enabled, run outside the sandbox and are not
-  part of the run.
+  with `open`, run outside the sandbox and are not part of the run.
 
 ## Usage
 
@@ -513,6 +726,7 @@ running without special privileges.
 ./mxc-exec-mac config.json                        # config file
 ./mxc-exec-mac --config-base64 <base64-string>    # inline config
 ./mxc-exec-mac --dry-run config.json              # validate, don't run
+./mxc-exec-mac --audit config.json                # record what gets blocked (learning mode)
 ./mxc-exec-mac --debug --log-file mxc.log config.json
 ```
 
