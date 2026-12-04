@@ -90,7 +90,7 @@ class Native:
         }.get(sys.platform)
         if name is None:
             raise MxcError(ErrorCode.BACKEND_UNAVAILABLE, f"Unsupported platform: {sys.platform}")
-        directory = Path(os.environ.get("MXC_FFI_DIR", Path(__file__).parent / "_native"))
+        directory = Path(os.environ.get("MXC_FFI_DIR") or Path(__file__).parent / "_native")
         self.path = (path or directory / name).resolve()
         self._directory: Any = None
         try:

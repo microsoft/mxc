@@ -37,5 +37,6 @@ python -m mypy
 The wheel contains the native runtime and does not compile code during
 installation. Native assets and Python bindings must have the same product
 version. For checkout tests only, `MXC_FFI_DIR` can select an explicit matching
-native directory. There is no search of the current directory or system PATH.
+native directory. Empty overrides are ignored. There is no search of the
+current directory or system PATH.
 The installed wheel requires no such override.
