@@ -399,24 +399,35 @@ through `wxc-exec` can still be affected even when attached to a console.
 ### `wxc-exec` Command Arguments
 
 When you put a command after `--`, `wxc-exec.exe` joins the arguments with
-spaces to build `process.commandLine`, wrapping any argument that contains
-spaces or quotes in double quotes. IsolationSession and Windows Sandbox run
-the result with `cmd.exe /c`. On those backends, `wxc-exec.exe` also quotes
-arguments that contain `cmd` operators such as `&` and `|`, but quoting does
-not stop `cmd` from interpreting some text:
+spaces to build `process.commandLine`, quoting each argument for the backend
+that runs it:
+
+- WSLC and MicroVM run the command with `/bin/sh -c`. Arguments that need
+  quoting are wrapped in single quotes, so the shell treats them as literal
+  text.
+- Other Windows backends wrap arguments that contain spaces or quotes in
+  double quotes. IsolationSession and Windows Sandbox also quote arguments
+  that contain `cmd` operators such as `&` and `|`.
+
+IsolationSession and Windows Sandbox run the result with `cmd.exe /c`, and
+quoting does not stop `cmd` from interpreting some text. These effects can
+change any argument in the command, not only the one that contains the
+character:
 
 - `%NAME%` expands, even inside quotes; `!NAME!` expands when delayed
   expansion is enabled.
-- An embedded `"` (written as `\"`) ends `cmd`'s quoted text, so a later `&`,
-  `|`, `<`, `>`, or `^` in that argument acts as shell syntax.
-- When the first argument is quoted, `cmd` can remove its opening quote and
-  the last closing quote (see
-  [above](#isolationsession-command-line-quoting)), exposing those operators
-  in the last argument.
+- An embedded `"` (written as `\"`) ends `cmd`'s quoted text, so `&`, `|`,
+  `<`, `>`, or `^` later in the command, including in later arguments, act as
+  shell syntax.
+- When the command starts with a quote, `cmd` can remove its first and last
+  quotes (see [above](#isolationsession-command-line-quoting)), which can
+  expose those operators in any quoted argument.
 
-Do not pass untrusted values, such as user-supplied file names, as arguments
-after `--` on these backends unless you validate or escape them for `cmd.exe`
-first.
+Escaping a value for `cmd` first does not help: `wxc-exec.exe` quotes the
+escaped value again, so `a^&b` reaches the program as `a^&b`. On these
+backends, check values you don't control, such as user-supplied file names,
+against a strict allowlist (for example letters, digits, spaces, and
+`-_.:\/`) before passing them after `--`.
 
 ### Working Directory
 
