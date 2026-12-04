@@ -123,7 +123,26 @@ class AsyncWriteStream:
         await self._invoke(self._stream.flush)
 
     async def close(self) -> None:
-        await control(self._stream.close)
+        with self._stream._close_submit_lock:
+            work = self._stream._close_future
+            if work is None:
+                try:
+                    work = submit(self._stream._executor, self._stream.close)
+                except RuntimeError:
+                    if not self._stream.closed:
+                        raise
+                    return
+                self._stream._close_future = work
+        task = asyncio.wrap_future(work)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as cancelled:
+            try:
+                await finish(asyncio.create_task(control(self._owner.kill)))
+                await finish(task)
+            except BaseException as error:
+                raise cancelled from error
+            raise
 
     async def __aenter__(self) -> Self:
         return self

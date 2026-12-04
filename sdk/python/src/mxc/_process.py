@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import TracebackType
 from typing import Any, Self
 
@@ -173,6 +173,8 @@ class WriteStream(io.RawIOBase):
         self._handle = handle
         self._lock = threading.RLock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mxc-writer")
+        self._close_submit_lock = threading.Lock()
+        self._close_future: Future[None] | None = None
 
     def writable(self) -> bool:
         return True

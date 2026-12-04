@@ -149,6 +149,43 @@ async def test_async_duplex_streams_progress_with_a_single_operation_worker(
 
 @pytest.mark.native
 @pytest.mark.functional
+@pytest.mark.parametrize("cancel_operation", ["write", "close"])
+async def test_blocked_stdin_closes_do_not_prevent_cancellation(
+    monkeypatch, host_command, cancel_operation
+):
+    import mxc._async as implementation
+
+    with ThreadPoolExecutor(max_workers=1) as controls:
+        monkeypatch.setattr(implementation, "_CONTROL", controls)
+        async with await aio.spawn(
+            ContainerRequest(command=busy_command(host_command), timeout_ms=0)
+        ) as process:
+            source = process.standard_input
+            assert source is not None
+            writing = asyncio.create_task(source.write(b"x" * (8 * 1024 * 1024)))
+            closes = []
+            completed = False
+            try:
+                await asyncio.sleep(0.1)
+                assert not writing.done()
+                closes = [asyncio.create_task(source.close()) for _ in range(2)]
+                await asyncio.sleep(0.05)
+                cancelled = writing if cancel_operation == "write" else closes[0]
+                cancelled.cancel()
+                done, _ = await asyncio.wait({cancelled}, timeout=2)
+                completed = bool(done)
+                assert completed, "Stdin closure blocked the interruption worker"
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+            finally:
+                if not completed:
+                    await asyncio.to_thread(process._process.kill)
+                await asyncio.gather(writing, *closes, return_exceptions=True)
+            await source.close()
+
+
+@pytest.mark.native
+@pytest.mark.functional
 async def test_async_capture_and_cancelled_wait_ownership(host_command):
     result = await aio.run(
         ContainerRequest(command=host_command("echo async_ok"), timeout_ms=10000)

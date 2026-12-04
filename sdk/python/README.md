@@ -90,7 +90,8 @@ preserved when operations move to workers. Cancelling captured execution termina
 cancelling a wait on a caller-owned process does not kill it. Launch cancellation
 waits for native completion and reclaims the returned handle before completing.
 Cancelling a blocked stream read closes that reader. Cancelling a blocked write
-terminates the workload because native writers have no independent closer.
+or stdin close terminates the workload because native writers have no independent
+closer. Repeated stdin closes wait for the same cleanup operation.
 If cancellation rollback fails, the cancellation exception is chained to
 `mxc.v1.errors.MxcCleanupError`; its `recovery_result` preserves the completed
 operation's result so the caller can retry cleanup.
