@@ -30,7 +30,7 @@ jobs:
         uses: ./.github/actions/setup-cargo-feed
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: ./.github/actions/rust-cache
         with:
           workspaces: src
 
