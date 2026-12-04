@@ -192,7 +192,9 @@ Every complete request that carries a process requires a non-empty
 that field when the command is supplied after `--`; `wxc-exec.exe` inserts or
 replaces `process.commandLine` before schema and typed request validation. That
 entry-point transform does not make the unmodified template a complete request
-that can be executed independently.
+that can be executed independently. See
+[`wxc-exec` command arguments](#wxc-exec-command-arguments) for how those
+arguments are quoted.
 
 ### Full Schema
 
@@ -393,6 +395,40 @@ prepend startup commands, so the supplied command's opening quote is not
 subject to this removal. Do not add the workaround quotes for these
 operations; they can break otherwise valid commands. Ordinary execution
 through `wxc-exec` can still be affected even when attached to a console.
+
+### `wxc-exec` Command Arguments
+
+When you put a command after `--`, `wxc-exec.exe` joins the arguments with
+spaces to build `process.commandLine`, quoting each argument for the backend
+that runs it:
+
+- WSLC and MicroVM run the command with `/bin/sh -c`. Arguments that need
+  quoting are wrapped in single quotes, so the shell treats them as literal
+  text.
+- Other Windows backends wrap arguments that contain spaces or quotes in
+  double quotes. IsolationSession, Windows Sandbox, and W365Agents also quote
+  arguments that contain `cmd` operators such as `&` and `|`. W365Agents
+  starts the command without `cmd.exe`.
+
+IsolationSession and Windows Sandbox run the result with `cmd.exe /c`, and
+quoting does not stop `cmd` from interpreting some text. These effects can
+change any argument in the command, not only the one that contains the
+character:
+
+- `%NAME%` expands, even inside quotes; `!NAME!` expands when delayed
+  expansion is enabled.
+- An embedded `"` (written as `\"`) ends `cmd`'s quoted text, so `&`, `|`,
+  `<`, `>`, or `^` later in the command, including in later arguments, act as
+  shell syntax.
+- When the command starts with a quote, `cmd` can remove its first and last
+  quotes (see [above](#isolationsession-command-line-quoting)), which can
+  expose those operators in any quoted argument.
+
+Escaping a value for `cmd` first does not help: `wxc-exec.exe` quotes the
+escaped value again, so `a^&b` reaches the program as `a^&b`. On these
+backends, check values you don't control, such as user-supplied file names,
+against a strict allowlist (for example letters, digits, spaces, and
+`-_.:\/`) before passing them after `--`.
 
 ### Working Directory
 
