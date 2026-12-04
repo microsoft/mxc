@@ -112,7 +112,7 @@ stop is pending.
 
 - Scheduled GitHub validation reuses those wheels and offline dependencies
   in `Validation.Tests.Matrix.Job.yml`. ProcessContainer, IsolationSession,
-  WSLC, Bubblewrap, LXC and Seatbelt hosts run required public Python scenarios.
+  WSLC, MicroVM, Bubblewrap, LXC and Seatbelt hosts run required public Python scenarios.
   Native backend tests run before Python-only setup. Python validation still
   runs after native test failure when prerequisites succeeded; failures in
   either suite remain failures of the job.
@@ -124,6 +124,12 @@ stop is pending.
 
 No Python packaging or validation job compiles native code. Native builds,
 feature selection and signing remain in the existing native jobs.
+
+The MicroVM host installs both matching wheels and requires a real
+`mxc.v1.dev.run_json` execution with experimental authorization. The consumer
+removes native and runtime-bundle overrides and checks the optional package is
+under its installed environment. A missing, skipped, or failed execution fails
+the lane; registration-only checks do not satisfy it.
 
 ## Optional runtime and release
 

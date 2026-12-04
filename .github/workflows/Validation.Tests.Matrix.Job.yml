@@ -104,7 +104,7 @@ jobs:
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         id: python_setup
-        if: ${{ always() && !cancelled() && (steps.native_tests.outcome == 'success' || steps.native_tests.outcome == 'failure') && (matrix.backend == 'process' || matrix.backend == 'isolation-session' || matrix.backend == 'wslc') }}
+        if: ${{ always() && !cancelled() && (steps.native_tests.outcome == 'success' || steps.native_tests.outcome == 'failure') && (matrix.backend == 'process' || matrix.backend == 'isolation-session' || matrix.backend == 'wslc' || matrix.backend == 'microvm') }}
         with:
           python-version: '3.14'
           architecture: ${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x64' }}
@@ -122,8 +122,10 @@ jobs:
         shell: pwsh
         run: |
           $backend = '${{ matrix.backend }}'.Replace('isolation-session', 'isolation_session')
-          python scripts/ci/test-python-wheel.py --wheel-directory artifacts/python-wheels `
-            --offline --backend $backend --result "$env:RUNNER_TEMP/python-sdk-results.xml"
+          $arguments = @('--wheel-directory', 'artifacts/python-wheels', '--offline',
+            '--backend', $backend, '--result', "$env:RUNNER_TEMP/python-sdk-results.xml")
+          if ($backend -eq 'microvm') { $arguments += '--with-nvx' }
+          python scripts/ci/test-python-wheel.py @arguments
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload logs

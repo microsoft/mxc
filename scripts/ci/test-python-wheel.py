@@ -41,7 +41,11 @@ def verify_results(report: Path, backend: str | None) -> None:
         and case.find("failure") is None
         and case.find("error") is None
     }
-    required = {f"test_concrete_backend_modes[{backend}]"} if backend else set()
+    required: set[str] = set()
+    if backend == "microvm":
+        required.add("test_real_packaged_microvm_execution")
+    elif backend:
+        required.add(f"test_concrete_backend_modes[{backend}]")
     if backend == "processcontainer":
         required.update(
             {
@@ -73,19 +77,30 @@ def main() -> None:
             "seatbelt",
             "isolation_session",
             "wslc",
+            "microvm",
         ),
     )
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--with-nvx", action="store_true")
     parser.add_argument("--result", type=Path)
     args = parser.parse_args()
+    if args.backend == "microvm" and not args.with_nvx:
+        parser.error("MicroVM validation requires --with-nvx")
     repo = Path(__file__).resolve().parents[2]
     wheels = list(args.wheel_directory.resolve().glob("microsoft_mxc-*.whl"))
     if len(wheels) != 1:
         parser.error("Expected exactly one platform-matching base SDK wheel")
     wheel = wheels[0]
     env = dict(os.environ)
-    for key in ("PYTHONPATH", "MXC_FFI_DIR", "MXC_BIN_DIR"):
+    for key in (
+        "PYTHONPATH",
+        "MXC_FFI_DIR",
+        "MXC_BIN_DIR",
+        "ACI_EDGE_SANDBOXES_AGENT_BUNDLE_DIR",
+        "ACI_EDGE_SANDBOXES_AGENT_BUNDLE_URL",
+        "ACI_EDGE_SANDBOXES_AGENT_BUNDLE_SHA256",
+        "ACI_EDGE_SANDBOXES_AGENT_ARTIFACTS_DIR",
+    ):
         env.pop(key, None)
     env["MXC_WSLC_DAEMON_IDLE_TIMEOUT_SECS"] = "10"
     env["MXC_WSLC_DAEMON_IDLE_POLL_SECS"] = "1"
@@ -173,7 +188,9 @@ def main() -> None:
         )
         # Source-only drift checks have no source in this consumer.
         selector = "not test_abi_declarations_match_rust_source"
-        if backend in ("isolation_session", "wslc"):
+        if backend == "microvm":
+            selector += " and test_real_packaged_microvm_execution"
+        elif backend in ("isolation_session", "wslc"):
             selector += (
                 " and (test_concrete_backend_modes or test_real_container_lifecycle)"
             )

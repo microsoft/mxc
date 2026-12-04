@@ -68,7 +68,7 @@ def test_reference_preserves_async_methods_and_context_manager_protocol():
     )
 
 
-def test_consumer_shortens_daemon_idle_before_starting_any_subprocess(
+def test_consumer_sanitizes_environment_before_starting_any_subprocess(
     monkeypatch, tmp_path
 ):
     import os
@@ -82,6 +82,15 @@ def test_consumer_shortens_daemon_idle_before_starting_any_subprocess(
     poll = "MXC_WSLC_DAEMON_IDLE_POLL_SECS"
     monkeypatch.setenv(timeout, "300")
     monkeypatch.setenv(poll, "15")
+    overrides = (
+        "MXC_FFI_DIR", "MXC_BIN_DIR",
+        "ACI_EDGE_SANDBOXES_AGENT_BUNDLE_DIR",
+        "ACI_EDGE_SANDBOXES_AGENT_BUNDLE_URL",
+        "ACI_EDGE_SANDBOXES_AGENT_BUNDLE_SHA256",
+        "ACI_EDGE_SANDBOXES_AGENT_ARTIFACTS_DIR",
+    )
+    for key in overrides:
+        monkeypatch.setenv(key, "unapproved-example-override")
     monkeypatch.setattr(
         sys, "argv",
         ["test-python-wheel.py", "--wheel-directory", str(wheels), "--backend", "wslc"],
@@ -97,6 +106,7 @@ def test_consumer_shortens_daemon_idle_before_starting_any_subprocess(
 
     def run(command, **options):
         environment = options["env"]
+        assert not any(key in environment for key in overrides)
         assert int(environment[timeout]) + int(environment[poll]) < 30
         assert os.environ[timeout] == "300" and os.environ[poll] == "15"
         raise BeforeNativeCode
@@ -104,6 +114,45 @@ def test_consumer_shortens_daemon_idle_before_starting_any_subprocess(
     monkeypatch.setattr(consumer.subprocess, "run", run)
     with pytest.raises(BeforeNativeCode):
         consumer.main()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "",
+        '<testcase name="unrelated"/>',
+        '<testcase name="test_real_packaged_microvm_execution"><skipped/></testcase>',
+        '<testcase name="test_real_packaged_microvm_execution"><failure/></testcase>',
+    ],
+)
+def test_required_microvm_gate_rejects_missing_skipped_or_failed_execution(tmp_path, body):
+    report = tmp_path / "microvm.xml"
+    report.write_text(f"<testsuites><testsuite>{body}</testsuite></testsuites>")
+    with pytest.raises(RuntimeError, match="did not pass"):
+        consumer.verify_results(report, "microvm")
+
+
+def test_required_microvm_gate_accepts_only_real_packaged_execution(tmp_path):
+    report = tmp_path / "microvm.xml"
+    report.write_text(
+        '<testsuites><testsuite>'
+        '<testcase name="test_real_packaged_microvm_execution"/>'
+        '</testsuite></testsuites>'
+    )
+    consumer.verify_results(report, "microvm")
+
+
+def test_microvm_consumer_requires_the_optional_runtime_package(monkeypatch, tmp_path, capsys):
+    import sys
+
+    monkeypatch.setattr(
+        sys, "argv",
+        ["test-python-wheel.py", "--wheel-directory", str(tmp_path), "--backend", "microvm"],
+    )
+    with pytest.raises(SystemExit) as error:
+        consumer.main()
+    assert error.value.code == 2
+    assert "requires --with-nvx" in capsys.readouterr().err
 
 
 def test_native_machine_validation_rejects_mislabeled_architecture(tmp_path):
@@ -381,6 +430,10 @@ def test_python_ci_jobs_are_reachable_and_do_not_weaken_existing_gates():
         row["target"] for row in python["wheels"]["strategy"]["matrix"]["include"]
     } == (package.TARGETS.keys())
     matrix = workflow("Validation.Tests.Matrix.Job.yml")["jobs"]
+    windows = {step.get("id"): step for step in matrix["windows"]["steps"]}
+    assert "matrix.backend == 'microvm'" in windows["python_setup"]["if"]
+    assert "$backend -eq 'microvm'" in windows["python_tests"]["run"]
+    assert "--with-nvx" in windows["python_tests"]["run"]
     for family in ("windows", "linux", "macos"):
         steps = matrix[family]["steps"]
         native = next(

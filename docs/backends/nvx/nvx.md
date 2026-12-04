@@ -43,8 +43,11 @@ executable or a partial bundle.
 Windows x64 Azure build artifacts, release ZIPs, and VPack artifacts include
 this complete directory beside the executor. Node and .NET callers can install
 the optional `@microsoft/mxc-sdk-nvx-runtime-win32-x64` or
-`Microsoft.Mxc.Sdk.Nvx.Runtime` package respectively for JSON requests. The bundle retains the
-NVX release's signatures and pinned hashes; MXC's executable-signing step does
+`Microsoft.Mxc.Sdk.Nvx.Runtime` package respectively for JSON requests.
+Python callers install `microsoft-mxc-nvx-runtime-win-amd64` at the SDK package
+version and use `mxc.v1.dev` with explicit experimental authorization.
+The bundle retains the NVX release's signatures and pinned hashes; MXC's
+executable-signing step does
 not modify it.
 
 During Windows x64 MicroVM builds, MXC verifies the Authenticode signatures of

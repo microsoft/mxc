@@ -22,7 +22,9 @@ preserve compatibility with the older supported host.
 Python SDK lanes consume prebuilt wheels and an offline pytest dependency
 wheelhouse from `SDK.Python.Test.Job.yml`. The existing Windows/Linux/macOS
 backend matrix runs installed Python consumers for ProcessContainer,
-IsolationSession, WSLC, Bubblewrap, LXC and Seatbelt. Required concrete
+IsolationSession, WSLC, MicroVM, Bubblewrap, LXC and Seatbelt. The MicroVM lane
+installs the optional runtime wheel and requires experimental Dev execution
+using those packaged assets without runtime overrides. Required concrete
 execution and lifecycle cases must appear as passing JUnit cases; empty or
 all-skipped selections fail. No native compilation occurs on validation hosts.
 See the [Python runbook](python-sdk.md).
