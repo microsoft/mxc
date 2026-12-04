@@ -160,6 +160,19 @@ Use existing loopback TLS fixtures and isolated `test-support` builds on support
 The [validation runbook](../../../build-and-test/ci-validation-infrastructure.md#offline-tls-fixtures)
 describes build/SDK jobs; `Validation.Tests.Scheduled.yml` reuses native build jobs.
 
+Provide a `test-support`-only loopback Graph transport override with fixture CA validation;
+shipping builds ignore it and retain the fixed production Graph origins.
+Each native/Node/.NET scenario uses a private temporary routing root inherited by child processes,
+with targeted cleanup of that root. Exercise actual OS ownership and link protections using
+Unix owner/symlink and Windows owner/ACL/reparse-point fixtures, not just mismatched JSON identities.
+Add a test-only fault at post-checkout atomic publication, distinct from preflight failure.
+These fixture controls must not change shipping transport or storage behavior.
+
+- Graph transport: assert list, paginated-list and direct-detail GET methods/paths,
+  public/Canary prefixes and checkout order against the local listener, with no live Graph calls.
+- Graph configuration: missing/local-invalid credentials or unsupported environment values
+  fail before any Graph request or checkout. Credentials rejected by Graph return an explicit
+  authentication failure after the Graph request, with no checkout.
 - Omitted/explicit pool: assert list order/direct fetch, null/invalid rejection,
   no checkout for nonpositive capacity, and explicit errors for malformed metadata.
 - Replace existing omitted-`userObjectId` success cases, including `Local` sessions,
@@ -172,6 +185,14 @@ describes build/SDK jobs; `Validation.Tests.Scheduled.yml` reuses native build j
   Start/exec must reject the incomplete record; failed recovery writes must report both failures and cleanup context.
 - Fresh-process lifecycle: assert saved full paths/queries are used, no Graph or
   endpoint settings are needed, output/exit results are preserved and release uses API 2.0.
+  Add proposed `lifecycle_fresh_sdk_process_fixture` in `w365_lifecycle`, using a native SDK
+  subprocess helper for Linux/macOS provision followed by separate start, exec and deprovision
+  processes sharing the scenario's temporary store. Build the helper and require test discovery
+  and execution in `Build.Linux.Job.yml` and `Build.MacOS.Job.yml`, reused by scheduled validation.
+  Retain Windows fresh-executor coverage; this does not add lifecycle operations to Unix executors.
+- Post-checkout persistence failure: inject atomic-publication failure after a successful checkout;
+  assert exactly one checkout, an error containing the allocated ID and CP cleanup context,
+  no replay and no fabricated usable record. An unwritable root alone tests only preflight.
 - Assert the exact methods, paths and queries in the service-URL example, including the
   pool/session resource paths and API versions. An existing single checkout `api-version=3.0`
   must not be duplicated; conflicting/duplicate versions must fail without checkout.
