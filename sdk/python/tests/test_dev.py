@@ -248,6 +248,65 @@ async def test_dev_native_capture_cancellation_waits_for_native_cleanup(monkeypa
         await task
 
 
+@pytest.mark.native
+@pytest.mark.functional
+async def test_dev_native_capture_does_not_prevent_launching_a_peer(monkeypatch, host_command):
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from test_process import busy_command
+
+    import mxc._async as implementation
+    from mxc.v1.dev import aio
+
+    entered = threading.Event()
+    original = dev._native_run
+    value = (
+        "\n "
+        + prepare(ContainerRequest(command=busy_command(host_command), timeout_ms=5000))
+        + " \n"
+    )
+
+    def run(request, experimental):
+        assert request == value and not experimental
+        entered.set()
+        return original(request, experimental)
+
+    monkeypatch.setattr(dev, "_native_run", run)
+    with ThreadPoolExecutor(max_workers=1) as operations:
+        monkeypatch.setattr(implementation, "_IO", operations)
+        captured = asyncio.create_task(aio.run_json(value))
+        peer = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            peer = asyncio.create_task(
+                aio.spawn_json(
+                    prepare(
+                        ContainerRequest(
+                            command=host_command("echo dev_capture_peer_ok"), timeout_ms=10000
+                        )
+                    )
+                )
+            )
+            done, _ = await asyncio.wait({peer}, timeout=1)
+            assert done, "Native Dev capture occupied the launch worker"
+            async with await peer as process:
+                output = process.standard_output
+                assert output is not None
+                assert b"dev_capture_peer_ok" in await output.read()
+                assert (await process.wait()).exit_code == 0
+        finally:
+            captured.cancel()
+            if peer is not None and not peer.done():
+                peer.cancel()
+            results = await asyncio.gather(
+                captured, *([peer] if peer is not None else []), return_exceptions=True
+            )
+            if peer is not None and not isinstance(results[-1], BaseException):
+                await peer.result().close()
+
+
 @pytest.mark.parametrize("operation", ["stop", "deprovision"])
 async def test_dev_teardown_is_independent_of_capture_and_interruption_workers(
     monkeypatch, operation

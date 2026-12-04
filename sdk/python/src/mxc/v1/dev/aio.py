@@ -6,6 +6,7 @@ from ..._async import (
     AsyncMxcProcess,
     AsyncMxcPtyProcess,
     capture_async,
+    capture_call,
     lifecycle_call,
     owned_call,
 )
@@ -41,7 +42,7 @@ from . import (
 
 
 async def run_json(value: str, options: JsonOptions | None = None) -> ExecutionResult:
-    return await owned_call(lambda: _run(value, options), lambda _: None)
+    return await capture_call(lambda: _run(value, options))
 
 
 async def spawn_json(value: str, options: JsonOptions | None = None) -> AsyncMxcProcess:

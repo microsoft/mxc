@@ -84,6 +84,14 @@ async def lifecycle_call[T](operation: Callable[[], T], rollback: Callable[[T], 
     )
 
 
+async def capture_call(operation: Callable[[], ExecutionResult]) -> ExecutionResult:
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mxc-capture")
+    try:
+        return await owned_call(operation, lambda _: None, executor=executor)
+    finally:
+        executor.shutdown(wait=False)
+
+
 class AsyncReadStream:
     def __init__(self, stream: ReadStream) -> None:
         self._stream = stream
