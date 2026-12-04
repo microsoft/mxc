@@ -126,6 +126,10 @@ async process/stream wrappers with `async with`, `read`, `write`, `wait`,
 `kill`, and `close`. Native calls never block the event-loop thread.
 Task cancellation follows the [ownership design](README.md#resource-ownership-and-failure-recovery).
 No separate cancellation-token type is introduced.
+Typed captures and existing-container captures retain cancellable process
+handles. Dev create-and-run capture preserves native completion/capture-limit
+behavior, so cancellation waits for native cleanup; callers use the request
+timeout to bound it.
 
 ```python
 # mxc.v1.dev
@@ -167,6 +171,9 @@ versioned SDK surfaces; consent UI is supplied by the caller, not Python.
   `remediation`, and copied `details`. Unknown native statuses remain
   inspectable as backend errors with `ffi_status`. Result objects expose
   workload exit/timeout separately from native dispatch errors.
+  A cancelled operation whose automatic rollback fails is chained to
+  `MxcCleanupError`; its `recovery_result` preserves the returned resource
+  or Dev response so the caller can retry cleanup with the allocated ID.
 
 - No universal lifecycle context manager is added: persistent-container
   ownership remains explicit. Stream/process context managers release only

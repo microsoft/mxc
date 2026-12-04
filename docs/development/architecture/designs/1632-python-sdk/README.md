@@ -124,7 +124,11 @@ implementation and Python ABI-specific builds). Neither is needed here.
 
 - Async adapters run blocking work off the event loop. Task cancellation waits
   for owned launch results and cleanup; it must not orphan a returned process.
-  Cancelled captured execution terminates its workload. Cancelling a wait on
+  Cancelled typed captured execution terminates its workload. Dev
+  existing-container capture also retains a cancellable native handle.
+  Dev create-and-run capture instead uses native run-to-completion semantics
+  to preserve backend capture limits; cancellation waits for native completion
+  and cleanup, and the request timeout bounds execution. Cancelling a wait on
   an explicitly caller-owned process does not implicitly destroy that process.
   A cancelled lifecycle operation may finish natively; await its outcome before
   delivering cancellation, and deprovision a newly allocated container if its
@@ -136,6 +140,8 @@ implementation and Python ABI-specific builds). Neither is needed here.
   stop/deprovision can be retried according to that backend's existing rules.
   Report both primary and cleanup failures with Python exception chaining/groups,
   rather than replacing the original failure.
+  Failed cancellation rollback retains the completed result in
+  `MxcCleanupError.recovery_result`, including any newly allocated container ID.
 
 ## Acceptance criteria and validation plan
 
