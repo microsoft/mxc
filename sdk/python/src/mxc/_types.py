@@ -199,6 +199,17 @@ class RunOptions:
     telemetry: TelemetryConfig | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class SpawnOptions:
+    telemetry: TelemetryConfig | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class SpawnExtendedOptions:
+    telemetry: TelemetryConfig | None = None
+    stdio: Literal["pipes", "inherit"] = "pipes"
+
+
 @dataclass(frozen=True)
 class CaptureDenialsResult:
     output_path: str

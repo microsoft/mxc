@@ -43,6 +43,48 @@ to layer variables over the backend default. Policy, defaults and unsupported
 requests are enforced by the native engine. Nonzero workload exits and
 timeouts are returned in `ExecutionResult`; native failures raise `MxcError`.
 
+## Live streams and asyncio
+
+```python
+from mxc.v1 import ContainerRequest, spawn
+
+with spawn(ContainerRequest(command="echo hello", timeout_ms=10_000)) as process:
+    output = process.standard_output
+    assert output is not None
+    print(output.read())
+    print(process.wait())
+```
+
+Drain stdout and stderr concurrently for workloads that produce both. Streams
+are binary; writes may be partial. Close stdin when the command needs EOF.
+Waiting without taking stdin closes it; waiting without taking output drains
+and discards that output. `close` is idempotent and terminates a still-running
+workload. Container resources provisioned independently are not implicitly
+deprovisioned. Use context managers for deterministic cleanup.
+
+`spawn_with_extended_options` with `SpawnExtendedOptions(stdio="inherit")`
+uses the caller's OS standard streams on supported backends.
+
+```python
+import asyncio
+from mxc.v1 import ContainerRequest, aio
+
+
+async def main():
+    result = await aio.run(ContainerRequest(command="echo hello", timeout_ms=10_000))
+    print(result.stdout)
+
+
+asyncio.run(main())
+```
+
+Async process and stream handles use `async with` and awaitable I/O/control
+methods. Cancelling captured execution terminates and cleans up its workload;
+cancelling a wait on a caller-owned process does not kill it. Launch cancellation
+waits for native completion and reclaims the returned handle before completing.
+Cancelling a blocked stream read closes that reader. Cancelling a blocked write
+terminates the workload because native writers have no independent closer.
+
 ## Building from a checkout
 
 Build `mxc_ffi` with the pinned Rust toolchain from `src`, then from the
