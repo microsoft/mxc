@@ -99,7 +99,8 @@ version:
 ### SDK major-version namespaces
 
 Contract-mapped SDK types live in a namespace for their schema-contract major:
-`Microsoft.Mxc.Sdk.V1`, `mxc_sdk::v1`, and `@microsoft/mxc-sdk/v1`.
+`Microsoft.Mxc.Sdk.V1`, `mxc_sdk::v1`, `@microsoft/mxc-sdk/v1`, and
+Python `mxc.v1` (`mxc.v1.aio` for asynchronous operations).
 The typed V1 surface contains `ContainerRequest`, its policy sections,
 containment selection and backend settings, and container lifecycle
 request/result/option types and entry points. These typed APIs
@@ -110,7 +111,8 @@ replacing V1. See [Required V2 changes](#required-v2-changes).
 
 V1.Dev is a separate API family within the supported V1 entrypoint:
 `mxc_sdk::v1::dev`, `Microsoft.Mxc.Sdk.V1.Dev`, and
-`@microsoft/mxc-sdk/v1/dev`. Its callers declare a registered JSON contract
+`@microsoft/mxc-sdk/v1/dev`, and Python `mxc.v1.dev` (`mxc.v1.dev.aio`).
+Its callers declare a registered JSON contract
 version instead of using the typed V1 target. The SDK API major and the
 document's contract version are independent; `Dev` does not implicitly
 select the development contract or authorize experimental backends.
@@ -118,6 +120,14 @@ select the development contract or authorize experimental backends.
 Version-independent operations and types, including errors, process handles,
 output/wait types, discovery, and telemetry consent, use supported V*
 entrypoints.
+
+Python wheels carry the same product version as their native assets. The
+private `PRODUCT_VERSION` retains the native SemVer spelling;
+the Python package version uses the equivalent PEP 440 spelling
+(`1.2.3-alpha.2` becomes `1.2.3a2`). Generate both from the Rust workspace with
+`python sdk/python/tools/sync_version.py`; CI checks drift and native version
+matching. The optional MicroVM runtime package must match the Python package
+version exactly.
 
 ### Versioning follows Semver
 

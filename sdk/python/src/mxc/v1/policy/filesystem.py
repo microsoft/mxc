@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -73,7 +74,7 @@ def _critical(path: str) -> bool:
 
 
 def _already_accessible(path: str) -> bool:
-    if os.name != "nt":
+    if sys.platform != "win32":
         return False
     try:
         executable = Path(_windows_directory()) / "System32/icacls.exe"

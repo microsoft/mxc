@@ -1,4 +1,5 @@
 import os
+import tomllib
 from pathlib import Path
 
 from setuptools import Distribution, setup
@@ -12,8 +13,14 @@ class NativeDistribution(Distribution):
 
 class NativeWheel(bdist_wheel):
     def run(self):
-        native = Path(__file__).parent / "src" / "mxc" / "_native"
-        if not any(
+        project = Path(__file__).parent
+        name = tomllib.loads((project / "pyproject.toml").read_text())["project"]["name"]
+        native = project / "src" / "mxc" / "_native"
+        if name == "microsoft-mxc-nvx-runtime-win-amd64":
+            manifest = project / "src/mxc_nvx_runtime/aci-edge-sandboxes/bundle-manifest.json"
+            if not manifest.is_file():
+                raise RuntimeError("Stage the signed optional runtime before building its wheel.")
+        elif not any(
             (native / name).is_file()
             for name in (
                 "mxc_ffi.dll",

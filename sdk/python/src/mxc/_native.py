@@ -3,13 +3,16 @@
 import ctypes as C
 import os
 import sys
+import sysconfig
 import threading
+from importlib.metadata import PackageNotFoundError, version as package_version
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
 from ._errors import ErrorCode, MxcError
 from ._json import decode
-from ._version import __version__
+from ._version import PRODUCT_VERSION, __version__
 
 
 class ErrorDetail(C.Structure):
@@ -60,6 +63,10 @@ SIGNATURES: dict[str, tuple[str, tuple[str, ...]]] = {
     "mxc_error_detail_free": ("()", ("*mut MxcErrorDetail",)),
     "mxc_available_backends_json": ("*mut c_char", ()),
     "mxc_platform_support_json": ("*mut c_char", ()),
+    "mxc_register_runtime_directory": (
+        "i32",
+        ("*const c_char", "*const c_char", "*mut MxcErrorDetail"),
+    ),
 }
 
 
@@ -94,14 +101,14 @@ class Native:
         self.path = (path or directory / name).resolve()
         self._directory: Any = None
         try:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 self._directory = os.add_dll_directory(str(self.path.parent))
             self.library = C.CDLL(str(self.path))
             version = self.function("mxc_version")()
-            if not isinstance(version, bytes) or version.decode("utf-8") != __version__:
+            if not isinstance(version, bytes) or version.decode("utf-8") != PRODUCT_VERSION:
                 raise MxcError(
                     ErrorCode.BACKEND_UNAVAILABLE,
-                    f"Native library version must match Python SDK {__version__}",
+                    f"Native library version must match Python SDK product {PRODUCT_VERSION}",
                 )
         except (OSError, UnicodeDecodeError) as error:
             raise MxcError(
@@ -109,6 +116,42 @@ class Native:
                 f"Cannot load MXC native runtime at {self.path}",
                 remediation="Install the wheel for this OS and process architecture.",
             ) from error
+        self._bootstrap_optional_runtime()
+
+    def _bootstrap_optional_runtime(self) -> None:
+        if sysconfig.get_platform() != "win-amd64":
+            return
+        try:
+            installed = package_version("microsoft-mxc-nvx-runtime-win-amd64")
+        except PackageNotFoundError:
+            return
+        if installed != __version__:
+            raise MxcError(
+                ErrorCode.BACKEND_UNAVAILABLE,
+                "Optional runtime and Python SDK versions must match",
+            )
+        try:
+            directory = Path(str(files("mxc_nvx_runtime").joinpath("aci-edge-sandboxes"))).resolve(
+                strict=True,
+            )
+        except (OSError, ModuleNotFoundError) as error:
+            raise MxcError(
+                ErrorCode.BACKEND_UNAVAILABLE,
+                "Invalid optional runtime installation",
+            ) from error
+        if not directory.is_dir():
+            raise MxcError(ErrorCode.BACKEND_UNAVAILABLE, "Optional runtime directory is missing")
+        detail = ErrorDetail()
+        try:
+            status = self.function("mxc_register_runtime_directory")(
+                b"microvm",
+                utf8(str(directory)),
+                C.byref(detail),
+            )
+            if status != 0:
+                raise self.error(status, detail)
+        finally:
+            self.function("mxc_error_detail_free")(C.byref(detail))
 
     def function(self, name: str) -> Any:
         result, arguments = SIGNATURES[name]

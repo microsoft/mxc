@@ -21,7 +21,7 @@ behind a unified containment model and typed SDKs.
   - **UI policy**: Clipboard, display, and GUI access controls
 - **Container lifecycle operations**: Provision, start, execute, stop, and deprovision
   persistent containers
-- **Rust, .NET, and Node SDKs**: Versioned APIs for create-and-run execution and
+- **Rust, .NET, Node, and Python SDKs**: Versioned APIs for create-and-run execution and
   container lifecycle operations
 - **Diagnostics**: Tools to understand access-denied failures in a container
 
@@ -31,7 +31,7 @@ MXC is an SDK dependency that builds into your app.
 
 ```mermaid
 flowchart LR
-    App["Your application<br/>Launch API"] --> SDK["MXC SDK<br/>Rust / .NET / Node<br/>(in process)"]
+    App["Your application<br/>Launch API"] --> SDK["MXC SDK<br/>Rust / .NET / Node / Python<br/>(in process)"]
     SDK --> Backend["Selected backend<br/>(in process)"]
     Backend --> Container["Isolated workload<br/>ProcessContainer / WSLC / Bubblewrap / ..."]
 ```
@@ -68,8 +68,9 @@ repository.
 | Rust | [https://crates.io/crates/mxc-sdk](https://crates.io/crates/mxc-sdk) |
 | .NET | [https://www.nuget.org/packages/Microsoft.Mxc.Sdk](https://www.nuget.org/packages/Microsoft.Mxc.Sdk) |
 | Node | [https://www.npmjs.com/package/@microsoft/mxc-sdk](https://www.npmjs.com/package/@microsoft/mxc-sdk) |
+| Python | [`microsoft-mxc`](sdk/python/README.md) |
 
-The Node and .NET packages include the native runtime assets. The Rust crate
+The Node, .NET, and Python packages include native runtime assets. The Rust crate
 builds the MXC SDK, engine, and selected backends into the consuming
 application.
 
@@ -82,6 +83,7 @@ SDK cannot be embedded in your app.
 
 For complete SDK samples, see the
 [Rust, .NET, and Node samples](samples/README.md).
+Python examples and asyncio usage are in the [Python SDK guide](sdk/python/README.md).
 
 ### Sample Node snippet
 

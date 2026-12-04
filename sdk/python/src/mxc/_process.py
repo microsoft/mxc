@@ -180,7 +180,7 @@ class WriteStream(io.RawIOBase):
         return True
 
     def write(self, data: Any) -> int:
-        value = bytes(data)
+        value = memoryview(data).tobytes()
         with self._lock:
             if self.closed:
                 raise ValueError("I/O operation on closed MXC stream")

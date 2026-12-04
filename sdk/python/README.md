@@ -61,6 +61,9 @@ Waiting without taking stdin closes it; waiting without taking output drains
 and discards that output. `close` is idempotent and terminates a still-running
 workload. Container resources provisioned independently are not implicitly
 deprovisioned. Use context managers for deterministic cleanup.
+Terminal observations finalize native execution before returning a completed
+`WaitResult`. Backend teardown and metadata collection can take time even
+after process exit; use the async operations on event-loop/UI threads.
 
 `spawn_with_extended_options` with `SpawnExtendedOptions(stdio="inherit")`
 uses the caller's OS standard streams on supported backends.
@@ -248,3 +251,19 @@ version. For checkout tests only, `MXC_FFI_DIR` can select an explicit matching
 native directory. Empty overrides are ignored. There is no search of the
 current directory or system PATH.
 The installed wheel requires no such override.
+
+For full validation, cross-platform wheel repair, offline installed consumers,
+and release-pipeline configuration, see the
+[Python development guide](../../docs/development/build-and-test/python-sdk.md).
+
+## Supported packages and hosts
+
+Wheels are platform-specific: Windows x64/ARM64, Linux x64/ARM64 with glibc
+2.39 or later, and macOS ARM64 (macOS 15 or later). Backend-specific Windows
+builds, privileges, services and features still apply; use discovery and
+the corresponding backend guide before launch.
+
+On Windows x64, MicroVM Dev JSON execution additionally uses the
+`microsoft-mxc-nvx-runtime-win-amd64` package at exactly the SDK package version.
+The SDK registers installed assets automatically; it never downloads a runtime
+or authorizes experimental execution on the caller's behalf.

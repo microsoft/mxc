@@ -204,6 +204,23 @@ def test_readinto_rejects_readonly_buffers_before_consuming_output():
     assert calls == ["mxc_read_stream_free"]
 
 
+def test_write_rejects_integer_input_instead_of_writing_zero_bytes():
+    from mxc._process import WriteStream
+
+    calls = []
+
+    class Fake:
+        def function(self, name):
+            return lambda *args: (calls.append(name), 0)[1]
+
+    stream = WriteStream(Fake(), 1)
+    with pytest.raises(TypeError):
+        stream.write(4096)
+    assert calls == []
+    stream.close()
+    assert calls == ["mxc_stream_flush", "mxc_write_stream_free"]
+
+
 def test_capture_read_failure_cleans_up_without_waiting_for_workload():
     class Broken:
         def read(self, size):
