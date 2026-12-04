@@ -70,7 +70,15 @@ Task<string> ValidateProcessJsonAsync(string json, JsonOptions? options = null);
 PTY methods and `SpawnWithExtendedOptionsJson` are synchronous. With
 `SpawnStdio.Inherit`, `SpawnWithExtendedOptionsJson` attaches the workload to
 the calling process's standard streams and supports ProcessContainer,
-Bubblewrap, and Seatbelt. Async run/spawn methods accept cancellation
+Bubblewrap, and Seatbelt.
+`SpawnStdio.MergedPipes` is ProcessContainer-only: `StandardOutput` reads the
+combined stdout/stderr pipe and `StandardError` is null. Stdin and process
+ownership are unchanged. Other backends are rejected before creating a
+container. Experimental authorization is checked before stdio support:
+an experimental backend without opt-in returns `ErrorCode.BackendUnavailable`;
+otherwise an unsupported backend returns `ErrorCode.UnsupportedContainment`.
+Undefined stdio enum values throw `MxcException` with `ErrorCode.MalformedRequest`.
+Async run/spawn methods accept cancellation
 tokens. Canceling `RunJsonAsync` stops awaiting, not native execution;
 canceling `RunInContainerJsonAsync` disposes its owned process. Async
 lifecycle management and validation calls run off the caller's thread

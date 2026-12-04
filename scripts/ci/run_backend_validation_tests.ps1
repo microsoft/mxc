@@ -200,8 +200,11 @@ function Invoke-ProcessContainerStreamingTests {
 
     foreach ($rustCase in 'streaming_processcontainer_bidirectional_stdio', 'dev_json_processcontainer_capture_and_pipes',
         'dev_json_processcontainer_policy_feedback_restricts_current_request',
-        'inherited_stdio_processcontainer_uses_caller_stdio') {
-        $arguments = @('--ignored', '--exact', $rustCase, '--test-threads=1')
+        'inherited_stdio_processcontainer_uses_caller_stdio',
+        'merged_pipes_processcontainer_preserves_order_and_stdin_eof',
+        'merged_pipes_processcontainer_keeps_other_output_handle_open',
+        'merged_pipes_rejects_unsupported_backends_before_launch') {
+        $arguments = @('--include-ignored', '--exact', $rustCase, '--test-threads=1')
         $requiredOutput = @()
         if ($rustCase -eq 'dev_json_processcontainer_policy_feedback_restricts_current_request') {
             $arguments += '--show-output'
@@ -229,7 +232,9 @@ function Invoke-ProcessContainerStreamingTests {
                 'Kill_DuringWaitAsync_Unblocks', 'Wait_EnforcesPolicyTimeout',
                 'WaitForExitWithOutputAsync_Cancellation_DoesNotDeadlock',
                 'DevJson_CapturesOutputAndStreamsInput',
-                'SpawnWithExtendedOptions_ConnectsPipesAndCallerStdio') `
+                'SpawnWithExtendedOptions_ConnectsPipesAndCallerStdio',
+                'SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof',
+                'NativeMergedPipes_PreservesOrderAndStdinEof') `
             -RequiredOutputText @('MXC_PREPARED_FILESYSTEM_BASELINE_RW_OK',
                 'MXC_PREPARED_FILESYSTEM_ACCEPTED:',
                 'MXC_PREPARED_FILESYSTEM_STRICT_RUN_SPAWN_OK:1.1.0-alpha:seed=unchanged:permitted=written')

@@ -35,6 +35,20 @@ public enum SpawnStdio
 
     /// <summary>The calling process's own standard input, output, and error.</summary>
     Inherit = 1,
+
+    /// <summary>New pipes with stdout and stderr combined in StandardOutput; StandardError is null. ProcessContainer only.</summary>
+    MergedPipes = 2,
+}
+
+internal static class SpawnStdioExtensions
+{
+    internal static int ToNative(this SpawnStdio stdio) => stdio switch
+    {
+        SpawnStdio.Pipes => 0,
+        SpawnStdio.Inherit => 1,
+        SpawnStdio.MergedPipes => 2,
+        _ => throw new MxcException(ErrorCode.MalformedRequest, "unknown stdio mode"),
+    };
 }
 
 /// <summary>Invocation controls for SpawnWithExtendedOptions.</summary>

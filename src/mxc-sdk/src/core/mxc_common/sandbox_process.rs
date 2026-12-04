@@ -584,6 +584,11 @@ pub enum StdioMode {
     /// to its secondary side, and retains the primary side for the returned
     /// handle. Output is a single merged stream.
     Pty(PtySize),
+    /// As [`Pipes`](Self::Pipes), but the child's stdout and stderr share one
+    /// pipe, preserving the order of interleaved writes. `take_stderr` returns
+    /// `None`. Served only by backends that create the child's handles
+    /// directly; others refuse it.
+    MergedPipes,
 }
 
 /// A containment backend that spawns a sandboxed process and hands back a

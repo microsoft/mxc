@@ -17,14 +17,15 @@ use crate::learning_mode_windows::{
     EtlDenialAnalyzer, LearningModeApi, LearningModeError, LearningModeTraceSources,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_CALL_NOT_IMPLEMENTED, E_NOTIMPL, HANDLE,
-    HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, GetLastError, SetHandleInformation, DUPLICATE_SAME_ACCESS,
+    ERROR_CALL_NOT_IMPLEMENTED, E_NOTIMPL, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    CreateProcessW, GetCurrentProcess, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
     EXTENDED_STARTUPINFO_PRESENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOW,
 };
@@ -650,15 +651,15 @@ impl BaseContainerRunner {
 
     /// Set up and launch the BaseContainer child, returning a [`BaseChild`] the
     /// caller runs to completion (blocking) or wraps in a streaming handle. When
-    /// `capture` is set the child's stdio is wired to pipes the caller drives
-    /// (the streaming path); otherwise the child inherits the parent's std
-    /// handles / console (the run-to-completion path).
+    /// stdio is piped the caller drives the streams; otherwise the child
+    /// inherits the parent's standard handles / console.
     fn spawn_base(
         &mut self,
         request: &ExecutionRequest,
         logger: &mut Logger,
-        capture: bool,
+        stdio: StdioMode,
     ) -> Result<BaseChild, ScriptResponse> {
+        let capture = matches!(stdio, StdioMode::Pipes | StdioMode::MergedPipes);
         let _ = writeln!(
             logger,
             "{EMOJI_SECTION} SECTION: Backend runner 'BaseContainer'"
@@ -765,7 +766,7 @@ impl BaseContainerRunner {
 
         // Capture pipe read-ends (parent side) kept alive until after the wait;
         // child-side ends kept alive until after process creation.
-        let mut capture_reads: Option<(OwnedHandle, OwnedHandle)> = None;
+        let mut capture_reads: Option<(OwnedHandle, Option<OwnedHandle>)> = None;
         let mut capture_child_ends: Vec<OwnedHandle> = Vec::new();
         // Parent's stdin write-end; in capture mode it is handed to the caller
         // so they can write to the child.
@@ -781,18 +782,45 @@ impl BaseContainerRunner {
                     Ok(p) => p,
                     Err(e) => return Err(ScriptResponse::error(&format!("stdout pipe: {e}"))),
                 };
-                let (stderr_read, stderr_write) = match create_std_pipes(true) {
-                    Ok(p) => p,
-                    Err(e) => return Err(ScriptResponse::error(&format!("stderr pipe: {e}"))),
-                };
-
                 h_stdin = stdin_read.get();
                 h_stdout = stdout_write.get();
-                h_stderr = stderr_write.get();
+                // Share the pipe, not the handle: the child may close either
+                // output handle while continuing to write through the other.
+                let stderr_read = if stdio == StdioMode::MergedPipes {
+                    let mut duplicate = HANDLE::default();
+                    // SAFETY: stdout_write keeps the source live, and duplicate
+                    // receives a new inheritable handle owned below.
+                    if let Err(e) = unsafe {
+                        DuplicateHandle(
+                            GetCurrentProcess(),
+                            h_stdout,
+                            GetCurrentProcess(),
+                            &mut duplicate,
+                            0,
+                            true,
+                            DUPLICATE_SAME_ACCESS,
+                        )
+                    } {
+                        return Err(ScriptResponse::error(&format!(
+                            "stderr pipe duplication: {e}"
+                        )));
+                    }
+                    let stderr_write = OwnedHandle::new(duplicate);
+                    h_stderr = stderr_write.get();
+                    capture_child_ends.push(stderr_write);
+                    None
+                } else {
+                    let (stderr_read, stderr_write) = match create_std_pipes(true) {
+                        Ok(p) => p,
+                        Err(e) => return Err(ScriptResponse::error(&format!("stderr pipe: {e}"))),
+                    };
+                    h_stderr = stderr_write.get();
+                    capture_child_ends.push(stderr_write);
+                    Some(stderr_read)
+                };
 
                 capture_child_ends.push(stdin_read);
                 capture_child_ends.push(stdout_write);
-                capture_child_ends.push(stderr_write);
                 captured_stdin_write = Some(stdin_write);
                 capture_reads = Some((stdout_read, stderr_read));
             } else {
@@ -1097,7 +1125,7 @@ impl BaseContainerRunner {
         capture_child_ends.clear();
 
         let (stdout_read, stderr_read) = match capture_reads {
-            Some((out, err)) => (Some(out), Some(err)),
+            Some((out, err)) => (Some(out), err),
             None => (None, None),
         };
 
@@ -1361,10 +1389,7 @@ impl SandboxBackend for BaseContainerRunner {
         validate_common(request)?;
         self.validate(request)?;
 
-        // Pipes → capture pipes the caller drives; Inherit → the child inherits
-        // the binary's own std handles / console (a TTY when the binary has one).
-        let capture = stdio == StdioMode::Pipes;
-        let child = self.spawn_base(request, logger, capture)?;
+        let child = self.spawn_base(request, logger, stdio)?;
         Ok(Box::new(BaseContainerSandboxProcess::from_child(
             child, logger,
         )))

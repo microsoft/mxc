@@ -853,6 +853,9 @@ How `spawnWithExtendedOptions` connects the workload's standard streams.
 export type SpawnStdio = 'pipes' | 'inherit';
 ```
 
+Node V1 does not expose the merged-output pipe mode available in the Rust and
+.NET SDKs and the C ABI. Use `'pipes'` for separate standard streams or
+`'inherit'` for the calling process's streams.
 
 ## `@microsoft/mxc-sdk/v1::SpawnExtendedOptions`
 

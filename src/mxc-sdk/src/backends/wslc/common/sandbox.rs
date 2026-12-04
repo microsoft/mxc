@@ -74,6 +74,11 @@ impl SandboxBackend for WSLContainerRunner {
                 "WSLC does not support caller-controlled PTY spawning",
             ));
         }
+        if stdio == StdioMode::MergedPipes {
+            return Err(ScriptResponse::rejected(
+                "WSLC does not support merged-stdio spawning",
+            ));
+        }
         // The run-to-completion path gets these through `ScriptRunner::run`;
         // the streaming path bypasses that, so — like every other
         // `SandboxBackend` — apply them here. Beyond rejecting an empty

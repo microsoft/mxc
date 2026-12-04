@@ -190,6 +190,11 @@ impl SandboxBackend for SeatbeltScriptRunner {
         logger: &mut Logger,
         stdio: StdioMode,
     ) -> Result<Box<dyn SandboxProcess>, ScriptResponse> {
+        if stdio == StdioMode::MergedPipes {
+            return Err(ScriptResponse::rejected(
+                "Seatbelt does not support merged-stdio spawning",
+            ));
+        }
         let caller_stdio = crate::mxc_common::sandbox_process::open_caller_stdio();
         validate_common(request)?;
         self.validate(request)?;
@@ -326,6 +331,7 @@ fn spawn_exec(
             );
         }
         StdioMode::Pty(_) => {}
+        StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
     }
 
     let mut child = match command.spawn() {
@@ -342,6 +348,7 @@ fn spawn_exec(
         StdioMode::Pipes => (child.stdin.take(), child.stdout.take(), child.stderr.take()),
         StdioMode::Inherit => (None, None, None),
         StdioMode::Pty(_) => (None, None, None),
+        StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
     };
 
     // Wrap the pipe reads so the caller can abandon a stream a backgrounded

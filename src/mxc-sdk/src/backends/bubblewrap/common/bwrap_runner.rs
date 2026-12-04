@@ -125,6 +125,11 @@ impl SandboxBackend for BubblewrapScriptRunner {
         logger: &mut Logger,
         stdio: StdioMode,
     ) -> Result<Box<dyn SandboxProcess>, ScriptResponse> {
+        if stdio == StdioMode::MergedPipes {
+            return Err(ScriptResponse::rejected(
+                "Bubblewrap does not support merged-stdio spawning",
+            ));
+        }
         let caller_stdio = crate::mxc_common::sandbox_process::open_caller_stdio();
         validate_common(request)?;
         let launch = self.validate_prepared(request)?;
@@ -779,6 +784,7 @@ impl BubblewrapScriptRunner {
                 );
                 None
             }
+            StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
             StdioMode::Pty(size) => match LivePty::attach(
                 &mut command,
                 UnixPtySize {
@@ -903,6 +909,7 @@ impl BubblewrapScriptRunner {
             StdioMode::Pipes => (child.stdin.take(), child.stdout.take(), child.stderr.take()),
             StdioMode::Inherit => (None, None, None),
             StdioMode::Pty(_) => (None, None, None),
+            StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
         };
         // Wrap the pipe reads so the caller can abandon a stream a backgrounded
         // descendant is holding open (see `SandboxProcess::stdout_closer`)
