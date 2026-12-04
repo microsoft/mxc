@@ -320,7 +320,7 @@ try {
     $public = $pipeline.Substring($publicStart, $internalStart - $publicStart)
     $internal = $pipeline.Substring($internalStart)
     foreach ($target in @(
-        @{ Text = $public; Task = 'EsrpRelease@14'; Sdk = 'nuget-release/sdk'; Nvx = 'nuget-release/nvx' }
+        @{ Text = $public; Task = 'EsrpRelease@12'; Sdk = 'nuget-release/sdk'; Nvx = 'nuget-release/nvx' }
         @{ Text = $internal; Task = '1ES.PublishNuget@1'; Sdk = 'NuGetPackagePath_sdk'; Nvx = 'NuGetPackagePath_nvx' }
     )) {
         $sdkCondition = $target.Text.IndexOf("`${{ if containsValue(parameters.nugetPackages, 'publish-sdk') }}")
