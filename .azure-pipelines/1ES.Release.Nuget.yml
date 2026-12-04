@@ -99,7 +99,7 @@ extends:
 
         - ${{ if eq(parameters.publishTarget, 'NuGet.org') }}:
           - ${{ if containsValue(parameters.nugetPackages, 'publish-sdk') }}:
-            - task: EsrpRelease@12
+            - task: EsrpRelease@14
               displayName: Publish SDK package to NuGet.org
               inputs:
                 connectedservicename: $(serviceName)
@@ -120,7 +120,7 @@ extends:
                 mainpublisher: ESRPRELPACMAN
                 domaintenantid: $(tenantId)
           - ${{ if containsValue(parameters.nugetPackages, 'publish-nvx-runtime') }}:
-            - task: EsrpRelease@12
+            - task: EsrpRelease@14
               displayName: Publish NVX runtime package to NuGet.org
               inputs:
                 connectedservicename: $(serviceName)
