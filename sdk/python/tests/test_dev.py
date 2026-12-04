@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import replace
 
 import pytest
@@ -136,6 +137,60 @@ def test_dev_preserves_original_json_and_separate_authorization(monkeypatch):
     assert calls[1][0] == (value, True)
     with pytest.raises(MxcError):
         dev.start_container_json('{"version":"1.0.0","phase":"exec"}')
+
+
+def test_dev_merged_stdio_preserves_request_text_and_authorization(monkeypatch):
+    value = '\n {"version":"1.1.0-alpha","process":{"commandLine":"x"}} \n'
+    calls = []
+    monkeypatch.setattr(dev, "_spawn", lambda *args, **kwargs: calls.append((args, kwargs)))
+    dev.spawn_with_extended_options_json(
+        value,
+        dev.SpawnExtendedJsonOptions(experimental=True, stdio="merged_pipes"),
+    )
+    assert calls == [((value, True), {"timeout_ms": None, "stdio": "merged_pipes"})]
+
+
+@pytest.mark.native
+def test_dev_merged_stdio_preserves_native_authorization_precedence():
+    value = json.dumps(
+        {
+            "version": "1.1.0-alpha",
+            "containment": "microvm",
+            "microvm": {"image": "mcr.microsoft.com/azurelinux/base/core:3.0"},
+            "process": {"commandLine": "must-not-run"},
+        }
+    )
+    with pytest.raises(MxcError) as error:
+        dev.spawn_with_extended_options_json(
+            value,
+            dev.SpawnExtendedJsonOptions(stdio="merged_pipes"),
+        )
+    assert error.value.code == ErrorCode.BACKEND_UNAVAILABLE
+
+
+@pytest.mark.native
+@pytest.mark.functional
+@pytest.mark.skipif(os.name != "nt", reason="ProcessContainer-only merged output")
+def test_dev_merged_stdio_returns_one_ordered_output_pipe(host_command):
+    value = prepare(
+        ContainerRequest(
+            command=host_command("echo dev-out & echo dev-err 1>&2 & exit /b 8"),
+            timeout_ms=10000,
+        )
+    )
+    with dev.spawn_with_extended_options_json(
+        value,
+        dev.SpawnExtendedJsonOptions(stdio="merged_pipes"),
+    ) as process:
+        output = process.standard_output
+        assert output is not None
+        assert process.standard_error is None
+        assert [line.strip() for line in output.read().decode().splitlines() if line.strip()] == [
+            "dev-out",
+            "dev-err",
+        ]
+        result = process.wait()
+        assert result.exit_code == 8 and not result.timed_out
 
 
 def test_dev_captured_creation_uses_native_completion_without_rewriting(monkeypatch):

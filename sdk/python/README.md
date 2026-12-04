@@ -198,6 +198,10 @@ Dev exposes captured/streaming/inherited/PTY creation, existing-container
 execution, lifecycle operations, and their validation operations. Request text
 is passed unchanged to native validation. Lifecycle/validation methods return
 the complete response JSON. Async counterparts live in `mxc.v1.dev.aio`.
+Extended Dev creation accepts `SpawnExtendedJsonOptions(stdio="merged_pipes")`
+on ProcessContainer, with the same combined-output ownership as typed creation.
+Experimental authorization remains independent and is checked natively before
+backend stdio support.
 
 Dev create-and-run capture uses native run-to-completion semantics, including
 backend capture limits. Cancelling its async call waits for native completion

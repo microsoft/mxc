@@ -19,7 +19,7 @@ class PtyJsonOptions:
 @dataclass(frozen=True, kw_only=True)
 class SpawnExtendedJsonOptions:
     experimental: bool = False
-    stdio: Literal["pipes", "inherit"] = "pipes"
+    stdio: Literal["pipes", "inherit", "merged_pipes"] = "pipes"
 
 
 @dataclass(frozen=True, kw_only=True)
