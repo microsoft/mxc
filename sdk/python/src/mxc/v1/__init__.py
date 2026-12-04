@@ -1,10 +1,36 @@
 """Supported V1 Python SDK entry point."""
 
+from .._lifecycle_types import (
+    ContainerId as ContainerId,
+    DeprovisionOptions as DeprovisionOptions,
+    DirectionalNetworkPolicy as DirectionalNetworkPolicy,
+    ExecutionRequest as ExecutionRequest,
+    IsolationSessionEgress as IsolationSessionEgress,
+    IsolationSessionIngress as IsolationSessionIngress,
+    IsolationSessionNetwork as IsolationSessionNetwork,
+    IsolationSessionProvisionMetadata as IsolationSessionProvisionMetadata,
+    IsolationSessionProvisionRequest as IsolationSessionProvisionRequest,
+    LifecycleResult as LifecycleResult,
+    ProcessNetworkConfig as ProcessNetworkConfig,
+    ProvisionOptions as ProvisionOptions,
+    ProvisionRequest as ProvisionRequest,
+    ProvisionResult as ProvisionResult,
+    PtySize as PtySize,
+    RunInContainerOptions as RunInContainerOptions,
+    SpawnInContainerOptions as SpawnInContainerOptions,
+    SpawnInContainerWithPtyOptions as SpawnInContainerWithPtyOptions,
+    SpawnWithPtyOptions as SpawnWithPtyOptions,
+    StartOptions as StartOptions,
+    StopOptions as StopOptions,
+    ValidationResult as ValidationResult,
+    WslcProvisionRequest as WslcProvisionRequest,
+)
 from .._process import (
     MxcProcess as MxcProcess,
     ReadStream as ReadStream,
     WriteStream as WriteStream,
 )
+from .._pty import MxcPtyProcess as MxcPtyProcess
 from .._types import (
     BaseProcessUiConfig as BaseProcessUiConfig,
     Bubblewrap as Bubblewrap,
@@ -51,6 +77,21 @@ from .execution import (
     run as run,
     spawn as spawn,
     spawn_with_extended_options as spawn_with_extended_options,
+    spawn_with_pty as spawn_with_pty,
+)
+from .lifecycle import (
+    deprovision_container as deprovision_container,
+    provision_container as provision_container,
+    run_in_container as run_in_container,
+    spawn_in_container as spawn_in_container,
+    spawn_in_container_with_pty as spawn_in_container_with_pty,
+    start_container as start_container,
+    stop_container as stop_container,
+    validate_deprovision as validate_deprovision,
+    validate_process as validate_process,
+    validate_provision as validate_provision,
+    validate_start as validate_start,
+    validate_stop as validate_stop,
 )
 from .platform import (
     AvailableBackend as AvailableBackend,

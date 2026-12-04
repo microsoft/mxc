@@ -98,6 +98,63 @@ If cancellation rollback fails, the cancellation exception is chained to
 `mxc.v1.errors.MxcCleanupError`; its `recovery_result` preserves the completed
 operation's result so the caller can retry cleanup.
 
+## Container lifecycle operations
+
+```python
+from mxc.v1 import (
+    ExecutionRequest,
+    WslcProvisionRequest,
+    provision_container,
+    start_container,
+    run_in_container,
+    stop_container,
+    deprovision_container,
+)
+
+container = provision_container(WslcProvisionRequest(image="alpine:latest"))
+try:
+    start_container(container.container_id)
+    try:
+        print(
+            run_in_container(
+                container.container_id,
+                ExecutionRequest(command="echo hello", timeout_ms=10_000),
+            ).stdout
+        )
+    finally:
+        stop_container(container.container_id)
+finally:
+    deprovision_container(container.container_id)
+```
+
+Isolated WSLC provisioning requires a warmed image store or a local image tar.
+Unrestricted directional networking can instead permit image download; see the
+[WSLC guide](../../docs/backends/wslc/wsl-container-getting-started.md).
+`IsolationSessionProvisionRequest` requires an explicit
+`IsolationSessionNetwork` (unrestricted egress, ingress, and host loopback).
+Host support and backend build features are required.
+
+`validate_provision`, `validate_start`, `validate_process`, `validate_stop`,
+and `validate_deprovision` return warnings without performing their operation.
+Validation is advisory, not a reservation. The `aio` module supplies awaitable
+lifecycle operations. Cancellation waits for native completion; a newly
+provisioned container is deprovisioned if cancellation would lose its ID.
+Other lifecycle cancellations can leave the requested native transition
+completed, so the caller still owns recovery with its known ID.
+
+## Interactive terminals
+
+`spawn_with_pty` and `spawn_in_container_with_pty` return `MxcPtyProcess` with
+binary input/output and `resize(rows, columns)`. Options take `PtySize` (24 by
+80 by default, dimensions 1 through 32767). Drain output concurrently with
+input and waiting; macOS can block workload exit until terminal output is read.
+
+Native create-and-run PTYs support Bubblewrap, LXC, Seatbelt direct execution,
+and IsolationSession. Existing-container PTYs support IsolationSession only.
+Python does not add Node's executor-backed ProcessContainer PTY exception.
+Unsupported combinations fail explicitly. Seatbelt PTY rejects `gui_access`.
+Async equivalents return `AsyncMxcPtyProcess`.
+
 ## Building from a checkout
 
 Build `mxc_ffi` with the pinned Rust toolchain from `src`, then from the

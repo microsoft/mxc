@@ -1,5 +1,7 @@
+from .._lifecycle_types import SpawnWithPtyOptions
 from .._models import model
 from .._process import MxcProcess, capture, spawn_json
+from .._pty import MxcPtyProcess, spawn_pty_json
 from .._requests import prepare
 from .._types import (
     ContainerRequest,
@@ -33,4 +35,17 @@ def spawn_with_extended_options(
         prepare(request, selected.telemetry),
         timeout_ms=request.timeout_ms,
         stdio=selected.stdio,
+    )
+
+
+def spawn_with_pty(
+    request: ContainerRequest,
+    options: SpawnWithPtyOptions | None = None,
+) -> MxcPtyProcess:
+    selected = options if options is not None else SpawnWithPtyOptions()
+    model(selected, SpawnWithPtyOptions)
+    return spawn_pty_json(
+        prepare(request, selected.telemetry),
+        selected.size,
+        timeout_ms=request.timeout_ms,
     )

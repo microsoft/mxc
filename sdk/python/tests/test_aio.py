@@ -147,6 +147,86 @@ async def test_async_duplex_streams_progress_with_a_single_operation_worker(
             assert (await process.wait()).exit_code == 0
 
 
+async def test_cancelled_provision_deprovisions_the_returned_identity(monkeypatch):
+    from mxc.v1 import ContainerId, ProvisionResult, WslcProvisionRequest, lifecycle
+
+    entered, release = threading.Event(), threading.Event()
+    identities = []
+    identity = ContainerId("wslc:cancelled-provision")
+
+    def provision(*args):
+        entered.set()
+        assert release.wait(5)
+        return ProvisionResult(identity)
+
+    monkeypatch.setattr(lifecycle, "provision_container", provision)
+    monkeypatch.setattr(lifecycle, "deprovision_container", identities.append)
+    task = asyncio.create_task(aio.provision_container(WslcProvisionRequest()))
+    assert await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert identities == [identity]
+
+
+async def test_lifecycle_cleanup_progresses_with_occupied_operation_workers(monkeypatch):
+    import mxc._async as implementation
+    from mxc.v1 import ContainerId, LifecycleResult, lifecycle
+
+    identity = ContainerId("wslc:cleanup")
+    released = threading.Event()
+    calls = []
+    monkeypatch.setattr(
+        lifecycle,
+        "stop_container",
+        lambda value, options: (calls.append(("stop", value)), LifecycleResult())[1],
+    )
+    monkeypatch.setattr(
+        lifecycle,
+        "deprovision_container",
+        lambda value, options: (calls.append(("deprovision", value)), LifecycleResult())[1],
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(implementation, "_IO", executor)
+        occupied = executor.submit(released.wait, 10)
+        try:
+            await asyncio.wait_for(aio.stop_container(identity), 2)
+            await asyncio.wait_for(aio.deprovision_container(identity), 2)
+        finally:
+            released.set()
+            occupied.result(timeout=5)
+    assert calls == [("stop", identity), ("deprovision", identity)]
+
+
+async def test_failed_cancelled_provision_retains_identity_for_recovery(monkeypatch):
+    from mxc.v1 import ContainerId, ProvisionResult, WslcProvisionRequest, lifecycle
+    from mxc.v1.errors import MxcCleanupError
+
+    entered, release = threading.Event(), threading.Event()
+    identity = ContainerId("wslc:retry-cleanup")
+
+    def provision(*args):
+        entered.set()
+        assert release.wait(5)
+        return ProvisionResult(identity)
+
+    def deprovision(value):
+        raise OSError("forced deprovision failure")
+
+    monkeypatch.setattr(lifecycle, "provision_container", provision)
+    monkeypatch.setattr(lifecycle, "deprovision_container", deprovision)
+    task = asyncio.create_task(aio.provision_container(WslcProvisionRequest()))
+    assert await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError) as error:
+        await task
+    failure = error.value.__cause__
+    assert isinstance(failure, MxcCleanupError)
+    assert failure.recovery_result.container_id == identity
+
+
 @pytest.mark.native
 @pytest.mark.functional
 @pytest.mark.parametrize("cancel_operation", ["write", "close"])

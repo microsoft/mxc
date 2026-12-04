@@ -7,6 +7,7 @@ from typing import Self
 
 from ._errors import MxcCleanupError
 from ._process import MxcProcess, ReadStream, WriteStream, capture
+from ._pty import MxcPtyProcess
 from ._types import ExecutionMetadata, ExecutionResult, WaitResult
 
 _IO = ThreadPoolExecutor(thread_name_prefix="mxc-io")
@@ -217,6 +218,15 @@ class AsyncMxcProcess:
                     "MXC operation and cleanup failed", [exc, cleanup]
                 ) from None
             raise
+
+
+class AsyncMxcPtyProcess(AsyncMxcProcess):
+    def __init__(self, process: MxcPtyProcess) -> None:
+        super().__init__(process)
+        self._pty = process
+
+    async def resize(self, rows: int, columns: int) -> None:
+        await control(lambda: self._pty.resize(rows, columns))
 
 
 async def capture_async(process: MxcProcess) -> ExecutionResult:

@@ -2,10 +2,28 @@
 
 from .._async import (
     AsyncMxcProcess as AsyncMxcProcess,
+    AsyncMxcPtyProcess as AsyncMxcPtyProcess,
     AsyncReadStream as AsyncReadStream,
     AsyncWriteStream as AsyncWriteStream,
     capture_async,
+    control,
     owned_call,
+)
+from .._lifecycle_types import (
+    ContainerId,
+    DeprovisionOptions,
+    ExecutionRequest,
+    LifecycleResult,
+    ProvisionOptions,
+    ProvisionRequest,
+    ProvisionResult,
+    RunInContainerOptions,
+    SpawnInContainerOptions,
+    SpawnInContainerWithPtyOptions,
+    SpawnWithPtyOptions,
+    StartOptions,
+    StopOptions,
+    ValidationResult,
 )
 from .._models import model
 from .._process import MxcProcess
@@ -16,7 +34,12 @@ from .._types import (
     SpawnExtendedOptions,
     SpawnOptions,
 )
-from .execution import spawn as _spawn, spawn_with_extended_options as _spawn_extended
+from . import lifecycle as _lifecycle
+from .execution import (
+    spawn as _spawn,
+    spawn_with_extended_options as _spawn_extended,
+    spawn_with_pty as _spawn_pty,
+)
 
 
 async def spawn(
@@ -43,3 +66,124 @@ async def run(request: ContainerRequest, options: RunOptions | None = None) -> E
         MxcProcess.close,
     )
     return await capture_async(process)
+
+
+async def spawn_with_pty(
+    request: ContainerRequest,
+    options: SpawnWithPtyOptions | None = None,
+) -> AsyncMxcPtyProcess:
+    process = await owned_call(lambda: _spawn_pty(request, options), MxcProcess.close)
+    return AsyncMxcPtyProcess(process)
+
+
+async def provision_container(
+    request: ProvisionRequest,
+    options: ProvisionOptions | None = None,
+) -> ProvisionResult:
+    return await owned_call(
+        lambda: _lifecycle.provision_container(request, options),
+        lambda value: _lifecycle.deprovision_container(value.container_id),
+    )
+
+
+async def start_container(
+    container_id: ContainerId,
+    options: StartOptions | None = None,
+) -> LifecycleResult:
+    return await owned_call(
+        lambda: _lifecycle.start_container(container_id, options), lambda _: None
+    )
+
+
+async def stop_container(
+    container_id: ContainerId,
+    options: StopOptions | None = None,
+) -> LifecycleResult:
+    return await control(lambda: _lifecycle.stop_container(container_id, options))
+
+
+async def deprovision_container(
+    container_id: ContainerId,
+    options: DeprovisionOptions | None = None,
+) -> LifecycleResult:
+    return await control(lambda: _lifecycle.deprovision_container(container_id, options))
+
+
+async def spawn_in_container(
+    container_id: ContainerId,
+    request: ExecutionRequest,
+    options: SpawnInContainerOptions | None = None,
+) -> AsyncMxcProcess:
+    process = await owned_call(
+        lambda: _lifecycle.spawn_in_container(container_id, request, options),
+        MxcProcess.close,
+    )
+    return AsyncMxcProcess(process)
+
+
+async def run_in_container(
+    container_id: ContainerId,
+    request: ExecutionRequest,
+    options: RunInContainerOptions | None = None,
+) -> ExecutionResult:
+    process = await owned_call(
+        lambda: _lifecycle._spawn_for_run(container_id, request, options),
+        MxcProcess.close,
+    )
+    return await capture_async(process)
+
+
+async def spawn_in_container_with_pty(
+    container_id: ContainerId,
+    request: ExecutionRequest,
+    options: SpawnInContainerWithPtyOptions | None = None,
+) -> AsyncMxcPtyProcess:
+    process = await owned_call(
+        lambda: _lifecycle.spawn_in_container_with_pty(container_id, request, options),
+        MxcProcess.close,
+    )
+    return AsyncMxcPtyProcess(process)
+
+
+async def validate_provision(
+    request: ProvisionRequest,
+    options: ProvisionOptions | None = None,
+) -> ValidationResult:
+    return await owned_call(lambda: _lifecycle.validate_provision(request, options), lambda _: None)
+
+
+async def validate_start(
+    container_id: ContainerId,
+    options: StartOptions | None = None,
+) -> ValidationResult:
+    return await owned_call(
+        lambda: _lifecycle.validate_start(container_id, options), lambda _: None
+    )
+
+
+async def validate_stop(
+    container_id: ContainerId,
+    options: StopOptions | None = None,
+) -> ValidationResult:
+    return await owned_call(lambda: _lifecycle.validate_stop(container_id, options), lambda _: None)
+
+
+async def validate_deprovision(
+    container_id: ContainerId,
+    options: DeprovisionOptions | None = None,
+) -> ValidationResult:
+    return await owned_call(
+        lambda: _lifecycle.validate_deprovision(container_id, options),
+        lambda _: None,
+    )
+
+
+async def validate_process(
+    container_id: ContainerId,
+    request: ExecutionRequest,
+    options: SpawnInContainerOptions | None = None,
+) -> ValidationResult:
+    return await owned_call(
+        lambda: _lifecycle.validate_process(container_id, request, options),
+        lambda _: None,
+    )

@@ -466,6 +466,7 @@ def spawn_json(
     stdio: str = "pipes",
     symbol: str | None = None,
     arguments: tuple[object, ...] | None = None,
+    process_type: type[MxcProcess] = MxcProcess,
 ) -> MxcProcess:
     runtime = native()
     handle, detail = C.c_void_p(), ErrorDetail()
@@ -491,7 +492,7 @@ def spawn_json(
             raise runtime.error(status, detail)
         if not handle.value:
             raise MxcError(ErrorCode.BACKEND_ERROR, "Native spawn returned a null success handle")
-        return MxcProcess(runtime, handle.value, timeout_ms)
+        return process_type(runtime, handle.value, timeout_ms)
     finally:
         runtime.function("mxc_error_detail_free")(C.byref(detail))
 
