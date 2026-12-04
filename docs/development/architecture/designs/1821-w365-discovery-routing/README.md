@@ -114,7 +114,22 @@ Preflight storage before discovery. Save versioned, bounded per-user records key
 containing the service-provided full CP URL and validated checkout `computerUrl`, never credentials or responses.
 
 Use locks, atomic writes, owner/link checks and exact identity/destination validation.
-Validate HTTPS destinations and reject embedded credentials, authentication query parameters and fragments.
+Graph is the trust source for `poolUrl`: accept it only from the matching pool resource
+fetched over verified TLS from the selected fixed Graph origin (`graph.microsoft.com` or
+`canary.graph.microsoft.com`). Graph tokens and pagination stay on that origin.
+The selected checkout service supplies the trusted `computerUrl` for that checkout.
+CP and DP origins may differ; send each operation's caller-supplied token only to its
+validated destination, and never follow redirects.
+
+Validate returned URLs locally before use or saving: require HTTPS port 443 and a valid
+DNS hostname; reject embedded credentials, authentication query parameters and fragments.
+These are safety/format checks, not independent proof of W365 ownership: trust comes
+from Graph and the selected checkout service, not a hostname pattern inferred from examples.
+On every record load, repeat ownership/link, identity and URL checks before attaching credentials.
+Protected storage preserves the previously established routing trust; a saved source label
+alone does not prove provenance. Do not query Graph again to validate a saved destination.
+This supersedes #1615's prohibition on connecting to service-returned URLs; its prohibition
+on unrelated-origin credential forwarding remains.
 Different paths/queries are conflicting destinations.
 Missing, corrupt, foreign or conflicting records fail explicitly.
 Credentials remain caller-supplied for every operation and are never saved.
