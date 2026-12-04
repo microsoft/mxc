@@ -43,6 +43,43 @@ The existing consent-management APIs and CLI remain available and continue to re
 
 Internal requests without source-contract attribution retain their existing optional behavior: collection requires request opt-in, current MXC consent, provider availability, and a permitting `REG_DWORD` value `AllowTelemetry` under `HKLM\SOFTWARE\Policies\Mxc`. An absent value imposes no restriction; only value `3` explicitly permits collection. Other values, wrong types, and read failures block that optional path. None of these settings controls Required events. JSON version validation is unchanged.
 
+## Local launch diagnostics
+
+The Rust prototype options `SpawnExtendedOptions.launch_correlation_id` and
+`SpawnExtendedOptions.launch_trace_context` enable
+local Windows BaseContainer attribution. It does not change the Required
+event inventory or join the Microsoft telemetry routing group.
+
+The separate TraceLogging provider `Microsoft.MXC.LaunchDiagnostics` emits
+`MXC.ProcessLaunch` (keyword `0x1`, informational level) with:
+
+| Field | Meaning |
+|---|---|
+| `CorrelationId` | Caller-supplied UUID in canonical text form, or empty when absent. |
+| `TraceId`, `SpanId` | Actual caller OpenTelemetry span from `launch_trace_context`, as 32/16 lowercase hex digits; empty when absent. |
+| `CallerPid`, `CallerProcessName` | Host process ID and executable filename. |
+| `ProcessId`, `ProcessName` | Actual sandbox root process ID and executable filename. |
+| `ProcessCreationTime` | Child creation time as Windows FILETIME (100 ns ticks since 1601 UTC). |
+| `SandboxKind` | `BaseContainer`. |
+| `Phase` | `BeforeResume`: created and assigned to its job, not yet executing. |
+
+The provider is registered only during the synchronous event write and is
+unregistered before returning to the host. A collector must already be running.
+Registration, identity queries, or event-write failures reject the opted-in
+launch and clean up its suspended child. ETW collection is not guaranteed by
+a successful write: verify collector loss statistics and the recorded event.
+A subsequent resume failure can still prevent the child from executing.
+
+Collect this provider together with `Microsoft-Windows-Kernel-File` to join
+real file access by `ProcessId`. Use the creation time and trace timestamps to
+exclude PID reuse. File tracing requires suitable ETW permissions, normally an
+elevated collector; traces can contain sensitive local filenames and should
+remain local. Existing launches with neither a correlation ID nor trace context
+do not use this provider. Trace/span IDs must both be nonzero; unsupported
+backends reject supplied launch diagnostics. These IDs are not synthesized by
+MXC and do not enter policy serialization or hashing. Kernel-file events do not
+carry them; join those events through the attributed process identity.
+
 ## See also
 
 - [Telemetry architecture](development/architecture/telemetry.md)

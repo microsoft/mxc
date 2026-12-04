@@ -1704,6 +1704,8 @@ fn normalize_common_request_ir(
     Ok(ExecutionRequest {
         source_contract: Some(source_contract),
         requested_sandbox_kind: Some(requested_sandbox_kind(cfg.containment.as_ref())),
+        launch_correlation_id: None,
+        launch_trace_context: None,
         container_id,
         env,
         inherit_default_env,

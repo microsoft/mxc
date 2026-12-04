@@ -794,8 +794,27 @@ from `Default::default()` and assign fields rather than using a struct literal.
 pub struct SpawnExtendedOptions {
   pub telemetry: Option<TelemetryConfig>,
   pub stdio: SpawnStdio,
+  pub launch_correlation_id: Option<uuid::Uuid>,
+  pub launch_trace_context: Option<LaunchTraceContext>,
+}
+
+pub struct LaunchTraceContext {
+  pub trace_id: uuid::Uuid,
+  pub span_id: u64,
 }
 ```
+
+The prototype `launch_correlation_id` control is Rust-only and requires Windows
+BaseContainer. It attributes the actual suspended child through the local
+`Microsoft.MXC.LaunchDiagnostics` ETW provider before the child is resumed.
+`None` preserves existing behavior. This is not a request JSON field or a
+product telemetry control; other backends reject a supplied identifier.
+
+`launch_trace_context` optionally supplies the caller's actual OpenTelemetry
+TraceId and SpanId. Both must be nonzero. `trace_id` uses the 16 TraceId bytes
+without UUID byte swapping; `span_id` uses big-endian numeric order. ETW formats
+them as 32 and 16 lowercase hex digits. These invocation controls are Rust-only;
+neither is serialized or included in policy identity.
 
 
 ## `mxc_sdk::v1::StartOptions`

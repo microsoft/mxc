@@ -968,6 +968,12 @@ pub struct ExecutionRequest {
     /// Caller-requested containment kind, independent of telemetry preferences.
     #[serde(skip)]
     pub requested_sandbox_kind: Option<&'static str>,
+    /// Optional caller attribution for local launch diagnostics, never policy JSON.
+    #[serde(skip)]
+    pub launch_correlation_id: Option<uuid::Uuid>,
+    /// Caller span for local launch diagnostics, never policy JSON.
+    #[serde(skip)]
+    pub launch_trace_context: Option<crate::options::LaunchTraceContext>,
     /// Externally assigned container identifier.
     pub container_id: String,
     /// Environment variables as "KEY=VALUE" strings (from `process.env`).

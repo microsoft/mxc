@@ -79,6 +79,23 @@ directional policy. For existing-container execution, `ExecutionRequest.network`
 is a runtime-only `ProcessNetworkPolicy`; it cannot change provision-time
 policy.
 
+## Local launch diagnostics
+
+For local Windows BaseContainer launch diagnostics, use
+`v1::spawn_with_extended_options` and set
+`SpawnExtendedOptions.launch_correlation_id` to a caller-generated `uuid::Uuid`.
+The prototype emits `MXC.ProcessLaunch` through
+`Microsoft.MXC.LaunchDiagnostics`, separately from product telemetry. The event
+contains the caller PID/name, child PID/name, child creation time, sandbox kind,
+and correlation ID, and is written before the suspended child is resumed.
+The default `None` leaves launches unchanged; other backends reject this option.
+This invocation control is currently Rust-only, not a JSON/.NET/Node SDK field.
+To correlate an actual OpenTelemetry tool invocation, also pass
+`SpawnExtendedOptions.launch_trace_context` with its nonzero TraceId/SpanId.
+The event emits canonical `TraceId`/`SpanId` hex strings, or empty fields when
+context is absent; MXC does not generate replacement tracing IDs.
+See [local launch diagnostics](../../docs/telemetry.md#local-launch-diagnostics).
+
 ## Lifecycle API
 
 Typed lifecycle operations are available under `v1`. `ProvisionRequest`

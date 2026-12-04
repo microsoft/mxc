@@ -238,8 +238,8 @@ pub mod v1 {
     #[cfg(target_os = "windows")]
     pub use crate::mxc_engine::{ProbeFacts, ProbeOutput, UiCapabilitySupport};
     pub use crate::options::{
-        DeprovisionOptions, ProvisionOptions, RunInContainerOptions, RunOptions,
-        SpawnExtendedOptions, SpawnInContainerOptions, SpawnInContainerWithPtyOptions,
+        DeprovisionOptions, LaunchTraceContext, ProvisionOptions, RunInContainerOptions,
+        RunOptions, SpawnExtendedOptions, SpawnInContainerOptions, SpawnInContainerWithPtyOptions,
         SpawnOptions, SpawnStdio, SpawnWithPtyOptions, StartOptions, StopOptions, TelemetryConfig,
     };
 
@@ -353,7 +353,28 @@ pub mod v1 {
         request: ContainerRequest,
         options: SpawnExtendedOptions,
     ) -> Result<MxcProcess, Error> {
-        let prepared = crate::policy::prepare_creation_request(&request, options.telemetry)?;
+        let mut prepared = crate::policy::prepare_creation_request(&request, options.telemetry)?;
+        if (options.launch_correlation_id.is_some() || options.launch_trace_context.is_some())
+            && (!cfg!(target_os = "windows")
+                || prepared.inner.containment
+                    != crate::mxc_common::models::ContainmentBackend::ProcessContainer)
+        {
+            return Err(Error::new(
+                ErrorCode::UnsupportedContainment,
+                "launch diagnostics require Windows BaseContainer",
+            ));
+        }
+        prepared.inner.launch_correlation_id = options.launch_correlation_id;
+        if options
+            .launch_trace_context
+            .is_some_and(|context| context.trace_id.is_nil() || context.span_id == 0)
+        {
+            return Err(Error::new(
+                ErrorCode::MalformedRequest,
+                "launch trace and span IDs must be nonzero",
+            ));
+        }
+        prepared.inner.launch_trace_context = options.launch_trace_context;
         match options.stdio {
             SpawnStdio::Pipes => crate::mxc_engine::spawn_execution_request(&prepared.inner, true),
             SpawnStdio::Inherit => crate::mxc_engine::spawn_with_inherited_stdio(&prepared.inner),

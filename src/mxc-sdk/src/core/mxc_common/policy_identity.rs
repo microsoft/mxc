@@ -44,6 +44,8 @@
 //! | `experimental_enabled` | Authorizes selecting an experimental backend; it does not change the selected backend's enforcement. |
 //! | `source_contract` | Contract attribution used only for diagnostics and telemetry. |
 //! | `requested_sandbox_kind` | Caller-requested containment used only for telemetry attribution. |
+//! | `launch_correlation_id` | Caller attribution for local launch diagnostics, not enforcement. |
+//! | `launch_trace_context` | Caller OpenTelemetry span for local launch diagnostics, not enforcement. |
 //!
 //! WSLC and Windows Sandbox configuration is hashed at the `wslc` and
 //! `windowsSandbox` root keys.
@@ -247,6 +249,9 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         source_contract: _excluded_source_contract,
         // Requested containment is telemetry attribution, not the resolved policy.
         requested_sandbox_kind: _excluded_requested_sandbox_kind,
+        // Local launch attribution must not change policy identity.
+        launch_correlation_id: _excluded_launch_correlation_id,
+        launch_trace_context: _excluded_launch_trace_context,
         container_id,
         working_directory,
         script_timeout,
@@ -786,6 +791,12 @@ mod tests {
     fn telemetry_settings_do_not_change_the_hash() {
         let baseline = policy_hash(&request());
         let mut changed = request();
+        changed.launch_correlation_id = Some(uuid::Uuid::new_v4());
+        changed.launch_trace_context = Some(crate::options::LaunchTraceContext {
+            trace_id: uuid::Uuid::new_v4(),
+            span_id: 1,
+        });
+        assert_eq!(baseline, policy_hash(&changed));
         changed.requested_sandbox_kind = Some("process");
         assert_eq!(baseline, policy_hash(&changed));
         changed.telemetry = Some(crate::mxc_common::models::TelemetryConfig {

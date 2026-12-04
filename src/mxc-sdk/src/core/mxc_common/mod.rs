@@ -62,6 +62,8 @@ pub mod diagnostic;
 #[cfg(target_os = "windows")]
 pub mod filesystem_security;
 #[cfg(target_os = "windows")]
+pub(crate) mod launch_event;
+#[cfg(target_os = "windows")]
 pub mod process_util;
 #[cfg(target_os = "windows")]
 pub mod string_util;

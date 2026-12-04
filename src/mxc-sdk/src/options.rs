@@ -41,6 +41,15 @@ pub enum SpawnStdio {
     Inherit,
 }
 
+/// The caller's OpenTelemetry span, independent of sandbox policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchTraceContext {
+    /// OpenTelemetry TraceId, using the UUID's 16 bytes without UUID byte swapping.
+    pub trace_id: uuid::Uuid,
+    /// OpenTelemetry SpanId in big-endian numeric order.
+    pub span_id: u64,
+}
+
 /// Invocation controls for spawn_with_extended_options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -48,6 +57,14 @@ pub struct SpawnExtendedOptions {
     /// Per-invocation telemetry opt-in, subject to consent and policy.
     pub telemetry: Option<TelemetryConfig>,
     pub stdio: SpawnStdio,
+    /// Caller-generated identifier for local Windows BaseContainer launch ETW.
+    ///
+    /// This prototype control is independent of product telemetry and is not
+    /// serialized into sandbox policy. Other backends reject it.
+    pub launch_correlation_id: Option<uuid::Uuid>,
+    /// Actual caller span for local Windows BaseContainer launch ETW.
+    /// Both IDs must be nonzero. Other backends reject this control.
+    pub launch_trace_context: Option<LaunchTraceContext>,
 }
 
 /// Invocation controls for provisioning a container.

@@ -1042,16 +1042,26 @@ impl BaseContainerRunner {
             }
         };
 
-        // The child was created suspended; now that it is in the job object (so
-        // every descendant it spawns is captured), resume its main thread.
-        // SAFETY: `pi.hThread` is the just-created, still-owned main-thread
-        // handle; `ResumeThread` only adjusts its suspend count.
-        let previous_suspend_count = unsafe { ResumeThread(pi.hThread) };
-        if previous_suspend_count == u32::MAX {
-            let mut message = format!(
-                "ResumeThread failed for the BaseContainer child: {:?}",
-                unsafe { GetLastError() }
-            );
+        // Attribute the suspended child before it can perform file I/O.
+        let resumed = crate::mxc_common::launch_event::emit(
+            request.launch_correlation_id,
+            request.launch_trace_context,
+            pi.hProcess,
+            pi.dwProcessId,
+        )
+        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            // SAFETY: The still-suspended thread handle is live and owned here.
+            if unsafe { ResumeThread(pi.hThread) } == u32::MAX {
+                Err(format!(
+                    "ResumeThread failed for the BaseContainer child: {:?}",
+                    unsafe { GetLastError() }
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(mut message) = resumed {
             if let Err(error) = job.terminate_and_wait(u32::MAX) {
                 let _ = write!(
                     message,
