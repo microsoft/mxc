@@ -1,6 +1,6 @@
+import ctypes as C
+import json
 import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -55,38 +55,81 @@ def test_request_probe_is_typed_or_explicitly_unsupported():
         assert error.value.code == ErrorCode.UNSUPPORTED_CONTAINMENT
 
 
-@pytest.mark.native
-def test_telemetry_consent_callbacks_are_isolated_from_real_user_state(tmp_path):
-    env = {**os.environ, "LOCALAPPDATA": str(tmp_path)}
-    env["PYTHONPATH"] = str(Path(__file__).parents[1] / "src")
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
-from mxc.v1 import (
-    get_telemetry_consent_status, request_telemetry_consent,
-    withdraw_telemetry_consent, MxcError,
+@pytest.mark.parametrize(
+    ("decision", "native_decision", "result", "state"),
+    [
+        ("yes", 1, "granted", "granted"),
+        ("no", 0, "denied", "denied"),
+        ("dismissed", 2, "dismissed", "undetermined"),
+        ("broken", -1, None, "undetermined"),
+        ("invalid", -1, None, "undetermined"),
+    ],
 )
-status = get_telemetry_consent_status()
-assert status.error is None, status.error
-outcome = request_telemetry_consent(lambda prompt: "dismissed")
-assert outcome.result in ("dismissed", "notApplicable", "policyBlocked")
-if outcome.result == "dismissed":
-    def broken(prompt):
-        raise ValueError("presenter failed")
-    try:
-        request_telemetry_consent(broken)
-    except MxcError as error:
-        assert isinstance(error.__cause__, ValueError)
+def test_telemetry_consent_callback_uses_an_isolated_native_binding(
+    monkeypatch, decision, native_decision, result, state
+):
+    import mxc._telemetry as implementation
+    from mxc.v1 import TelemetryConsentPrompt, request_telemetry_consent
+
+    message = {"id": "test-message", "text": "Test consent"}
+    prompt = {
+        "resourceVersion": 1,
+        "locale": "en-US",
+        "title": message,
+        "body": message,
+        "affirmativeLabel": message,
+        "negativeLabel": message,
+        "learnMoreLabel": message,
+        "learnMoreUrl": "https://example.test/consent",
+    }
+    allocations = {}
+    freed = []
+
+    def request(locale, presenter, context, output):
+        assert locale == b"en-US"
+        assert presenter(json.dumps(prompt).encode(), None) == native_decision
+        buffer = C.create_string_buffer(
+            json.dumps(
+                {
+                    "result": result,
+                    "storedState": state,
+                    "effectiveState": state,
+                    "policy": "unrestricted",
+                }
+            ).encode()
+        )
+        pointer = C.cast(buffer, C.c_void_p).value
+        allocations[pointer] = buffer
+        C.cast(output, C.POINTER(C.c_void_p))[0] = pointer
+        return 0
+
+    def free(pointer):
+        allocations.pop(pointer)
+        freed.append(pointer)
+
+    class Runtime:
+        def function(self, name):
+            return {
+                "mxc_telemetry_request_consent": request,
+                "mxc_string_free": free,
+            }[name]
+
+    monkeypatch.setattr(implementation, "native", Runtime)
+
+    def present(value):
+        assert isinstance(value, TelemetryConsentPrompt)
+        assert value.title.text == "Test consent"
+        if decision == "broken":
+            raise ValueError("presenter failed")
+        return decision
+
+    if result is None:
+        with pytest.raises(MxcError, match="presenter failed") as error:
+            request_telemetry_consent(present, "en-US")
+        assert isinstance(error.value.__cause__, ValueError if decision == "broken" else MxcError)
     else:
-        raise AssertionError("presenter failure was lost")
-assert withdraw_telemetry_consent().result in ("withdrawn", "notApplicable")
-""",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+        outcome = request_telemetry_consent(present, "en-US")
+        assert outcome.result == result
+        assert outcome.stored_state == outcome.effective_state == state
+    assert not allocations
+    assert len(freed) == 1
