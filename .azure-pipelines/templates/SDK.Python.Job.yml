@@ -47,7 +47,7 @@ jobs:
   - task: UsePythonVersion@0
     inputs:
       versionSpec: '3.12'
-  - script: python -m pip install -c sdk/python/requirements-ci.txt setuptools wheel build pytest pytest-asyncio ruff mypy twine PyYAML
+  - script: python -m pip install -c sdk/python/requirements-ci.txt setuptools wheel build pytest pytest-asyncio ruff mypy uv PyYAML packaging markdown-it-py
     displayName: Install Python validation tools
   - script: |
       set -euo pipefail
@@ -104,7 +104,7 @@ jobs:
       inputs:
         artifact: ${{ target.artifact }}
         path: $(Pipeline.Workspace)/python-native
-    - script: python -m pip install -c sdk/python/requirements-ci.txt build setuptools wheel twine
+    - script: python -m pip install -c sdk/python/requirements-ci.txt build setuptools wheel uv packaging markdown-it-py
       displayName: Install wheel build tools
     - ${{ if eq(target.os, 'linux') }}:
       - script: python -m pip install auditwheel==6.8.2
@@ -137,7 +137,9 @@ jobs:
         }
         python scripts/ci/package-python-sdk.py @arguments
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        python -m twine check '$(Build.ArtifactStagingDirectory)/python-wheels/*.whl'
+        python scripts/ci/check-python-release.py --wheels '$(Build.ArtifactStagingDirectory)/python-wheels/*.whl'
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        python -m uv publish --no-config --dry-run --trusted-publishing never '$(Build.ArtifactStagingDirectory)/python-wheels/*.whl'
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       displayName: Package existing signed/native build artifacts
     - ${{ if eq(target.testNative, true) }}:
@@ -187,12 +189,15 @@ jobs:
       inputs:
         artifact: python-wheels-${{ target.target }}
         path: $(Pipeline.Workspace)/python-wheels/${{ target.name }}
+  - script: python -m pip install -c sdk/python/requirements-ci.txt packaging markdown-it-py
+    displayName: Install release metadata validation tools
   - pwsh: |
       $destination = '$(Build.ArtifactStagingDirectory)/python-release'
       New-Item -ItemType Directory -Force $destination | Out-Null
       Get-ChildItem '$(Pipeline.Workspace)/python-wheels' -Recurse -Filter 'microsoft_mxc*.whl' |
         Copy-Item -Destination $destination
       Copy-Item scripts/ci/check-python-release.py $destination
+      Copy-Item scripts/ci/publish-python-release.py $destination
       Copy-Item sdk/python/requirements-ci.txt $destination
       python scripts/ci/check-python-release.py --directory $destination
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

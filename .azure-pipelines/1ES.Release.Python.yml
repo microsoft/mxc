@@ -53,7 +53,7 @@ extends:
         - task: UsePythonVersion@0
           inputs:
             versionSpec: '3.14'
-        - script: python -m pip install -c "$(Pipeline.Workspace)/python-release/requirements-ci.txt" twine
+        - script: python -m pip install -c "$(Pipeline.Workspace)/python-release/requirements-ci.txt" uv packaging markdown-it-py
           displayName: Install Python publishing tool
         - script: python check-python-release.py --directory .
           workingDirectory: $(Pipeline.Workspace)/python-release
@@ -62,11 +62,10 @@ extends:
           inputs:
             pythonUploadServiceConnection: ${{ parameters.uploadServiceConnection }}
         - pwsh: |
-            $wheels = @(Get-ChildItem '$(Pipeline.Workspace)/python-release' -Filter '*.whl' |
-              Select-Object -ExpandProperty FullName)
-            python -m twine upload --non-interactive --config-file "$env:PYPIRC_PATH" `
-              --repository "$env:PYTHON_RELEASE_REPOSITORY" @wheels
+            python publish-python-release.py --directory . --config-file "$env:PYPIRC_PATH" `
+              --repository "$env:PYTHON_RELEASE_REPOSITORY"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          workingDirectory: $(Pipeline.Workspace)/python-release
           env:
             PYTHON_RELEASE_REPOSITORY: ${{ parameters.repositoryName }}
           displayName: Publish using the approved service connection

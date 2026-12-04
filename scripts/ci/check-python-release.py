@@ -3,8 +3,12 @@
 
 import argparse
 import email
+import glob
 import zipfile
 from pathlib import Path
+
+from markdown_it import MarkdownIt
+from packaging.metadata import InvalidMetadata, Metadata
 
 PLATFORMS = {
     "win_amd64": "mxc_ffi.dll",
@@ -13,6 +17,32 @@ PLATFORMS = {
     "manylinux_2_39_aarch64": "libmxc_ffi.so",
     "macosx_15_0_arm64": "libmxc_ffi.dylib",
 }
+
+
+def check_wheel(path: Path) -> None:
+    with zipfile.ZipFile(path) as archive:
+        records = [
+            member
+            for member in archive.namelist()
+            if member.endswith(".dist-info/METADATA")
+        ]
+        if len(records) != 1:
+            raise ValueError(f"{path.name}: expected exactly one metadata record")
+        try:
+            metadata = Metadata.from_email(
+                archive.read(records[0]).decode("utf-8"), validate=True
+            )
+        except (UnicodeError, InvalidMetadata, ExceptionGroup) as error:
+            raise ValueError(f"{path.name}: invalid package metadata") from error
+    if not metadata.description or not metadata.description.strip():
+        raise ValueError(f"{path.name}: package README is missing")
+    if metadata.description_content_type is None or (
+        metadata.description_content_type.split(";", 1)[0].strip().lower()
+        != "text/markdown"
+    ):
+        raise ValueError(f"{path.name}: package README must use text/markdown")
+    if not MarkdownIt("commonmark").render(metadata.description).strip():
+        raise ValueError(f"{path.name}: package README rendered no content")
 
 
 def verify(directory: Path) -> str:
@@ -25,6 +55,7 @@ def verify(directory: Path) -> str:
     versions = set()
     runtime = False
     for wheel in wheels:
+        check_wheel(wheel)
         name, version, python, abi, platform = wheel.name[:-4].rsplit("-", 4)
         if (python, abi) != ("py3", "none"):
             raise ValueError(f"Unexpected Python/ABI wheel tag: {wheel.name}")
@@ -81,12 +112,25 @@ def verify(directory: Path) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--directory", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--directory", type=Path)
+    source.add_argument("--wheels", nargs="+")
     args = parser.parse_args()
-    version = verify(args.directory)
-    print(
-        f"Python release inventory OK: {version}, five platforms and optional NVX runtime"
-    )
+    if args.directory is not None:
+        version = verify(args.directory)
+        print(
+            f"Python release inventory OK: {version}, five platforms and optional NVX runtime"
+        )
+    else:
+        wheels = set()
+        for pattern in args.wheels:
+            matched = glob.glob(pattern)
+            if not matched:
+                parser.error(f"No wheels matched: {pattern}")
+            wheels.update(Path(path).resolve() for path in matched)
+        for wheel in sorted(wheels):
+            check_wheel(wheel)
+            print(f"Wheel metadata and Markdown README OK: {wheel.name}")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ def load(name, path):
 
 package = load("python_package", "scripts/ci/package-python-sdk.py")
 release = load("python_release", "scripts/ci/check-python-release.py")
+publisher = load("python_publisher", "scripts/ci/publish-python-release.py")
 versions = load("python_versions", "sdk/python/tools/sync_version.py")
 consumer = load("python_consumer", "scripts/ci/test-python-wheel.py")
 stage = load("python_stage", "sdk/python/tools/stage_runtime.py")
@@ -201,14 +202,18 @@ def test_process_container_gate_requires_typed_async_and_dev_merged_scenarios(tm
     consumer.verify_results(report, "processcontainer")
 
 
-def wheel(directory, platform, *, version="1.1.0", runtime=False):
+def wheel(directory, platform, *, version="1.1.0", runtime=False, metadata=None):
     normalized = "microsoft_mxc_nvx_runtime_win_amd64" if runtime else "microsoft_mxc"
     project = normalized.replace("_", "-")
     file = directory / f"{normalized}-{version}-py3-none-{platform}.whl"
     with zipfile.ZipFile(file, "w") as archive:
         archive.writestr(
             f"{normalized}-{version}.dist-info/METADATA",
-            f"Metadata-Version: 2.4\nName: {project}\nVersion: {version}\n",
+            metadata if metadata is not None else (
+                f"Metadata-Version: 2.4\nName: {project}\nVersion: {version}\n"
+                "Description-Content-Type: text/markdown; charset=UTF-8\n"
+                "\n# MXC fixture\n\nA package README.\n"
+            ),
         )
         archive.writestr(
             f"{normalized}-{version}.dist-info/WHEEL",
@@ -227,6 +232,103 @@ def inventory(directory):
     for platform in release.PLATFORMS:
         wheel(directory, platform)
     wheel(directory, "win_amd64", runtime=True)
+
+
+@pytest.mark.parametrize(
+    ("version", "content_type", "description", "message"),
+    [
+        ("not-a-version", "text/markdown", "# README", "invalid package metadata"),
+        ("1.1.0", "text/markdown", " \n", "README is missing"),
+        ("1.1.0", "text/x-rst", "README\n======", "must use text/markdown"),
+    ],
+)
+def test_wheel_validation_rejects_bad_metadata_and_missing_markdown(
+    tmp_path, version, content_type, description, message
+):
+    file = wheel(
+        tmp_path, "win_amd64",
+        metadata=(
+            "Metadata-Version: 2.4\nName: microsoft-mxc\n"
+            f"Version: {version}\nDescription-Content-Type: {content_type}\n"
+            f"\n{description}"
+        ),
+    )
+    with pytest.raises(ValueError, match=message):
+        release.check_wheel(file)
+
+
+def publisher_config(tmp_path, **values):
+    settings = {
+        "repository": "https://packages.example.test/legacy/",
+        "username": "__token__",
+        "password": "example-publishing-password-%",
+        **values,
+    }
+    config = tmp_path / "publisher.ini"
+    config.write_text(
+        "[approved]\n" + "\n".join(f"{key} = {value}" for key, value in settings.items()),
+        encoding="utf-8",
+    )
+    return config
+
+
+def test_publisher_uses_approved_credentials_without_exposing_them_in_arguments(
+    monkeypatch, tmp_path
+):
+    import os
+    import sys
+
+    inventory(tmp_path)
+    config = publisher_config(tmp_path)
+    monkeypatch.setenv("UV_PUBLISH_TOKEN", "unapproved-example-token")
+    monkeypatch.setenv("UV_PUBLISH_INDEX", "unapproved")
+    monkeypatch.setenv("UV_PUBLISH_CHECK_URL", "https://unapproved.example.test")
+    calls = []
+
+    def run(command, **options):
+        calls.append(command)
+        assert command[:4] == [sys.executable, "-m", "uv", "publish"]
+        assert "--no-config" in command and "--dry-run" in command
+        environment = options["env"]
+        assert environment["UV_PUBLISH_URL"] == "https://packages.example.test/legacy/"
+        assert environment["UV_PUBLISH_USERNAME"] == "__token__"
+        assert environment["UV_PUBLISH_PASSWORD"] == "example-publishing-password-%"
+        assert not any(
+            key in environment
+            for key in ("UV_PUBLISH_TOKEN", "UV_PUBLISH_INDEX", "UV_PUBLISH_CHECK_URL")
+        )
+        assert "example-publishing-password" not in " ".join(command)
+        assert "unapproved-example-token" not in " ".join(command)
+        assert options["check"]
+
+    monkeypatch.setattr(publisher.subprocess, "run", run)
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "publish-python-release.py", "--directory", str(tmp_path),
+            "--config-file", str(config), "--repository", "approved", "--dry-run",
+        ],
+    )
+    publisher.main()
+    assert len(calls) == 1
+    assert len([value for value in calls[0] if value.endswith(".whl")]) == 6
+    assert os.environ["UV_PUBLISH_TOKEN"] == "unapproved-example-token"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"repository": ""},
+        {"repository": "http://packages.example.test"},
+        {"repository": "https://user:example-password@packages.example.test"},
+        {"repository": "https://packages.example.test?token=example"},
+        {"username": ""},
+        {"password": ""},
+    ],
+)
+def test_publisher_rejects_incomplete_or_unsafe_service_configuration(tmp_path, values):
+    with pytest.raises(ValueError, match="approved publishing"):
+        publisher.publisher_environment(publisher_config(tmp_path, **values), "approved")
 
 
 def test_release_requires_all_platforms_and_one_matching_version(tmp_path):
@@ -327,6 +429,16 @@ def test_release_publisher_uses_constraints_from_its_validated_payload():
     )
     scripts = "\n".join(step.get("pwsh", "") for step in assembly["steps"])
     assert "Copy-Item sdk/python/requirements-ci.txt $destination" in scripts
+    assert "Copy-Item scripts/ci/publish-python-release.py $destination" in scripts
+    installation = next(
+        index for index, step in enumerate(assembly["steps"])
+        if step.get("displayName") == "Install release metadata validation tools"
+    )
+    validation = next(
+        index for index, step in enumerate(assembly["steps"])
+        if "check-python-release.py --directory" in step.get("pwsh", "")
+    )
+    assert installation < validation
     publication = yaml.safe_load(
         (ROOT / ".azure-pipelines/1ES.Release.Python.yml").read_text(
             encoding="utf-8"

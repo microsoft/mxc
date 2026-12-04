@@ -13,7 +13,7 @@ Use Python 3.12 or later and the Rust toolchain pinned in `src/rust-toolchain.to
 Create/activate a virtual environment, then install the tooling:
 
 ```text
-python -m pip install -c sdk/python/requirements-ci.txt build setuptools wheel pytest pytest-asyncio ruff mypy twine PyYAML
+python -m pip install -c sdk/python/requirements-ci.txt build setuptools wheel pytest pytest-asyncio ruff mypy uv PyYAML packaging markdown-it-py
 ```
 
 From `src`, build the native library:
@@ -73,6 +73,8 @@ WSLC payloads, and excludes the optional NVX bundle from the base wheel:
 
 ```text
 python scripts/ci/package-python-sdk.py --target x86_64-pc-windows-msvc --native-dir src/target/release --output output/python-wheels --wheelhouse
+python scripts/ci/check-python-release.py --wheels output/python-wheels/*.whl
+python -m uv publish --no-config --dry-run --trusted-publishing never output/python-wheels/*.whl
 python scripts/ci/test-python-wheel.py --wheel-directory output/python-wheels --offline --backend process
 ```
 
@@ -135,6 +137,11 @@ separate runtime wheel, and one consistent package version. The manually
 queued `1ES.Release.Python.yml` consumes only the official build payload and
 uses the existing successful-source-build/tag gate before uploading.
 Publishing tools are installed using the constraints included in that payload.
+Uploads use pinned `uv`; validation checks package metadata and renders the
+Markdown README without Docutils. The publisher reads the approved service
+connection's `.pypirc` entry and passes credentials to uv through the subprocess
+environment, not command-line arguments. Ambient publishing credentials and
+index configuration cannot replace that entry.
 Maintainers must configure PyPI project ownership and an approved
 `TwineAuthenticate` upload service connection, then supply that connection and
 its repository name when queuing the release. There is no embedded credential,

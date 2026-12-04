@@ -25,6 +25,7 @@ Documentation = "https://github.com/microsoft/mxc/tree/main/docs/api-reference/p
 dev = [
     "build>=1.2", "wheel>=0.45", "pytest>=8", "pytest-asyncio>=0.24",
     "ruff>=0.9", "mypy>=1.14", "uv==0.13.10", "PyYAML>=6",
+    "packaging>=26.4", "markdown-it-py>=4.3",
 ]
 
 [tool.setuptools.dynamic]
