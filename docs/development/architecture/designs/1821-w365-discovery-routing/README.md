@@ -178,6 +178,11 @@ describes build/SDK jobs; `Validation.Tests.Scheduled.yml` reuses native build j
 - Invalid DP metadata, storage corruption/conflict, ownership/link violations and
   failed release: assert allocated-ID recovery, explicit failures, retained recovery
   state and independent subsequent provision without overwriting earlier state.
+- Rejected URLs from both service responses and saved records: cover HTTP, invalid hosts/ports,
+  embedded credentials, fragments and authentication query parameters. Assert an explicit error
+  and zero token-bearing requests to the rejected destination. Redirects and Graph pagination
+  outside the selected origin must not forward credentials; an unfamiliar hostname
+  alone is not rejected under the service-returned destination trust policy.
 
 No CI checks are removed; unchanged probes/policy/modes retain existing coverage.
 Offline fixtures cannot prove deployed Graph permissions or service compatibility; live validation needs separate authorization.
