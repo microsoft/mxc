@@ -23,9 +23,9 @@ def declaration(value: object, name: str) -> str:
         for item in node.body:
             if isinstance(item, (ast.AnnAssign, ast.Assign)):
                 body.append(item)
-            elif isinstance(item, ast.FunctionDef) and (
+            elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
                 not item.name.startswith("_")
-                or item.name in ("__enter__", "__exit__")
+                or item.name in ("__enter__", "__exit__", "__aenter__", "__aexit__")
                 or (item.name == "__init__" and name in ("MxcError", "MxcCleanupError"))
             ):
                 item.body = [ast.Expr(ast.Constant(Ellipsis))]

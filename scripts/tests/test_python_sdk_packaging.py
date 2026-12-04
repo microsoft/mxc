@@ -1,3 +1,4 @@
+import ast
 import importlib.util
 import struct
 import zipfile
@@ -21,6 +22,47 @@ release = load("python_release", "scripts/ci/check-python-release.py")
 versions = load("python_versions", "sdk/python/tools/sync_version.py")
 consumer = load("python_consumer", "scripts/ci/test-python-wheel.py")
 stage = load("python_stage", "sdk/python/tools/stage_runtime.py")
+reference = load("python_reference", "sdk/python/tools/generate_reference.py")
+
+
+def test_reference_preserves_async_methods_and_context_manager_protocol():
+    class AsyncResource:
+        async def read(self, size: int = -1) -> bytes:
+            raise RuntimeError("The reference must contain no implementation")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            await self.close()
+
+        async def close(self) -> None:
+            pass
+
+        async def _private(self):
+            pass
+
+    declaration = ast.parse(
+        reference.declaration(AsyncResource, "AsyncResource")
+    ).body[0]
+    methods = {
+        method.name: method
+        for method in declaration.body
+        if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert set(methods) == {"read", "close", "__aenter__", "__aexit__"}
+    assert all(
+        isinstance(method, ast.AsyncFunctionDef) for method in methods.values()
+    )
+    assert ast.unparse(methods["read"].args) == "self, size: int=-1"
+    assert ast.unparse(methods["read"].returns) == "bytes"
+    assert all(
+        len(method.body) == 1
+        and isinstance(method.body[0], ast.Expr)
+        and isinstance(method.body[0].value, ast.Constant)
+        and method.body[0].value.value is Ellipsis
+        for method in methods.values()
+    )
 
 
 def test_native_machine_validation_rejects_mislabeled_architecture(tmp_path):

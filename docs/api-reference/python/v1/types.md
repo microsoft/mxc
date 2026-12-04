@@ -851,25 +851,76 @@ class AsyncMxcProcess:
     @property
     def standard_error(self) -> AsyncReadStream | None:
         ...
+
+    async def get_warnings(self) -> tuple[str, ...]:
+        ...
+
+    async def get_output_metadata(self) -> ExecutionMetadata | None:
+        ...
+
+    async def try_wait(self) -> WaitResult | None:
+        ...
+
+    async def wait(self) -> WaitResult:
+        ...
+
+    async def kill(self) -> None:
+        ...
+
+    async def close(self) -> None:
+        ...
+
+    async def __aenter__(self) -> Self:
+        ...
+
+    async def __aexit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None) -> None:
+        ...
 ```
 
 ## `AsyncMxcPtyProcess`
 
 ```python
 class AsyncMxcPtyProcess(AsyncMxcProcess):
-    ...
+
+    async def resize(self, rows: int, columns: int) -> None:
+        ...
 ```
 
 ## `AsyncReadStream`
 
 ```python
 class AsyncReadStream:
-    ...
+
+    async def read(self, size: int=-1) -> bytes:
+        ...
+
+    async def close(self) -> None:
+        ...
+
+    async def __aenter__(self) -> Self:
+        ...
+
+    async def __aexit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None) -> None:
+        ...
 ```
 
 ## `AsyncWriteStream`
 
 ```python
 class AsyncWriteStream:
-    ...
+
+    async def write(self, data: bytes) -> int:
+        ...
+
+    async def flush(self) -> None:
+        ...
+
+    async def close(self) -> None:
+        ...
+
+    async def __aenter__(self) -> Self:
+        ...
+
+    async def __aexit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None) -> None:
+        ...
 ```
