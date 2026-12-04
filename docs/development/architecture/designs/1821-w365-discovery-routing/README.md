@@ -53,6 +53,40 @@ Graph or endpoint variables. Full URLs drive readiness/exec requests. Stop and
 deprovision retain CP authority and `/api/sessions/{id}?api-version=2.0`.
 No create-and-run execution or PTY support is added.
 
+### Service URL interpretation
+
+`poolUrl` is the checkout endpoint, not an origin or a base for rebuilding
+`/api/pools/{poolId}/sessions`. POST to its full path, preserving any service-provided query parameters.
+Add `api-version=3.0` if absent; retain a single existing `api-version=3.0`.
+Conflicting or duplicate API-version parameters fail explicitly before checkout.
+Save the service-provided URL, not the derived request URL.
+
+`computerUrl` identifies the validated computer resource, not a readiness/exec endpoint.
+Append `/status` or `/microsoft.exec` to its resource path before the query, preserving
+its query and API version; do not prepend another `/computers/{id}` or replace the path.
+Release alone extracts the authority from the saved `poolUrl` and uses the existing API 2.0 target,
+discarding that URL's path/query. This is internal URL handling, not separate caller configuration.
+
+The following uses the endpoint shapes in the existing W365 client and the regional
+hosts documented in the [backend guide](../../../../backends/w365agents/w365agents-backend.md#configuration-and-contract).
+`{region}` stands for the service-provided region; `{poolId}` and `{sessionId}` stand for valid GUIDs.
+These are URL-shape examples,
+not captured Graph responses:
+
+- Graph returns `poolUrl`: `https://{region}.sessionmanagement.regional.cloudinferenceplatform.azure.com/api/pools/{poolId}/sessions`
+- Checkout returns `computerUrl`: `https://{poolId}.{region}.remotinginterface.regional.cloudinferenceplatform.azure.com/computers/{sessionId}?api-version=1.0`
+
+| Operation | Resulting request URL |
+| --- | --- |
+| Checkout POST | `https://{region}.sessionmanagement.regional.cloudinferenceplatform.azure.com/api/pools/{poolId}/sessions?api-version=3.0` |
+| Readiness GET | `https://{poolId}.{region}.remotinginterface.regional.cloudinferenceplatform.azure.com/computers/{sessionId}/status?api-version=1.0` |
+| Exec HTTP upgrade GET | `https://{poolId}.{region}.remotinginterface.regional.cloudinferenceplatform.azure.com/computers/{sessionId}/microsoft.exec?api-version=1.0` |
+| Release DELETE | `https://{region}.sessionmanagement.regional.cloudinferenceplatform.azure.com/api/sessions/{sessionId}?api-version=2.0` |
+
+These shapes explain URL interpretation, not endpoint reconstruction: production requests use
+the validated URLs returned by the service, rather than deriving hosts from pool IDs or regions.
+Preserve any other service-provided path prefixes/query parameters without assigning them new meaning.
+
 ## Backend applicability and availability
 
 Only `w365_agents` changes; supported hosts, authorization, probes and policy rejection remain
@@ -123,6 +157,9 @@ describes build/SDK jobs; `Validation.Tests.Scheduled.yml` reuses native build j
   Start/exec must reject the incomplete record; failed recovery writes must report both failures and cleanup context.
 - Fresh-process lifecycle: assert saved full paths/queries are used, no Graph or
   endpoint settings are needed, output/exit results are preserved and release uses API 2.0.
+- Assert the exact methods, paths and queries in the service-URL example, including the
+  pool/session resource paths and API versions. An existing single checkout `api-version=3.0`
+  must not be duplicated; conflicting/duplicate versions must fail without checkout.
 - Invalid DP metadata, storage corruption/conflict, ownership/link violations and
   failed release: assert allocated-ID recovery, explicit failures, retained recovery
   state and independent subsequent provision without overwriting earlier state.
