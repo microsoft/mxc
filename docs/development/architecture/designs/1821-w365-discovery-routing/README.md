@@ -41,8 +41,20 @@ Require integer `sessionUsage.availableSessionsCount > 0`; skip zero/negative
 without checkout. Missing/malformed metadata fails. Read authoritative `poolUrl`
 from the matching pool resource, never endpoint variables or region reconstruction.
 
-Try another pool only after a definitive non-408 HTTP 4xx checkout rejection, with no allocation and `possiblySucceeded=false`.
-Never replay uncertain allocation.
+Try another pool only after a definitive HTTP 4xx checkout rejection other than 408/429,
+with no allocated cleanup identity and `possiblySucceeded=false`. Checkout 401/403 remain
+eligible under those conditions: they do not prove that other pools will reject the caller.
+Stop on Graph errors, checkout 408/5xx or any uncertain allocation; never replay an uncertain checkout.
+On checkout 429, stop selection conservatively to avoid amplifying throttling, not because
+all pools are known to be throttled. Surface available `Retry-After` information without
+automatically sleeping or retrying. Retain per-pool failure details in the final error.
+
+Use one 120-second selection deadline across Graph pagination, pool-detail fetches and checkout
+attempts. This is proposed MXC policy, not a service guarantee. Use a 30-second Graph listing
+budget across pages, 30 seconds per detail fetch and 45 seconds per checkout, each bounded
+by the remaining selection budget.
+Deadline exhaustion stops further selection/checkout and returns an explicit error;
+it must not bypass recovery persistence for a known allocation.
 Validate checkout `computerUrl`, persist routing, then report success.
 
 ## Execution and container lifecycle support
@@ -180,6 +192,10 @@ These fixture controls must not change shipping transport or storage behavior.
   successful explicit-pool/discovery requests with a valid non-nil user identity.
 - Definitive rejection versus timeout/uncertain allocation: assert permitted
   failover only, and no second checkout after uncertainty or persistence failure.
+  Checkout 401/403 with no cleanup identity and `possiblySucceeded=false` may advance
+  to the next pool; 429 must stop, preserve `Retry-After` and issue no further checkout.
+  Assert shared-deadline exhaustion across pages/candidates, requests capped by the remaining
+  budget, retained per-pool errors and recovery persistence when allocation is known at expiry.
 - Extend the existing HTTP 408/500 checkout cases with valid cleanup IDs: assert one checkout,
   saved CP-only routing and successful fresh-process deprovision without Graph or endpoint settings.
   Start/exec must reject the incomplete record; failed recovery writes must report both failures and cleanup context.
