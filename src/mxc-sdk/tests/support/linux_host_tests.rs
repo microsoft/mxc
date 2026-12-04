@@ -5,10 +5,9 @@ use std::io::Write;
 use std::process::Command;
 
 pub fn enabled() -> bool {
-    let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-        || std::env::var("TF_BUILD").as_deref() == Ok("True");
+    let opted_in = std::env::var("MXC_PLATFORM_SUPPORT_HOST_TESTS").as_deref() == Ok("1");
 
-    if ci {
+    if cfg!(target_os = "linux") && opted_in {
         let uid = Command::new("id")
             .arg("-u")
             .output()
@@ -25,7 +24,7 @@ pub fn enabled() -> bool {
 
     writeln!(
         std::io::stderr(),
-        "SKIP: Linux platform-support tests change the host and require root in CI."
+        "SKIP: Linux platform-support tests require MXC_PLATFORM_SUPPORT_HOST_TESTS=1 and root on Linux."
     )
     .expect("write the host-changing test skip reason");
     false

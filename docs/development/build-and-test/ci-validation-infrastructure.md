@@ -110,23 +110,10 @@ uploaded either way — see [Log collection](#log-collection).
 
 ## CI-only Linux platform-support tests
 
-Real Linux platform-support tests require effective root and either
-`GITHUB_ACTIONS=true` or `TF_BUILD=True`.  Without both prerequisites, they
-explain that the test changes the host and skip probing.  Rust and Node return
-successfully; .NET reports a runtime skip.  The tests are not marked ignored
-and never elevate themselves.
+The Linux build and SDK jobs enable the platform-support tests in their
+normal suites.  The tests install and remove backend packages and proxy tools.
 
-The Linux build and SDK jobs run
-`scripts/ci/run-linux-platform-support-host-tests.sh` under `sudo`, preserving
-the CI marker.  It installs and removes packages on the existing CI host to
-test neither backend, Bubblewrap alone, LXC alone, and both backends.
-`MXC_PLATFORM_SUPPORT_TEST_BACKENDS` supplies the expected result independently
-of discovery.  Coverage includes the individual backend probes, the combined
-Rust report, FFI, and the Node and .NET public SDKs.  CI rejects skipped or
-empty selections.
-
-Do not run the fixture driver on a development host.  It changes installed
-packages and LXC services without restoring their previous state.
+Do not enable these tests on a development host.
 
 ## The catalog
 

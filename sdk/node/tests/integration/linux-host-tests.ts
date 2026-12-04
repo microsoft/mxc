@@ -3,12 +3,12 @@
 
 export function linuxHostTestsEnabled(): boolean
 {
-  const ci = process.env.GITHUB_ACTIONS === 'true' || process.env.TF_BUILD === 'True';
-  if (process.platform === 'linux' && ci && process.geteuid?.() === 0)
+  const optedIn = process.env.MXC_PLATFORM_SUPPORT_HOST_TESTS === '1';
+  if (process.platform === 'linux' && optedIn && process.geteuid?.() === 0)
   {
     return true;
   }
 
-  console.error('SKIP: Linux platform-support tests change the host and require root in CI.');
+  console.error('SKIP: Linux platform-support tests require MXC_PLATFORM_SUPPORT_HOST_TESTS=1 and root on Linux.');
   return false;
 }

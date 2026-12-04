@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Diagnostics;
 using Microsoft.Mxc.Sdk.V1;
 using Xunit;
 
@@ -10,28 +11,50 @@ namespace Microsoft.Mxc.Sdk.Tests.V1;
 public class PlatformSupportLinuxHostTests
 {
     [Fact]
-    public void GetPlatformSupport_MatchesConfiguredLinuxBackends()
+    public void GetPlatformSupport_ReportsInstalledLinuxBackends()
     {
         LinuxPlatformSupportHost.Require();
 
-        var expectedBackends = Environment.GetEnvironmentVariable("MXC_PLATFORM_SUPPORT_TEST_BACKENDS")
-            ?? throw new InvalidOperationException(
-                "MXC_PLATFORM_SUPPORT_TEST_BACKENDS must identify the CI host's available backends; an empty value is valid.");
-        var expectedMethods = expectedBackends
-            .Split(',', StringSplitOptions.RemoveEmptyEntries)
-            .Select(method => Enum.Parse<ContainmentBackend>(method, ignoreCase: true))
-            .OrderBy(method => method)
-            .ToArray();
+        var scenario = Environment.GetEnvironmentVariable("MXC_PLATFORM_SUPPORT_TEST_SCENARIO");
+        if (scenario is null)
+        {
+            var start = new ProcessStartInfo("bash") { UseShellExecute = false };
+            start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "linux-platform-support-host.sh"));
+            start.ArgumentList.Add("dotnet");
+            start.ArgumentList.Add(typeof(PlatformSupportLinuxHostTests).Assembly.Location);
+            start.ArgumentList.Add("-method");
+            start.ArgumentList.Add(
+                $"{typeof(PlatformSupportLinuxHostTests).FullName}.{nameof(GetPlatformSupport_ReportsInstalledLinuxBackends)}");
+            start.ArgumentList.Add("-failSkips");
+            using var child = Process.Start(start)
+                ?? throw new InvalidOperationException("Could not start the Linux package fixture.");
+            child.WaitForExit();
+            Assert.Equal(0, child.ExitCode);
+            return;
+        }
+
+        ContainmentBackend[] expectedMethods = scenario switch
+        {
+            "neither" or "missing-proxy-tools" => [],
+            "bubblewrap" => [ContainmentBackend.Bubblewrap],
+            "lxc" => [ContainmentBackend.Lxc],
+            "both" => [ContainmentBackend.Bubblewrap, ContainmentBackend.Lxc],
+            _ => throw new InvalidOperationException($"Unknown platform-support scenario: {scenario}"),
+        };
 
         var support = MxcPlatform.GetPlatformSupport();
 
-        Assert.Equal(expectedMethods, support.AvailableMethods.OrderBy(method => method).ToArray());
+        Assert.Equal(expectedMethods.OrderBy(method => method), support.AvailableMethods.OrderBy(method => method));
         Assert.Equal(expectedMethods.Length > 0, support.IsSupported);
         if (expectedMethods.Length == 0)
         {
             Assert.False(
                 string.IsNullOrWhiteSpace(support.Reason),
-                $"The unsupported CI host must explain its lack of backends; MXC_PLATFORM_SUPPORT_TEST_BACKENDS='{expectedBackends}'.");
+                $"An unsupported Linux host must explain its lack of backends: {scenario}.");
+        }
+        if (scenario == "missing-proxy-tools")
+        {
+            Assert.Contains("slirp4netns", support.Reason);
         }
     }
 }

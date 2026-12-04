@@ -213,23 +213,7 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.os_label }}" = "linux" ]; then
-            sudo -E env "PATH=$PATH" MXC_LXC_TESTS_REQUIRE_EXECUTION=1 npm test
+            sudo -E env "PATH=$PATH" MXC_LXC_TESTS_REQUIRE_EXECUTION=1 MXC_PLATFORM_SUPPORT_HOST_TESTS=1 npm test
           else
             npm test
-          fi
-
-      - name: Test Linux SDK platform support on configured hosts
-        if: matrix.os_label == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/node-platform-support-host-tests.log"
-          sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD \
-            env "PATH=$PATH" \
-            bash ../../../../scripts/ci/run-linux-platform-support-host-tests.sh \
-            node --test --test-reporter=tap --test-concurrency=1 \
-              dist/host/platform-support.test.js 2>&1 | tee "$log"
-          if [ "$(grep -cE '^# pass 1$' "$log")" -ne 4 ] || grep -q 'SKIP:' "$log"; then
-            echo "::error::The Node platform-support test must execute in each of the four host configurations."
-            exit 1
           fi

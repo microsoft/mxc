@@ -979,9 +979,7 @@ proxy-only egress, and a `warnings` entry explaining why when it cannot:
 ```
 
 From the TypeScript SDK, `getAvailableBackends()` exposes the same capabilities
-and warnings.  On Linux, `getPlatformSupport()` returns network-check failures
-in its combined `reason`; its `bubblewrapNetwork` field is null.  Rust platform
-support uses the same combined reason.
+and warnings.
 
 Capability discovery is advisory, not a launch gate.  The runner checks the
 dependencies again at launch, after host configuration may have changed.

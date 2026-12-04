@@ -2,29 +2,48 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { getPlatformSupport } from '@microsoft/mxc-sdk/v1';
 import { linuxHostTestsEnabled } from '../linux-host-tests.js';
 
-it('reports exactly the available Linux containment backends through the SDK', () =>
+it('reports exactly the available Linux containment backends through the SDK', (test) =>
 {
   if (!linuxHostTestsEnabled())
   {
+    test.skip('requires the explicit host-changing test opt-in and root on Linux');
     return;
   }
 
-  const configuredBackends = process.env.MXC_PLATFORM_SUPPORT_TEST_BACKENDS;
-  assert.ok(
-    configuredBackends !== undefined,
-    'MXC_PLATFORM_SUPPORT_TEST_BACKENDS must describe the CI-installed backends (empty means none)',
-  );
-  const expectedMethods = configuredBackends === '' ? [] : configuredBackends.split(',');
+  const scenario = process.env.MXC_PLATFORM_SUPPORT_TEST_SCENARIO;
+  if (scenario === undefined)
+  {
+    execFileSync('bash', [
+      fileURLToPath(new URL('../../../../../../tests/support/linux-platform-support-host.sh', import.meta.url)),
+      process.execPath, '--test', fileURLToPath(import.meta.url),
+    ], {
+      stdio: 'inherit',
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    });
+    return;
+  }
+
+  const scenarios: Record<string, string[]> = {
+    neither: [],
+    bubblewrap: ['bubblewrap'],
+    lxc: ['lxc'],
+    both: ['bubblewrap', 'lxc'],
+    'missing-proxy-tools': [],
+  };
+  const expectedMethods = scenarios[scenario];
+  assert.ok(expectedMethods, `Unknown platform-support scenario: ${scenario}`);
   const support = getPlatformSupport();
 
   assert.deepStrictEqual(
     [...support.availableMethods].sort(),
     expectedMethods.sort(),
-    'SDK discovery must report exactly the backends installed by the CI fixture',
+    `SDK discovery must report exactly the usable backends for ${scenario}`,
   );
   assert.strictEqual(
     support.isSupported,
@@ -35,7 +54,15 @@ it('reports exactly the available Linux containment backends through the SDK', (
   {
     assert.ok(support.reason?.trim(), 'An unsupported Linux host must explain why no backend is available');
   }
+  else
+  {
+    assert.ok(!Object.hasOwn(support, 'reason'), 'A supported report must not supply an error reason');
+  }
+  if (scenario === 'missing-proxy-tools')
+  {
+    assert.match(support.reason ?? '', /slirp4netns/, 'Missing proxy tooling must be observable');
+  }
 
-  assert.strictEqual(support.unavailableReasons, null, 'Linux discovery must return null unavailableReasons');
-  assert.strictEqual(support.bubblewrapNetwork, null, 'Linux discovery must return null bubblewrapNetwork');
+  assert.ok(!Object.hasOwn(support, 'unavailableReasons'), 'Absent diagnostics must remain absent');
+  assert.ok(!Object.hasOwn(support, 'bubblewrapNetwork'), 'Absent network metadata must remain absent');
 });

@@ -35,14 +35,14 @@ type ProbeRequestFunction = (
 ) => number;
 type FreeStringFunction = (value: Pointer) => void;
 type FreeErrorFunction = (error: AbiErrorDetail) => void;
-type OwnedJsonFunction = () => Pointer;
+type AvailableBackendsFunction = () => Pointer;
 
 export function readPlatformSupportJson(): string
 {
   const native = loadProbeLibrary();
   try
   {
-    const platformSupport = bindProbeFunction<OwnedJsonFunction>(native.handle, {
+    const platformSupport = bindProbeFunction<AvailableBackendsFunction>(native.handle, {
       symbol: 'mxc_platform_support_json', result: 'void *', parameters: [],
     });
     const free = bindProbeFunction<FreeStringFunction>(native.handle, {
@@ -102,7 +102,7 @@ export function readAvailableBackendsJson(): string {
   const native = loadProbeLibrary();
   try {
     return readAvailableBackendsJsonWithNative({
-      availableBackends: bindProbeFunction<OwnedJsonFunction>(native.handle, {
+      availableBackends: bindProbeFunction<AvailableBackendsFunction>(native.handle, {
         symbol: 'mxc_available_backends_json',
         result: 'void *',
         parameters: [],

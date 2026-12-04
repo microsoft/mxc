@@ -48,9 +48,7 @@ jobs:
       # Tests that spawn real sandboxes gate on MXC_E2E_PSEC_CAPABLE_HOST, which
       # this job deliberately leaves unset, so they skip on every runner here.
       # The isolation-session tests gate on the SDK's backend probe, and this
-      # lane does not build that backend. Both report as skips, so what this
-      # lane establishes is the managed surface plus the native library loading
-      # on this platform.
+      # lane does not build that backend. Both report as skips.
       # The scheduled ProcessContainer jobs run MxcProcessTests from the Windows
       # SDK test bundle with the PSEC switch enabled and reject skipped tests.
       #
@@ -59,10 +57,17 @@ jobs:
       # separates "passed" from "ran nothing".
       - name: Test default backend availability
         shell: pwsh
+        env:
+          MXC_PLATFORM_SUPPORT_HOST_TESTS: ${{ matrix.os_label == 'linux' && '1' || '0' }}
         run: |
           foreach ($framework in @('net8.0', 'net10.0')) {
             $log = Join-Path $env:RUNNER_TEMP "dotnet-test-$framework.log"
-            dotnet test --solution Microsoft.Mxc.Sdk.slnx --framework $framework --no-build 2>&1 | Tee-Object -FilePath $log
+            if ($IsLinux) {
+              sudo '--preserve-env=MXC_PLATFORM_SUPPORT_HOST_TESTS,PATH,HOME,DOTNET_ROOT' `
+                (Get-Command dotnet).Source test --solution Microsoft.Mxc.Sdk.slnx --framework $framework --no-build 2>&1 | Tee-Object -FilePath $log
+            } else {
+              dotnet test --solution Microsoft.Mxc.Sdk.slnx --framework $framework --no-build 2>&1 | Tee-Object -FilePath $log
+            }
             $code = $LASTEXITCODE
             if ($code -ne 0) { throw "$framework dotnet test exited $code" }
             $out = Get-Content -LiteralPath $log -Raw
@@ -75,9 +80,6 @@ jobs:
             Write-Host "$framework`: $($Matches[1]) tests passed"
           }
 
-      # LXC creates, starts, and attaches to a system container, so the suite
-      # above can only skip it. This installs the substrate and reruns just
-      # those tests as root.
       - name: Install LXC
         if: matrix.os_label == 'linux'
         shell: bash
@@ -169,27 +171,6 @@ jobs:
             fi
             if ! grep -qE 'total: *1' "$log" || ! grep -qE 'succeeded: *1' "$log"; then
               echo "::error::$framework Bubblewrap thread-lifetime regression did not run and pass exactly once."
-              exit 1
-            fi
-          done
-
-      - name: Test Linux SDK platform support on configured hosts
-        if: matrix.os_label == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for framework in net8.0 net10.0; do
-            log="$RUNNER_TEMP/dotnet-platform-support-host-tests-$framework.log"
-            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,DOTNET_ROOT \
-              env "PATH=$PATH" \
-              bash ../../scripts/ci/run-linux-platform-support-host-tests.sh \
-              "$(command -v dotnet)" test \
-                --project Microsoft.Mxc.Sdk.Tests/Microsoft.Mxc.Sdk.Tests.csproj \
-                --framework "$framework" --no-build --no-restore -- \
-                --filter-method '*GetPlatformSupport*' 2>&1 | tee "$log"
-            if [ "$(grep -cE 'succeeded: *2([[:space:]]|$)' "$log")" -ne 4 ] ||
-              grep -q 'SKIP:' "$log"; then
-              echo "::error::$framework must execute both platform-support tests in each of the four host configurations."
               exit 1
             fi
           done

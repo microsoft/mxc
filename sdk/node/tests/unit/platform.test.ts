@@ -45,13 +45,13 @@ import { MxcError } from '../../src/v1/errors.js';
 
 function linuxHostTestsEnabled(): boolean
 {
-  const ci = process.env.GITHUB_ACTIONS === 'true' || process.env.TF_BUILD === 'True';
-  if (ci && process.geteuid?.() === 0)
+  const optedIn = process.env.MXC_PLATFORM_SUPPORT_HOST_TESTS === '1';
+  if (process.platform === 'linux' && optedIn && process.geteuid?.() === 0)
   {
     return true;
   }
 
-  console.error('SKIP: Linux platform-support tests change the host and require root in CI.');
+  console.error('SKIP: Linux platform-support tests require MXC_PLATFORM_SUPPORT_HOST_TESTS=1 and root on Linux.');
   return false;
 }
 
@@ -255,8 +255,12 @@ describe('native Linux platform support', () =>
     _resetPlatformSupportCache();
   });
 
-  for (const { name, report } of [
-    { name: 'success', report: cleanReport },
+  for (const { name, report, expected } of [
+    {
+      name: 'success',
+      report: cleanReport,
+      expected: { isSupported: true, availableMethods: ['lxc', 'bubblewrap'] },
+    },
     {
       name: 'partial failure',
       report: {
@@ -264,6 +268,7 @@ describe('native Linux platform support', () =>
         reason: 'Bubblewrap unavailable: user namespace denied\n',
         availableMethods: ['lxc'],
       },
+      expected: { isSupported: true, availableMethods: ['lxc'] },
     },
     {
       name: 'total failure',
@@ -272,18 +277,19 @@ describe('native Linux platform support', () =>
         reason: 'Bubblewrap: user namespace denied; LXC: container storage denied',
         availableMethods: [],
       },
+      expected: {
+        isSupported: false,
+        reason: 'Bubblewrap: user namespace denied; LXC: container storage denied',
+        availableMethods: [],
+      },
     },
   ])
   {
-    it(`forwards native ${name} with exact reasons, method order, and null diagnostics`, () =>
+    it(`projects native ${name} without absent metadata or successful reasons`, () =>
     {
       nativeJson = JSON.stringify(report);
 
-      assert.deepStrictEqual(getPlatformSupport(), {
-        ...report,
-        unavailableReasons: null,
-        bubblewrapNetwork: null,
-      }, `Native report: ${nativeJson}`);
+      assert.deepStrictEqual(getPlatformSupport(), expected, `Native report: ${nativeJson}`);
       assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'],
         `Native report must be read once, freed once, and unloaded: ${nativeJson}`);
     });
@@ -317,10 +323,8 @@ describe('native Linux platform support', () =>
       const support = getPlatformSupport();
 
       assert.deepStrictEqual(support, {
-        ...cleanReport,
-        reason,
-        unavailableReasons: null,
-        bubblewrapNetwork: null,
+        isSupported: true,
+        availableMethods: ['lxc', 'bubblewrap'],
       }, `Native report: ${nativeJson}`);
       assert.strictEqual(getPlatformSupport(), support, `Native report: ${nativeJson}`);
       assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'], `Native report: ${nativeJson}`);
@@ -329,10 +333,19 @@ describe('native Linux platform support', () =>
 
   it('retries unsupported and partial reports until a clean success can be cached', () =>
   {
-    for (const report of [
-      { isSupported: true, reason: 'Bubblewrap is unavailable', availableMethods: ['lxc'] },
-      { isSupported: false, reason: 'Neither Linux backend is available', availableMethods: [] },
-      { isSupported: false, reason: null, availableMethods: [] },
+    for (const { report, expected } of [
+      {
+        report: { isSupported: true, reason: 'Bubblewrap is unavailable', availableMethods: ['lxc'] },
+        expected: { isSupported: true, availableMethods: ['lxc'] },
+      },
+      {
+        report: { isSupported: false, reason: 'Neither Linux backend is available', availableMethods: [] },
+        expected: { isSupported: false, reason: 'Neither Linux backend is available', availableMethods: [] },
+      },
+      {
+        report: { isSupported: false, reason: null, availableMethods: [] },
+        expected: { isSupported: false, availableMethods: [] },
+      },
     ])
     {
       _resetPlatformSupportCache();
@@ -340,18 +353,13 @@ describe('native Linux platform support', () =>
       nativeJson = JSON.stringify(report);
       const message = `Initial native report: ${nativeJson}`;
 
-      assert.deepStrictEqual(getPlatformSupport(), {
-        ...report,
-        unavailableReasons: null,
-        bubblewrapNetwork: null,
-      }, message);
+      assert.deepStrictEqual(getPlatformSupport(), expected, message);
       nativeJson = JSON.stringify(cleanReport);
       const recovered = getPlatformSupport();
 
       assert.deepStrictEqual(recovered, {
-        ...cleanReport,
-        unavailableReasons: null,
-        bubblewrapNetwork: null,
+        isSupported: true,
+        availableMethods: ['lxc', 'bubblewrap'],
       }, message);
       assert.strictEqual(getPlatformSupport(), recovered, message);
       assert.deepStrictEqual(events, [
@@ -385,9 +393,8 @@ describe('native Linux platform support', () =>
       events = [];
 
       assert.deepStrictEqual(getPlatformSupport(), {
-        ...cleanReport,
-        unavailableReasons: null,
-        bubblewrapNetwork: null,
+        isSupported: true,
+        availableMethods: ['lxc', 'bubblewrap'],
       }, `Recovery after native ${boundary} failure`);
       assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'], boundary);
     }
@@ -607,15 +614,12 @@ describe('getPlatformSupport probe integration', () => {
     _resetPlatformSupportCache();
   });
 
-  // `bubblewrapNetwork` is a Linux-only fact. Off Linux it must be *absent*
-  // rather than `unsupported`, which would claim the host was evaluated and
-  // found wanting. Nothing else pins the non-Linux shape.
   it('omits bubblewrapNetwork off Linux', { skip: os.platform() === 'linux' }, () => {
     assert.strictEqual(getPlatformSupport().bubblewrapNetwork, undefined);
   });
 
   it(
-    'returns null bubblewrapNetwork on Linux',
+    'omits absent bubblewrapNetwork on Linux',
     { skip: os.platform() !== 'linux' },
     () =>
     {
@@ -624,7 +628,7 @@ describe('getPlatformSupport probe integration', () => {
         return;
       }
 
-      assert.strictEqual(getPlatformSupport().bubblewrapNetwork, null);
+      assert.strictEqual(getPlatformSupport().bubblewrapNetwork, undefined);
     },
   );
 

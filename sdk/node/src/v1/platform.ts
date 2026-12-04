@@ -148,10 +148,6 @@ function isWindowsSandboxAvailable(): boolean {
   return windowsSandboxAvailableCache;
 }
 
-/**
- * Get platform support synchronously; Linux checks can launch test workloads,
- * successful discovery is cached, and failed native checks are retried.
- */
 export function getPlatformSupport(): PlatformSupport {
   if (cachedSupport !== null) {
     return cachedSupport;
@@ -411,7 +407,7 @@ export function _probeBubblewrapNetwork(): BubblewrapNetworkSupport {
 
 function computeSupport(windowsProbe: ProbeRunner = probeRunner): { support: PlatformSupport; transientFailure: boolean } {
   const platform = os.platform();
-  const support: PlatformSupport = { isSupported: false, reason: '', availableMethods: [] };
+  const support: PlatformSupport = { isSupported: false, availableMethods: [] };
 
   // Tier and UI fields come only from the Windows probe, so they stay omitted
   // elsewhere.
@@ -436,18 +432,18 @@ function computeSupport(windowsProbe: ProbeRunner = probeRunner): { support: Pla
 
   if (platform === 'linux')
   {
-    // return the same value from platform_support in platform.rs returns.
-    const report = JSON.parse(readPlatformSupportJson()) as PlatformSupport;
-    return {
-      support: {
-        isSupported: report.isSupported,
-        reason: report.reason,
-        availableMethods: report.availableMethods,
-        unavailableReasons: null,
-        bubblewrapNetwork: null,
-      },
-      transientFailure: !report.isSupported || Boolean(report.reason),
+    const report = JSON.parse(readPlatformSupportJson()) as {
+      isSupported: boolean;
+      reason: string | null;
+      availableMethods: ContainmentBackend[];
     };
+    support.isSupported = report.isSupported;
+    support.availableMethods = report.availableMethods;
+    if (!report.isSupported && report.reason !== null)
+    {
+      support.reason = report.reason;
+    }
+    return { support, transientFailure: !report.isSupported || Boolean(report.reason) };
   }
 
   if (platform !== 'win32') {

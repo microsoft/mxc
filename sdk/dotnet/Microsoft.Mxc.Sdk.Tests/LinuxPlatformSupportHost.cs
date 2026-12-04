@@ -9,11 +9,10 @@ internal static class LinuxPlatformSupportHost
 {
     internal static void Require()
     {
-        var ci = Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true"
-            || Environment.GetEnvironmentVariable("TF_BUILD") == "True";
+        var optedIn = Environment.GetEnvironmentVariable("MXC_PLATFORM_SUPPORT_HOST_TESTS") == "1";
 
         Assert.SkipUnless(
-            OperatingSystem.IsLinux() && ci && Environment.IsPrivilegedProcess,
-            "SKIP: Linux platform-support tests change the host and require root in CI.");
+            OperatingSystem.IsLinux() && optedIn && Environment.IsPrivilegedProcess,
+            "SKIP: Linux platform-support tests require MXC_PLATFORM_SUPPORT_HOST_TESTS=1 and root on Linux.");
     }
 }

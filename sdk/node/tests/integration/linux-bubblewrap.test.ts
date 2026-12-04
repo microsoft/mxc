@@ -253,15 +253,15 @@ describe('lxc-exec --available-backends contract', {
     );
   });
 
-  it('leaves separate Linux diagnostic metadata null', () => {
+  it('omits absent Linux diagnostic metadata', () => {
     if (!linuxHostTestsEnabled())
     {
       return;
     }
 
     const support = sdk.getPlatformSupport();
-    assert.strictEqual(support.unavailableReasons, null);
-    assert.strictEqual(support.bubblewrapNetwork, null);
+    assert.strictEqual(support.unavailableReasons, undefined);
+    assert.strictEqual(support.bubblewrapNetwork, undefined);
   });
 });
 

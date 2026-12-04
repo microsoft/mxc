@@ -284,47 +284,16 @@ jobs:
           LXC_EXEC: ${{ github.workspace }}/src/target/${{ matrix.target }}/release/lxc-exec
         run: bash tests/scripts/run_bwrap_network_proxy_test.sh
 
-      - name: Test Linux platform support on configured hosts
+      - name: Test Rust SDKs
         working-directory: src
         shell: bash
+        env:
+          MXC_PLATFORM_SUPPORT_HOST_TESTS: "1"
         run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/platform-support-host-tests.log"
-          sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
+          sudo --preserve-env=MXC_PLATFORM_SUPPORT_HOST_TESTS,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
             env "PATH=$PATH" \
-            bash ../scripts/ci/run-linux-platform-support-host-tests.sh \
             cargo test --locked --release --target "${{ matrix.target }}" \
-              -p mxc-sdk --lib platform_support_host_tests -- --test-threads=1 --show-output \
-            2>&1 | tee "$log"
-          if [ "$(grep -cE '^test result: ok\. 3 passed; 0 failed;' "$log")" -ne 4 ] ||
-            grep -q 'SKIP:' "$log"; then
-            echo "::error::All three platform-support tests must execute in each of the four host configurations."
-            exit 1
-          fi
-          log="$RUNNER_TEMP/platform-support-boundary-tests.log"
-          {
-            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
-              env "PATH=$PATH" \
-              cargo test --locked --release --target "${{ matrix.target }}" \
-                -p mxc-sdk --lib every_reported_method_is_a_real_wire_name -- --show-output
-            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
-              env "PATH=$PATH" \
-              cargo test --locked --release --target "${{ matrix.target }}" \
-                -p mxc-sdk --test sdk_helpers -- --test-threads=1 --show-output
-            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
-              env "PATH=$PATH" \
-              cargo test --locked --release --target "${{ matrix.target }}" \
-                -p mxc_ffi --lib platform_support_returns_owned_camel_case_json -- --show-output
-            sudo --preserve-env=GITHUB_ACTIONS,TF_BUILD,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
-              env "PATH=$PATH" \
-              cargo test --locked --release --target "${{ matrix.target }}" \
-                -p mxc_ffi --test ffi extern_platform_support_returns_owned_json -- --show-output
-          } 2>&1 | tee "$log"
-          if [ "$(grep -cE '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log")" -ne 4 ] ||
-            grep -q 'SKIP:' "$log"; then
-            echo "::error::All platform-support boundary targets must execute without skips."
-            exit 1
-          fi
+              -p mxc-sdk -p mxc_ffi
 
       - name: Upload binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

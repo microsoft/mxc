@@ -84,11 +84,6 @@ Get platform support information.
 On Windows, ProcessContainer requires native PSEC support. Other supported
 backends are detected independently; the host is unsupported when none are available.
 
-Linux discovery returns the native support flag, combined `reason`, and
-available methods.  `unavailableReasons` and `bubblewrapNetwork` are null.
-Discovery requires the native library and can run test workloads.  Without
-root, LXC checks tooling but does not run a test container.
-
 ```typescript
 export function getPlatformSupport(): PlatformSupport;
 ```

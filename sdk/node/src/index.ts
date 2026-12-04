@@ -9,8 +9,6 @@
  * `processContainer.learningMode: true` to enable deny-and-record learning
  * mode. Learning-mode capability names are reserved and must not be supplied
  * directly in `processContainer.capabilities`.
- * On Linux, `getPlatformSupport()` returns native platform support and combined
- * backend failures in `reason`; `unavailableReasons` and `bubblewrapNetwork` are null.
  *
  * V1 request APIs live in `@microsoft/mxc-sdk/v1` and use directional
  * `network.egress` / `network.ingress`; explicit legacy network inputs produce
