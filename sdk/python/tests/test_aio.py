@@ -1,4 +1,5 @@
 import asyncio
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -192,3 +193,28 @@ async def test_async_capture_cancellation_does_not_block_loop_or_leak(host_comma
         ContainerRequest(command=host_command("echo after_cancel"), timeout_ms=10000)
     )
     assert "after_cancel" in result.stdout
+
+
+@pytest.mark.native
+@pytest.mark.functional
+@pytest.mark.skipif(os.name != "nt", reason="ProcessContainer-only merged output")
+async def test_async_merged_pipes_return_combined_output(host_command):
+    from mxc.v1 import SpawnExtendedOptions
+
+    async with await aio.spawn_with_extended_options(
+        ContainerRequest(
+            command=host_command("echo async-out & echo async-err 1>&2 & exit /b 9"),
+            timeout_ms=10000,
+        ),
+        SpawnExtendedOptions(stdio="merged_pipes"),
+    ) as process:
+        output = process.standard_output
+        assert output is not None
+        assert process.standard_error is None
+        value = await output.read()
+        assert [line.strip() for line in value.decode().splitlines() if line.strip()] == [
+            "async-out",
+            "async-err",
+        ]
+        result = await process.wait()
+        assert result.exit_code == 9 and not result.timed_out

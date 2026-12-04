@@ -16,6 +16,8 @@ from ._json import decode, strings
 from ._native import _TYPES, SIGNATURES, ErrorDetail, Native, native, text, utf8
 from ._types import ExecutionMetadata, ExecutionResult, WaitResult
 
+_STDIO_MODES = {"pipes": 0, "inherit": 1, "merged_pipes": 2}
+
 _TYPES.update(
     {
         "*mut MxcSandbox": C.c_void_p,
@@ -471,9 +473,12 @@ def spawn_json(
             args = (*arguments, C.byref(handle), C.byref(detail))
         else:
             args = (utf8(request_json), int(experimental))
-            if stdio == "inherit":
+            if stdio not in _STDIO_MODES:
+                raise MxcError(ErrorCode.MALFORMED_REQUEST, "Unknown stdio mode")
+            mode = _STDIO_MODES[stdio]
+            if mode != 0:
                 symbol = "mxc_spawn_extended_json"
-                args += (1,)
+                args += (mode,)
             else:
                 symbol = symbol or "mxc_spawn_json"
             args += (C.byref(handle), C.byref(detail))

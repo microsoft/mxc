@@ -9,6 +9,8 @@ import pytest
 from mxc._process import ReadStream, capture
 from mxc.v1 import (
     ContainerRequest,
+    ErrorCode,
+    Lxc,
     MxcError,
     SpawnExtendedOptions,
     run,
@@ -85,6 +87,52 @@ def test_inherited_stdio_has_no_owned_streams(host_command):
         assert process.standard_output is None
         assert process.standard_error is None
         assert process.wait().exit_code == 0
+
+
+@pytest.mark.native
+def test_merged_pipes_reject_an_unsupported_backend_without_launching():
+    with pytest.raises(MxcError) as error:
+        spawn_with_extended_options(
+            ContainerRequest(command="must-not-run", containment=Lxc()),
+            SpawnExtendedOptions(stdio="merged_pipes"),
+        )
+    assert error.value.code == ErrorCode.UNSUPPORTED_CONTAINMENT
+    assert "merged" in error.value.message
+
+
+@pytest.mark.native
+@pytest.mark.functional
+@pytest.mark.skipif(os.name != "nt", reason="ProcessContainer-only merged output")
+def test_merged_pipes_preserve_stdin_write_order_and_eof(host_command):
+    command = host_command(
+        "findstr . & echo out-1 & echo err-1 1>&2 & echo out-2 & echo err-2 1>&2 & exit /b 7"
+    )
+    with spawn_with_extended_options(
+        ContainerRequest(command=command, timeout_ms=10000),
+        SpawnExtendedOptions(stdio="merged_pipes"),
+    ) as process:
+        source, output = process.standard_input, process.standard_output
+        assert source is not None and output is not None
+        assert process.standard_error is None
+        with ThreadPoolExecutor() as pool:
+            reading = pool.submit(output.read)
+            payload = b"python_merged_input\r\n"
+            offset = 0
+            while offset < len(payload):
+                written = source.write(payload[offset:])
+                assert written > 0
+                offset += written
+            source.close()
+            value = reading.result(timeout=15)
+        assert [line.strip() for line in value.decode().splitlines() if line.strip()] == [
+            "python_merged_input",
+            "out-1",
+            "err-1",
+            "out-2",
+            "err-2",
+        ]
+        result = process.wait()
+        assert result.exit_code == 7 and not result.timed_out
 
 
 @pytest.mark.native

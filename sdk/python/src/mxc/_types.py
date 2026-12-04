@@ -207,7 +207,7 @@ class SpawnOptions:
 @dataclass(frozen=True, kw_only=True)
 class SpawnExtendedOptions:
     telemetry: TelemetryConfig | None = None
-    stdio: Literal["pipes", "inherit"] = "pipes"
+    stdio: Literal["pipes", "inherit", "merged_pipes"] = "pipes"
 
 
 @dataclass(frozen=True)

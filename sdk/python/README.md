@@ -64,6 +64,11 @@ deprovisioned. Use context managers for deterministic cleanup.
 
 `spawn_with_extended_options` with `SpawnExtendedOptions(stdio="inherit")`
 uses the caller's OS standard streams on supported backends.
+`stdio="merged_pipes"` instead creates a shared stdout/stderr pipe on
+ProcessContainer. Read it through `standard_output`; `standard_error` is
+`None`. Stdin remains writable. Output follows writes to the shared pipe;
+the workload's own buffering is unchanged. Other backends reject this mode
+before creating a container.
 
 ```python
 import asyncio
