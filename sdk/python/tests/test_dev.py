@@ -248,6 +248,55 @@ async def test_dev_native_capture_cancellation_waits_for_native_cleanup(monkeypa
         await task
 
 
+@pytest.mark.parametrize("operation", ["stop", "deprovision"])
+async def test_dev_teardown_is_independent_of_capture_and_interruption_workers(
+    monkeypatch, operation
+):
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import mxc._async as implementation
+    from mxc.v1.dev import aio
+
+    occupied, entered, release = (threading.Event() for _ in range(3))
+    value = json.dumps({"version": "1.0.0", "phase": operation, "sandboxId": "wslc:pending"})
+    expected = '{"result":{"warnings":[]}}'
+
+    def transition(request, options):
+        assert request == value
+        entered.set()
+        assert release.wait(5)
+        return expected
+
+    monkeypatch.setattr(aio, "_" + operation, transition)
+    with (
+        ThreadPoolExecutor(max_workers=1) as operations,
+        ThreadPoolExecutor(max_workers=1) as controls,
+    ):
+        monkeypatch.setattr(implementation, "_IO", operations)
+        monkeypatch.setattr(implementation, "_CONTROL", controls)
+        blocker = operations.submit(occupied.wait, 5)
+        pending = asyncio.create_task(getattr(aio, operation + "_container_json")(value))
+        interrupting = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 1), "Dev teardown queued behind capture"
+            interrupting = asyncio.create_task(implementation.control(release.set))
+            done, _ = await asyncio.wait({interrupting}, timeout=1)
+            assert done, "Dev teardown occupied an interruption worker"
+            await interrupting
+            assert await pending == expected
+        finally:
+            occupied.set()
+            release.set()
+            blocker.result(timeout=5)
+            await asyncio.gather(
+                pending,
+                *([interrupting] if interrupting is not None else []),
+                return_exceptions=True,
+            )
+
+
 @pytest.mark.native
 @pytest.mark.functional
 def test_dev_native_capture_and_separate_empty_preparation(host_command):

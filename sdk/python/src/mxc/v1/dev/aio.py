@@ -2,7 +2,13 @@
 
 import json
 
-from ..._async import AsyncMxcProcess, AsyncMxcPtyProcess, capture_async, owned_call
+from ..._async import (
+    AsyncMxcProcess,
+    AsyncMxcPtyProcess,
+    capture_async,
+    lifecycle_call,
+    owned_call,
+)
 from ..._dev_types import (
     JsonOptions,
     PolicyFailures,
@@ -70,19 +76,19 @@ async def provision_container_json(value: str, options: JsonOptions | None = Non
             options,
         )
 
-    return await owned_call(lambda: _provision(value, options), rollback)
+    return await lifecycle_call(lambda: _provision(value, options), rollback)
 
 
 async def start_container_json(value: str, options: JsonOptions | None = None) -> str:
-    return await owned_call(lambda: _start(value, options), lambda _: None)
+    return await lifecycle_call(lambda: _start(value, options), lambda _: None)
 
 
 async def stop_container_json(value: str, options: JsonOptions | None = None) -> str:
-    return await owned_call(lambda: _stop(value, options), lambda _: None)
+    return await lifecycle_call(lambda: _stop(value, options), lambda _: None)
 
 
 async def deprovision_container_json(value: str, options: JsonOptions | None = None) -> str:
-    return await owned_call(lambda: _deprovision(value, options), lambda _: None)
+    return await lifecycle_call(lambda: _deprovision(value, options), lambda _: None)
 
 
 async def validate_provision_json(value: str, options: JsonOptions | None = None) -> str:
