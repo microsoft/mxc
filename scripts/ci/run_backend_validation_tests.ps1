@@ -122,9 +122,11 @@ function Invoke-ProcessContainerTests {
     Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_base_container_network_tests.ps1') `
         -Arguments @{ BinDir = $binaryDirectoryPath }
     $finalPathProbe = Join-Path $binaryDirectoryPath 'windows-sdk-bundle\inproc\mxc-final-path-probe.exe'
+    $dllInitProbe = Join-Path $binaryDirectoryPath 'windows-sdk-bundle\inproc\mxc-dll-init-exit.exe'
     Assert-File -Path $finalPathProbe
+    Assert-File -Path $dllInitProbe
     Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_processcontainer_policy_tests.ps1') `
-        -Arguments @{ BinDir = $binaryDirectoryPath; FinalPathProbe = $finalPathProbe }
+        -Arguments @{ BinDir = $binaryDirectoryPath; FinalPathProbe = $finalPathProbe; DllInitProbe = $dllInitProbe }
 }
 
 # stderr is read apart from stdout: wxc-exec can report host cleanup there
