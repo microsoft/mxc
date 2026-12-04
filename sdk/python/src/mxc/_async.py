@@ -12,6 +12,7 @@ from ._types import ExecutionMetadata, ExecutionResult, WaitResult
 
 _IO = ThreadPoolExecutor(thread_name_prefix="mxc-io")
 _CONTROL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mxc-control")
+_LIFECYCLE = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mxc-lifecycle")
 
 
 def submit[T](executor: ThreadPoolExecutor, operation: Callable[[], T]) -> Future[T]:
@@ -41,8 +42,14 @@ async def control[T](operation: Callable[[], T]) -> T:
         raise
 
 
-async def owned_call[T](operation: Callable[[], T], rollback: Callable[[T], object]) -> T:
-    work = submit(_IO, operation)
+async def owned_call[T](
+    operation: Callable[[], T],
+    rollback: Callable[[T], object],
+    *,
+    executor: ThreadPoolExecutor | None = None,
+    rollback_executor: ThreadPoolExecutor | None = None,
+) -> T:
+    work = submit(_IO if executor is None else executor, operation)
     task = asyncio.wrap_future(work)
     try:
         return await asyncio.shield(task)
@@ -53,7 +60,12 @@ async def owned_call[T](operation: Callable[[], T], rollback: Callable[[T], obje
             result = await finish(task)
         except BaseException as error:
             raise cancelled from error
-        cleanup = asyncio.wrap_future(submit(_CONTROL, lambda: rollback(result)))
+        cleanup = asyncio.wrap_future(
+            submit(
+                _CONTROL if rollback_executor is None else rollback_executor,
+                lambda: rollback(result),
+            )
+        )
         try:
             await finish(cleanup)
         except BaseException as error:
@@ -61,6 +73,15 @@ async def owned_call[T](operation: Callable[[], T], rollback: Callable[[T], obje
             failure.__cause__ = error
             raise cancelled from failure
         raise
+
+
+async def lifecycle_call[T](operation: Callable[[], T], rollback: Callable[[T], object]) -> T:
+    return await owned_call(
+        operation,
+        rollback,
+        executor=_LIFECYCLE,
+        rollback_executor=_LIFECYCLE,
+    )
 
 
 class AsyncReadStream:

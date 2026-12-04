@@ -137,7 +137,9 @@ Host support and backend build features are required.
 `validate_provision`, `validate_start`, `validate_process`, `validate_stop`,
 and `validate_deprovision` return warnings without performing their operation.
 Validation is advisory, not a reservation. The `aio` module supplies awaitable
-lifecycle operations. Cancellation waits for native completion; a newly
+lifecycle operations on workers separate from execution and interruption.
+An active execution can still be killed while its container is stopping.
+Cancellation waits for native completion; a newly
 provisioned container is deprovisioned if cancellation would lose its ID.
 Other lifecycle cancellations can leave the requested native transition
 completed, so the caller still owns recovery with its known ID.

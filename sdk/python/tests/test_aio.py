@@ -170,6 +170,91 @@ async def test_cancelled_provision_deprovisions_the_returned_identity(monkeypatc
     assert identities == [identity]
 
 
+@pytest.mark.parametrize("operation", ["stop_container", "deprovision_container"])
+async def test_blocked_lifecycle_transitions_leave_process_interruption_available(
+    monkeypatch, operation
+):
+    import mxc._async as implementation
+    from mxc.v1 import ContainerId, LifecycleResult, lifecycle
+
+    entered, release = threading.Event(), threading.Event()
+
+    def transition(*args):
+        entered.set()
+        assert release.wait(5)
+        return LifecycleResult()
+
+    class Process:
+        def kill(self):
+            release.set()
+
+    monkeypatch.setattr(lifecycle, operation, transition)
+    with ThreadPoolExecutor(max_workers=1) as controls:
+        monkeypatch.setattr(implementation, "_CONTROL", controls)
+        pending = asyncio.create_task(
+            getattr(aio, operation)(ContainerId("wslc:blocked-transition"))
+        )
+        interrupting = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            interrupting = asyncio.create_task(aio.AsyncMxcProcess(Process()).kill())
+            done, _ = await asyncio.wait({interrupting}, timeout=1)
+            assert done, "Lifecycle transition occupied the interruption worker"
+            await interrupting
+            assert isinstance(await pending, LifecycleResult)
+        finally:
+            release.set()
+            await asyncio.gather(
+                pending,
+                *([interrupting] if interrupting is not None else []),
+                return_exceptions=True,
+            )
+
+
+async def test_provision_rollback_leaves_process_interruption_available(monkeypatch):
+    import mxc._async as implementation
+    from mxc.v1 import ContainerId, ProvisionResult, WslcProvisionRequest, lifecycle
+
+    entered, complete, rolling_back, release = (threading.Event() for _ in range(4))
+    identity = ContainerId("wslc:cancelled-provision")
+
+    def provision(*args):
+        entered.set()
+        assert complete.wait(5)
+        return ProvisionResult(identity)
+
+    def deprovision(value):
+        assert value == identity
+        rolling_back.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(lifecycle, "provision_container", provision)
+    monkeypatch.setattr(lifecycle, "deprovision_container", deprovision)
+    with ThreadPoolExecutor(max_workers=1) as controls:
+        monkeypatch.setattr(implementation, "_CONTROL", controls)
+        pending = asyncio.create_task(aio.provision_container(WslcProvisionRequest()))
+        interrupting = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            pending.cancel()
+            complete.set()
+            assert await asyncio.to_thread(rolling_back.wait, 2)
+            interrupting = asyncio.create_task(implementation.control(release.set))
+            done, _ = await asyncio.wait({interrupting}, timeout=1)
+            assert done, "Provision rollback occupied the interruption worker"
+            await interrupting
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        finally:
+            complete.set()
+            release.set()
+            await asyncio.gather(
+                pending,
+                *([interrupting] if interrupting is not None else []),
+                return_exceptions=True,
+            )
+
+
 async def test_lifecycle_cleanup_progresses_with_occupied_operation_workers(monkeypatch):
     import mxc._async as implementation
     from mxc.v1 import ContainerId, LifecycleResult, lifecycle

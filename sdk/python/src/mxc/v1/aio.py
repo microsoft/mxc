@@ -6,7 +6,7 @@ from .._async import (
     AsyncReadStream as AsyncReadStream,
     AsyncWriteStream as AsyncWriteStream,
     capture_async,
-    control,
+    lifecycle_call,
     owned_call,
 )
 from .._lifecycle_types import (
@@ -80,7 +80,7 @@ async def provision_container(
     request: ProvisionRequest,
     options: ProvisionOptions | None = None,
 ) -> ProvisionResult:
-    return await owned_call(
+    return await lifecycle_call(
         lambda: _lifecycle.provision_container(request, options),
         lambda value: _lifecycle.deprovision_container(value.container_id),
     )
@@ -90,7 +90,7 @@ async def start_container(
     container_id: ContainerId,
     options: StartOptions | None = None,
 ) -> LifecycleResult:
-    return await owned_call(
+    return await lifecycle_call(
         lambda: _lifecycle.start_container(container_id, options), lambda _: None
     )
 
@@ -99,14 +99,18 @@ async def stop_container(
     container_id: ContainerId,
     options: StopOptions | None = None,
 ) -> LifecycleResult:
-    return await control(lambda: _lifecycle.stop_container(container_id, options))
+    return await lifecycle_call(
+        lambda: _lifecycle.stop_container(container_id, options), lambda _: None
+    )
 
 
 async def deprovision_container(
     container_id: ContainerId,
     options: DeprovisionOptions | None = None,
 ) -> LifecycleResult:
-    return await control(lambda: _lifecycle.deprovision_container(container_id, options))
+    return await lifecycle_call(
+        lambda: _lifecycle.deprovision_container(container_id, options), lambda _: None
+    )
 
 
 async def spawn_in_container(

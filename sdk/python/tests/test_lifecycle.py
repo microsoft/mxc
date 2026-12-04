@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -17,6 +19,7 @@ from mxc.v1 import (
     NetworkRuntimeConfig,
     ProcessNetworkConfig,
     WslcProvisionRequest,
+    aio,
     deprovision_container,
     get_available_backends,
     provision_container,
@@ -28,6 +31,20 @@ from mxc.v1 import (
     validate_provision,
     validate_start,
 )
+
+
+def lifecycle_request(backend):
+    return (
+        IsolationSessionProvisionRequest(network=IsolationSessionNetwork())
+        if backend == "isolation_session"
+        else WslcProvisionRequest(
+            image=os.environ.get("MXC_WSLC_TEST_IMAGE", "alpine:latest"),
+            network=DirectionalNetworkPolicy(
+                egress=NetworkEgress(default="allow"),
+                ingress=NetworkIngress(default="allow", host_loopback="allow"),
+            ),
+        )
+    )
 
 
 def test_typed_lifecycle_envelopes_preserve_phase_fields():
@@ -135,17 +152,7 @@ def test_real_container_lifecycle(backend):
         if required == backend:
             pytest.fail(f"Required lifecycle backend unavailable: {backend}")
         pytest.skip(f"Lifecycle backend unavailable: {backend}")
-    request = (
-        IsolationSessionProvisionRequest(network=IsolationSessionNetwork())
-        if backend == "isolation_session"
-        else WslcProvisionRequest(
-            image=os.environ.get("MXC_WSLC_TEST_IMAGE", "alpine:latest"),
-            network=DirectionalNetworkPolicy(
-                egress=NetworkEgress(default="allow"),
-                ingress=NetworkIngress(default="allow", host_loopback="allow"),
-            ),
-        )
-    )
+    request = lifecycle_request(backend)
     validate_provision(request)
     result = provision_container(request)
     identity = result.container_id
@@ -170,3 +177,50 @@ def test_real_container_lifecycle(backend):
             stop_container(identity)
     finally:
         deprovision_container(identity)
+
+
+@pytest.mark.native
+@pytest.mark.functional
+async def test_real_container_lifecycle_allows_interrupting_execution_during_stop(monkeypatch):
+    import mxc._async as implementation
+
+    required = os.environ.get("MXC_PYTHON_LIFECYCLE_BACKEND")
+    if required not in (None, "wslc"):
+        pytest.skip("WSLC-specific active-execution teardown")
+    if "wslc" not in {value.backend for value in get_available_backends()}:
+        if required == "wslc":
+            pytest.fail("Required WSLC lifecycle backend unavailable")
+        pytest.skip("WSLC lifecycle backend unavailable")
+    result = await aio.provision_container(lifecycle_request("wslc"))
+    identity = result.container_id
+    started = stopped = False
+    try:
+        await aio.start_container(identity)
+        started = True
+        with ThreadPoolExecutor(max_workers=1) as controls:
+            monkeypatch.setattr(implementation, "_CONTROL", controls)
+            async with await aio.spawn_in_container(
+                identity, ExecutionRequest(command="sleep 30", timeout_ms=0)
+            ) as process:
+                stopping = asyncio.create_task(aio.stop_container(identity))
+                killing = None
+                try:
+                    await asyncio.sleep(0.1)
+                    assert not stopping.done()
+                    killing = asyncio.create_task(process.kill())
+                    done, _ = await asyncio.wait({killing}, timeout=2)
+                    assert done, "WSLC stop blocked interruption of its active execution"
+                    await killing
+                finally:
+                    if killing is None or not killing.done():
+                        await asyncio.to_thread(process._process.kill)
+                    if killing is not None:
+                        await asyncio.gather(killing, return_exceptions=True)
+                    await stopping
+                    stopped = True
+    finally:
+        try:
+            if started and not stopped:
+                await asyncio.to_thread(stop_container, identity)
+        finally:
+            await asyncio.to_thread(deprovision_container, identity)
