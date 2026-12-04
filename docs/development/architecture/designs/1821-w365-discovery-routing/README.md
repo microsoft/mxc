@@ -90,8 +90,11 @@ Endpoint variables and reconstructed hostnames are rejected as alternatives: the
 
 W365 owns the remote reservation; the caller retains release responsibility.
 The routing cache neither owns the reservation nor proves remote status/readiness.
-After allocation, invalid DP metadata must preserve the allocated ID and CP-only recovery routing for release.
-Persistence failure reports the allocated identity, CP destination and cleanup context, never success or a second checkout.
+Whenever checkout returns a valid cleanup identity, preserve its CP-only recovery routing before
+returning a subsequent error, including HTTP failures such as 408/500 and invalid checkout metadata.
+A CP-only record supports stop/deprovision, not start/exec; it does not prove allocation succeeded.
+Never retry checkout automatically. If saving recovery routing also fails, report both failures,
+the cleanup identity, CP destination and cleanup context, never success or a second checkout.
 If recovery routing cannot be saved, report that MXC cleanup cannot load it and direct service-operator reconciliation; do not fabricate a usable record.
 
 Timeout, cancellation, process exit or connectivity loss must not trigger replay.
@@ -115,6 +118,9 @@ describes build/SDK jobs; `Validation.Tests.Scheduled.yml` reuses native build j
   successful explicit-pool/discovery requests with a valid non-nil user identity.
 - Definitive rejection versus timeout/uncertain allocation: assert permitted
   failover only, and no second checkout after uncertainty or persistence failure.
+- Extend the existing HTTP 408/500 checkout cases with valid cleanup IDs: assert one checkout,
+  saved CP-only routing and successful fresh-process deprovision without Graph or endpoint settings.
+  Start/exec must reject the incomplete record; failed recovery writes must report both failures and cleanup context.
 - Fresh-process lifecycle: assert saved full paths/queries are used, no Graph or
   endpoint settings are needed, output/exit results are preserved and release uses API 2.0.
 - Invalid DP metadata, storage corruption/conflict, ownership/link violations and
