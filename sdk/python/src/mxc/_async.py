@@ -220,17 +220,22 @@ class AsyncMxcProcess:
 
 
 async def capture_async(process: MxcProcess) -> ExecutionResult:
-    work = submit(_IO, lambda: capture(process))
-    task = asyncio.wrap_future(work)
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mxc-capture")
     try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError as cancelled:
+        work = submit(executor, lambda: capture(process))
+        task = asyncio.wrap_future(work)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError as cancelled:
+            try:
+                await finish(asyncio.create_task(control(process.close)))
+                if not work.cancel():
+                    await finish(task)
+            except BaseException as error:
+                raise cancelled from error
+            raise
+    finally:
         try:
             await control(process.close)
-            if not work.cancel():
-                await finish(task)
-        except BaseException as error:
-            raise cancelled from error
-        raise
-    finally:
-        await control(process.close)
+        finally:
+            executor.shutdown(wait=False)

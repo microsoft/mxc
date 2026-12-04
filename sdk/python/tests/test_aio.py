@@ -186,6 +186,50 @@ async def test_blocked_stdin_closes_do_not_prevent_cancellation(
 
 @pytest.mark.native
 @pytest.mark.functional
+async def test_long_capture_does_not_prevent_launching_a_peer(monkeypatch, host_command):
+    import mxc._async as implementation
+
+    entered = threading.Event()
+    original = implementation.capture
+
+    def capture(process):
+        entered.set()
+        return original(process)
+
+    monkeypatch.setattr(implementation, "capture", capture)
+    with ThreadPoolExecutor(max_workers=1) as operations:
+        monkeypatch.setattr(implementation, "_IO", operations)
+        captured = asyncio.create_task(
+            aio.run(ContainerRequest(command=busy_command(host_command), timeout_ms=0))
+        )
+        peer = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            peer = asyncio.create_task(
+                aio.spawn(
+                    ContainerRequest(command=host_command("echo capture_peer_ok"), timeout_ms=10000)
+                )
+            )
+            done, _ = await asyncio.wait({peer}, timeout=2)
+            assert done, "Captured execution occupied the launch worker"
+            async with await peer as process:
+                output = process.standard_output
+                assert output is not None
+                assert b"capture_peer_ok" in await output.read()
+                assert (await process.wait()).exit_code == 0
+        finally:
+            captured.cancel()
+            if peer is not None and not peer.done():
+                peer.cancel()
+            results = await asyncio.gather(
+                captured, *([peer] if peer is not None else []), return_exceptions=True
+            )
+            if peer is not None and not isinstance(results[-1], BaseException):
+                await peer.result().close()
+
+
+@pytest.mark.native
+@pytest.mark.functional
 async def test_async_capture_and_cancelled_wait_ownership(host_command):
     result = await aio.run(
         ContainerRequest(command=host_command("echo async_ok"), timeout_ms=10000)

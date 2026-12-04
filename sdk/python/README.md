@@ -85,8 +85,10 @@ asyncio.run(main())
 
 Async process and stream handles use `async with` and awaitable I/O/control
 methods. Each stream has a serialized I/O lane; process control and cleanup
-remain independent of blocked reads or writes. Python callback context is
-preserved when operations move to workers. Cancelling captured execution terminates and cleans up its workload;
+remain independent of blocked reads or writes. Captured executions use their
+own workers so long-running commands do not block new launches or discovery.
+Python callback context is preserved when operations move to workers.
+Cancelling captured execution terminates and cleans up its workload;
 cancelling a wait on a caller-owned process does not kill it. Launch cancellation
 waits for native completion and reclaims the returned handle before completing.
 Cancelling a blocked stream read closes that reader. Cancelling a blocked write
