@@ -119,6 +119,9 @@ Create one draft pull request only when the fix is documentation- or test-only,
 small, unambiguous, and every changed path matches the safe-output allowlist:
 Markdown under `docs/` or `tests/`, JSON under `tests/policy/` or
 `tests/fixtures/`, Node SDK test `.ts` files, or .NET SDK test `.cs` files.
+Files named `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`,
+`CODE_OF_CONDUCT.md`, `DESIGN.md`, `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` are
+protected in every directory and cannot be changed.
 Run relevant formatting, linting, and targeted tests first, and record the exact
 commands and outcomes in the PR body. Otherwise do not create a PR: state the
 reason in the investigation comment. If a tool or inspection fails, name the

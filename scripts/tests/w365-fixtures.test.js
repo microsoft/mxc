@@ -302,14 +302,10 @@ test("the validation runbook dispatches the canonical workflow with a supported 
   assert.ok(section);
   const example = section[1].match(/```powershell\r?\n([\s\S]*?)```/);
   assert.ok(example, "dispatch the existing workflow rather than copying its job graph");
-  const result = spawnSync("pwsh", ["-NoLogo", "-NoProfile", "-Command", `
-$ErrorActionPreference = 'Stop'
-function gh { ConvertTo-Json -Compress -InputObject @($args) }
-${example[1]}
-`], { encoding: "utf8", timeout: 30_000 });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  const args = JSON.parse(result.stdout);
+  const command = example[1].replace(/`\r?\n/g, " ").trim();
+  assert.ok(!/[\r\n;|&$`(){}<>]/.test(command), `expected one literal command: ${command}`);
+  const [program, ...args] = command.split(/\s+/);
+  assert.equal(program, "gh");
   assert.deepEqual(args.slice(0, 3), ["workflow", "run", "Validation.Tests.Scheduled.yml"]);
   const value = flag => {
     const index = args.indexOf(flag);
