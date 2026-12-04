@@ -41,6 +41,14 @@ Require integer `sessionUsage.availableSessionsCount > 0`; skip zero/negative
 without checkout. Missing/malformed metadata fails. Read authoritative `poolUrl`
 from the matching pool resource, never endpoint variables or region reconstruction.
 
+Discovery enumerates the Graph token principal's assignments, not assignments looked up
+for `userObjectId`. For `HumanUser`, `Local` and `Agentic`, pass the requested user type
+and `userObjectId` unchanged to checkout; the service validates the identity relationship
+and authorization. MXC does not parse token claims, look up identities or enforce equality.
+Differing identities alone do not require an explicit `poolId`; use one to target a pool
+outside the enumerated assignments, subject to Graph and checkout authorization.
+MXC does not search another user's assignments or infer them from `userObjectId`.
+
 Try another pool only after a definitive HTTP 4xx checkout rejection other than 408/429,
 with no allocated cleanup identity and `possiblySucceeded=false`. Checkout 401/403 remain
 eligible under those conditions: they do not prove that other pools will reject the caller.
@@ -194,6 +202,10 @@ These fixture controls must not change shipping transport or storage behavior.
   authentication failure after the Graph request, with no checkout.
 - Omitted/explicit pool: assert list order/direct fetch, null/invalid rejection,
   no checkout for nonpositive capacity, and explicit errors for malformed metadata.
+- Differing Graph/requested identities: assert discovery uses the Graph principal's list
+  and checkout receives the unchanged requested identity, without local equality checks.
+  Cover service acceptance and rejection across `HumanUser`, `Local` and `Agentic`;
+  preserve service errors and apply the same checkout failover rules.
 - Replace existing omitted-`userObjectId` success cases, including `Local` sessions,
   with rejection before Graph/checkout; assert nil pool/user GUID rejection and
   successful explicit-pool/discovery requests with a valid non-nil user identity.
