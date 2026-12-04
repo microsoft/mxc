@@ -40,6 +40,8 @@ service_token = {
     "90ecec28-f5a6-42b3-9bde-dae1ca98f8b5": "synthetic-private-production-token",
     "66666666-6666-6666-6666-666666666666": "synthetic-private-dp-token",
 }.get(args.resource_id, "synthetic-private-computer-token")
+if scenario.startswith("release_auth_") and scenario.endswith("_retry"):
+    service_token += "-renewed"
 print(json.dumps({
     "accessToken": "synthetic-private-graph-token" if args.resource == "graph" else service_token,
     "userObjectId": owner,

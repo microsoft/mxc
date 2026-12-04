@@ -457,6 +457,9 @@ Phase 3 v2 receipts. `provisionInvocationCount` counts native calls, not the
 backend's individual pool checkout attempts. The runner never retries a failed
 provision or automatically releases a session; retain reported IDs and recovery
 hosts after failures. An uncertain release cannot be replayed using its receipt.
+After a definitive release rejection (`possiblySucceeded=false`), rerun `Release`
+with the same ID and receipt after correcting credentials or permissions.
+Use `-ForceSignIn` when a fresh sign-in is needed; no receipt editing is required.
 Release acceptance does not confirm reset or sanitization.
 
 The provision dry-run precedes authentication; subsequent dry-runs use the

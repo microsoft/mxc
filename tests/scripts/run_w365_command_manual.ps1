@@ -106,6 +106,7 @@ if (-not ('Mxc.W365Manual.ChildProcess' -as [type])) { Add-Type -Path (Join-Path
 $lock = [IO.File]::Open("$ReceiptPath.lock", [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
 $journal = $null
 $journalCreated = $false
+$releaseRejected = $false
 $commandExit = $null
 $auth = $null
 $graphAuth = $null
@@ -223,6 +224,11 @@ try {
                     $sandboxId = Get-W365SandboxId $envelope.error.details['sandboxId']
                 }
                 $record.error = Get-W365SafeError $envelope.error
+                if ($phase -eq 'deprovision' -and $record.error.ContainsKey('possiblySucceeded') -and
+                    $record.error.possiblySucceeded -eq $false) {
+                    $releaseRejected = $true
+                    $record.outcome = 'Rejected'
+                }
                 throw "Native $phase failed: $($record.error | ConvertTo-Json -Compress)."
             }
             if ($phase -eq 'provision') {
@@ -263,13 +269,13 @@ try {
     $failure = $_.Exception.Message
     if ($journalCreated) {
         $journal.state = if ($journal.releaseAccepted) { 'ReleaseAccepted' }
-            elseif ($journal.state -ceq 'deprovisionSubmitted') { 'deprovisionSubmitted' }
+            elseif ($journal.state -ceq 'deprovisionSubmitted' -and -not $releaseRejected) { 'deprovisionSubmitted' }
             else { 'FailedOrUnknown' }
         $journal.sandboxId = $sandboxId
         $journal.sessionId = $sandboxId
         if ($sandboxId) { $journal.poolId = $sandboxId.Split(':')[1] }
         $journal.primaryFailure = $failure
-        $journal.reconciliationRequired = $true
+        $journal.reconciliationRequired = -not $releaseRejected
         try { Save-W365Journal $ReceiptPath $journal }
         catch { Write-Host 'Receipt update failed; preserve the earlier journal and reconcile the outcome.' }
     }

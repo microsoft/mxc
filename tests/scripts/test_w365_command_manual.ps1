@@ -328,7 +328,30 @@ try {
         Assert (@($operations | Where-Object { $_.operation -in @('provision', 'deprovision') }).Count -eq 0) 'Reuse allocated or automatically released.'
         $passed++
     }
-    foreach ($scenario in @('release_failure', 'release_invalid', 'receiptless_release')) {
+    foreach ($status in @(401, 403)) {
+        $scenario = "release_auth_$status"
+        $result = Invoke-Scenario $scenario -MissingCommand -Extra @('-Operation', 'Release', '-SessionId', $id)
+        $operations = @($result.Events | Where-Object { $_.ContainsKey('dry') -and -not $_.dry })
+        Assert ($result.Code -ne 0 -and ($operations.operation -join ',') -ceq 'deprovision' -and
+            $result.Journal.state -eq 'FailedOrUnknown' -and -not $result.Journal.reconciliationRequired -and
+            -not $result.Journal.releaseAccepted -and $result.Journal.sessionId -ceq $id -and
+            $result.Journal.operations[0].error.httpStatus -eq $status -and
+            $result.Journal.operations[0].error.possiblySucceeded -eq $false -and
+            $result.Journal.operations[0].outcome -eq 'Rejected' -and
+            $result.Output.Contains('auth_denied')) "Definitive release rejection $status was not preserved as retryable. $($result.Output)"
+        $passed++
+        $retry = Invoke-Scenario "${scenario}_retry" -MissingCommand -Extra @(
+            '-Operation', 'Release', '-SessionId', $id, '-ReceiptPath', $result.Path, '-ForceSignIn')
+        $operations = @($retry.Events | Where-Object { $_.ContainsKey('dry') -and -not $_.dry })
+        $authEvents = @($retry.Events | Where-Object { $_.operation -eq 'auth' })
+        Assert ($retry.Code -eq 0 -and ($operations.operation -join ',') -ceq 'deprovision' -and
+            $authEvents.Count -eq 1 -and $authEvents[0].force -and
+            $retry.Journal.state -eq 'ReleaseAccepted' -and $retry.Journal.releaseAccepted -and
+            -not $retry.Journal.remoteResetConfirmed -and $retry.Journal.sessionId -ceq $id -and
+            $retry.Journal.operations.Count -eq 2 -and $retry.Journal.operations[0].outcome -eq 'Rejected') "Release retry after $status did not use renewed credentials and the same receipt. $($retry.Output)"
+        $passed++
+    }
+    foreach ($scenario in @('release_failure', 'release_invalid', 'release_missing_uncertainty', 'receiptless_release')) {
         $result = Invoke-Scenario $scenario -MissingCommand -Extra @('-Operation', 'Release', '-SessionId', $id)
         $operations = @($result.Events | Where-Object { $_.ContainsKey('dry') -and -not $_.dry })
         Assert (($operations.operation -join ',') -ceq 'deprovision') 'Receiptless release performed another operation.'

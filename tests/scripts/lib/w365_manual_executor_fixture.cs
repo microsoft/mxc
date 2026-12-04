@@ -20,15 +20,17 @@ class W365ManualExecutorFixture
     static void Check(bool value) { if (!value) throw new Exception("fixture_contract_assertion"); }
     static void Print(object value) { Console.WriteLine(Json.Serialize(value)); }
     static Dictionary<string, object> Map(object value) { return (Dictionary<string, object>)value; }
-    static int Error(string operation, bool withId, string code = null)
+    static int Error(string operation, bool withId, string code = null, int httpStatus = 403,
+        bool? possiblySucceeded = true)
     {
         var details = new Dictionary<string, object> {
             { "code", code ?? (operation == "start" ? "attach_timeout" : "auth_denied") },
-            { "httpStatus", 403 }, { "possiblySucceeded", true },
+            { "httpStatus", httpStatus },
             { "poolId", Pool }, { "clientRequestId", Session },
             { "requestId", "safe-correlation-1" }, { "body", "SYNTHETIC_SECRET" },
             { "controlPlaneHost", "recovery.example.invalid" }
         };
+        if (possiblySucceeded.HasValue) details["possiblySucceeded"] = possiblySucceeded.Value;
         if (withId) details["sandboxId"] = Id;
         Print(new { error = new { code = "backend_error", message = "SYNTHETIC_SECRET", details = details } });
         return 1;
@@ -64,6 +66,7 @@ class W365ManualExecutorFixture
         string resource = Environment.GetEnvironmentVariable(cp ? "W365_MANUAL_FIXTURE_CP_RESOURCE" : "W365_MANUAL_FIXTURE_DP_RESOURCE");
         string token = resource == "90ecec28-f5a6-42b3-9bde-dae1ca98f8b5" ? "synthetic-private-production-token" : resource ==
             "66666666-6666-6666-6666-666666666666" ? "synthetic-private-dp-token" : "synthetic-private-computer-token";
+        if (scenario.StartsWith("release_auth_") && scenario.EndsWith("_retry")) token += "-renewed";
         string supplied = Environment.GetEnvironmentVariable(credential);
         Check(supplied == token || (dry && supplied == "synthetic-preflight-token"));
         Check(Environment.GetEnvironmentVariable(useDpToken ? "W365A_CP_TOKEN" : "W365A_DP_TOKEN") == null);
@@ -169,6 +172,9 @@ class W365ManualExecutorFixture
             }
             return scenario == "exec_nonzero" ? 23 : scenario == "exec_negative" ? -1 : 0;
         }
+        if (scenario == "release_auth_401") return Error(operation, true, httpStatus: 401, possiblySucceeded: false);
+        if (scenario == "release_auth_403") return Error(operation, true, possiblySucceeded: false);
+        if (scenario == "release_missing_uncertainty") return Error(operation, true, possiblySucceeded: null);
         if (scenario == "release_failure" || scenario == "primary_and_cleanup_failure") return Error(operation, true);
         if (scenario == "release_invalid") { Print(new { result = new { } }); return 0; }
         Print(new { result = new { metadata = new { releaseRequested = true, restartable = false } } });
