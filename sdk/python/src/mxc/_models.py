@@ -60,3 +60,50 @@ def serialize(value: object) -> object:
     if isinstance(value, (list, tuple)):
         return [serialize(item) for item in value]
     return value
+
+
+def _read(annotation: Any, value: object) -> Any:
+    origin, arguments = get_origin(annotation), get_args(annotation)
+    if origin in (types.UnionType, Union):
+        for option in arguments:
+            try:
+                return _read(option, value)
+            except (TypeError, ValueError):
+                continue
+        raise ValueError("Invalid union value")
+    if isinstance(annotation, type) and is_dataclass(annotation):
+        if not isinstance(value, dict):
+            raise TypeError("Expected an object")
+        hints = get_type_hints(annotation)
+        names = {
+            field.metadata.get("json", camel(field.name)): field for field in fields(annotation)
+        }
+        if value.keys() - names.keys():
+            raise ValueError("Unknown object fields")
+        return annotation(
+            **{names[key].name: _read(hints[names[key].name], item) for key, item in value.items()}
+        )
+    if origin in (list, tuple, Sequence):
+        if not isinstance(value, list):
+            raise TypeError("Expected an array")
+        return tuple(_read(arguments[0], item) for item in value)
+    if origin in (dict, Mapping):
+        if not isinstance(value, dict):
+            raise TypeError("Expected an object")
+        return {_read(arguments[0], key): _read(arguments[1], item) for key, item in value.items()}
+    if valid(value, annotation):
+        return value
+    raise ValueError("Invalid field type")
+
+
+def read_model[T](
+    annotation: type[T],
+    value: object,
+    *,
+    code: ErrorCode = ErrorCode.BACKEND_ERROR,
+) -> T:
+    try:
+        result: T = _read(annotation, value)
+        return result
+    except (TypeError, ValueError, RecursionError) as error:
+        raise MxcError(code, f"Invalid {annotation.__name__} data") from error

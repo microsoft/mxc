@@ -1,6 +1,8 @@
 from dataclasses import dataclass
+from typing import Literal
 
 from .._json import object_value, string, strings
+from .._models import read_model
 from .._native import native
 from .errors import ErrorCode, MxcError
 
@@ -10,6 +12,13 @@ class PlatformSupport:
     is_supported: bool
     reason: str | None
     available_methods: tuple[str, ...]
+    bubblewrap_network: "BubblewrapNetworkSupport | None" = None
+
+
+@dataclass(frozen=True)
+class BubblewrapNetworkSupport:
+    proxy_enforcement: Literal["supported", "unsupported"]
+    warnings: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -30,6 +39,9 @@ def get_platform_support() -> PlatformSupport:
         supported,
         string(reason, "reason") if reason is not None else None,
         strings(value.get("availableMethods"), "available methods"),
+        read_model(BubblewrapNetworkSupport, value["bubblewrapNetwork"])
+        if value.get("bubblewrapNetwork") is not None
+        else None,
     )
 
 

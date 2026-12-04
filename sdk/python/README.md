@@ -157,6 +157,61 @@ Python does not add Node's executor-backed ProcessContainer PTY exception.
 Unsupported combinations fail explicitly. Seatbelt PTY rejects `gui_access`.
 Async equivalents return `AsyncMxcPtyProcess`.
 
+## Probes and policy helpers
+
+`probe(request=None)` returns typed Windows ProcessContainer capability facts
+without creating a container. It rejects explicitly on other platforms.
+Host discovery is advisory; launch still checks the current host and policy.
+
+`mxc.v1.policy.filesystem` exposes `get_available_tools_policy`,
+`get_user_profile_policy`, and `get_temporary_files_policy`. These return
+read-only/read-write path fragments without creating directories or changing
+ACLs. Tool discovery filters system-critical locations; optional
+`ToolsPolicyOptions(container_type="processcontainer")` filters directories
+already accessible to application containers. ACL inspection failures warn
+and retain the directory. Review any fragment before adding it to a request.
+PowerShell discovery also grants its history directory read-write access.
+
+## Telemetry consent
+
+`get_telemetry_consent_status`, `request_telemetry_consent(presenter, locale=None)`,
+and `withdraw_telemetry_consent` use the native canonical consent resources.
+The presenter receives a typed prompt and returns `"yes"`, `"no"`, or
+`"dismissed"`; Python supplies no UI. Async equivalents run the synchronous
+presenter on a worker thread; applications marshal UI work to their UI thread.
+Exceptions from presenters never unwind across the C ABI.
+
+Operations report `not-applicable`/`notApplicable` off Windows. A failed
+consent query emits a warning and returns blocked policy, undetermined
+consent, and an `error`, matching the fail-closed SDK behavior. Consent and
+the compatibility telemetry option do not control Required collection for
+supported contracts; see [telemetry](../../docs/telemetry.md).
+
+## Caller-authored MXC request JSON
+
+`mxc.v1.dev` accepts complete request JSON with a caller-declared contract
+version. `JsonOptions(experimental=True)` separately authorizes experimental
+backends; neither a development version nor the Dev import grants permission.
+Typed `mxc.v1` operations never enable experimental authorization.
+
+Dev exposes captured/streaming/inherited/PTY creation, existing-container
+execution, lifecycle operations, and their validation operations. Request text
+is passed unchanged to native validation. Lifecycle/validation methods return
+the complete response JSON. Async counterparts live in `mxc.v1.dev.aio`.
+
+`prepare_policy_json(request_json, failures, options=None)` creates no workload.
+It returns `PreparedPolicyRequest` with candidate request text and ordered
+edits; the caller must inspect and accept it before a separate creation call.
+Creation is strict and never silently relaxes policy or retries.
+Policy observations can be extracted from an `MxcError`, stored, and merged
+with the Dev helpers. Unknown numeric codes and unsigned 64-bit decimal
+strings remain inspectable; observations are not approval.
+
+Storage helpers reject duplicate keys, invalid Unicode, non-finite numbers,
+cycles, excess batches/details, and oversized JSON. Preparation limits input
+request text to 8 MiB and its result to 32 MiB/4096 edits. JSON Pointer edit
+paths distinguish a real null from absence through the edit operation.
+
 ## Building from a checkout
 
 Build `mxc_ffi` with the pinned Rust toolchain from `src`, then from the

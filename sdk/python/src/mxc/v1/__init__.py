@@ -25,12 +25,32 @@ from .._lifecycle_types import (
     ValidationResult as ValidationResult,
     WslcProvisionRequest as WslcProvisionRequest,
 )
+from .._probe import (
+    ProbeFacts as ProbeFacts,
+    ProbeOutput as ProbeOutput,
+    UiCapabilitySupport as UiCapabilitySupport,
+    probe as probe,
+)
 from .._process import (
     MxcProcess as MxcProcess,
     ReadStream as ReadStream,
     WriteStream as WriteStream,
 )
 from .._pty import MxcPtyProcess as MxcPtyProcess
+from .._telemetry import (
+    TelemetryConsentDecision as TelemetryConsentDecision,
+    TelemetryConsentMessage as TelemetryConsentMessage,
+    TelemetryConsentOutcome as TelemetryConsentOutcome,
+    TelemetryConsentPresenter as TelemetryConsentPresenter,
+    TelemetryConsentPrompt as TelemetryConsentPrompt,
+    TelemetryConsentResult as TelemetryConsentResult,
+    TelemetryConsentState as TelemetryConsentState,
+    TelemetryConsentStatus as TelemetryConsentStatus,
+    TelemetryPolicyState as TelemetryPolicyState,
+    get_telemetry_consent_status as get_telemetry_consent_status,
+    request_telemetry_consent as request_telemetry_consent,
+    withdraw_telemetry_consent as withdraw_telemetry_consent,
+)
 from .._types import (
     BaseProcessUiConfig as BaseProcessUiConfig,
     Bubblewrap as Bubblewrap,
@@ -95,6 +115,7 @@ from .lifecycle import (
 )
 from .platform import (
     AvailableBackend as AvailableBackend,
+    BubblewrapNetworkSupport as BubblewrapNetworkSupport,
     PlatformSupport as PlatformSupport,
     get_available_backends as get_available_backends,
     get_platform_support as get_platform_support,

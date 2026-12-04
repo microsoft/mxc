@@ -26,7 +26,9 @@ from .._lifecycle_types import (
     ValidationResult,
 )
 from .._models import model
+from .._probe import ProbeOutput
 from .._process import MxcProcess
+from .._telemetry import TelemetryConsentOutcome, TelemetryConsentPresenter, TelemetryConsentStatus
 from .._types import (
     ContainerRequest,
     ExecutionResult,
@@ -34,12 +36,21 @@ from .._types import (
     SpawnExtendedOptions,
     SpawnOptions,
 )
-from . import lifecycle as _lifecycle
+from . import (
+    get_available_backends as _backends,
+    get_platform_support as _support,
+    get_telemetry_consent_status as _consent_status,
+    lifecycle as _lifecycle,
+    probe as _probe,
+    request_telemetry_consent as _request_consent,
+    withdraw_telemetry_consent as _withdraw_consent,
+)
 from .execution import (
     spawn as _spawn,
     spawn_with_extended_options as _spawn_extended,
     spawn_with_pty as _spawn_pty,
 )
+from .platform import AvailableBackend, PlatformSupport
 
 
 async def spawn(
@@ -191,3 +202,30 @@ async def validate_process(
         lambda: _lifecycle.validate_process(container_id, request, options),
         lambda _: None,
     )
+
+
+async def get_platform_support() -> PlatformSupport:
+    return await owned_call(_support, lambda _: None)
+
+
+async def get_available_backends() -> tuple[AvailableBackend, ...]:
+    return await owned_call(_backends, lambda _: None)
+
+
+async def probe(request: ContainerRequest | None = None) -> ProbeOutput:
+    return await owned_call(lambda: _probe(request), lambda _: None)
+
+
+async def get_telemetry_consent_status() -> TelemetryConsentStatus:
+    return await owned_call(_consent_status, lambda _: None)
+
+
+async def request_telemetry_consent(
+    presenter: TelemetryConsentPresenter,
+    locale: str | None = None,
+) -> TelemetryConsentOutcome:
+    return await owned_call(lambda: _request_consent(presenter, locale), lambda _: None)
+
+
+async def withdraw_telemetry_consent() -> TelemetryConsentOutcome:
+    return await owned_call(_withdraw_consent, lambda _: None)

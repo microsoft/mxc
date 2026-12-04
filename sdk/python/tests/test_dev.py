@@ -1,0 +1,162 @@
+import json
+from dataclasses import replace
+
+import pytest
+
+from mxc._requests import prepare
+from mxc.v1 import ContainerRequest, ErrorCode, MxcError, dev
+from mxc.v1.dev import (
+    JsonOptions,
+    PolicyFailureDetail,
+    PolicyFailureResult,
+    PolicyFailures,
+    PolicyPreparationChange,
+    PreparedPolicyRequest,
+    merge_policy_failures,
+    parse_policy_failures,
+    parse_prepared_policy_request,
+    serialize_policy_failures,
+    serialize_prepared_policy_request,
+)
+
+
+def observations(decimal="18446744073709551615", resource=""):
+    return PolicyFailures(
+        format_version=1,
+        results=(
+            PolicyFailureResult(
+                version=1,
+                minimum_reader_version=1,
+                outcome=0xFFFF_FFFF,
+                details=(
+                    PolicyFailureDetail(
+                        failure_class=0xFFFF_FFFF,
+                        failure_reason=2,
+                        required_action=2,
+                        resource_kind=1,
+                        value_kind=1,
+                        flags=0xFFFF_FFFF,
+                        requested_value=decimal,
+                        required_value="0",
+                        resource=resource,
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def test_observation_storage_preserves_unknown_codes_uint64_and_resource_presence():
+    value = observations()
+    parsed = parse_policy_failures(serialize_policy_failures(value))
+    assert parsed == value
+    absent = observations(resource=None)
+    assert (
+        "resource" not in json.loads(serialize_policy_failures(absent))["results"][0]["details"][0]
+    )
+    assert parsed.results[0].details[0].resource == ""
+    normalized = observations("00042")
+    merged = merge_policy_failures(normalized, observations("42"))
+    assert len(merged.results) == 1
+    assert merged.results[0].details[0].requested_value == "00042"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{"formatVersion":1,"formatVersion":1,"results":[]}',
+        '{"formatVersion":2,"results":[]}',
+        '{"formatVersion":1,"results":[],"extra":true}',
+    ],
+)
+def test_invalid_observation_storage_is_rejected(value):
+    with pytest.raises(MxcError) as error:
+        parse_policy_failures(value)
+    assert error.value.code == ErrorCode.MALFORMED_REQUEST
+
+
+@pytest.mark.parametrize("decimal", ["-1", "18446744073709551616", "1.5", ""])
+def test_invalid_unsigned_observation_values(decimal):
+    with pytest.raises(MxcError):
+        serialize_policy_failures(observations(decimal))
+
+
+def test_preparation_storage_distinguishes_null_from_absence_and_checks_json():
+    value = PreparedPolicyRequest(
+        request_json='{"version":"1.0.0"}',
+        changes=(
+            PolicyPreparationChange(operation="add", path="/a~1b", before=None, after=None),
+            PolicyPreparationChange(operation="replace", path="", before=None, after={"x": 1}),
+        ),
+    )
+    assert parse_prepared_policy_request(serialize_prepared_policy_request(value)) == value
+    with pytest.raises(MxcError):
+        serialize_prepared_policy_request(
+            replace(
+                value,
+                changes=(
+                    PolicyPreparationChange(operation="remove", path="/a", before=1, after=2),
+                ),
+            )
+        )
+    cycle = []
+    cycle.append(cycle)
+    with pytest.raises(MxcError):
+        serialize_prepared_policy_request(
+            replace(
+                value,
+                changes=(
+                    PolicyPreparationChange(
+                        operation="replace", path="/a", before=None, after=cycle
+                    ),
+                ),
+            )
+        )
+
+
+def test_dev_preserves_original_json_and_separate_authorization(monkeypatch):
+    value = '\n { "version": "1.1.0-alpha", "process": {"commandLine":"true"} } \n'
+    calls = []
+    monkeypatch.setattr(dev, "_spawn", lambda *args, **kwargs: calls.append((args, kwargs)))
+    dev.spawn_json(value)
+    dev.spawn_json(value, JsonOptions(experimental=True))
+    assert calls[0][0] == (value, False)
+    assert calls[1][0] == (value, True)
+    with pytest.raises(MxcError):
+        dev.start_container_json('{"version":"1.0.0","phase":"exec"}')
+
+
+@pytest.mark.native
+@pytest.mark.functional
+def test_dev_native_capture_and_separate_empty_preparation(host_command):
+    value = (
+        "\n "
+        + prepare(
+            ContainerRequest(
+                command=host_command("echo dev_python_ok"),
+                timeout_ms=10000,
+            )
+        )
+        + "\n"
+    )
+    prepared = dev.prepare_policy_json(value, PolicyFailures(format_version=1, results=()))
+    assert prepared.request_json == value
+    assert not prepared.changes
+    result = dev.run_json(value)
+    assert result.exit_code == 0
+    assert "dev_python_ok" in result.stdout
+
+
+@pytest.mark.native
+def test_dev_does_not_authorize_an_experimental_backend_from_version():
+    value = json.dumps(
+        {
+            "version": "1.1.0-alpha",
+            "containment": "microvm",
+            "microvm": {"image": "mcr.microsoft.com/azurelinux/base/core:3.0"},
+            "process": {"commandLine": "echo x"},
+        }
+    )
+    with pytest.raises(MxcError) as error:
+        dev.run_json(value)
+    assert error.value.code in (ErrorCode.BACKEND_UNAVAILABLE, ErrorCode.UNSUPPORTED_CONTAINMENT)
