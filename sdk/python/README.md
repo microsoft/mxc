@@ -166,7 +166,8 @@ Host discovery is advisory; launch still checks the current host and policy.
 `mxc.v1.policy.filesystem` exposes `get_available_tools_policy`,
 `get_user_profile_policy`, and `get_temporary_files_policy`. These return
 read-only/read-write path fragments without creating directories or changing
-ACLs. Tool discovery filters system-critical locations; optional
+ACLs. Tool discovery filters system-critical locations, including equivalent
+Windows `\\?\` paths; optional
 `ToolsPolicyOptions(container_type="processcontainer")` filters directories
 already accessible to application containers. ACL inspection failures warn
 and retain the directory. Review any fragment before adding it to a request.

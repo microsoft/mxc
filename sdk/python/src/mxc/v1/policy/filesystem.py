@@ -41,16 +41,34 @@ def _directory(path: Path) -> bool:
         return False
 
 
+def _windows_directory() -> str:
+    return (
+        os.environ.get("SystemRoot", "").strip()
+        or os.environ.get("WINDIR", "").strip()
+        or r"C:\Windows"
+    )
+
+
+def _comparison_path(path: str) -> str:
+    value = os.path.normcase(os.path.abspath(path))
+    if os.name == "nt":
+        if value.startswith("\\\\?\\unc\\"):
+            value = "\\\\" + value[8:]
+        elif value.startswith(("\\\\?\\", "\\\\.\\")):
+            value = value[4:]
+    return os.path.normpath(value).rstrip(os.sep)
+
+
 def _critical(path: str) -> bool:
     roots = (
-        [os.environ.get("SystemRoot", r"C:\Windows")]
+        [_windows_directory()]
         if os.name == "nt"
         else ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/boot", "/proc", "/sys", "/dev"]
     )
-    candidate = os.path.normcase(os.path.abspath(path))
+    candidate = _comparison_path(path)
     return any(
-        candidate == os.path.normcase(root) or candidate.startswith(os.path.normcase(root) + os.sep)
-        for root in roots
+        candidate == root or candidate.startswith(root + os.sep)
+        for root in map(_comparison_path, roots)
     )
 
 
@@ -58,7 +76,7 @@ def _already_accessible(path: str) -> bool:
     if os.name != "nt":
         return False
     try:
-        executable = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/icacls.exe"
+        executable = Path(_windows_directory()) / "System32/icacls.exe"
         result = subprocess.run(
             [str(executable), path],
             check=True,

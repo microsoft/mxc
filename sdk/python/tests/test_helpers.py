@@ -43,6 +43,34 @@ def test_tool_discovery_grants_history_without_drive_root(tmp_path):
     assert Path(tools.anchor).as_posix() not in policy.readonly_paths
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows path namespaces")
+@pytest.mark.parametrize("candidate_prefix", ["", "\\\\?\\"])
+@pytest.mark.parametrize("root_prefix", ["", "\\\\?\\"])
+def test_tool_discovery_excludes_equivalent_windows_system_paths(
+    monkeypatch, tmp_path, candidate_prefix, root_prefix
+):
+    root = tmp_path / "Windows"
+    system = root / "System32"
+    system.mkdir(parents=True)
+    tools = tmp_path / "Windows-tools"
+    tools.mkdir()
+    monkeypatch.setenv("SystemRoot", root_prefix + str(root))
+    result = get_available_tools_policy(
+        {"PATH": os.pathsep.join((candidate_prefix + str(system), str(tools)))}
+    )
+    assert result.readonly_paths == (str(tools),)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows system-directory discovery")
+@pytest.mark.parametrize("prefix", ["", "\\\\?\\"])
+def test_tool_discovery_keeps_system_directory_exclusion_with_empty_systemroot(monkeypatch, prefix):
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    monkeypatch.setenv("WINDIR", root)
+    monkeypatch.setenv("SystemRoot", "")
+    result = get_available_tools_policy({"PATH": prefix + str(Path(root) / "System32")})
+    assert not result.readonly_paths
+
+
 @pytest.mark.native
 def test_request_probe_is_typed_or_explicitly_unsupported():
     if os.name == "nt":
