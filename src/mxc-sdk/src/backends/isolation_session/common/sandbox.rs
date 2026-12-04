@@ -256,7 +256,7 @@ fn start_pty_process(
 }
 
 fn release_pty_start_gate(process: &ClosingProcess) -> Result<(), MxcError> {
-    let input = IsolationPtyProcess::duplicate_pipe(process.stdin, "input")
+    let input = IsolationPtyProcess::duplicate_pipe(process.stdin(), "input")
         .map_err(|error| MxcError::backend_error(error.to_string()))?;
     let mut input = std::fs::File::from(input);
     input
@@ -588,7 +588,7 @@ impl IsolationPtyProcess {
                 "the PTY writer has already been taken",
             ));
         }
-        let input = Self::duplicate_pipe(self.process.stdin, "input")?;
+        let input = Self::duplicate_pipe(self.process.stdin(), "input")?;
         self.process
             .close_standard_input()
             .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -597,7 +597,7 @@ impl IsolationPtyProcess {
     }
 
     fn clone_output_reader(&self) -> std::io::Result<(InterruptiblePipeReader, PipeReadCanceller)> {
-        let output = Self::duplicate_pipe(self.process.stdout, "output")?;
+        let output = Self::duplicate_pipe(self.process.stdout(), "output")?;
         let raw = output.into_raw_handle();
         let reader = InterruptiblePipeReader::new(ProcessOwnedHandle::new(HANDLE(raw)));
         let closer = reader.canceller();
@@ -687,7 +687,7 @@ impl SandboxProcess for IsolationPtyProcess {
     }
 
     fn take_native_stdio(&mut self) -> std::io::Result<Option<NativeStdio>> {
-        let output = Self::duplicate_pipe(self.process.stdout, "output")?;
+        let output = Self::duplicate_pipe(self.process.stdout(), "output")?;
         let input = self.take_input_handle()?;
         Ok(Some(NativeStdio {
             stdin: Some(input),
