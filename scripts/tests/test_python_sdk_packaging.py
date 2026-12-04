@@ -157,6 +157,8 @@ def test_staging_replaces_only_known_cross_platform_runtime_assets(
         '<testcase name="test_concrete_backend_modes[wslc]"><skipped/></testcase>',
         '<testcase name="unrelated"/>',
         '<testcase name="test_concrete_backend_modes[wslc]"/>',
+        '<testcase name="test_concrete_backend_modes[wslc]"/>'
+        '<testcase name="test_real_container_lifecycle[wslc]"/>',
     ],
 )
 def test_required_lifecycle_gate_rejects_empty_skipped_or_partial_execution(
@@ -168,11 +170,13 @@ def test_required_lifecycle_gate_rejects_empty_skipped_or_partial_execution(
         consumer.verify_results(report, "wslc")
 
 
-def test_required_lifecycle_gate_accepts_both_required_public_api_scenarios(tmp_path):
+def test_required_lifecycle_gate_accepts_all_required_public_api_scenarios(tmp_path):
     report = tmp_path / "results.xml"
     report.write_text(
         '<testsuites><testsuite><testcase name="test_concrete_backend_modes[wslc]"/>'
-        '<testcase name="test_real_container_lifecycle[wslc]"/></testsuite></testsuites>',
+        '<testcase name="test_real_container_lifecycle[wslc]"/>'
+        '<testcase name="test_real_container_lifecycle_allows_interrupting_execution_during_stop"/>'
+        '</testsuite></testsuites>',
     )
     consumer.verify_results(report, "wslc")
 

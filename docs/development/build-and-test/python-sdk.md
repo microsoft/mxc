@@ -99,6 +99,8 @@ Required lanes inspect JUnit cases, not just exit status: empty, skipped,
 failed, or renamed required scenarios fail. Tests exercise captured execution,
 pipes, timeouts, cancellation, terminal I/O and cleanup through public APIs.
 Lifecycle lanes additionally require the selected backend's full lifecycle.
+The WSLC lane also requires interruption of a live execution while container
+stop is pending.
 
 ## CI ownership
 

@@ -52,6 +52,8 @@ def verify_results(report: Path, backend: str | None) -> None:
         )
     if backend in ("isolation_session", "wslc"):
         required.add(f"test_real_container_lifecycle[{backend}]")
+    if backend == "wslc":
+        required.add("test_real_container_lifecycle_allows_interrupting_execution_during_stop")
     if not passed or required - passed:
         raise RuntimeError(
             f"Required Python scenarios did not pass: {sorted(required - passed)}"
