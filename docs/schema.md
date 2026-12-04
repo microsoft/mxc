@@ -406,8 +406,9 @@ that runs it:
   quoting are wrapped in single quotes, so the shell treats them as literal
   text.
 - Other Windows backends wrap arguments that contain spaces or quotes in
-  double quotes. IsolationSession and Windows Sandbox also quote arguments
-  that contain `cmd` operators such as `&` and `|`.
+  double quotes. IsolationSession, Windows Sandbox, and W365Agents also quote
+  arguments that contain `cmd` operators such as `&` and `|`. W365Agents
+  starts the command without `cmd.exe`.
 
 IsolationSession and Windows Sandbox run the result with `cmd.exe /c`, and
 quoting does not stop `cmd` from interpreting some text. These effects can

@@ -24,8 +24,9 @@ use crate::mxc_common::models::ContainmentBackend;
 pub enum CommandLineContext {
     /// The rendered string is passed directly to a Windows process-creation API.
     WindowsCreateProcess,
-    /// The rendered string is appended after `cmd.exe /c`. `cmd.exe` can still
-    /// interpret argument text as shell syntax; see the module docs.
+    /// The rendered string is passed to `cmd.exe /c`, or launched directly by
+    /// W365Agents. `cmd.exe` can still interpret argument text as shell syntax;
+    /// see the module docs.
     WindowsCommandProcessor,
     /// The rendered string is passed to a POSIX shell as `/bin/sh -c`.
     PosixShell,
