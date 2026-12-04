@@ -105,8 +105,9 @@ profile with the lane's target.
 
 ### Filesystem probe request deadlines
 
-The Windows and Linux builds run public SDK requests with a blocked existence,
-object-identity, or delegation probe. Separate cases let those checks finish,
+The Windows, Linux, and macOS builds run public SDK requests with a blocked
+existence, object-identity, or delegation probe (Seatbelt has no delegation
+probe). Separate cases let those checks finish,
 then block Bubblewrap denied- or granted-path resolution, LXC rebound/denied-mount resolution,
 or WSLC overlap canonicalization. Each must return a path-specific timeout
 without executing the workload. WSLC coverage also calls container provisioning.
@@ -119,15 +120,16 @@ Run locally from `src`:
 ```text
 cargo test --locked -p mxc-sdk --lib filesystem_probe::launch_tests:: -- --ignored --skip lxc_mount_paths_reject_stalls
 cargo test --locked -p mxc-sdk --lib --features wslc filesystem_probe::launch_tests:: -- --ignored
+cargo test --locked -p mxc-sdk --lib filesystem_probe::launch_tests:: -- --ignored
 ```
 
-Use the first command on Linux (with Bubblewrap installed) and the second on
-Windows. Run `lxc_mount_paths_reject_stalls` separately as root with the LXC
+Use the first command on Linux (with Bubblewrap installed), the second on
+Windows, and the third on macOS. Run `lxc_mount_paths_reject_stalls` separately as root with the LXC
 command-line tools installed. It creates an empty container without downloading
 an image or starting a workload, uses private container storage, and verifies
 timeout cleanup. The builds stage `mxc-filesystem-probe-tests` (`.exe` on Windows)
 alongside the executor artifacts, but exclude it from the published npm SDK
-package. Scheduled Bubblewrap, LXC, and WSLC suites
+package. Scheduled Bubblewrap, LXC, Seatbelt, and WSLC suites
 require this executable, verify the expected tests are present, and run their
 backend's cases without rebuilding.
 
