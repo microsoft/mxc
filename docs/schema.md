@@ -426,7 +426,7 @@ in-container path instead. See
 
 `process.timeout` is milliseconds, and what `0` means depends on the backend.
 
-For the native ProcessContainer runner's blocking `wait`, `0` and `4294967295` wait with no deadline, and `1` through `4294967294` are finite. That deadline covers the wait for the command to finish. It does not cover confirming that every descendant has exited after teardown. `try_wait` only polls the root and does not enforce the timeout. Node and .NET `MxcProcess` handles measure a positive value, including `4294967295`, from handle creation, so that value is a finite timeout there. See [ProcessContainer process termination](backends/process-container/process-termination.md).
+For ProcessContainer, the value bounds the wait for the command to finish. It does not bound the later teardown wait, and it does not confirm that every descendant has exited. Sentinel values and the Node and .NET handle rules are in [ProcessContainer process termination](backends/process-container/process-termination.md).
 
 WSL Container and LXC also treat `0` as no timeout. W365 Agents sends `0` to the service, and the service picks a finite default (normally 300,000 ms). See [W365 Agents](backends/w365agents/w365agents-backend.md).
 
