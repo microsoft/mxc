@@ -173,6 +173,19 @@ def test_real_container_lifecycle(backend):
                 assert output is not None
                 assert b"lifecycle_ok" in output.read()
                 assert process.wait().exit_code == 0
+            from mxc.v1 import dev
+
+            captured = dev.run_in_container_json(
+                json.dumps(
+                    {
+                        "version": "1.0.0",
+                        "phase": "exec",
+                        "sandboxId": str(identity),
+                        "process": {"commandLine": command, "timeout": 10000},
+                    }
+                )
+            )
+            assert captured.exit_code == 0 and "lifecycle_ok" in captured.stdout
         finally:
             stop_container(identity)
     finally:

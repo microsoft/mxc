@@ -138,6 +138,61 @@ def test_dev_preserves_original_json_and_separate_authorization(monkeypatch):
         dev.start_container_json('{"version":"1.0.0","phase":"exec"}')
 
 
+def test_dev_captured_creation_uses_native_completion_without_rewriting(monkeypatch):
+    from mxc.v1 import ExecutionResult
+
+    value = ' {"version":"1.1.0-alpha","_comment":{"x":1,"x":2},"process":{"commandLine":"x"}} '
+    expected = ExecutionResult("captured", "", 0, False)
+    calls = []
+    monkeypatch.setattr(dev, "_native_run", lambda *args: (calls.append(args), expected)[1])
+    assert dev.run_json(value, JsonOptions(experimental=True)) is expected
+    assert calls == [(value, True)]
+
+
+def test_dev_live_request_inspection_has_no_undocumented_32_mib_transport_limit(monkeypatch):
+    value = " " * (32 * 1024 * 1024) + '{"version":"1.0.0","process":{"commandLine":"x"}}'
+    calls = []
+    monkeypatch.setattr(dev, "_spawn", lambda *args, **kwargs: calls.append(args))
+    dev.spawn_json(value)
+    assert calls == [(value, False)]
+
+
+@pytest.mark.native
+def test_preparation_preserves_native_accepted_duplicate_comment_members():
+    value = (
+        ' {"version":"1.1.0-alpha","containment":"processcontainer",'
+        '"_comment":{"x":1,"x":2},"process":{"commandLine":"MXC_MUST_NOT_EXECUTE.exe"}} '
+    )
+    prepared = dev.prepare_policy_json(value, PolicyFailures(format_version=1, results=()))
+    assert prepared.request_json == value
+    assert parse_prepared_policy_request(serialize_prepared_policy_request(prepared)) == prepared
+
+
+async def test_dev_native_capture_cancellation_waits_for_native_cleanup(monkeypatch):
+    import asyncio
+    import threading
+
+    from mxc.v1 import ExecutionResult
+    from mxc.v1.dev import aio
+
+    entered, release = threading.Event(), threading.Event()
+
+    def run(*args):
+        entered.set()
+        assert release.wait(5)
+        return ExecutionResult("", "", 0, False)
+
+    monkeypatch.setattr(aio, "_run", run)
+    task = asyncio.create_task(aio.run_json('{"version":"1.0.0"}'))
+    assert await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
 @pytest.mark.native
 @pytest.mark.functional
 def test_dev_native_capture_and_separate_empty_preparation(host_command):

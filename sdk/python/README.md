@@ -88,7 +88,7 @@ methods. Each stream has a serialized I/O lane; process control and cleanup
 remain independent of blocked reads or writes. Captured executions use their
 own workers so long-running commands do not block new launches or discovery.
 Python callback context is preserved when operations move to workers.
-Cancelling captured execution terminates and cleans up its workload;
+Cancelling typed captured execution terminates and cleans up its workload;
 cancelling a wait on a caller-owned process does not kill it. Launch cancellation
 waits for native completion and reclaims the returned handle before completing.
 Cancelling a blocked stream read closes that reader. Cancelling a blocked write
@@ -198,6 +198,13 @@ Dev exposes captured/streaming/inherited/PTY creation, existing-container
 execution, lifecycle operations, and their validation operations. Request text
 is passed unchanged to native validation. Lifecycle/validation methods return
 the complete response JSON. Async counterparts live in `mxc.v1.dev.aio`.
+
+Dev create-and-run capture uses native run-to-completion semantics, including
+backend capture limits. Cancelling its async call waits for native completion
+and cleanup; use the request timeout to bound that operation. Typed captures
+and Dev existing-container captures instead own cancellable process handles.
+Request inspection never rewrites caller text or rejects duplicate `_comment`
+members that the native contract accepts.
 
 `prepare_policy_json(request_json, failures, options=None)` creates no workload.
 It returns `PreparedPolicyRequest` with candidate request text and ordered

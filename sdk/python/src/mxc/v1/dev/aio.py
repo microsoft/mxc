@@ -18,6 +18,7 @@ from . import (
     deprovision_container_json as _deprovision,
     prepare_policy_json as _prepare,
     provision_container_json as _provision,
+    run_json as _run,
     spawn_in_container_json as _exec,
     spawn_in_container_with_pty_json as _exec_pty,
     spawn_json as _spawn,
@@ -34,8 +35,7 @@ from . import (
 
 
 async def run_json(value: str, options: JsonOptions | None = None) -> ExecutionResult:
-    process = await owned_call(lambda: _spawn(value, options), MxcProcess.close)
-    return await capture_async(process)
+    return await owned_call(lambda: _run(value, options), lambda _: None)
 
 
 async def spawn_json(value: str, options: JsonOptions | None = None) -> AsyncMxcProcess:

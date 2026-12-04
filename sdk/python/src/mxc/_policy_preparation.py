@@ -34,6 +34,10 @@ def malformed(message: str) -> MxcError:
     return MxcError(ErrorCode.MALFORMED_REQUEST, message)
 
 
+def _invalid_constant(value: str) -> object:
+    raise malformed("Non-finite JSON numbers are not supported")
+
+
 def bounded_json(value: object, limit: int) -> str:
     pending = [(value, False)]
     ancestors: set[int] = set()
@@ -88,18 +92,29 @@ def parse_json(value: str, limit: int) -> object:
             result[name] = item
         return result
 
-    def invalid_constant(value: str) -> object:
-        raise malformed("Non-finite JSON numbers are not supported")
-
     if len(utf8(value)) > limit:
         raise malformed("JSON size limit exceeded")
     try:
         result: object = json.loads(
-            value, object_pairs_hook=unique, parse_constant=invalid_constant
+            value, object_pairs_hook=unique, parse_constant=_invalid_constant
         )
         return result
     except (ValueError, RecursionError) as error:
         raise malformed("Malformed JSON") from error
+
+
+def request_object(value: str, limit: int | None = None) -> dict[str, object]:
+    encoded = utf8(value)
+    if limit is not None and len(encoded) > limit:
+        raise malformed("Request JSON size limit exceeded")
+    try:
+        # Inspect without rewriting; the native contract owns duplicate-field validation.
+        result: object = json.loads(value, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError) as error:
+        raise malformed("Malformed request JSON") from error
+    if not isinstance(result, dict):
+        raise malformed("Expected an MXC request JSON object")
+    return result
 
 
 def _failures(value: PolicyFailures) -> dict[str, object]:
@@ -206,8 +221,7 @@ def policy_failures_from_error(error: BaseException) -> PolicyFailures | None:
 def _prepared_value(value: PreparedPolicyRequest) -> dict[str, object]:
     if type(value) is not PreparedPolicyRequest or not isinstance(value.changes, (list, tuple)):
         raise malformed("Expected PreparedPolicyRequest")
-    if not isinstance(parse_json(value.request_json, _RESULT_BYTES), dict):
-        raise malformed("Prepared request must contain a JSON object")
+    request_object(value.request_json, _RESULT_BYTES)
     if len(value.changes) > 4096:
         raise malformed("Policy preparation edit count exceeded")
     changes = []
@@ -271,8 +285,7 @@ def prepare_policy_json(
 ) -> PreparedPolicyRequest:
     selected = options if options is not None else PolicyPreparationOptions()
     model(selected, PolicyPreparationOptions)
-    if not isinstance(parse_json(request_json, 8 * 1024 * 1024), dict):
-        raise malformed("Policy preparation requires a request object")
+    request_object(request_json, 8 * 1024 * 1024)
     observations = serialize_policy_failures(failures)
     runtime = native()
     pointer, detail = C.c_void_p(), ErrorDetail()

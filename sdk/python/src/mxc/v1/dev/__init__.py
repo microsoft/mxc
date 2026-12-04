@@ -14,15 +14,16 @@ from ..._dev_types import (
     SpawnExtendedJsonOptions as SpawnExtendedJsonOptions,
 )
 from ..._errors import ErrorCode, MxcError
+from ..._execution import run_json as _native_run
 from ..._lifecycle import state_json
 from ..._models import model
 from ..._policy_preparation import (
     merge_policy_failures as merge_policy_failures,
-    parse_json,
     parse_policy_failures as parse_policy_failures,
     parse_prepared_policy_request as parse_prepared_policy_request,
     policy_failures_from_error as policy_failures_from_error,
     prepare_policy_json as prepare_policy_json,
+    request_object,
     serialize_policy_failures as serialize_policy_failures,
     serialize_prepared_policy_request as serialize_prepared_policy_request,
 )
@@ -32,9 +33,7 @@ from ..._types import ExecutionResult
 
 
 def _timeout(request_json: str) -> int | None:
-    value = parse_json(request_json, 32 * 1024 * 1024)
-    if not isinstance(value, dict):
-        raise MxcError(ErrorCode.MALFORMED_REQUEST, "Expected MXC request JSON object")
+    value = request_object(request_json)
     process = value.get("process")
     timeout = process.get("timeout") if isinstance(process, dict) else None
     return timeout if type(timeout) is int and 0 < timeout <= 0xFFFF_FFFF else None
@@ -47,8 +46,8 @@ def _options(options: JsonOptions | None) -> JsonOptions:
 
 
 def run_json(request_json: str, options: JsonOptions | None = None) -> ExecutionResult:
-    with spawn_json(request_json, options) as process:
-        return capture(process)
+    selected = _options(options)
+    return _native_run(request_json, selected.experimental)
 
 
 def spawn_json(request_json: str, options: JsonOptions | None = None) -> MxcProcess:
@@ -145,7 +144,7 @@ def _spawn_for_run(request_json: str, options: JsonOptions | None = None) -> Mxc
         request_json,
         selected.experimental,
         timeout_ms=_timeout(request_json),
-        symbol="mxc_exec_state_aware_for_run_json",
+        symbol="mxc_exec_state_aware_capture_json",
     )
 
 
