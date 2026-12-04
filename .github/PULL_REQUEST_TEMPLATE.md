@@ -36,7 +36,7 @@ PR.
 - [ ] Feature issue remains open unless this PR completes all agreed implementation, validation, and documentation
 - [ ] Updated documentation (if applicable)
 - [ ] Updated [Copilot instructions](copilot-instructions.md) (if build, architecture, or conventions changed)
-- [ ] If this PR changes `Cargo.lock`, the `dependency-feed-check` check passes (see [pull request builds](https://github.com/microsoft/mxc/blob/main/docs/development/build-and-test/pull-requests.md))
+- [ ] If this PR changes dependencies, the `dependency-feed-check` check passes (see [pull request builds](https://github.com/microsoft/mxc/blob/main/docs/development/build-and-test/pull-requests.md))
 
 ## 📋 Issue Type
 <!-- Select the type that best describes this PR -->
@@ -50,7 +50,7 @@ GitHub Actions runs the PR validation build automatically. The ADO pipeline
 Actions build; it runs on merge to `main`, and Microsoft reviewers with write access can trigger it
 on a PR with `/azp run`. See [pull request builds](https://github.com/microsoft/mxc/blob/main/docs/development/build-and-test/pull-requests.md).
 
-If the `dependency-feed-check` check fails on a new dependency, the crate must be added to
+If the `dependency-feed-check` check fails on a new dependency, the package must be added to
 the feed before the PR can pass. See [pull request builds](https://github.com/microsoft/mxc/blob/main/docs/development/build-and-test/pull-requests.md)
 for the steps.
 -->

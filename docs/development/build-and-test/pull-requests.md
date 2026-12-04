@@ -287,21 +287,48 @@ Pipeline status:
 
 ## Dependency feed check (`dependency-feed-check`)
 
-GitHub Actions Rust jobs resolve dependencies through the public, anonymous-read
-**MxcDependencies** Azure Artifacts feed (`.azure-pipelines/.cargo/config.public.toml`)
-instead of crates.io, mirroring the network-isolated ADO PR build. A crate not yet cached
-in the feed fails `dependency-feed-check` with an HTTP 401, because the feed only saves a
-crate when an authenticated client requests it.
+`dependency-feed-check` verifies Rust, npm, and NuGet dependencies through the
+public, anonymous-read **MxcDependencies** Azure Artifacts feed before the native
+builds start. The three checks run independently; the existing required status
+fails if any check fails, is cancelled, or skips.
 
-Only someone with Contributor access to the shine-oss Mxc project can run the seed pipeline. To fix it:
+- Cargo fetches the locked crates for all supported native targets using
+  `.azure-pipelines/.cargo/config.public.toml`.
+- The npm check downloads registry packages from every tracked `package-lock.json`,
+  including optional packages for other operating systems and architectures. It
+  verifies the locked SHA-512 hashes without installing packages or running
+  lifecycle scripts. Lockfiles retain their public npm URLs; the check requests
+  the corresponding tarballs through MxcDependencies, without using the npm cache.
+- The NuGet check restores every tracked `.csproj` with .NET 8 and .NET 10 SDKs
+  available. It uses `.azure-pipelines/.nuget/nuget.public.config` as its only
+  package source, an empty packages directory, and no HTTP cache. It does not
+  build projects or run backend tests.
+
+A package absent from the feed fails the check even if it is available from the
+public registry. Anonymous reads cannot save missing upstream packages. These
+checks do not populate the feed or change the registries used by other jobs.
+The feed must contain existing dependencies as well as newly introduced
+versions; an unchanged dependency can fail if it has never been cached.
+
+For a missing Cargo dependency, someone with Contributor access to the shine-oss
+Mxc project must:
 
 1. Run the [**MXC-Update-Feed-Dependencies**](https://dev.azure.com/shine-oss/mxc/_build?definitionId=33)
    pipeline in shine-oss using the **Run pipeline** button, with `prNumber` set to the PR's number.
-2. Re-run the failed Rust job.
+2. Re-run the failed dependency feed check.
+
+The seed pipeline currently handles Cargo only. For missing npm or NuGet
+dependencies, ask a feed Contributor to cache the reported package versions
+through an authenticated request to the MxcDependencies npm or NuGet endpoint, then
+rerun the check. Upstream versions marked `Available in ...` are still in the
+feed's waiting period: wait for availability or keep an already available
+dependency version. Do not add a public-registry fallback to bypass the wait
+or a missing package.
 
 ### Why two feeds
 
-Official (signed) ADO builds use a *separate* internal feed, **Mxc-Azure-Feed**, for the
-internal Rust toolchain and 1ES Rust tasks the public feed can't serve. It auto-refreshes
-on every official build (nightly and per trigger), so only the public **MxcDependencies**
-feed needs the manual steps above.
+Official (signed) ADO builds use a *separate* internal feed, **Mxc-Azure-Feed**,
+including the internal Rust toolchain and 1ES Rust tasks that the public feed
+cannot serve. The GitHub check establishes availability in MxcDependencies; it
+does not authenticate to or prove availability in the internal feed. Internal
+feed permission, upstream, and network failures still need Azure validation.

@@ -1,5 +1,5 @@
-# Resolves the locked dependency graph through the public MxcDependencies feed so a crate
-# not yet in the feed fails at PR time. On a 401, seed the crate by running the
+# Resolves Rust, npm, and NuGet dependencies through MxcDependencies before builds.
+# For missing crates, run the
 # MXC-Update-Feed-Dependencies pipeline in shine-oss with the PR's number (see docs/development/build-and-test/pull-requests.md).
 
 name: Dependency Feed Check
@@ -11,8 +11,37 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    name: Resolve deps through MxcDependencies feed
+  npm:
+    name: Resolve npm deps through MxcDependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Fetch all locked npm packages through the feed (anonymous)
+        run: node scripts/ci/check-npm-feed.js
+
+  nuget:
+    name: Resolve NuGet deps through MxcDependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Restore all .NET projects through the feed (anonymous)
+        shell: pwsh
+        run: ./scripts/ci/check-nuget-feed.ps1 -PackagesDirectory "$env:RUNNER_TEMP/mxc-feed-nuget"
+
+  cargo:
+    name: Resolve Rust deps through MxcDependencies
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,3 +80,21 @@ jobs:
             echo "::error title=cargo fetch failed::cargo fetch failed for a reason other than a feed 401 (see the log above)."
           fi
           exit 1
+
+  check:
+    name: Resolve deps through MxcDependencies feed
+    needs: [cargo, npm, nuget]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every dependency feed check to pass
+        shell: pwsh
+        env:
+          CARGO_RESULT: ${{ needs.cargo.result }}
+          NPM_RESULT: ${{ needs.npm.result }}
+          NUGET_RESULT: ${{ needs.nuget.result }}
+        run: |
+          foreach ($name in 'CARGO_RESULT', 'NPM_RESULT', 'NUGET_RESULT') {
+              $result = [Environment]::GetEnvironmentVariable($name)
+              if ($result -ne 'success') { throw "$name did not succeed: '$result'." }
+          }

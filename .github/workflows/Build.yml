@@ -22,8 +22,7 @@ permissions:
   contents: read
 
 jobs:
-  # Dependency feed check: resolve the locked graph through the public MxcDependencies
-  # feed so a crate not yet in the feed fails at PR time.
+  # Resolve Rust, npm, and NuGet dependencies through MxcDependencies before builds.
   dependency-feed-check:
     uses: ./.github/workflows/Dependency.Feed.Check.Job.yml
 
