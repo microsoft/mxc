@@ -20,7 +20,7 @@ Callers should discover an assigned pool and reuse a checkout from another proce
 - **Fresh process:** pass that ID and current credentials to start, execute two
   commands sharing guest state, then deprovision; no Graph call or endpoint settings.
 
-No token fallback changes, authentication providers/caches, token persistence, import, implicit rediscovery, daemon, pruning or hostname-record compatibility.
+No token fallback changes, authentication providers/caches, token persistence, import, implicit rediscovery, daemon, background pruning or hostname-record compatibility.
 
 ## Proposed behavior
 
@@ -160,6 +160,13 @@ If recovery routing cannot be saved, report that MXC cleanup cannot load it and 
 
 Timeout, cancellation, process exit or connectivity loss must not trigger replay.
 Retain recovery state after failed/uncertain release; release acceptance does not prove reset completion.
+Stop retains routing, even though it requests remote release. Successful deprovision removes
+the matching local record under the same lock and ownership/link checks used for writes.
+Use existing release success responses (200/202/204/404); do not wait for reset completion.
+Thus stop followed by fresh-process deprovision remains possible, but after successful
+deprovision, further calls for that ID fail explicitly because routing is missing.
+If local deletion fails, surface the cleanup error with the ID and state that remote
+release succeeded; do not report complete deprovision success or replay checkout.
 Report both operation and cleanup failures with the ID.
 A subsequent explicit provision is independent; it neither cleans up nor overwrites the earlier reservation/record.
 Existing-ID retries require valid saved routing and service authorization; they do not infer success from local state.
@@ -215,6 +222,10 @@ These fixture controls must not change shipping transport or storage behavior.
 - Invalid DP metadata, storage corruption/conflict, ownership/link violations and
   failed release: assert allocated-ID recovery, explicit failures, retained recovery
   state and independent subsequent provision without overwriting earlier state.
+- Routing retirement: assert stop retains the record and fresh-process deprovision removes
+  it on each existing release success response, including 202/404. Failed/uncertain release
+  retains it; calls after removal fail locally without network requests. Inject deletion
+  failure and assert an explicit local-cleanup error identifying the successful remote release.
 - Rejected URLs from both service responses and saved records: cover HTTP, invalid hosts/ports,
   embedded credentials, fragments and authentication query parameters. Assert an explicit error
   and zero token-bearing requests to the rejected destination. Redirects and Graph pagination
