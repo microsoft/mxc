@@ -303,14 +303,14 @@ struct FixtureKey(Option<schannel::ncrypt_key::NcryptKey>);
 #[cfg(target_os = "windows")]
 impl Drop for FixtureKey {
     fn drop(&mut self) {
+        use mxc_sdk::windows::*;
         use schannel::RawPointer;
-        use windows::Win32::Security::Cryptography::{NCryptDeleteKey, NCRYPT_KEY_HANDLE};
 
         let key = self.0.take().unwrap();
         // Delete only this fixture's imported key; success also frees its handle.
-        match unsafe { NCryptDeleteKey(NCRYPT_KEY_HANDLE(key.as_ptr() as usize), 0) } {
-            Ok(()) => std::mem::forget(key),
-            Err(error) => {
+        match unsafe { NCryptDeleteKey(key.as_ptr() as NCRYPT_KEY_HANDLE, 0) } {
+            0 => std::mem::forget(key),
+            error => {
                 eprintln!("cannot delete W365 fixture key: {error}");
                 assert!(std::thread::panicking(), "fixture key cleanup failed");
             }

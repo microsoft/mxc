@@ -1542,7 +1542,7 @@ mod tests {
         r: &std::io::PipeReader,
     ) -> crate::mxc_common::state_aware_backend::PipeHandle {
         use std::os::windows::io::AsRawHandle;
-        windows::Win32::Foundation::HANDLE(r.as_raw_handle() as _)
+        r.as_raw_handle()
     }
     #[cfg(not(target_os = "windows"))]
     fn reader_handle(

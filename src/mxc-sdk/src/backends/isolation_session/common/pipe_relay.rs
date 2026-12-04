@@ -23,13 +23,7 @@ use crate::mxc_common::error::WxcError;
 use crate::mxc_common::process_util::{InterruptiblePipeReader, OwnedHandle, PipeReadCanceller};
 use crate::mxc_common::sandbox_process::StreamCloser;
 
-use windows::Win32::Foundation::{
-    DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
-use windows::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
-use windows::Win32::System::Threading::{
-    CreateThread, GetCurrentProcess, WaitForMultipleObjects, THREAD_CREATION_FLAGS,
-};
+use crate::windows::*;
 
 const BUFFER_SIZE: u32 = 4096;
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -43,9 +37,10 @@ pub(super) fn duplicate_handle(handle: HANDLE) -> Result<OwnedHandle, WxcError> 
             GetCurrentProcess(),
             &mut duplicated,
             0,
-            false,
-            DUPLICATE_SAME_ACCESS,
+            false.into(),
+            DUPLICATE_SAME_ACCESS as u32,
         )
+        .ok()
     }
     .map_err(|e| WxcError::Process(format!("DuplicateHandle for pipe relay failed: {}", e)))?;
     Ok(OwnedHandle::new(duplicated))
@@ -121,13 +116,14 @@ unsafe extern "system" fn pipe_relay_thread_proc(param: *mut core::ffi::c_void) 
         };
 
         let mut bytes_written = 0u32;
-        if WriteFile(
+        if !WriteFile(
             params.h_write.get(),
-            Some(&buffer[..bytes_read]),
-            Some(&mut bytes_written),
-            None,
+            buffer[..bytes_read].as_ptr().cast(),
+            buffer[..bytes_read].len() as u32,
+            &mut bytes_written,
+            std::ptr::null_mut(),
         )
-        .is_err()
+        .as_bool()
             || bytes_written as usize != bytes_read
         {
             break false;
@@ -185,14 +181,14 @@ pub(super) unsafe fn create_relay_thread_with_stdin_closer(
         stdin_closer,
     }));
     match unsafe {
-        CreateThread(
-            None,
+        check_handle(CreateThread(
+            std::ptr::null_mut(),
             0,
             Some(pipe_relay_thread_proc),
-            Some(raw as *const core::ffi::c_void),
-            THREAD_CREATION_FLAGS(0),
-            None,
-        )
+            raw as *mut core::ffi::c_void,
+            0u32,
+            std::ptr::null_mut(),
+        ))
     } {
         Ok(handle) => Ok(PipeRelay {
             thread: OwnedHandle::new(handle),
@@ -245,9 +241,16 @@ pub(super) fn drain_output_relays_within(
         let remaining_cap = absolute_cap.saturating_sub(total_elapsed);
         let wait_for = DRAIN_POLL_INTERVAL.min(remaining_idle).min(remaining_cap);
         // SAFETY: relays own all handles throughout the wait.
-        match unsafe { WaitForMultipleObjects(&handles, true, wait_for.as_millis() as u32) } {
-            WAIT_OBJECT_0 => return Ok(OutputRelayDrain::Drained),
-            WAIT_TIMEOUT => {
+        match unsafe {
+            WaitForMultipleObjects(
+                handles.len() as u32,
+                handles.as_ptr(),
+                true.into(),
+                wait_for.as_millis() as u32,
+            )
+        } {
+            value if value == WAIT_OBJECT_0.0 as u32 => return Ok(OutputRelayDrain::Drained),
+            value if value == WAIT_TIMEOUT as u32 => {
                 if idle_elapsed >= idle_window || total_elapsed >= absolute_cap {
                     for relay in relays {
                         relay.cancel_read();
@@ -326,34 +329,41 @@ unsafe extern "system" fn pipe_relay_with_stop_thread_proc(param: *mut core::ffi
     let wait_handles = [params.h_stop_event.get(), params.h_read];
 
     loop {
-        let wait_result = WaitForMultipleObjects(&wait_handles, false, u32::MAX);
+        let wait_result = WaitForMultipleObjects(
+            wait_handles.len() as u32,
+            wait_handles.as_ptr(),
+            false.into(),
+            u32::MAX,
+        );
         // `WAIT_OBJECT_0 + 1` means `h_read` signalled (data available or EOF).
         // Anything else (stop event = `WAIT_OBJECT_0`, `WAIT_FAILED`, etc.) → exit.
-        if wait_result.0 != WAIT_OBJECT_0.0 + 1 {
+        if wait_result != WAIT_OBJECT_0.0 as u32 + 1 {
             break;
         }
 
         let mut bytes_read = 0u32;
-        if ReadFile(
+        if !ReadFile(
             params.h_read,
-            Some(&mut buffer),
-            Some(&mut bytes_read),
-            None,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut bytes_read,
+            std::ptr::null_mut(),
         )
-        .is_err()
+        .as_bool()
             || bytes_read == 0
         {
             break;
         }
 
         let mut bytes_written = 0u32;
-        if WriteFile(
+        if !WriteFile(
             params.h_write.get(),
-            Some(&buffer[..bytes_read as usize]),
-            Some(&mut bytes_written),
-            None,
+            buffer[..bytes_read as usize].as_ptr().cast(),
+            buffer[..bytes_read as usize].len() as u32,
+            &mut bytes_written,
+            std::ptr::null_mut(),
         )
-        .is_err()
+        .as_bool()
             || bytes_written != bytes_read
         {
             break;
@@ -378,14 +388,14 @@ pub(super) unsafe fn create_relay_thread_with_stop(
 ) -> Result<OwnedHandle, WxcError> {
     let raw = Box::into_raw(Box::new(params));
     match unsafe {
-        CreateThread(
-            None,
+        check_handle(CreateThread(
+            std::ptr::null_mut(),
             0,
             Some(pipe_relay_with_stop_thread_proc),
-            Some(raw as *const core::ffi::c_void),
-            THREAD_CREATION_FLAGS(0),
-            None,
-        )
+            raw as *mut core::ffi::c_void,
+            0u32,
+            std::ptr::null_mut(),
+        ))
     } {
         Ok(handle) => Ok(OwnedHandle::new(handle)),
         Err(e) => {
@@ -404,12 +414,7 @@ mod tests {
     use crate::mxc_common::process_util::{create_std_pipes, read_from_pipe, SendOwnedHandle};
     use crate::mxc_common::string_util;
     use std::sync::atomic::AtomicUsize;
-    use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, WAIT_TIMEOUT};
-    use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
-    use windows::Win32::System::Threading::{
-        CreateEventW, CreateProcessW, SetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
-        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
-    };
+
     use windows_core::{PCWSTR, PWSTR};
 
     /// Creates a non-inheritable pipe pair for use in tests. Unlike
@@ -421,7 +426,7 @@ mod tests {
         let mut h_read = HANDLE::default();
         let mut h_write = HANDLE::default();
         unsafe {
-            CreatePipe(&mut h_read, &mut h_write, None, 0).unwrap();
+            CreatePipe(&mut h_read, &mut h_write, std::ptr::null_mut(), 0).unwrap();
         }
         (OwnedHandle::new(h_read), OwnedHandle::new(h_write))
     }
@@ -429,7 +434,13 @@ mod tests {
     /// Helper: create a manual-reset, initially-unsignalled event for tests.
     fn create_test_stop_event() -> OwnedHandle {
         unsafe {
-            let h = CreateEventW(None, true, false, PCWSTR::null()).unwrap();
+            let h = check_handle(CreateEventW(
+                std::ptr::null_mut(),
+                true.into(),
+                false.into(),
+                PCWSTR::null(),
+            ))
+            .unwrap();
             OwnedHandle::new(h)
         }
     }
@@ -444,7 +455,7 @@ mod tests {
     ) -> (OwnedHandle, OwnedHandle) {
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            dwFlags: STARTF_USESTDHANDLES,
+            dwFlags: STARTF_USESTDHANDLES as u32,
             hStdInput: stdin.unwrap_or_default(),
             hStdOutput: stdout.unwrap_or_default(),
             hStdError: stderr.unwrap_or_default(),
@@ -456,14 +467,14 @@ mod tests {
         unsafe {
             CreateProcessW(
                 PCWSTR::null(),
-                Some(PWSTR(cmd_wide.as_mut_ptr())),
-                None,
-                None,
-                true,
-                CREATE_NO_WINDOW,
-                None,
+                PWSTR(cmd_wide.as_mut_ptr()),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                true.into(),
+                CREATE_NO_WINDOW as u32,
+                std::ptr::null_mut(),
                 PCWSTR::null(),
-                &si,
+                std::ptr::from_ref(&si).cast_mut(),
                 &mut pi,
             )
             .unwrap();
@@ -493,9 +504,10 @@ mod tests {
         unsafe {
             WriteFile(
                 source_write.get(),
-                Some(test_data),
-                Some(&mut bytes_written),
-                None,
+                test_data.as_ptr().cast(),
+                test_data.len() as u32,
+                &mut bytes_written,
+                std::ptr::null_mut(),
             )
             .unwrap();
         }
@@ -526,9 +538,22 @@ mod tests {
             let calls = Arc::new(AtomicUsize::new(0));
             let callback_calls = Arc::clone(&calls);
             let closer: StdinCloser = Box::new(move || {
-                let error = unsafe { PeekNamedPipe(probe.get(), None, 0, None, None, None) }
-                    .expect_err("the relay's writer must be closed before the callback");
-                assert_eq!(error.code(), ERROR_BROKEN_PIPE.to_hresult());
+                let error = unsafe {
+                    PeekNamedPipe(
+                        probe.get(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                    .ok()
+                }
+                .expect_err("the relay's writer must be closed before the callback");
+                assert_eq!(
+                    error.code(),
+                    WIN32_ERROR(ERROR_BROKEN_PIPE as u32).to_hresult()
+                );
                 callback_calls.fetch_add(1, Ordering::SeqCst);
             });
             let relay = unsafe {
@@ -544,14 +569,22 @@ mod tests {
             let reader = std::thread::spawn(move || read_from_pipe(dest_send.get()));
 
             let mut written = 0;
-            unsafe { WriteFile(source_write.get(), Some(payload), Some(&mut written), None) }
-                .unwrap();
+            unsafe {
+                WriteFile(
+                    source_write.get(),
+                    payload.as_ptr().cast(),
+                    payload.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            }
+            .unwrap();
             assert_eq!(written as usize, payload.len());
             drop(source_write);
 
             assert_eq!(
                 unsafe { WaitForSingleObject(relay.thread().get(), 5000) },
-                WAIT_OBJECT_0
+                WAIT_OBJECT_0.0 as u32
             );
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(reader.join().unwrap().as_bytes(), payload);
@@ -560,11 +593,8 @@ mod tests {
 
     #[test]
     fn stdin_empty_pipe_message_does_not_close_the_workload_input() {
+        use crate::windows::*;
         use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
-        use windows::Win32::System::Pipes::{
-            CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
-        };
 
         for cancel in [false, true] {
             let name = format!(
@@ -577,19 +607,19 @@ mod tests {
             let source_read = unsafe {
                 CreateNamedPipeW(
                     PCWSTR(wide.as_ptr()),
-                    PIPE_ACCESS_INBOUND,
-                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                    PIPE_ACCESS_INBOUND as u32,
+                    (PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT) as u32,
                     1,
                     BUFFER_SIZE,
                     BUFFER_SIZE,
                     0,
-                    None,
+                    std::ptr::null_mut(),
                 )
             };
             assert!(
-                !source_read.is_invalid(),
+                !(source_read.is_null() || source_read == INVALID_HANDLE_VALUE),
                 "{}",
-                windows::core::Error::from_thread()
+                windows_core::Error::from_thread()
             );
             let source_read = OwnedHandle::new(source_read);
             let source_write = std::fs::OpenOptions::new().write(true).open(&name).unwrap();
@@ -599,10 +629,11 @@ mod tests {
                 // SAFETY: the file owns the connected writer; the buffer is live.
                 unsafe {
                     WriteFile(
-                        HANDLE(source_write.as_raw_handle()),
-                        Some(message),
-                        Some(&mut written),
-                        None,
+                        source_write.as_raw_handle(),
+                        message.as_ptr().cast(),
+                        message.len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
                     )
                 }
                 .unwrap();
@@ -641,7 +672,7 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert_eq!(
                 unsafe { WaitForSingleObject(relay.thread().get(), 0) },
-                WAIT_TIMEOUT
+                WAIT_TIMEOUT as u32
             );
 
             if cancel {
@@ -651,7 +682,7 @@ mod tests {
             }
             assert_eq!(
                 unsafe { WaitForSingleObject(relay.thread().get(), 5000) },
-                WAIT_OBJECT_0
+                WAIT_OBJECT_0.0 as u32
             );
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(!cancel));
         }
@@ -676,8 +707,8 @@ mod tests {
             let callback_calls = Arc::clone(&calls);
             let relay = unsafe {
                 create_relay_thread_with_stdin_closer(
-                    HANDLE(source.as_raw_handle()),
-                    HANDLE(destination.as_raw_handle()),
+                    source.as_raw_handle(),
+                    destination.as_raw_handle(),
                     Some(Box::new(move || {
                         callback_calls.fetch_add(1, Ordering::SeqCst);
                     })),
@@ -686,7 +717,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 unsafe { WaitForSingleObject(relay.thread().get(), 5000) },
-                WAIT_OBJECT_0
+                WAIT_OBJECT_0.0 as u32
             );
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             destination.rewind().unwrap();
@@ -722,12 +753,20 @@ mod tests {
             .unwrap();
             if !fail_read {
                 let mut written = 0;
-                unsafe { WriteFile(source_write.get(), Some(b"input"), Some(&mut written), None) }
-                    .unwrap();
+                unsafe {
+                    WriteFile(
+                        source_write.get(),
+                        b"input".as_ptr().cast(),
+                        b"input".len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    )
+                }
+                .unwrap();
             }
             assert_eq!(
                 unsafe { WaitForSingleObject(relay.thread().get(), 5000) },
-                WAIT_OBJECT_0
+                WAIT_OBJECT_0.0 as u32
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
@@ -751,12 +790,25 @@ mod tests {
         drop(source_write);
         assert_eq!(
             unsafe { WaitForSingleObject(relay.thread().get(), 5000) },
-            WAIT_OBJECT_0
+            WAIT_OBJECT_0.0 as u32
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let error = unsafe { PeekNamedPipe(dest_read.get(), None, 0, None, None, None) }
-            .expect_err("the callback must not keep the writer open");
-        assert_eq!(error.code(), ERROR_BROKEN_PIPE.to_hresult());
+        let error = unsafe {
+            PeekNamedPipe(
+                dest_read.get(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+            .ok()
+        }
+        .expect_err("the callback must not keep the writer open");
+        assert_eq!(
+            error.code(),
+            WIN32_ERROR(ERROR_BROKEN_PIPE as u32).to_hresult()
+        );
     }
 
     /// The write end stays open, so the relay's `ReadFile` never reaches EOF.
@@ -776,7 +828,7 @@ mod tests {
         // the pipe from reporting EOF.
         assert_eq!(
             unsafe { WaitForSingleObject(relay.thread().get(), 250) },
-            WAIT_TIMEOUT,
+            WAIT_TIMEOUT as u32,
             "the relay should still be blocked before the cancel"
         );
 
@@ -784,7 +836,7 @@ mod tests {
 
         assert_eq!(
             unsafe { WaitForSingleObject(relay.thread().get(), 5000) },
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0.0 as u32,
             "the cancelled relay should exit without EOF"
         );
     }
@@ -814,7 +866,7 @@ mod tests {
 
         assert_eq!(
             unsafe { WaitForSingleObject(relay_thread.get(), 250) },
-            WAIT_TIMEOUT,
+            WAIT_TIMEOUT as u32,
             "the relay should still be blocked before the cancel"
         );
 
@@ -822,7 +874,7 @@ mod tests {
 
         assert_eq!(
             unsafe { WaitForSingleObject(relay_thread.get(), 5000) },
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0.0 as u32,
             "the cancelled stdin relay should exit promptly"
         );
 
@@ -849,13 +901,20 @@ mod tests {
         let payload = b"still relayed";
         let mut written = 0u32;
         unsafe {
-            WriteFile(source_write.get(), Some(payload), Some(&mut written), None).unwrap();
+            WriteFile(
+                source_write.get(),
+                payload.as_ptr().cast(),
+                payload.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+            .unwrap();
         }
         drop(source_write);
 
         assert_eq!(
             unsafe { WaitForSingleObject(relay.thread().get(), 5000) },
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0.0 as u32,
             "the relay should reach EOF on its own duplicate"
         );
         drop(dest_write);
@@ -888,9 +947,10 @@ mod tests {
             unsafe {
                 let _ = WriteFile(
                     send_write.get(),
-                    Some(&write_data),
-                    Some(&mut bytes_written),
-                    None,
+                    write_data.as_ptr().cast(),
+                    write_data.len() as u32,
+                    &mut bytes_written,
+                    std::ptr::null_mut(),
                 );
             }
             // SendOwnedHandle::Drop closes the handle, signaling EOF.
@@ -990,9 +1050,10 @@ mod tests {
         unsafe {
             WriteFile(
                 source_write.get(),
-                Some(b"relayed to child\r\n"),
-                Some(&mut bw),
-                None,
+                b"relayed to child\r\n".as_ptr().cast(),
+                b"relayed to child\r\n".len() as u32,
+                &mut bw,
+                std::ptr::null_mut(),
             )
             .unwrap();
         }
@@ -1030,7 +1091,7 @@ mod tests {
         drop(first_write);
         assert_eq!(
             unsafe { WaitForSingleObject(first.thread().get(), 1000) },
-            WAIT_OBJECT_0
+            WAIT_OBJECT_0.0 as u32
         );
 
         let source = SendOwnedHandle::take(&mut second_write);
@@ -1048,7 +1109,10 @@ mod tests {
         writer.join().unwrap();
 
         assert_eq!(result, OutputRelayDrain::Drained);
-        assert_eq!(second_finished, WAIT_OBJECT_0, "must wait for both relays");
+        assert_eq!(
+            second_finished, WAIT_OBJECT_0.0 as u32,
+            "must wait for both relays"
+        );
         assert_eq!(
             drain_output_relays_within(&[&first, &second], Duration::ZERO, Duration::ZERO).unwrap(),
             OutputRelayDrain::Drained,
@@ -1076,7 +1140,7 @@ mod tests {
         relay.cancel_read();
         assert_eq!(
             unsafe { WaitForSingleObject(thread.get(), 1000) },
-            WAIT_OBJECT_0
+            WAIT_OBJECT_0.0 as u32
         );
         assert!(
             result
@@ -1103,9 +1167,10 @@ mod tests {
                 unsafe {
                     WriteFile(
                         source_send.get(),
-                        Some(b"chunk\n"),
-                        Some(&mut written),
-                        None,
+                        b"chunk\n".as_ptr().cast(),
+                        b"chunk\n".len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
                     )
                     .unwrap();
                 }
@@ -1160,22 +1225,24 @@ mod tests {
 
         assert_eq!(
             unsafe { WaitForSingleObject(relay.thread().get(), 5000) },
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0.0 as u32,
             "the relay must exit while the source writer is still open"
         );
         let mut written = 0;
         let error = unsafe {
             WriteFile(
                 source_write.get(),
-                Some(b"still open"),
-                Some(&mut written),
-                None,
+                b"still open".as_ptr().cast(),
+                b"still open".len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
             )
+            .ok()
         }
         .unwrap_err();
         assert!(
-            error.code() == ERROR_BROKEN_PIPE.to_hresult()
-                || error.code() == ERROR_NO_DATA.to_hresult(),
+            error.code() == WIN32_ERROR(ERROR_BROKEN_PIPE as u32).to_hresult()
+                || error.code() == WIN32_ERROR(ERROR_NO_DATA as u32).to_hresult(),
             "expected the relay's source duplicate to be closed: {error}"
         );
         assert_eq!(
@@ -1202,14 +1269,16 @@ mod tests {
                 if let Err(error) = unsafe {
                     WriteFile(
                         source_send.get(),
-                        Some(b"chunk\n"),
-                        Some(&mut written),
-                        None,
+                        b"chunk\n".as_ptr().cast(),
+                        b"chunk\n".len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
                     )
+                    .ok()
                 } {
                     assert!(
-                        error.code() == ERROR_BROKEN_PIPE.to_hresult()
-                            || error.code() == ERROR_NO_DATA.to_hresult(),
+                        error.code() == WIN32_ERROR(ERROR_BROKEN_PIPE as u32).to_hresult()
+                            || error.code() == WIN32_ERROR(ERROR_NO_DATA as u32).to_hresult(),
                         "expected cancellation to close the reader: {error}"
                     );
                     return;
@@ -1225,7 +1294,7 @@ mod tests {
         let elapsed = started.elapsed();
         assert_eq!(
             unsafe { WaitForSingleObject(relay.thread().get(), 5000) },
-            WAIT_OBJECT_0
+            WAIT_OBJECT_0.0 as u32
         );
         writer.join().unwrap();
         let output = reader.join().unwrap();
@@ -1274,7 +1343,7 @@ mod tests {
 
         let wait_result = unsafe { WaitForSingleObject(relay_thread.get(), 5000) };
         assert_eq!(
-            wait_result, WAIT_OBJECT_0,
+            wait_result, WAIT_OBJECT_0.0 as u32,
             "Relay did not exit within 5s of stop event"
         );
 
@@ -1307,7 +1376,10 @@ mod tests {
         drop(source_write);
 
         let wait_result = unsafe { WaitForSingleObject(relay_thread.get(), 5000) };
-        assert_eq!(wait_result, WAIT_OBJECT_0, "Relay did not exit on read EOF");
+        assert_eq!(
+            wait_result, WAIT_OBJECT_0.0 as u32,
+            "Relay did not exit on read EOF"
+        );
 
         drop(dest_write);
         let _ = reader.join();
@@ -1336,16 +1408,17 @@ mod tests {
         unsafe {
             WriteFile(
                 source_write.get(),
-                Some(test_data),
-                Some(&mut bytes_written),
-                None,
+                test_data.as_ptr().cast(),
+                test_data.len() as u32,
+                &mut bytes_written,
+                std::ptr::null_mut(),
             )
             .unwrap();
         }
         drop(source_write); // EOF → relay exits.
 
         let wait_result = unsafe { WaitForSingleObject(relay_thread.get(), 5000) };
-        assert_eq!(wait_result, WAIT_OBJECT_0);
+        assert_eq!(wait_result, WAIT_OBJECT_0.0 as u32);
 
         drop(dest_write);
         let output = reader.join().unwrap();
@@ -1385,9 +1458,10 @@ mod tests {
         unsafe {
             WriteFile(
                 source_write.get(),
-                Some(test_data),
-                Some(&mut bytes_written),
-                None,
+                test_data.as_ptr().cast(),
+                test_data.len() as u32,
+                &mut bytes_written,
+                std::ptr::null_mut(),
             )
             .unwrap();
         }
@@ -1395,7 +1469,7 @@ mod tests {
 
         assert_eq!(
             unsafe { WaitForSingleObject(relay_thread.get(), 5000) },
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0.0 as u32,
             "the relay should exit on source EOF"
         );
 
@@ -1432,7 +1506,7 @@ mod tests {
 
         let wait_result = unsafe { WaitForSingleObject(relay_thread.get(), 5000) };
         assert_eq!(
-            wait_result, WAIT_OBJECT_0,
+            wait_result, WAIT_OBJECT_0.0 as u32,
             "Relay did not exit on invalid h_read"
         );
     }

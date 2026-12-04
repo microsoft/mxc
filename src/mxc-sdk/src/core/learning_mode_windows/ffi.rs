@@ -18,12 +18,7 @@ use std::time::Duration;
 
 use crate::mxc_common::api_set::is_api_set_implemented;
 use crate::mxc_common::string_util;
-use windows::Win32::Foundation::{
-    GetLastError, ERROR_BUSY, ERROR_LOCK_VIOLATION, ERROR_RETRY, ERROR_SHARING_VIOLATION, HANDLE,
-};
-use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
-};
+use crate::windows::*;
 use windows_core::{BOOL, HRESULT, PCSTR, PCWSTR};
 
 use crate::learning_mode_windows::LearningModeError;
@@ -197,11 +192,11 @@ impl LearningModeTraceHandle {
     }
 
     fn close_inner(&mut self) {
-        if !self.raw.0.is_null() {
+        if !self.raw.is_null() {
             // SAFETY: `raw` was returned by one of the supported start exports,
             // and `close` was resolved from the same processmodel.dll contract.
             unsafe { (self.close)(self.raw) };
-            self.raw = HANDLE(ptr::null_mut());
+            self.raw = ptr::null_mut();
         }
     }
 }
@@ -284,8 +279,12 @@ impl LearningModeApi {
         // resolved pointer is transmuted to a signature that matches the C
         // declaration of the corresponding export exactly.
         unsafe {
-            let hmodule = LoadLibraryExW(PCWSTR(dll.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-                .map_err(|e| LearningModeError::DllLoad(e.to_string()))?;
+            let hmodule = check_handle(LoadLibraryExW(
+                PCWSTR(dll.as_ptr()),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32 as u32,
+            ))
+            .map_err(|e| LearningModeError::DllLoad(e.to_string()))?;
 
             let mut lookup = |name: &'static std::ffi::CStr| {
                 GetProcAddress(hmodule, PCSTR(name.as_ptr().cast()))
@@ -359,7 +358,7 @@ impl LearningModeApi {
         &self,
         security_environment: HANDLE,
     ) -> Result<LearningModeTraceHandle, LearningModeError> {
-        let mut trace = HANDLE(ptr::null_mut());
+        let mut trace = ptr::null_mut();
         // SAFETY: `self.start` contains a function pointer resolved from the matching
         // `processmodel.dll` export; `trace` is a valid out-pointer. The caller
         // upholds the validity of `security_environment` per this method's safety
@@ -379,10 +378,10 @@ impl LearningModeApi {
                 code: result.0,
             });
         }
-        if trace.0.is_null() {
+        if trace.is_null() {
             return Err(LearningModeError::HResultCall {
                 function,
-                code: windows::Win32::Foundation::E_UNEXPECTED.0,
+                code: crate::windows::E_UNEXPECTED.0,
             });
         }
         Ok(LearningModeTraceHandle::new(
@@ -448,7 +447,7 @@ fn is_retryable_stop_error(error: &LearningModeError) -> bool {
         ERROR_RETRY,
     ]
     .into_iter()
-    .any(|win32| *code == HRESULT::from_win32(win32.0).0)
+    .any(|win32| *code == WIN32_ERROR(win32 as u32).to_hresult().0)
 }
 
 fn encode_output_path(output_path: Option<&Path>) -> Result<Option<Vec<u16>>, LearningModeError> {
@@ -556,7 +555,7 @@ fn resolve_required_export(
 fn last_error() -> u32 {
     // SAFETY: `GetLastError` has no preconditions and no side effects beyond reading
     // the calling thread's last-error slot.
-    unsafe { GetLastError().0 }
+    unsafe { GetLastError() }
 }
 
 /// Undecorated names used to select the preferred start ABI and the required
@@ -583,7 +582,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use windows::Win32::Foundation::{E_FAIL, S_FALSE, S_OK};
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
     static START_RESULT: AtomicI32 = AtomicI32::new(S_OK.0);
@@ -612,7 +610,7 @@ mod tests {
         let result = HRESULT(START_RESULT.load(Ordering::SeqCst));
         if result.is_ok() && WRITE_START_HANDLE.load(Ordering::SeqCst) {
             unsafe {
-                *trace_out = HANDLE(std::ptr::dangling_mut::<std::ffi::c_void>());
+                *trace_out = std::ptr::dangling_mut::<std::ffi::c_void>();
             }
         }
         result
@@ -628,7 +626,7 @@ mod tests {
         let result = HRESULT(START_RESULT.load(Ordering::SeqCst));
         if result.is_ok() && WRITE_START_HANDLE.load(Ordering::SeqCst) {
             unsafe {
-                *trace_out = HANDLE(std::ptr::dangling_mut::<std::ffi::c_void>());
+                *trace_out = std::ptr::dangling_mut::<std::ffi::c_void>();
             }
         }
         result
@@ -660,7 +658,7 @@ mod tests {
     }
 
     fn fake_environment() -> HANDLE {
-        HANDLE(std::ptr::dangling_mut::<std::ffi::c_void>())
+        std::ptr::dangling_mut::<std::ffi::c_void>()
     }
 
     fn reset_fakes() {
@@ -1042,7 +1040,7 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_fakes();
         STOP_FAILURE_RESULT.store(
-            HRESULT::from_win32(ERROR_SHARING_VIOLATION.0).0,
+            WIN32_ERROR(ERROR_SHARING_VIOLATION as u32).to_hresult().0,
             Ordering::SeqCst,
         );
         STOP_FAILURES_REMAINING.store(2, Ordering::SeqCst);
@@ -1080,7 +1078,7 @@ mod tests {
     fn exhausted_transient_stop_retries_preserve_hresult() {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_fakes();
-        let retry_hresult = HRESULT::from_win32(ERROR_LOCK_VIOLATION.0).0;
+        let retry_hresult = WIN32_ERROR(ERROR_LOCK_VIOLATION as u32).to_hresult().0;
         STOP_FAILURE_RESULT.store(retry_hresult, Ordering::SeqCst);
         STOP_FAILURES_REMAINING.store(3, Ordering::SeqCst);
         let api = fake_api();
@@ -1123,7 +1121,7 @@ mod tests {
     #[test]
     fn failed_option_aware_start_identifies_selected_export() {
         let _guard = TEST_LOCK.lock().unwrap();
-        for result in [E_FAIL, windows::Win32::Foundation::E_NOTIMPL] {
+        for result in [E_FAIL, crate::windows::E_NOTIMPL] {
             reset_fakes();
             START_RESULT.store(result.0, Ordering::SeqCst);
             let api = select_from_exports(&[
@@ -1170,7 +1168,7 @@ mod tests {
                 error,
                 LearningModeError::HResultCall { function, code }
                     if function == expected_function
-                        && code == windows::Win32::Foundation::E_UNEXPECTED.0
+                        && code == crate::windows::E_UNEXPECTED.0
             ));
             assert_eq!(START_CALLS.load(Ordering::SeqCst), 1);
             assert_eq!(CLOSE_CALLS.load(Ordering::SeqCst), 0);

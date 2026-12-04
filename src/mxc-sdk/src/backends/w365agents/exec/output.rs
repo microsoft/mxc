@@ -58,15 +58,12 @@ impl OutputRelays {
         };
         #[cfg(windows)]
         let shared_destination = {
+            use crate::windows::*;
             use std::os::windows::io::AsRawHandle;
-            use windows::Win32::Foundation::{CompareObjectHandles, HANDLE};
             // SAFETY: both standard handles remain owned by the host.
             unsafe {
-                CompareObjectHandles(
-                    HANDLE(io::stdout().as_raw_handle()),
-                    HANDLE(io::stderr().as_raw_handle()),
-                )
-                .as_bool()
+                CompareObjectHandles(io::stdout().as_raw_handle(), io::stderr().as_raw_handle())
+                    .as_bool()
             }
         };
         #[cfg(unix)]
@@ -132,9 +129,7 @@ fn native_reader(
     let reader = {
         use crate::mxc_common::process_util::{InterruptiblePipeReader, OwnedHandle};
         use std::os::windows::io::IntoRawHandle;
-        InterruptiblePipeReader::new(OwnedHandle::new(windows::Win32::Foundation::HANDLE(
-            pipe.into_raw_handle(),
-        )))
+        InterruptiblePipeReader::new(OwnedHandle::new(pipe.into_raw_handle()))
     };
     let closer = reader.canceller();
     Ok((Box::new(reader), Box::new(closer)))
@@ -222,16 +217,15 @@ impl OutputWorker {
         }
         #[cfg(windows)]
         {
+            use crate::windows::*;
             use std::os::windows::io::AsRawHandle;
-            use windows::Win32::Foundation::HANDLE;
-            use windows::Win32::System::IO::CancelSynchronousIo;
             // Cancel both writers before waiting: duplicated destinations can
             // serialize synchronous I/O and handle closure between workers.
             while workers.iter().any(|worker| !worker.finished()) {
                 for worker in workers.iter().filter_map(|worker| worker.thread.as_ref()) {
                     // SAFETY: JoinHandle owns this exact worker's thread handle.
                     unsafe {
-                        let _ = CancelSynchronousIo(HANDLE(worker.as_raw_handle()));
+                        let _ = CancelSynchronousIo(worker.as_raw_handle());
                     }
                 }
                 thread::sleep(Duration::from_millis(1));

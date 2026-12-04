@@ -1,0 +1,7 @@
+CloseHandle
+HANDLE
+OpenEventW
+OpenProcess
+SYNCHRONIZE
+WAIT_OBJECT_0
+WaitForMultipleObjects

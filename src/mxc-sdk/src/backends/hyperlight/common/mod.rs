@@ -127,12 +127,17 @@ pub fn is_kvm_available() -> bool {
 /// WHP is delay-loaded; check before setup or a run boots a VM.
 #[cfg(target_os = "windows")]
 pub fn is_whp_available() -> bool {
-    use windows::core::w;
-    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use crate::windows::*;
+    use windows_core::w;
 
     // SAFETY: LOAD_LIBRARY_SEARCH_SYSTEM32 restricts to %SystemRoot%\system32.
-    let module =
-        unsafe { LoadLibraryExW(w!("winhvplatform.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    let module = unsafe {
+        check_handle(LoadLibraryExW(
+            w!("winhvplatform.dll"),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32 as u32,
+        ))
+    };
     module.is_ok()
 }
 

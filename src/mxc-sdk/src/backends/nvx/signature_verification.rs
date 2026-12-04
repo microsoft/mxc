@@ -11,20 +11,9 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
+use crate::windows::*;
 use sha2::{Digest, Sha256};
-use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE};
-use windows::Win32::Security::Cryptography::{
-    szOID_COMMON_NAME, szOID_ORGANIZATION_NAME, CertFreeCertificateChain, CertGetCertificateChain,
-    CertGetNameStringW, CERT_CHAIN_PARA, CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
-    CERT_CONTEXT, CERT_NAME_ATTR_TYPE,
-};
-use windows::Win32::Security::WinTrust::{
-    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
-    CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
-    WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
-    WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-};
+use windows_core::{PCSTR, PCWSTR};
 
 const MICROSOFT: &str = "Microsoft Corporation";
 const BINARIES: [&str; 3] = ["aci_edge_agent.dll", "openvmm.exe", "direct-images.exe"];
@@ -219,26 +208,26 @@ pub(crate) fn verify_file(path: &Path) -> io::Result<File> {
     let mut information = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: PCWSTR(wide.as_ptr()),
-        hFile: HANDLE(file.as_raw_handle()),
+        hFile: file.as_raw_handle(),
         ..Default::default()
     };
     let mut data = WINTRUST_DATA {
         cbStruct: size_of::<WINTRUST_DATA>() as u32,
-        dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
-        dwUnionChoice: WTD_CHOICE_FILE,
+        dwUIChoice: WTD_UI_NONE as u32,
+        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN as u32,
+        dwUnionChoice: WTD_CHOICE_FILE as u32,
         Anonymous: WINTRUST_DATA_0 {
             pFile: &mut information,
         },
-        dwStateAction: WTD_STATEACTION_VERIFY,
-        dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+        dwStateAction: WTD_STATEACTION_VERIFY as u32,
+        dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT as u32,
         ..Default::default()
     };
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // The path, information and file stay alive through verification and state cleanup.
     let status = unsafe {
         WinVerifyTrust(
-            HWND(INVALID_HANDLE_VALUE.0),
+            INVALID_HANDLE_VALUE.cast(),
             &mut action,
             (&mut data as *mut WINTRUST_DATA).cast(),
         )
@@ -251,11 +240,11 @@ pub(crate) fn verify_file(path: &Path) -> io::Result<File> {
             status as u32
         )))
     };
-    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    data.dwStateAction = WTD_STATEACTION_CLOSE as u32;
     // Every VERIFY call must be paired with CLOSE, including failed verification.
     let close_status = unsafe {
         WinVerifyTrust(
-            HWND(INVALID_HANDLE_VALUE.0),
+            INVALID_HANDLE_VALUE.cast(),
             &mut action,
             (&mut data as *mut WINTRUST_DATA).cast(),
         )
@@ -294,7 +283,7 @@ fn verified_publisher(data: &WINTRUST_DATA) -> io::Result<()> {
                 "WinTrust returned no verified signer state",
             ));
         }
-        let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
+        let signer = WTHelperGetProvSignerFromChain(provider, 0, false.into(), 0);
         let signer = signer
             .as_ref()
             .ok_or_else(|| io::Error::other("WinTrust returned no verified signer"))?;
@@ -363,24 +352,25 @@ unsafe fn verify_certificate_chain(
         cbSize: size_of::<CERT_CHAIN_PARA>() as u32,
         ..Default::default()
     };
-    let mut chain = std::ptr::null_mut();
+    let mut chain = std::ptr::null();
     // Inspect raw chain errors independently of Authenticode's optional offline policy.
     unsafe {
         CertGetCertificateChain(
-            None,
+            std::ptr::null_mut(),
             certificate,
-            Some(verified_time),
-            Some((*certificate).hCertStore),
-            &parameters,
-            CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
-            None,
+            std::ptr::from_ref(verified_time).cast_mut(),
+            (*certificate).hCertStore,
+            std::ptr::from_ref(&parameters).cast_mut(),
+            CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT as u32,
+            std::ptr::null_mut(),
             &mut chain,
         )
     }
+    .ok()
     .map_err(|error| {
         io::Error::other(format!("cannot verify signer certificate chain: {error}"))
     })?;
-    let chain = std::ptr::NonNull::new(chain)
+    let chain = std::ptr::NonNull::new(chain.cast_mut())
         .ok_or_else(|| io::Error::other("no verified signer certificate chain"))?;
     // WinTrust supplies the current time or its validated signing timestamp.
     // Revocation and root trust still use current Windows trust data.
@@ -407,10 +397,11 @@ unsafe fn certificate_attribute(
     let length = unsafe {
         CertGetNameStringW(
             certificate,
-            CERT_NAME_ATTR_TYPE,
+            CERT_NAME_ATTR_TYPE as u32,
             0,
-            Some(attribute.as_ptr().cast()),
-            None,
+            attribute.as_ptr().cast(),
+            windows_core::PWSTR::null(),
+            0,
         )
     };
     if length <= 1 {
@@ -422,10 +413,11 @@ unsafe fn certificate_attribute(
     let written = unsafe {
         CertGetNameStringW(
             certificate,
-            CERT_NAME_ATTR_TYPE,
+            CERT_NAME_ATTR_TYPE as u32,
             0,
-            Some(attribute.as_ptr().cast()),
-            Some(&mut buffer),
+            attribute.as_ptr().cast(),
+            windows_core::PWSTR(buffer.as_mut_ptr()),
+            buffer.len() as u32,
         )
     };
     if written != length {

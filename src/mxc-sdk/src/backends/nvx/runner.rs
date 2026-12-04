@@ -330,8 +330,8 @@ struct StreamingPipes {
     stderr_reader: std::io::PipeReader,
     stdout_writer: crate::mxc_common::process_util::InterruptiblePipeWriter,
     stderr_writer: crate::mxc_common::process_util::InterruptiblePipeWriter,
-    stdout_handle: windows::Win32::Foundation::HANDLE,
-    stderr_handle: windows::Win32::Foundation::HANDLE,
+    stdout_handle: crate::windows::HANDLE,
+    stderr_handle: crate::windows::HANDLE,
 }
 
 #[derive(Clone, Copy)]
@@ -350,8 +350,8 @@ impl StreamingPipes {
         let (stderr_reader, stderr_writer) = std::io::pipe().map_err(|error| {
             MxcError::backend_error(format!("cannot create NVX stderr pipe: {error}"))
         })?;
-        let stdout_handle = windows::Win32::Foundation::HANDLE(stdout_reader.as_raw_handle());
-        let stderr_handle = windows::Win32::Foundation::HANDLE(stderr_reader.as_raw_handle());
+        let stdout_handle = stdout_reader.as_raw_handle();
+        let stderr_handle = stderr_reader.as_raw_handle();
         Ok(Self {
             stdout_reader,
             stderr_reader,

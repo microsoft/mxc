@@ -47,6 +47,30 @@ these aggregate checks alongside the existing required checks:
 Until that update, a failed independent suite can fail the workflow without
 being independently merge-blocking.
 
+### Windows bindings
+
+MXC commits focused `windows-bindgen` output for the SDK runtime, SDK build
+script, IsolationSession, and test proxy. The generator and bundled
+`windows-default` metadata are pinned in `src/Cargo.toml` and `src/Cargo.lock`.
+Generation works on Windows, Linux, and macOS; no local
+Windows SDK or private metadata file is required.
+
+From `src`, run:
+
+```text
+cargo test --locked -p mxc_windows_bindgen generate_bindings
+```
+
+Add native API selections to the matching `runtime.txt`, `build.txt`,
+`isolation-session.txt`, or `test-proxy.txt` filter under
+`src/tools/mxc_windows_bindgen`, then regenerate. Select only the members you call,
+such as `Type::{Method, OtherMethod}` or `ENUM::Variant`.
+Review and commit all changed generated files with their callers.
+
+Repository consistency reruns generation and fails if any of the four outputs
+differs. Updating `windows-core`, `windows-collections`, or `windows-future`
+also requires checking generated-code compatibility with the pinned generator.
+
 ### Host-only validation
 
 Windows builds first run host-only regression checks for loopback command

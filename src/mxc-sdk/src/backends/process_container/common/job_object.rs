@@ -15,18 +15,7 @@ use std::mem::size_of;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-    JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT, JOB_OBJECT_UILIMIT_DESKTOP,
-    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
-    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
-    JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
-};
-use windows::Win32::System::SystemServices::JOB_OBJECT_UILIMIT_IME;
+use crate::windows::*;
 use windows_core::PCWSTR;
 
 use crate::mxc_common::error::WxcError;
@@ -38,8 +27,7 @@ use crate::mxc_common::ui_policy::EffectiveUiRestrictions;
 mod version_detect {
     use std::mem::size_of;
 
-    use windows::Win32::Foundation::NTSTATUS;
-    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    use crate::windows::*;
 
     type RtlGetVersionFn = unsafe extern "system" fn(version_info: *mut OSVERSIONINFOW) -> NTSTATUS;
 
@@ -53,17 +41,13 @@ mod version_detect {
         // `GetModuleHandleW` with "ntdll.dll" returns the existing module
         // handle without incrementing a reference count.
         unsafe {
-            let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(
-                windows::core::w!("ntdll.dll"),
-            );
+            let module =
+                crate::windows::check_handle(GetModuleHandleW(windows_core::w!("ntdll.dll")));
             let module = match module {
                 Ok(h) => h,
                 Err(_) => return u32::MAX,
             };
-            let proc = windows::Win32::System::LibraryLoader::GetProcAddress(
-                module,
-                windows::core::s!("RtlGetVersion"),
-            );
+            let proc = crate::windows::GetProcAddress(module, windows_core::s!("RtlGetVersion"));
             let proc = match proc {
                 Some(p) => p,
                 None => return u32::MAX,
@@ -137,7 +121,7 @@ pub fn input_injection_blocking_supported() -> bool {
 fn supported_ui_limit_mask_for_build(build: u32) -> u32 {
     let mut supported = ALL_DEFINED_UI_LIMITS;
     if build < MIN_BUILD_FOR_IME_LIMIT {
-        supported &= !JOB_OBJECT_UILIMIT_IME;
+        supported &= !(JOB_OBJECT_UILIMIT_IME as u32);
     }
     if build < MIN_BUILD_FOR_INJECTION_LIMIT {
         supported &= !JOB_OBJECT_UILIMIT_INJECTION;
@@ -153,21 +137,21 @@ fn has_ui_limit(mask: u32, flag: u32) -> bool {
 fn supported_ui_restrictions_for_build(build: u32) -> EffectiveUiRestrictions {
     let supported = supported_ui_limit_mask_for_build(build);
     EffectiveUiRestrictions {
-        block_clipboard_read: has_ui_limit(supported, JOB_OBJECT_UILIMIT_READCLIPBOARD.0),
-        block_clipboard_write: has_ui_limit(supported, JOB_OBJECT_UILIMIT_WRITECLIPBOARD.0),
+        block_clipboard_read: has_ui_limit(supported, JOB_OBJECT_UILIMIT_READCLIPBOARD as u32),
+        block_clipboard_write: has_ui_limit(supported, JOB_OBJECT_UILIMIT_WRITECLIPBOARD as u32),
         block_input_injection: has_ui_limit(supported, JOB_OBJECT_UILIMIT_INJECTION),
-        block_input_method_changes: has_ui_limit(supported, JOB_OBJECT_UILIMIT_IME),
-        block_external_ui_objects: has_ui_limit(supported, JOB_OBJECT_UILIMIT_HANDLES.0),
-        block_global_ui_namespace: has_ui_limit(supported, JOB_OBJECT_UILIMIT_GLOBALATOMS.0),
-        block_desktop_switching: has_ui_limit(supported, JOB_OBJECT_UILIMIT_DESKTOP.0),
-        block_logoff_or_shutdown: has_ui_limit(supported, JOB_OBJECT_UILIMIT_EXITWINDOWS.0),
+        block_input_method_changes: has_ui_limit(supported, JOB_OBJECT_UILIMIT_IME as u32),
+        block_external_ui_objects: has_ui_limit(supported, JOB_OBJECT_UILIMIT_HANDLES as u32),
+        block_global_ui_namespace: has_ui_limit(supported, JOB_OBJECT_UILIMIT_GLOBALATOMS as u32),
+        block_desktop_switching: has_ui_limit(supported, JOB_OBJECT_UILIMIT_DESKTOP as u32),
+        block_logoff_or_shutdown: has_ui_limit(supported, JOB_OBJECT_UILIMIT_EXITWINDOWS as u32),
         block_system_parameter_changes: has_ui_limit(
             supported,
-            JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS.0,
+            JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS as u32,
         ),
         block_display_settings_changes: has_ui_limit(
             supported,
-            JOB_OBJECT_UILIMIT_DISPLAYSETTINGS.0,
+            JOB_OBJECT_UILIMIT_DISPLAYSETTINGS as u32,
         ),
     }
 }
@@ -192,31 +176,31 @@ pub fn supported_ui_restrictions() -> EffectiveUiRestrictions {
 pub fn to_job_object_uilimit_mask(r: &EffectiveUiRestrictions) -> u32 {
     let mut mask: u32 = 0;
     if r.block_external_ui_objects {
-        mask |= JOB_OBJECT_UILIMIT_HANDLES.0;
+        mask |= JOB_OBJECT_UILIMIT_HANDLES as u32;
     }
     if r.block_clipboard_read {
-        mask |= JOB_OBJECT_UILIMIT_READCLIPBOARD.0;
+        mask |= JOB_OBJECT_UILIMIT_READCLIPBOARD as u32;
     }
     if r.block_clipboard_write {
-        mask |= JOB_OBJECT_UILIMIT_WRITECLIPBOARD.0;
+        mask |= JOB_OBJECT_UILIMIT_WRITECLIPBOARD as u32;
     }
     if r.block_system_parameter_changes {
-        mask |= JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS.0;
+        mask |= JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS as u32;
     }
     if r.block_display_settings_changes {
-        mask |= JOB_OBJECT_UILIMIT_DISPLAYSETTINGS.0;
+        mask |= JOB_OBJECT_UILIMIT_DISPLAYSETTINGS as u32;
     }
     if r.block_global_ui_namespace {
-        mask |= JOB_OBJECT_UILIMIT_GLOBALATOMS.0;
+        mask |= JOB_OBJECT_UILIMIT_GLOBALATOMS as u32;
     }
     if r.block_desktop_switching {
-        mask |= JOB_OBJECT_UILIMIT_DESKTOP.0;
+        mask |= JOB_OBJECT_UILIMIT_DESKTOP as u32;
     }
     if r.block_logoff_or_shutdown {
-        mask |= JOB_OBJECT_UILIMIT_EXITWINDOWS.0;
+        mask |= JOB_OBJECT_UILIMIT_EXITWINDOWS as u32;
     }
     if r.block_input_method_changes {
-        mask |= JOB_OBJECT_UILIMIT_IME;
+        mask |= JOB_OBJECT_UILIMIT_IME as u32;
     }
     if r.block_input_injection {
         mask |= JOB_OBJECT_UILIMIT_INJECTION;
@@ -235,17 +219,19 @@ impl UiJobObject {
     pub fn new() -> Result<Self, WxcError> {
         // SAFETY: CreateJobObjectW with NULL security attributes and NULL name
         // is documented to either return a valid HANDLE or an error.
-        let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
-            .map_err(|e| WxcError::Process(format!("CreateJobObjectW: {e}")))?;
+        let handle =
+            unsafe { check_handle(CreateJobObjectW(std::ptr::null_mut(), PCWSTR::null())) }
+                .map_err(|e| WxcError::Process(format!("CreateJobObjectW: {e}")))?;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as u32;
         if let Err(error) = unsafe {
             SetInformationJobObject(
                 handle,
                 JobObjectExtendedLimitInformation,
-                &limits as *const _ as *const c_void,
+                std::ptr::from_ref(&limits).cast_mut().cast(),
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
+            .ok()
         } {
             unsafe {
                 let _ = CloseHandle(handle);
@@ -270,7 +256,7 @@ impl UiJobObject {
         let mask = to_job_object_uilimit_mask(restrictions) & supported_ui_limit_mask();
 
         let info = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-            UIRestrictionsClass: JOB_OBJECT_UILIMIT(mask),
+            UIRestrictionsClass: mask,
         };
         // SAFETY: `info` is a valid, fully-initialized struct living on the
         // stack for the duration of the call. The size matches the struct
@@ -279,19 +265,24 @@ impl UiJobObject {
             SetInformationJobObject(
                 self.handle,
                 JobObjectBasicUIRestrictions,
-                &info as *const _ as *const c_void,
+                std::ptr::from_ref(&info).cast_mut().cast(),
                 size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
             )
+            .ok()
         }
         .map_err(|e| WxcError::Process(format!("SetInformationJobObject(UI): {e}")))
     }
 
     /// Assigns the given process handle to this job. The process and any
     /// future descendants will inherit the job's UI restrictions.
+    #[expect(
+        clippy::not_unsafe_ptr_arg_deref,
+        reason = "Windows handles are opaque values, not dereferenced pointers"
+    )]
     pub fn assign_process(&self, process_handle: HANDLE) -> Result<(), WxcError> {
         // SAFETY: Both handles must be valid for the duration of the call;
         // this is the caller's responsibility for `process_handle`.
-        unsafe { AssignProcessToJobObject(self.handle, process_handle) }
+        unsafe { AssignProcessToJobObject(self.handle, process_handle).ok() }
             .map_err(|e| WxcError::Process(format!("AssignProcessToJobObject: {e}")))
     }
 
@@ -304,9 +295,9 @@ impl UiJobObject {
 
     /// Raw termination result for diagnostic callers that need the numeric OS
     /// error code while preserving [`Self::terminate`]'s established API.
-    pub(crate) fn terminate_raw(&self, exit_code: u32) -> windows::core::Result<()> {
+    pub(crate) fn terminate_raw(&self, exit_code: u32) -> windows_core::Result<()> {
         // SAFETY: `self.handle` is a valid job handle owned by this struct.
-        unsafe { TerminateJobObject(self.handle, exit_code) }
+        unsafe { TerminateJobObject(self.handle, exit_code).ok() }
     }
 
     /// Waits until no processes remain assigned to the job.
@@ -331,12 +322,13 @@ impl UiJobObject {
             // matches the requested information class and buffer length.
             unsafe {
                 QueryInformationJobObject(
-                    Some(self.handle),
+                    self.handle,
                     JobObjectBasicAccountingInformation,
                     &mut accounting as *mut _ as *mut c_void,
                     size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    None,
+                    std::ptr::null_mut(),
                 )
+                .ok()
             }
             .map_err(|error| {
                 WxcError::Process(format!(
@@ -407,7 +399,7 @@ impl UiJobObject {
 
 impl Drop for UiJobObject {
     fn drop(&mut self) {
-        if !self.handle.is_invalid() {
+        if !(self.handle.is_null() || self.handle == INVALID_HANDLE_VALUE) {
             // SAFETY: `self.handle` was produced by CreateJobObjectW and has
             // not been closed elsewhere — `UiJobObject` owns it.
             unsafe {
@@ -446,7 +438,7 @@ mod tests {
             .args(["/C", "ping -n 999 127.0.0.1 >nul"])
             .spawn()
             .expect("spawn child");
-        job.assign_process(HANDLE(child.as_raw_handle()))
+        job.assign_process(child.as_raw_handle())
             .expect("assign child");
 
         drop(job);
@@ -467,7 +459,7 @@ mod tests {
             .args(["/C", "ping -n 999 127.0.0.1 >nul"])
             .spawn()
             .expect("spawn child");
-        job.assign_process(HANDLE(child.as_raw_handle()))
+        job.assign_process(child.as_raw_handle())
             .expect("assign child");
 
         job.terminate_and_wait(u32::MAX)
@@ -482,7 +474,7 @@ mod tests {
             .args(["/C", "ping -n 999 127.0.0.1 >nul"])
             .spawn()
             .expect("spawn child");
-        job.assign_process(HANDLE(child.as_raw_handle()))
+        job.assign_process(child.as_raw_handle())
             .expect("assign child");
 
         let drain_warning = job
@@ -509,7 +501,7 @@ mod tests {
             .args(["/C", "ping -n 999 127.0.0.1 >nul"])
             .spawn()
             .expect("spawn child");
-        job.assign_process(HANDLE(child.as_raw_handle()))
+        job.assign_process(child.as_raw_handle())
             .expect("assign child");
 
         let error = job
@@ -623,11 +615,13 @@ mod tests {
         // flag, so it is excluded along with injection; the classic
         // JOB_OBJECT_UILIMIT_ALL (0xFF) set remains.
         let mask = supported_ui_limit_mask_for_build(20348);
-        assert_eq!(mask & JOB_OBJECT_UILIMIT_IME, 0);
+        assert_eq!(mask & (JOB_OBJECT_UILIMIT_IME as u32), 0);
         assert_eq!(mask & JOB_OBJECT_UILIMIT_INJECTION, 0);
         assert_eq!(
             mask,
-            ALL_DEFINED_UI_LIMITS & !JOB_OBJECT_UILIMIT_IME & !JOB_OBJECT_UILIMIT_INJECTION
+            ALL_DEFINED_UI_LIMITS
+                & (!JOB_OBJECT_UILIMIT_IME as u32)
+                & !JOB_OBJECT_UILIMIT_INJECTION
         );
         assert_eq!(mask, 0x00FF);
     }
@@ -647,7 +641,10 @@ mod tests {
     fn supported_mask_keeps_ime_on_22h2() {
         // Build 22621 (22H2) and later support the IME flag.
         let mask = supported_ui_limit_mask_for_build(22621);
-        assert_eq!(mask & JOB_OBJECT_UILIMIT_IME, JOB_OBJECT_UILIMIT_IME);
+        assert_eq!(
+            mask & (JOB_OBJECT_UILIMIT_IME as u32),
+            JOB_OBJECT_UILIMIT_IME as u32
+        );
     }
 
     #[test]

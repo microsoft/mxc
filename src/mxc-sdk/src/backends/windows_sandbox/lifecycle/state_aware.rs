@@ -25,8 +25,6 @@ use crate::mxc_common::validator::{
     validate_state_aware_network_policy_support, NetworkPolicySupport,
 };
 
-use windows::Win32::Foundation::HANDLE;
-
 use crate::windows_sandbox_lifecycle::control_plane::{
     self, generate_nonce, live_daemon, read_daemon_record, read_sandbox_record,
     running_process_creation_time, sandbox_dir, DaemonRecord, MappedFolderRecord, SandboxRecord,
@@ -815,7 +813,7 @@ impl StatefulSandboxBackend for WindowsSandboxRunner {
         // dispatcher's `relay_exec_to_stdio` is a thin call-through.
         let exit_code = run_exec_stream(&daemon, request)?;
 
-        let null = HANDLE(std::ptr::null_mut());
+        let null = std::ptr::null_mut();
         Ok(ExecHandle {
             stdout: null,
             stderr: null,

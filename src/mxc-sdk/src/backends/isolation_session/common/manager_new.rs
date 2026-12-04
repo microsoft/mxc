@@ -10,16 +10,11 @@ use crate::mxc_common::sandbox_process::StreamCloser;
 use crate::mxc_common::state_aware_backend::{ExecHandle, ExecOutcome};
 
 use crate::isolation_session_bindings::bindings::{
-    IsoSessionFeature, IsoSessionOps, IsoSessionProcess, IsoSessionProcessResult,
-    IsoSessionUserResult,
+    IClosable, IIsoSessionOpsPreview2, IIsoSessionOpsPreview4, IsoSessionFeature, IsoSessionOps,
+    IsoSessionProcess, IsoSessionProcessResult, IsoSessionUserResult, WindowId,
 };
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Console::{
-    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent};
-use windows::UI::WindowId;
-use windows_core::{HSTRING, PCWSTR};
+use crate::windows::*;
+use windows_core::{Interface, PCWSTR};
 
 use super::console_mode::{get_local_console_size, ConsoleModeRestorer, CtrlHandlerGuard};
 use super::error::{
@@ -53,14 +48,14 @@ fn check_service_available_and_activate() -> Result<IsoSessionOps, IsolationSess
     }
 }
 
-const ZERO_WINDOW_ID: WindowId = WindowId { Value: 0 };
+const ZERO_WINDOW_ID: WindowId = WindowId { value: 0 };
 
 /// Manages the isolation session lifecycle. Methods map 1:1 to the granular
 /// API steps.
 pub(super) struct IsolationSessionManagerNew {
     /// The OS-assigned agent user name returned by `add_user`. Used as the
     /// `agentUserName` argument to every subsequent lifecycle op.
-    agent_user_name: HSTRING,
+    agent_user_name: String,
     /// The activated service instance. Held for the manager's lifetime so
     /// the WinRT factory is reused across calls.
     ops: IsoSessionOps,
@@ -83,7 +78,7 @@ impl IsolationSessionManagerNew {
             let mta = MtaReference::acquire()?;
             let ops = check_service_available_and_activate()?;
             Ok(Self {
-                agent_user_name: HSTRING::from(agent_user_name),
+                agent_user_name: agent_user_name.to_owned(),
                 ops,
                 impersonation: impersonation.clone(),
                 _mta: mta,
@@ -127,24 +122,20 @@ impl IsolationSessionManagerNew {
             ) {
                 (
                     op::ADD_USER_DEDUCED,
-                    ops.AddUserAsync3(&HSTRING::from(app_id.unwrap_or_default()), ZERO_WINDOW_ID),
+                    ops.cast::<IIsoSessionOpsPreview4>().and_then(|ops| {
+                        ops.AddUserAsync3(app_id.unwrap_or_default(), ZERO_WINDOW_ID)
+                    }),
                 )
             } else if feature_supported_from(
                 ops.GetFeatureLevel(IsoSessionFeature::AppScopedRegistration),
             ) {
                 (
                     op::ADD_USER,
-                    ops.AddUserAsync2(
-                        &HSTRING::from(app_id.unwrap_or_default()),
-                        &HSTRING::new(),
-                        &HSTRING::new(),
-                    ),
+                    ops.cast::<IIsoSessionOpsPreview2>()
+                        .and_then(|ops| ops.AddUserAsync2(app_id.unwrap_or_default(), "", "")),
                 )
             } else {
-                (
-                    op::ADD_USER_LEGACY,
-                    ops.AddUserAsync(&HSTRING::new(), &HSTRING::new()),
-                )
+                (op::ADD_USER_LEGACY, ops.AddUserAsync("", ""))
             };
             let user_result: IsoSessionUserResult = owned_thread::wait_for(op_add_user, started)?;
 
@@ -207,7 +198,7 @@ impl IsolationSessionManagerNew {
     /// attributed to the same API call in telemetry.
     fn read_remaining_facts(
         user_result: &IsoSessionUserResult,
-        agent_user_name: &HSTRING,
+        agent_user_name: &str,
         op_add_user: &'static str,
     ) -> Result<ProvisionedUser, IsolationSessionError> {
         let agent_user_sid = user_result
@@ -242,8 +233,8 @@ impl IsolationSessionManagerNew {
             op::RUN_PROCESS,
             self.ops.RunProcessWithOptionsAsync(
                 &self.agent_user_name,
-                &HSTRING::from(&options.process_path),
-                &HSTRING::from(&options.arguments),
+                &options.process_path,
+                &options.arguments,
                 &proc_options,
             ),
         )?;
@@ -297,14 +288,14 @@ impl IsolationSessionManager for IsolationSessionManagerNew {
             ) {
                 (
                     op::START_SESSION_DEDUCED,
-                    self.ops
-                        .StartSessionAsync2(&self.agent_user_name, ZERO_WINDOW_ID),
+                    self.ops.cast::<IIsoSessionOpsPreview4>().and_then(|ops| {
+                        ops.StartSessionAsync2(&self.agent_user_name, ZERO_WINDOW_ID)
+                    }),
                 )
             } else {
                 (
                     op::START_SESSION,
-                    self.ops
-                        .StartSessionAsync(&self.agent_user_name, &HSTRING::new()),
+                    self.ops.StartSessionAsync(&self.agent_user_name, ""),
                 )
             };
             let result = owned_thread::wait_for(op_start_session, started)?;
@@ -333,17 +324,22 @@ impl IsolationSessionManager for IsolationSessionManagerNew {
         owned_thread::call(&self.impersonation, || {
             // Everything fallible that does not need the workload runs first, so no
             // failure can strand a running one.
-            let wxc_stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }
+            let wxc_stdout = unsafe { check_handle(GetStdHandle(STD_OUTPUT_HANDLE)) }
                 .map_err(|e| lifecycle_err(format!("GetStdHandle(stdout) failed: {}", e)))?;
-            let wxc_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) }
+            let wxc_stderr = unsafe { check_handle(GetStdHandle(STD_ERROR_HANDLE)) }
                 .map_err(|e| lifecycle_err(format!("GetStdHandle(stderr) failed: {}", e)))?;
-            let wxc_stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) }
+            let wxc_stdin = unsafe { check_handle(GetStdHandle(STD_INPUT_HANDLE)) }
                 .map_err(|e| lifecycle_err(format!("GetStdHandle(stdin) failed: {}", e)))?;
 
             // Manual-reset stop event for console-backed stdin relays.
             let stdin_stop_event = unsafe {
-                CreateEventW(None, true, false, PCWSTR::null())
-                    .map_err(|e| lifecycle_err(format!("CreateEventW(stdin stop): {}", e)))?
+                check_handle(CreateEventW(
+                    std::ptr::null_mut(),
+                    true.into(),
+                    false.into(),
+                    PCWSTR::null(),
+                ))
+                .map_err(|e| lifecycle_err(format!("CreateEventW(stdin stop): {}", e)))?
             };
             // Declared before `scope`, which holds a raw copy: it must drop last.
             let stdin_stop_owned = OwnedHandle::new(stdin_stop_event);
@@ -413,10 +409,7 @@ impl IsolationSessionManager for IsolationSessionManagerNew {
             scope.stdout = if stdout_handle_val != 0 {
                 Some(
                     unsafe {
-                        create_relay_thread(
-                            HANDLE(stdout_handle_val as *mut core::ffi::c_void),
-                            wxc_stdout,
-                        )
+                        create_relay_thread(stdout_handle_val as *mut core::ffi::c_void, wxc_stdout)
                     }
                     .map_err(|e| lifecycle_err(format!("create stdout relay: {}", e)))?,
                 )
@@ -426,10 +419,7 @@ impl IsolationSessionManager for IsolationSessionManagerNew {
             scope.stderr = if stderr_handle_val != 0 {
                 Some(
                     unsafe {
-                        create_relay_thread(
-                            HANDLE(stderr_handle_val as *mut core::ffi::c_void),
-                            wxc_stderr,
-                        )
+                        create_relay_thread(stderr_handle_val as *mut core::ffi::c_void, wxc_stderr)
                     }
                     .map_err(|e| lifecycle_err(format!("create stderr relay: {}", e)))?,
                 )
@@ -471,7 +461,7 @@ impl IsolationSessionManager for IsolationSessionManagerNew {
                 let (thread, canceller) = unsafe {
                     create_stdin_relay(
                         wxc_stdin,
-                        HANDLE(stdin_handle_val as *mut core::ffi::c_void),
+                        stdin_handle_val as *mut core::ffi::c_void,
                         stdin_stop_owned.get(),
                         options.interactive,
                         Some(stdin_closer),
@@ -525,9 +515,9 @@ impl IsolationSessionManager for IsolationSessionManagerNew {
         // Read the handles before the closures take ownership. A zero means the
         // stream is genuinely absent, which is exactly the sentinel the
         // consumer already treats as "no stream".
-        let stdout = HANDLE(started.stdout() as *mut std::ffi::c_void);
-        let stderr = HANDLE(started.stderr() as *mut std::ffi::c_void);
-        let stdin = HANDLE(started.stdin() as *mut std::ffi::c_void);
+        let stdout = started.stdout() as *mut std::ffi::c_void;
+        let stderr = started.stderr() as *mut std::ffi::c_void;
+        let stdin = started.stdin() as *mut std::ffi::c_void;
 
         // `IsoSessionProcess` answers `IAgileObject`, so the closures may hold it
         // on whatever thread runs them; the calls they make go through
@@ -657,7 +647,10 @@ impl<'a> RelayScope<'a> {
             .close_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let _ = self.process.Close();
+        let _ = self
+            .process
+            .cast::<IClosable>()
+            .and_then(|process| process.Close());
     }
 
     fn stop_stdin(&mut self) -> Result<bool, IsolationSessionError> {
@@ -718,9 +711,9 @@ mod tests {
     fn feature_unavailable_returns_clean_error() {
         // Initialize COM (required for WinRT activation).
         let _ = unsafe {
-            windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            crate::windows::CoInitializeEx(
+                std::ptr::null_mut(),
+                crate::windows::COINIT_MULTITHREADED as u32,
             )
         };
 

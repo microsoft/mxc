@@ -3,8 +3,9 @@
 
 //! Windows API-set contract helpers.
 
-use windows::Win32::System::WindowsProgramming::IsApiSetImplemented;
 use windows_core::PCSTR;
+
+windows_core::link!("api-ms-win-core-apiquery-l2-1-0.dll" "system" fn IsApiSetImplemented(contract : PCSTR) -> windows_core::BOOL);
 
 /// Whether Windows implements the named API-set contract.
 #[must_use]

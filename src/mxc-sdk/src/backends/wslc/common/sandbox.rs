@@ -46,10 +46,9 @@ use crate::mxc_common::sandbox_process::{
 };
 use crate::mxc_common::script_runner::ScriptRunner;
 use crate::mxc_common::validator::validate_common;
+use crate::windows::*;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as StdOwnedHandle};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use windows_core::PCWSTR;
 
 use crate::wslc_common::error::{WslcError, WslcStepError};
 use crate::wslc_common::stream_buffer::{StreamCanceller, StreamReader};
@@ -117,23 +116,34 @@ struct ExitWatch {
 impl ExitWatch {
     fn start(exit_event: StdOwnedHandle, stdin: Box<dyn StreamCloser>) -> std::io::Result<Self> {
         // SAFETY: creates a new unnamed manual-reset event.
-        let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map_err(std::io::Error::other)?;
+        let stop = unsafe {
+            check_handle(CreateEventW(
+                std::ptr::null_mut(),
+                true.into(),
+                false.into(),
+                PCWSTR::null(),
+            ))
+        }
+        .map_err(std::io::Error::other)?;
 
         // SAFETY: `CreateEventW` returned a new handle that nothing else owns.
-        let stop = unsafe { StdOwnedHandle::from_raw_handle(stop.0) };
+        let stop = unsafe { StdOwnedHandle::from_raw_handle(stop) };
         let watched_stop = stop.try_clone()?;
         let thread = std::thread::Builder::new()
             .name("mxc-wslc-exit-watch".to_string())
             .spawn(move || {
-                let events = [
-                    HANDLE(exit_event.as_raw_handle()),
-                    HANDLE(watched_stop.as_raw_handle()),
-                ];
+                let events = [exit_event.as_raw_handle(), watched_stop.as_raw_handle()];
 
                 // SAFETY: this thread owns both handles for the whole wait.
-                let signalled = unsafe { WaitForMultipleObjects(&events, false, u32::MAX) };
-                if signalled == WAIT_OBJECT_0 {
+                let signalled = unsafe {
+                    WaitForMultipleObjects(
+                        events.len() as u32,
+                        events.as_ptr(),
+                        false.into(),
+                        u32::MAX,
+                    )
+                };
+                if signalled == WAIT_OBJECT_0.0 as u32 {
                     stdin.close();
                 }
             })?;
@@ -147,7 +157,7 @@ impl ExitWatch {
 impl Drop for ExitWatch {
     fn drop(&mut self) {
         // SAFETY: `stop` is a live event handle.
-        let _ = unsafe { SetEvent(HANDLE(self.stop.as_raw_handle())) };
+        let _ = unsafe { SetEvent(self.stop.as_raw_handle()) };
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -1130,8 +1140,16 @@ mod tests {
     }
 
     fn manual_event() -> StdOwnedHandle {
-        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap();
-        unsafe { StdOwnedHandle::from_raw_handle(event.0) }
+        let event = unsafe {
+            check_handle(CreateEventW(
+                std::ptr::null_mut(),
+                true.into(),
+                false.into(),
+                PCWSTR::null(),
+            ))
+        }
+        .unwrap();
+        unsafe { StdOwnedHandle::from_raw_handle(event) }
     }
 
     #[test]
@@ -1144,7 +1162,7 @@ mod tests {
         )
         .unwrap();
 
-        unsafe { SetEvent(HANDLE(exit_event.as_raw_handle())) }.unwrap();
+        unsafe { SetEvent(exit_event.as_raw_handle()) }.unwrap();
 
         closed_rx
             .recv_timeout(Duration::from_secs(10))

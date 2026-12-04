@@ -25,8 +25,8 @@
 
 use std::sync::OnceLock;
 
-use windows::core::PCWSTR;
-use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+use crate::windows::*;
+use windows_core::PCWSTR;
 
 /// Cached `(drive_letter, kernel_prefix)` table, e.g.
 /// `[("C:", "\\Device\\HarddiskVolume3"), ...]`.
@@ -172,7 +172,13 @@ fn load_drive_map() -> Vec<(String, String)> {
 
         // SAFETY: `wide` is a valid null-terminated wide string; `buf` is a
         // valid mutable slice. The function writes at most `buf.len()` u16s.
-        let n = unsafe { QueryDosDeviceW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
+        let n = unsafe {
+            QueryDosDeviceW(
+                PCWSTR(wide.as_ptr()),
+                windows_core::PWSTR(buf.as_mut_ptr()),
+                buf.len() as u32,
+            )
+        };
         if n == 0 {
             continue;
         }

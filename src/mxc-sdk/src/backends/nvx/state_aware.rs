@@ -387,7 +387,7 @@ mod tests {
     use crate::mxc_common::state_aware_binding::{
         BoundStateAwareOperation, BoundStateAwareRequest,
     };
-    use windows::Win32::Security::{ImpersonateSelf, RevertToSelf, SecurityIdentification};
+    use crate::windows::*;
 
     #[test]
     fn stack_guard_requires_current_pointer_inside_bounds() {
@@ -412,13 +412,10 @@ mod tests {
             fn consume(depth: usize, caller: std::thread::ThreadId) {
                 let mut frame = [0u8; 32 * 1024];
                 std::hint::black_box(&mut frame);
-                let (mut low, mut high) = (0usize, 0usize);
+                let (mut low, mut high) = (0, 0);
                 // SAFETY: both output pointers refer to writable stack locals.
-                unsafe {
-                    windows::Win32::System::Threading::GetCurrentThreadStackLimits(
-                        &mut low, &mut high,
-                    )
-                };
+                unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+                let (low, high) = (low as usize, high as usize);
                 let current = std::hint::black_box(&frame) as *const _ as usize;
                 assert!(current >= low && current < high);
                 if current - low < 800 * 1024 {

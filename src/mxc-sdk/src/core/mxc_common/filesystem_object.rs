@@ -134,16 +134,9 @@ fn resolve_object(path: &Path) -> PathResolution {
 
 #[cfg(windows)]
 fn resolve_object(path: &Path) -> PathResolution {
+    use crate::windows::*;
     use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-    };
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FileIdInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING,
-    };
+    use windows_core::PCWSTR;
 
     #[cfg(test)]
     super::filesystem_probe::launch_tests::stall("object", path);
@@ -153,7 +146,7 @@ fn resolve_object(path: &Path) -> PathResolution {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let share = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) as u32;
 
     // FILE_READ_ATTRIBUTES is the minimum access GetFileInformationByHandleEx
     // (FileIdInfo) needs to read the object identity; a zero-access handle can
@@ -162,25 +155,25 @@ fn resolve_object(path: &Path) -> PathResolution {
     // call open directories as well as files. SAFETY: `wide` is a local
     // NUL-terminated buffer; all other pointers are NULL.
     let handle = unsafe {
-        CreateFileW(
+        check_handle(CreateFileW(
             PCWSTR(wide.as_ptr()),
-            FILE_READ_ATTRIBUTES.0,
+            FILE_READ_ATTRIBUTES as u32,
             share,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            None,
-        )
+            std::ptr::null_mut(),
+            OPEN_EXISTING as u32,
+            FILE_FLAG_BACKUP_SEMANTICS as u32,
+            std::ptr::null_mut(),
+        ))
     };
     let handle = match handle {
-        Ok(h) if !h.is_invalid() => h,
-        _ => {
+        Ok(h) => h,
+        Err(_) => {
             // Distinguish a cleanly-missing path from an unexaminable one.
             // SAFETY: reads the thread-local last error set by the failed call.
             let err = unsafe { GetLastError() };
-            return if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return if err == ERROR_FILE_NOT_FOUND as u32 || err == ERROR_PATH_NOT_FOUND as u32 {
                 classify_not_found_leaf_windows(path)
-            } else if err == ERROR_ACCESS_DENIED {
+            } else if err == ERROR_ACCESS_DENIED as u32 {
                 PathResolution::Inaccessible
             } else {
                 PathResolution::Unknown
@@ -197,6 +190,7 @@ fn resolve_object(path: &Path) -> PathResolution {
             &mut info as *mut FILE_ID_INFO as *mut core::ffi::c_void,
             std::mem::size_of::<FILE_ID_INFO>() as u32,
         )
+        .ok()
     };
     // SAFETY: `handle` came from a successful CreateFileW above.
     unsafe {
@@ -215,7 +209,7 @@ fn resolve_object(path: &Path) -> PathResolution {
 
 #[cfg(windows)]
 fn classify_not_found_leaf_windows(path: &Path) -> PathResolution {
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use crate::windows::*;
 
     match std::fs::symlink_metadata(path) {
         // `symlink_metadata` examines the leaf without following its reparse
@@ -223,10 +217,7 @@ fn classify_not_found_leaf_windows(path: &Path) -> PathResolution {
         // the leaf is a dangling symlink/junction, which must fail closed.
         Ok(_) => PathResolution::Unknown,
         Err(error) => match error.raw_os_error() {
-            Some(code)
-                if code == ERROR_FILE_NOT_FOUND.0 as i32
-                    || code == ERROR_PATH_NOT_FOUND.0 as i32 =>
-            {
+            Some(code) if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND => {
                 PathResolution::Absent
             }
             _ => PathResolution::Unknown,

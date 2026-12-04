@@ -1,0 +1,9 @@
+[package]
+name = "mxc_windows_bindgen"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dev-dependencies]
+windows-bindgen.workspace = true
+windows-default.workspace = true

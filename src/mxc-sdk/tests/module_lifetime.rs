@@ -102,8 +102,8 @@ fn exercise_library_unload(export: &[u8]) {
         // Check before resuming the worker so a missing pin fails without relying on a crash.
         assert!(
             unsafe {
-                windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::PCWSTR(
-                    path.as_ptr(),
+                mxc_sdk::windows::check_handle(mxc_sdk::windows::GetModuleHandleW(
+                    windows_core::PCWSTR(path.as_ptr()),
                 ))
             }
             .is_ok(),

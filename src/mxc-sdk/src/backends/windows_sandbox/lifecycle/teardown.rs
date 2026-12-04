@@ -612,7 +612,7 @@ impl Drop for VmTeardownGuard {
 /// It takes the parked payload, issues termination without waiting, and returns
 /// `FALSE` so the default process-termination handler still runs.
 /// The slot lock is released before termination begins.
-unsafe extern "system" fn wsb_ctrl_handler(_ctrl_type: u32) -> windows::core::BOOL {
+unsafe extern "system" fn wsb_ctrl_handler(_ctrl_type: u32) -> windows_core::BOOL {
     let taken = TEARDOWN_SLOT.get().and_then(|s| {
         let deadline = Instant::now() + HANDLER_SLOT_WAIT;
         loop {
@@ -630,17 +630,17 @@ unsafe extern "system" fn wsb_ctrl_handler(_ctrl_type: u32) -> windows::core::BO
     }
     // FALSE = "not fully handled; run the next handler (the default one that
     // calls ExitProcess)".
-    windows::core::BOOL(0)
+    windows_core::BOOL(0)
 }
 
 /// Install the console-control handler once per process.
 fn install_ctrl_handler() {
-    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    use crate::windows::*;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         // SAFETY: `wsb_ctrl_handler` has the correct `extern "system"` ABI;
         // `Add = TRUE` merely appends to the OS handler chain.
-        let _ = unsafe { SetConsoleCtrlHandler(Some(wsb_ctrl_handler), true) };
+        let _ = unsafe { SetConsoleCtrlHandler(Some(wsb_ctrl_handler), true.into()) };
     });
 }
 
