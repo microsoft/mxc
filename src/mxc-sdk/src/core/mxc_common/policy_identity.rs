@@ -41,6 +41,7 @@
 //! | `network_proxy.original_url` | A proxy URL can embed `user:password@`. The host and port *are* hashed. |
 //! | `capture_denials.output_path` | Only decides where the diagnostic JSON deliverable is written; not enforcement. `capture_denials.mode` remains hashed. |
 //! | `dry_run` | Invocation mode, not policy. |
+//! | `use_new_isosession` | Selects the IsolationSession backend implementation, not the sandbox policy. |
 //! | `experimental_enabled` | Authorizes selecting an experimental backend; it does not change the selected backend's enforcement. |
 //! | `source_contract` | Contract attribution used only for diagnostics and telemetry. |
 //! | `requested_sandbox_kind` | Caller-requested containment used only for telemetry attribution. |
@@ -270,6 +271,7 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         test_feature: _excluded_test_feature,
         // Backend selection authorization is not an enforcement decision.
         experimental_enabled: _excluded_experimental_authorization,
+        use_new_isosession: _,
         // --- deliberately excluded; see the module docs ---
         // The command line is what runs, not the policy it runs under, and it
         // routinely embeds credentials.
@@ -943,6 +945,7 @@ mod tests {
         let baseline = policy_hash(&request());
         let mut changed = request();
         changed.dry_run = true;
+        changed.use_new_isosession = Some(true);
         changed.experimental_enabled = true;
         assert_eq!(baseline, policy_hash(&changed));
     }

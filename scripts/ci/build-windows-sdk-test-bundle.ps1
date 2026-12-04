@@ -116,7 +116,7 @@ if (Test-Path -LiteralPath $OutputDirectory) {
 }
 $OutputDirectory = New-Directory $OutputDirectory
 
-$sdkPackage = @('-p', 'mxc-sdk', '--features', 'isolation_session')
+$sdkPackage = @('-p', 'mxc-sdk', '--features', 'isosession-test-support')
 if (-not $WxcExecPath) {
     $WxcExecPath = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'wxc', '--features', 'isolation_session')) 'wxc-exec'
 }
@@ -135,7 +135,7 @@ if (-not $nativeLibrary) {
     throw 'cargo reported no mxc_ffi.dll.'
 }
 $testNativeLibrary = Invoke-CargoDebugBuild @(
-    'build', '-p', 'mxc_ffi', '--features', "$nativeFeatures,test-support") |
+    'build', '-p', 'mxc_ffi', '--features', "$nativeFeatures,test-support,isosession-test-support") |
     Where-Object { $_.target.name -eq 'mxc_ffi' } |
     ForEach-Object { $_.filenames } |
     Where-Object { [IO.Path]::GetExtension($_) -eq '.dll' } |
@@ -277,7 +277,7 @@ $manifest = [ordered]@{
     build_id       = $BuildId
     pipeline       = $Pipeline
     triplet        = $triple
-    features       = @('isolation_session', 'wslc', 'dotnetsdk', 'node-sdk-integration')
+    features       = @('isolation_session', 'isosession-test-support', 'test-support', 'wslc', 'dotnetsdk', 'node-sdk-integration')
 }
 if ($Architecture -eq 'x64') { $manifest['features'] += 'microvm' }
 if ($Package) {

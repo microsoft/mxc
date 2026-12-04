@@ -42,6 +42,13 @@ The request probe reports the same answer: `isolation_session_available` in
 Rust, `IsolationSessionAvailable` in .NET, and `isolationSessionAvailable` in
 Node and in `wxc-exec --probe` output.
 
+## Experimental: selecting the new IsolationSession implementation
+
+`wxc-exec.exe` uses the legacy implementation by default. To test the
+experimental implementation, pass `--experimental --use-new-isosession` on
+each command, including cleanup. `--experimental` alone does not select it.
+Implementation selection does not change availability reported by `--probe`.
+
 ## When creating an isolation session fails
 
 When a Windows call fails, the error names the call and, when Windows supplies

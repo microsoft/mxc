@@ -51,6 +51,11 @@ struct Cli {
     #[arg(long)]
     experimental: bool,
 
+    /// Use the new IsolationSession implementation for this invocation (default: legacy).
+    /// Requires --experimental; has no effect on other backends or on --probe.
+    #[arg(long, requires = "experimental")]
+    use_new_isosession: bool,
+
     /// Parse and validate config then exit without executing
     #[arg(long = "dry-run")]
     dry_run: bool,
@@ -1220,6 +1225,7 @@ fn main() {
             &mut logger,
         );
         parsed.set_experimental_enabled(cli.experimental);
+        parsed.set_use_new_isosession(cli.use_new_isosession);
         parsed.set_dry_run(cli.dry_run);
         run_state_aware_main(parsed, cli.dry_run, telemetry_active, &mut logger)
     }
@@ -1259,6 +1265,7 @@ fn main() {
 
     let mut request = request;
     request.experimental_enabled = cli.experimental;
+    request.use_new_isosession = Some(cli.use_new_isosession);
     request.dry_run = cli.dry_run;
 
     // ── Telemetry init ──────────────────────────────────────────────
@@ -1654,6 +1661,24 @@ mod tests {
 
     fn encoded_policy(json: &str) -> String {
         base64_encode(json.as_bytes())
+    }
+
+    #[test]
+    fn cli_requires_experimental_to_select_new_isosession() {
+        let err = Cli::try_parse_from(["wxc-exec", "policy.json", "--use-new-isosession"])
+            .err()
+            .expect("selection without experimental opt-in must fail");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(!parse_cli(&["wxc-exec", "policy.json", "--experimental"]).use_new_isosession);
+        assert!(
+            parse_cli(&[
+                "wxc-exec",
+                "policy.json",
+                "--experimental",
+                "--use-new-isosession"
+            ])
+            .use_new_isosession
+        );
     }
 
     #[test]
