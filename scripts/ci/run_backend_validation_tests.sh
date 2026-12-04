@@ -26,7 +26,7 @@ run_filesystem_probe_tests() {
     local cases=("${backend}_launch_rejects_stalled_paths")
     if [[ "$backend" == "bubblewrap" ]]; then
         cases+=(bubblewrap_mount_paths_reject_stalls)
-    else
+    elif [[ "$backend" == "lxc" ]]; then
         cases+=(lxc_mount_paths_reject_stalls)
     fi
     test -f "$executable"
@@ -146,6 +146,7 @@ case "$backend" in
         MXC_LXC_TESTS_REQUIRE_EXECUTION=1 bash "$test_script_root/run_lxc_all_tests.sh"
         ;;
     seatbelt)
+        run_filesystem_probe_tests
         test -x "$binary_directory/mxc-exec-mac"
         test -x "$binary_directory/unix-test-proxy"
         mkdir -p "$release_directory"

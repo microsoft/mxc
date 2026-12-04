@@ -55,6 +55,19 @@ jobs:
           cargo test --locked --release --target aarch64-apple-darwin \
             -p mxc_darwin -p mxc-sdk
 
+      - name: Test and stage filesystem probe request deadlines
+        shell: bash
+        run: |
+          set -euo pipefail
+          payload="$(cargo test --locked --release --target aarch64-apple-darwin \
+            -p mxc-sdk --lib --no-run --message-format=json |
+            python3 -c 'import json,sys; items=[json.loads(line) for line in sys.stdin]; paths=[m["executable"] for m in items if m.get("reason")=="compiler-artifact" and m["target"]["name"]=="mxc_sdk" and m["profile"]["test"] and m.get("executable")]; assert len(paths)==1, paths; print(paths[0])')"
+          destination="target/aarch64-apple-darwin/release/mxc-filesystem-probe-tests"
+          cp "$payload" "$destination"
+          test_name="core_modules::mxc_common::filesystem_probe::launch_tests::scenarios::seatbelt_launch_rejects_stalled_paths"
+          "$destination" --list --ignored --exact "$test_name" | grep -Fx "$test_name: test"
+          "$destination" --ignored filesystem_probe::launch_tests::
+
       - name: Test state-aware SDK boundaries
         shell: bash
         run: |
@@ -86,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           bin_dir="target/aarch64-apple-darwin/release"
-          for file in mxc-exec-mac unix-test-proxy libmxc_ffi.dylib; do
+          for file in mxc-exec-mac unix-test-proxy libmxc_ffi.dylib mxc-filesystem-probe-tests; do
             if [[ ! -f "$bin_dir/$file" ]]; then
               echo "Missing artifact file: $file" >&2
               exit 1
@@ -101,5 +114,6 @@ jobs:
             src/target/aarch64-apple-darwin/release/mxc-exec-mac
             src/target/aarch64-apple-darwin/release/unix-test-proxy
             src/target/aarch64-apple-darwin/release/libmxc_ffi.dylib
+            src/target/aarch64-apple-darwin/release/mxc-filesystem-probe-tests
           if-no-files-found: error
           retention-days: 1
