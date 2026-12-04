@@ -424,6 +424,14 @@ container is created. WSL Container execution in an existing container (`exec`) 
 in-container path instead. See
 [`docs/backends/wslc/wsl-container-getting-started.md`](backends/wslc/wsl-container-getting-started.md).
 
+### Process timeout
+
+`process.timeout` is milliseconds, and what `0` means depends on the backend.
+
+For ProcessContainer, the value bounds the wait for the command to finish. It does not bound the later teardown wait, and it does not confirm that every descendant has exited. Sentinel values and the Node and .NET handle rules are in [ProcessContainer process termination](backends/process-container/process-termination.md).
+
+WSL Container and LXC also treat `0` as no timeout. W365 Agents sends `0` to the service, and the service picks a finite default (normally 300,000 ms). See [W365 Agents](backends/w365agents/w365agents-backend.md).
+
 ### Environment
 
 `process.env` and `process.inheritDefaultEnv` combine as follows from
