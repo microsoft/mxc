@@ -89,6 +89,55 @@ functions take NUL-terminated UTF-8 JSON strings. The schemas specify fields
 and values; backend validation checks whether the requested policy can run.
 For full lifecycle examples, see [container lifecycle JSON requests](#container-lifecycle-json-requests).
 
+### Service enumeration (development contract only)
+
+Version `1.1.0-alpha` supports native Windows ProcessContainer service enumeration:
+
+```json
+{
+    "version": "1.1.0-alpha",
+    "containment": "processcontainer",
+    "process": { "commandLine": "sc.exe query type= service state= all" },
+    "processContainer": {
+        "services": { "enumerateVisible": true }
+    }
+}
+```
+
+This requests enumeration of services visible to the sandbox; it does not grant
+service creation, configuration, or control. MXC sends the services policy to
+Windows using PSEC 1.3 rather than adding a caller-visible capability name.
+Only explicit `enumerateVisible: true` adds this permission. Omitting `services`
+preserves existing behavior on every host. An empty services object or
+`enumerateVisible: false` adds no service-enumeration permission; it does not
+revoke permissions independently granted elsewhere.
+
+The policy requires native Windows ProcessContainer and PSEC 1.3. Unsupported
+hosts and other backends reject any present services section, including `{}`
+and explicit false, rather than silently ignoring it. ProcessContainer is
+native-only: if native PSEC is unavailable, the request is rejected before
+container creation. Omitting `services` does not require PSEC 1.3. Published
+contracts and typed V1 SDK request inputs do not expose this setting or receive
+an implicit grant; their existing PSEC version-selection rules are unchanged.
+Existing V1.Dev JSON APIs can express the field by submitting a
+development-contract request. Nonempty-observation policy preparation checks
+candidate compatibility and preserves services policy. Empty observations
+return valid, authorized JSON unchanged, even on an unsupported host; this is
+not host validation or execution approval.
+
+A request-aware `wxc-exec --probe <config>` checks the PSEC 1.3 requirement
+through the same native serviceability decision as creation, for an explicit
+services section only. A host-only probe does not check a services request;
+requests omitting services keep existing probe behavior. Launch separately
+validates the selected PSEC version, and successful probing is not OS approval
+of creation.
+
+Direct native in-process PTY remains unsupported. Node V1.Dev
+`spawnWithPtyJson` already runs ProcessContainer JSON through `wxc-exec` under
+ConPTY and enforces the same services policy. Its Promise resolves at executor
+startup; later policy refusal appears in terminal output and a nonzero exit
+status, not a rejected startup Promise.
+
 ### Directional networking (supported contracts)
 
 Supported contracts from `0.9.0-alpha` use explicit egress and ingress policy

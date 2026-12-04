@@ -38,6 +38,23 @@ function Read-Spec {
 Assert-Probe ([bool]$SecurityReady -eq [bool]$SecurityRelease) 'Security handshake requires ready and release paths'
 
 switch ($Mode) {
+    'services' {
+        Assert-Probe (-not [string]::IsNullOrWhiteSpace($UiProbe)) 'Services require the published native access probe'
+        $enabled = [bool][int]$ProbeArguments[0]
+        $output = @(& $UiProbe SERVICES)
+        Assert-Probe ($LASTEXITCODE -eq 0) "Service access probe failed: $output"
+        $enumeration = if ($enabled) { 'ALLOW' } else { 'DENY' }
+        $expected = @("SERVICES_ENUMERATE=$enumeration", 'SERVICES_CREATE=DENY',
+            'SERVICES_CONFIG=DENY', 'SERVICES_START=DENY', 'SERVICES_STOP=DENY')
+        Assert-Probe (($output -join "`n") -ceq ($expected -join "`n")) "Unexpected service rights: $output"
+        $listing = & "$env:SystemRoot\System32\sc.exe" query type= service state= all | Out-String
+        $listingExitCode = $LASTEXITCODE
+        if ($enabled) {
+            Assert-Probe ($listingExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($listing)) 'Enabled service listing failed'
+        } else {
+            Assert-Probe ($listingExitCode -eq 5) "Service listing was not denied: exit=$listingExitCode; output=$listing"
+        }
+    }
     'denied-file' {
         if ([int]$ProbeArguments[0]) {
             Assert-Blocked { [IO.File]::ReadAllText('secret.txt') }

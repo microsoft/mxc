@@ -587,6 +587,50 @@ mod tests {
     }
 
     #[test]
+    fn services_policy_changes_identity_without_changing_omitted_projection() {
+        let mut request = request();
+        let baseline = policy_hash(&request);
+        assert!(policy_projection(&request)["policy"]
+            .get("services")
+            .is_none());
+        request.policy.services = Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+            enumerate_visible: None,
+        });
+        let empty = policy_hash(&request);
+        request.policy.services.as_mut().unwrap().enumerate_visible = Some(false);
+        let disabled = policy_hash(&request);
+        request.policy.services.as_mut().unwrap().enumerate_visible = Some(true);
+        let enabled = policy_hash(&request);
+        assert_ne!(baseline, disabled);
+        assert_ne!(baseline, enabled);
+        assert_ne!(empty, enabled);
+        assert_ne!(disabled, enabled);
+    }
+
+    #[test]
+    fn services_omission_preserves_identity_across_contracts() {
+        let mut hashes = Vec::new();
+        for version in ["0.9.0-alpha", "1.0.0", "1.1.0-alpha"] {
+            let json = format!(
+                r#"{{"version":"{version}","containment":"processcontainer","process":{{"commandLine":"echo hi"}}}}"#
+            );
+            let crate::mxc_common::state_aware_request::MxcRequest::OneShot(request) =
+                crate::mxc_common::config_parser::load_mxc_request_from_json(
+                    &json,
+                    &mut crate::mxc_common::logger::Logger::new(
+                        crate::mxc_common::logger::Mode::Buffer,
+                    ),
+                )
+                .unwrap()
+            else {
+                panic!("expected create-and-run request")
+            };
+            hashes.push(policy_hash(&request));
+        }
+        assert!(hashes.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
     fn source_contract_attribution_does_not_change_the_hash() {
         let baseline = policy_hash(&request());
         let mut changed = request();

@@ -788,9 +788,17 @@ impl LearningModeCapability {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
+pub struct ProcessContainerServicesPolicy {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enumerate_visible: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ContainerPolicy {
     pub least_privilege_mode: bool,
     pub capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<ProcessContainerServicesPolicy>,
     pub readwrite_paths: Vec<String>,
     pub readonly_paths: Vec<String>,
     pub enumerate_paths: Vec<String>,

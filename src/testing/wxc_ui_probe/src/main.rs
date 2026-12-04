@@ -19,6 +19,8 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod services;
+
 type Bool = i32;
 type Dword = u32;
 type Hwnd = *mut c_void;
@@ -1506,11 +1508,18 @@ fn parse_args(raw: Vec<String>) -> (Vec<String>, ProbeArgs) {
 
 fn main() {
     let (tags, probe_args) = parse_args(collect_raw_args());
+    if tags == ["SERVICES"] {
+        if let Err(error) = services::probe() {
+            eprintln!("Service access probe failed: gle={error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if tags.is_empty() {
         eprintln!(
             "usage: wxc-ui-probe <TAG>... (or MXC_UI_PROBE_TAGS=TAG,TAG); \
              valid tags: GLOBALATOMS READCLIPBOARD WRITECLIPBOARD SYSTEMPARAMETERS \
-             DISPLAYSETTINGS DESKTOP EXITWINDOWS HANDLES INJECTION WIN32K. \
+             DISPLAYSETTINGS DESKTOP EXITWINDOWS HANDLES INJECTION WIN32K SERVICES. \
              GLOBALATOMS accepts --atom-host-name=, --atom-guest-name=, \
              --atom-ready-file=, --atom-release-file= for the host/guest \
              isolation handshake; HANDLES accepts --handle-hwnd=, --handle-pid= \
