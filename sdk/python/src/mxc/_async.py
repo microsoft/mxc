@@ -1,6 +1,7 @@
 import asyncio
+import contextvars
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import TracebackType
 from typing import Self
 
@@ -10,6 +11,11 @@ from ._types import ExecutionMetadata, ExecutionResult, WaitResult
 
 _IO = ThreadPoolExecutor(thread_name_prefix="mxc-io")
 _CONTROL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mxc-control")
+
+
+def submit[T](executor: ThreadPoolExecutor, operation: Callable[[], T]) -> Future[T]:
+    context = contextvars.copy_context()
+    return executor.submit(context.run, operation)
 
 
 async def finish[T](task: asyncio.Future[T]) -> T:
@@ -22,17 +28,20 @@ async def finish[T](task: asyncio.Future[T]) -> T:
 
 
 async def control[T](operation: Callable[[], T]) -> T:
-    # Cleanup must not queue behind the blocked I/O it needs to interrupt.
-    task = asyncio.wrap_future(_CONTROL.submit(operation))
+    # Process control must not queue behind the blocked I/O it needs to interrupt.
+    task = asyncio.wrap_future(submit(_CONTROL, operation))
     try:
         return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await finish(task)
+    except asyncio.CancelledError as cancelled:
+        try:
+            await finish(task)
+        except BaseException as error:
+            raise cancelled from error
         raise
 
 
 async def owned_call[T](operation: Callable[[], T], rollback: Callable[[T], object]) -> T:
-    work = _IO.submit(operation)
+    work = submit(_IO, operation)
     task = asyncio.wrap_future(work)
     try:
         return await asyncio.shield(task)
@@ -43,7 +52,7 @@ async def owned_call[T](operation: Callable[[], T], rollback: Callable[[T], obje
             result = await finish(task)
         except BaseException as error:
             raise cancelled from error
-        cleanup = asyncio.wrap_future(_CONTROL.submit(rollback, result))
+        cleanup = asyncio.wrap_future(submit(_CONTROL, lambda: rollback(result)))
         try:
             await finish(cleanup)
         except BaseException as error:
@@ -58,7 +67,7 @@ class AsyncReadStream:
         self._stream = stream
 
     async def read(self, size: int = -1) -> bytes:
-        work = _IO.submit(self._stream.read, size)
+        work = submit(self._stream._executor, lambda: self._stream.read(size))
         task = asyncio.wrap_future(work)
         try:
             return await asyncio.shield(task)
@@ -93,7 +102,7 @@ class AsyncWriteStream:
         self._owner = owner
 
     async def _invoke[T](self, operation: Callable[[], T]) -> T:
-        work = _IO.submit(operation)
+        work = submit(self._stream._executor, operation)
         task = asyncio.wrap_future(work)
         try:
             return await asyncio.shield(task)
@@ -148,16 +157,16 @@ class AsyncMxcProcess:
         return AsyncReadStream(stream) if stream is not None else None
 
     async def get_warnings(self) -> tuple[str, ...]:
-        return await owned_call(lambda: self._process.warnings, lambda _: None)
+        return await control(lambda: self._process.warnings)
 
     async def get_output_metadata(self) -> ExecutionMetadata | None:
-        return await owned_call(lambda: self._process.output_metadata, lambda _: None)
+        return await control(lambda: self._process.output_metadata)
 
     async def try_wait(self) -> WaitResult | None:
-        return await owned_call(self._process.try_wait, lambda _: None)
+        return await control(self._process.try_wait)
 
     async def wait(self) -> WaitResult:
-        await owned_call(self._process._prepare_wait, lambda _: None)
+        await control(self._process._prepare_wait)
         while True:
             if self._process._drain_errors:
                 raise self._process._drain_errors[0]
@@ -192,7 +201,7 @@ class AsyncMxcProcess:
 
 
 async def capture_async(process: MxcProcess) -> ExecutionResult:
-    work = _IO.submit(capture, process)
+    work = submit(_IO, lambda: capture(process))
     task = asyncio.wrap_future(work)
     try:
         return await asyncio.shield(task)

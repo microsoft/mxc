@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import TracebackType
 from typing import Any, Self
 
@@ -102,6 +103,7 @@ class ReadStream(io.RawIOBase):
         self._closer = closer
         self._lock = threading.RLock()
         self._close_lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mxc-reader")
 
     def readable(self) -> bool:
         return True
@@ -137,6 +139,8 @@ class ReadStream(io.RawIOBase):
 
     def readinto(self, buffer: Any) -> int:
         view = memoryview(buffer).cast("B")
+        if view.readonly:
+            raise TypeError("readinto requires a writable buffer")
         value = self.read(len(view))
         view[: len(value)] = value
         return len(value)
@@ -157,6 +161,7 @@ class ReadStream(io.RawIOBase):
                 self._handle = 0
                 self._closer = None
                 super().close()
+            self._executor.shutdown(wait=False)
 
 
 class WriteStream(io.RawIOBase):
@@ -165,6 +170,7 @@ class WriteStream(io.RawIOBase):
         self._native = runtime
         self._handle = handle
         self._lock = threading.RLock()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mxc-writer")
 
     def writable(self) -> bool:
         return True
@@ -197,14 +203,17 @@ class WriteStream(io.RawIOBase):
             check(self._native.function("mxc_stream_flush")(self._handle), "flush")
 
     def close(self) -> None:
-        with self._lock:
-            if self.closed:
-                return
-            try:
-                super().close()
-            finally:
-                self._native.function("mxc_write_stream_free")(self._handle)
-                self._handle = 0
+        try:
+            with self._lock:
+                if self.closed:
+                    return
+                try:
+                    super().close()
+                finally:
+                    self._native.function("mxc_write_stream_free")(self._handle)
+                    self._handle = 0
+        finally:
+            self._executor.shutdown(wait=False)
 
 
 def _free(runtime: Native, handle: int, lock: Any) -> None:

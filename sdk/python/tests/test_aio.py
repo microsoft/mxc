@@ -31,6 +31,20 @@ async def test_cancellation_during_launch_reclaims_returned_owner():
     assert freed == [owner]
 
 
+async def test_worker_callbacks_retain_the_callers_python_context():
+    from contextvars import ContextVar
+
+    from mxc._async import control
+
+    marker = ContextVar("mxc_test_caller", default="missing")
+    token = marker.set("caller")
+    try:
+        assert await owned_call(marker.get, lambda _: None) == "caller"
+        assert await control(marker.get) == "caller"
+    finally:
+        marker.reset(token)
+
+
 async def test_failed_cancelled_rollback_preserves_the_completed_resource():
     from mxc.v1.errors import MxcCleanupError
 
@@ -73,7 +87,9 @@ async def test_cancelled_read_can_interrupt_a_saturated_sdk_executor(monkeypatch
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         monkeypatch.setattr(implementation, "_IO", executor)
-        stream = implementation.AsyncReadStream(Reader())
+        reader = Reader()
+        reader._executor = executor
+        stream = implementation.AsyncReadStream(reader)
         task = asyncio.create_task(stream.read())
         assert await asyncio.to_thread(entered.wait, 5)
         started = time.monotonic()
@@ -82,6 +98,55 @@ async def test_cancelled_read_can_interrupt_a_saturated_sdk_executor(monkeypatch
             await task
         assert time.monotonic() - started < 2
         assert release.is_set()
+
+
+async def test_process_wait_progresses_while_operation_workers_are_occupied(monkeypatch):
+    import mxc._async as implementation
+    from mxc.v1 import WaitResult
+
+    release = threading.Event()
+
+    class Process:
+        _drain_errors = []
+
+        def _prepare_wait(self):
+            pass
+
+        def try_wait(self):
+            return WaitResult(0, False)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(implementation, "_IO", executor)
+        occupied = executor.submit(release.wait, 10)
+        try:
+            process = implementation.AsyncMxcProcess(Process())
+            assert (await asyncio.wait_for(process.wait(), 2)).exit_code == 0
+        finally:
+            release.set()
+            occupied.result(timeout=5)
+
+
+@pytest.mark.native
+@pytest.mark.functional
+async def test_async_duplex_streams_progress_with_a_single_operation_worker(
+    monkeypatch, host_command
+):
+    import os
+
+    import mxc._async as implementation
+
+    command = host_command("findstr .") if os.name == "nt" else "cat"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(implementation, "_IO", executor)
+        async with await aio.spawn(ContainerRequest(command=command, timeout_ms=10000)) as process:
+            source, output = process.standard_input, process.standard_output
+            assert source is not None and output is not None
+            reading = asyncio.create_task(output.read())
+            await asyncio.sleep(0.05)
+            assert await asyncio.wait_for(source.write(b"async_duplex_ok\n"), 2) > 0
+            await source.close()
+            assert b"async_duplex_ok" in await asyncio.wait_for(reading, 5)
+            assert (await process.wait()).exit_code == 0
 
 
 @pytest.mark.native

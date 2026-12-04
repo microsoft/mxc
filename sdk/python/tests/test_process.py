@@ -141,6 +141,21 @@ def test_close_unblocks_read_and_frees_only_after_read_returns():
     assert events == ["free", "free-closer"]
 
 
+def test_readinto_rejects_readonly_buffers_before_consuming_output():
+    calls = []
+
+    class Fake:
+        def function(self, name):
+            return lambda *args: calls.append(name)
+
+    stream = ReadStream(Fake(), 1, None)
+    with pytest.raises(TypeError, match="writable"):
+        stream.readinto(b"immutable")
+    assert calls == []
+    stream.close()
+    assert calls == ["mxc_read_stream_free"]
+
+
 def test_capture_read_failure_cleans_up_without_waiting_for_workload():
     class Broken:
         def read(self, size):
