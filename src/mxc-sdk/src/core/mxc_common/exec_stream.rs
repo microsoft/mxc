@@ -180,9 +180,12 @@ pub struct ExecSandboxProcess {
     /// cannot distinguish "killed" from "the kill was rejected" — and those
     /// demand opposite behaviour in [`Drop`].
     kill_refused: bool,
-    /// Set by [`kill_for_timeout`](SandboxProcess::kill_for_timeout). From then
-    /// on an exit is reported as a timeout, as that method promises.
+    /// Set by [`kill_for_timeout`](SandboxProcess::kill_for_timeout) when the
+    /// kill can end the process. From then on an exit is reported as a
+    /// timeout, as that method promises.
     timeout_requested: bool,
+    /// Whether `terminator` can end the process.
+    kill_ends_process: bool,
 }
 
 impl ExecSandboxProcess {
@@ -347,7 +350,18 @@ impl ExecSandboxProcess {
             terminal: None,
             kill_refused: false,
             timeout_requested: false,
+            kill_ends_process: true,
         })
+    }
+
+    /// Wrap an [`ExecHandle`] whose `terminator` cannot end the process, such
+    /// as a remote exec's. Its exits are never caused by a timeout kill, so
+    /// [`kill_for_timeout`](SandboxProcess::kill_for_timeout) leaves them
+    /// reported as exits.
+    pub(crate) fn from_unkillable_exec_handle(handle: ExecHandle) -> Result<Self, MxcError> {
+        let mut process = Self::from_exec_handle(handle)?;
+        process.kill_ends_process = false;
+        Ok(process)
     }
 
     /// Join the waiter thread, caching and returning its terminal result.
@@ -366,9 +380,8 @@ impl ExecSandboxProcess {
         self.report_terminal(self.terminal.as_ref().expect("terminal result was stored"))
     }
 
-    /// A terminal result in the [`SandboxProcess`] convention. After
-    /// [`kill_for_timeout`](SandboxProcess::kill_for_timeout), an exit is
-    /// reported as a timeout.
+    /// A terminal result in the [`SandboxProcess`] convention. Once
+    /// `timeout_requested` is set, an exit is reported as a timeout.
     fn report_terminal(&self, result: &Result<ExecOutcome, MxcError>) -> std::io::Result<i32> {
         match result {
             // The kill may have been refused, so claim no termination.
@@ -660,9 +673,11 @@ impl SandboxProcess for ExecSandboxProcess {
     }
 
     fn kill_for_timeout(&mut self) -> std::io::Result<()> {
-        // Recorded before the kill, so that an exit after a refused kill is
-        // reported as a timeout too.
-        self.timeout_requested = true;
+        if self.kill_ends_process {
+            // Recorded before the kill, so that an exit after a refused kill
+            // is reported as a timeout too.
+            self.timeout_requested = true;
+        }
         self.kill()
     }
 
@@ -1666,6 +1681,27 @@ mod tests {
             .wait()
             .expect_err("the exit is reported as the timeout");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+
+        drop(stdout_r);
+    }
+
+    #[test]
+    fn an_unkillable_exec_reports_its_exit_after_kill_for_timeout() {
+        let (stdout_r, stdout_w) = std::io::pipe().expect("pipe");
+        drop(stdout_w);
+        let handle = ExecHandle {
+            stdin_closer: None,
+            stdout: reader_handle(&stdout_r),
+            stderr: null_pipe_handle(),
+            stdin: null_pipe_handle(),
+            waiter: Box::new(|| Ok(ExecOutcome::Exited(7))),
+            terminator: Box::new(|| Err(MxcError::backend_error("termination unsupported"))),
+        };
+        let mut proc = ExecSandboxProcess::from_unkillable_exec_handle(handle).unwrap();
+
+        proc.kill_for_timeout()
+            .expect_err("the refusal reaches the caller");
+        assert_eq!(proc.wait().expect("the exit is reported"), 7);
 
         drop(stdout_r);
     }
