@@ -45,7 +45,7 @@ fn probe_feature_level() -> Result<i32, HRESULT> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, REGDB_E_CLASSNOTREG};
+    use crate::windows::*;
 
     #[test]
     fn availability_needs_a_positive_feature_level() {

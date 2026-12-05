@@ -11,7 +11,7 @@ use crate::learning_mode_core::{
     AccessType, ResourceType,
 };
 use std::net::IpAddr;
-use windows::core::GUID;
+use windows_core::GUID;
 
 use super::extractors::{sanitize_properties, DecodedEventParts, RawDenial};
 

@@ -10,21 +10,19 @@ pub(crate) fn pin_current_module() -> Result<(), String> {
 
 #[cfg(windows)]
 fn pin_platform_module() -> Result<(), String> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::System::LibraryLoader::{
-        GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
-    };
+    use crate::windows::*;
+    use windows_core::PCWSTR;
 
     let mut module = HMODULE::default();
 
     // SAFETY: FROM_ADDRESS identifies this image; PIN keeps it mapped until process exit.
     unsafe {
         GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN) as u32,
             PCWSTR(pin_platform_module as *const () as *const u16),
             &mut module,
         )
+        .ok()
     }
     .map_err(|error| format!("could not pin the native module for detached workers: {error}"))
 }

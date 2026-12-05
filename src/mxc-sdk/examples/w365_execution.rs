@@ -6,6 +6,8 @@
 
 use mxc_sdk::mxc_common::{self, mxc_error::MxcError};
 use mxc_sdk::v1::{dev, Error, WaitResult};
+#[cfg(windows)]
+use mxc_sdk::windows;
 use std::io::{Read, Write};
 
 #[path = "../src/backends/w365agents/exec/input.rs"]

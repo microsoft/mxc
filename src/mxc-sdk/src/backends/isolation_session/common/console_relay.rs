@@ -21,14 +21,7 @@
 use crate::mxc_common::error::WxcError;
 use crate::mxc_common::process_util::OwnedHandle;
 
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
-use windows::Win32::System::Console::{
-    PeekConsoleInputW, ReadConsoleInputW, INPUT_RECORD, KEY_EVENT, WINDOW_BUFFER_SIZE_EVENT,
-};
-use windows::Win32::System::Threading::{
-    CreateThread, WaitForMultipleObjects, THREAD_CREATION_FLAGS,
-};
+use crate::windows::*;
 
 use super::console_mode::get_local_console_size;
 
@@ -52,7 +45,7 @@ pub(super) enum InputAction {
 /// Pure function deciding what to do with a peeked input record. Pulled
 /// out for exhaustive unit testing against synthetic records.
 pub(super) fn classify(record: &INPUT_RECORD) -> InputAction {
-    match record.EventType as u32 {
+    match i32::from(record.EventType) {
         KEY_EVENT => {
             // SAFETY: the Win32 contract guarantees that when
             // `EventType == KEY_EVENT`, the `KeyEvent` union variant is
@@ -113,17 +106,29 @@ unsafe extern "system" fn console_relay_thread_proc(param: *mut core::ffi::c_voi
     let wait_handles = [params.h_stop_event.get(), params.h_read];
 
     loop {
-        let wait_result = WaitForMultipleObjects(&wait_handles, false, u32::MAX);
+        let wait_result = WaitForMultipleObjects(
+            wait_handles.len() as u32,
+            wait_handles.as_ptr(),
+            false.into(),
+            u32::MAX,
+        );
         // `WAIT_OBJECT_0 + 1` means `h_read` signalled. Anything else
         // (stop event, WAIT_FAILED, etc.) breaks the loop.
-        if wait_result.0 != WAIT_OBJECT_0.0 + 1 {
+        if wait_result != WAIT_OBJECT_0.0 as u32 + 1 {
             break;
         }
 
         // Peek (without consuming) so we can decide dispatch.
         let mut peek_buf = [INPUT_RECORD::default(); 1];
         let mut peek_count = 0u32;
-        if PeekConsoleInputW(params.h_read, &mut peek_buf, &mut peek_count).is_err() {
+        if !PeekConsoleInputW(
+            params.h_read,
+            peek_buf.as_mut_ptr(),
+            peek_buf.len() as u32,
+            &mut peek_count,
+        )
+        .as_bool()
+        {
             break;
         }
         if peek_count == 0 {
@@ -136,25 +141,27 @@ unsafe extern "system" fn console_relay_thread_proc(param: *mut core::ffi::c_voi
         match classify(&peek_buf[0]) {
             InputAction::ForwardCookedBytes => {
                 let mut bytes_read = 0u32;
-                if ReadFile(
+                if !ReadFile(
                     params.h_read,
-                    Some(&mut buffer),
-                    Some(&mut bytes_read),
-                    None,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as u32,
+                    &mut bytes_read,
+                    std::ptr::null_mut(),
                 )
-                .is_err()
+                .as_bool()
                     || bytes_read == 0
                 {
                     break;
                 }
                 let mut bytes_written = 0u32;
-                if WriteFile(
+                if !WriteFile(
                     params.h_write.get(),
-                    Some(&buffer[..bytes_read as usize]),
-                    Some(&mut bytes_written),
-                    None,
+                    buffer[..bytes_read as usize].as_ptr().cast(),
+                    buffer[..bytes_read as usize].len() as u32,
+                    &mut bytes_written,
+                    std::ptr::null_mut(),
                 )
-                .is_err()
+                .as_bool()
                     || bytes_written != bytes_read
                 {
                     break;
@@ -168,7 +175,12 @@ unsafe extern "system" fn console_relay_thread_proc(param: *mut core::ffi::c_voi
                 // and pass that to the callback.
                 let mut discard = [INPUT_RECORD::default(); 1];
                 let mut consumed = 0u32;
-                let _ = ReadConsoleInputW(params.h_read, &mut discard, &mut consumed);
+                let _ = ReadConsoleInputW(
+                    params.h_read,
+                    discard.as_mut_ptr(),
+                    discard.len() as u32,
+                    &mut consumed,
+                );
                 if let Some((cols, rows)) = get_local_console_size() {
                     (params.resize_callback)(cols, rows);
                 }
@@ -176,7 +188,12 @@ unsafe extern "system" fn console_relay_thread_proc(param: *mut core::ffi::c_voi
             InputAction::ConsumeAndDiscard => {
                 let mut discard = [INPUT_RECORD::default(); 1];
                 let mut consumed = 0u32;
-                let _ = ReadConsoleInputW(params.h_read, &mut discard, &mut consumed);
+                let _ = ReadConsoleInputW(
+                    params.h_read,
+                    discard.as_mut_ptr(),
+                    discard.len() as u32,
+                    &mut consumed,
+                );
             }
         }
     }
@@ -198,14 +215,14 @@ pub(super) unsafe fn create_console_relay_thread(
 ) -> Result<OwnedHandle, WxcError> {
     let raw = Box::into_raw(Box::new(params));
     match unsafe {
-        CreateThread(
-            None,
+        check_handle(CreateThread(
+            std::ptr::null_mut(),
             0,
             Some(console_relay_thread_proc),
-            Some(raw as *const core::ffi::c_void),
-            THREAD_CREATION_FLAGS(0),
-            None,
-        )
+            raw as *mut core::ffi::c_void,
+            0u32,
+            std::ptr::null_mut(),
+        ))
     } {
         Ok(handle) => Ok(OwnedHandle::new(handle)),
         Err(e) => {
@@ -222,10 +239,7 @@ pub(super) unsafe fn create_console_relay_thread(
 mod tests {
     use super::super::pipe_relay::duplicate_handle;
     use super::*;
-    use windows::Win32::System::Console::{
-        COORD, FOCUS_EVENT, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, MENU_EVENT, MOUSE_EVENT,
-        WINDOW_BUFFER_SIZE_RECORD,
-    };
+
     use windows_core::BOOL;
 
     /// Build a synthetic KEY_EVENT input record. `key_down` selects
@@ -233,7 +247,7 @@ mod tests {
     fn make_key_event(key_down: bool) -> INPUT_RECORD {
         INPUT_RECORD {
             EventType: KEY_EVENT as u16,
-            Event: windows::Win32::System::Console::INPUT_RECORD_0 {
+            Event: crate::windows::INPUT_RECORD_0 {
                 KeyEvent: KEY_EVENT_RECORD {
                     bKeyDown: BOOL::from(key_down),
                     wRepeatCount: 1,
@@ -251,7 +265,7 @@ mod tests {
     fn make_resize_event() -> INPUT_RECORD {
         INPUT_RECORD {
             EventType: WINDOW_BUFFER_SIZE_EVENT as u16,
-            Event: windows::Win32::System::Console::INPUT_RECORD_0 {
+            Event: crate::windows::INPUT_RECORD_0 {
                 WindowBufferSizeEvent: WINDOW_BUFFER_SIZE_RECORD {
                     dwSize: COORD { X: 80, Y: 25 },
                 },
@@ -293,7 +307,7 @@ mod tests {
     #[test]
     fn classify_mouse_event_consumes_and_discards() {
         assert_eq!(
-            classify(&make_bare_event(MOUSE_EVENT)),
+            classify(&make_bare_event(MOUSE_EVENT as u32)),
             InputAction::ConsumeAndDiscard
         );
     }
@@ -301,7 +315,7 @@ mod tests {
     #[test]
     fn classify_focus_event_consumes_and_discards() {
         assert_eq!(
-            classify(&make_bare_event(FOCUS_EVENT)),
+            classify(&make_bare_event(FOCUS_EVENT as u32)),
             InputAction::ConsumeAndDiscard
         );
     }
@@ -309,7 +323,7 @@ mod tests {
     #[test]
     fn classify_menu_event_consumes_and_discards() {
         assert_eq!(
-            classify(&make_bare_event(MENU_EVENT)),
+            classify(&make_bare_event(MENU_EVENT as u32)),
             InputAction::ConsumeAndDiscard
         );
     }
@@ -337,7 +351,7 @@ mod tests {
 
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
-    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
     use windows_core::PCWSTR;
 
     #[test]
@@ -380,7 +394,13 @@ mod tests {
         // cleanly. No panic, no hang. Parallel to
         // `test_pipe_relay_with_stop_exits_on_invalid_handle`.
         let stop_event = unsafe {
-            let h = CreateEventW(None, true, false, PCWSTR::null()).unwrap();
+            let h = check_handle(CreateEventW(
+                std::ptr::null_mut(),
+                true.into(),
+                false.into(),
+                PCWSTR::null(),
+            ))
+            .unwrap();
             OwnedHandle::new(h)
         };
 
@@ -394,7 +414,7 @@ mod tests {
 
         let wait_result = unsafe { WaitForSingleObject(relay_thread.get(), 5000) };
         assert_eq!(
-            wait_result, WAIT_OBJECT_0,
+            wait_result, WAIT_OBJECT_0.0 as u32,
             "Relay did not exit on invalid h_read"
         );
     }

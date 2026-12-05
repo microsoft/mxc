@@ -27,7 +27,7 @@
 
 use std::path::Path;
 
-use windows::Win32::Foundation::HANDLE;
+use crate::windows::*;
 
 #[cfg(test)]
 use crate::learning_mode_windows::LearningModeApi;
@@ -178,7 +178,7 @@ mod tests {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
     use std::sync::{Mutex, MutexGuard};
-    use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, E_FAIL, S_OK};
+
     use windows_core::HRESULT;
 
     /// Serializes access to the shared fake-call event log and result knobs.
@@ -201,7 +201,7 @@ mod tests {
     }
 
     fn dangling_handle() -> HANDLE {
-        HANDLE(std::ptr::dangling_mut::<c_void>())
+        std::ptr::dangling_mut::<c_void>()
     }
 
     unsafe extern "system" fn fake_create(
@@ -363,7 +363,7 @@ mod tests {
     fn finish_retries_stop_then_closes_trace_then_environment() {
         let _guard = reset();
         STOP_FAILURE_RESULT.store(
-            HRESULT::from_win32(ERROR_SHARING_VIOLATION.0).0,
+            WIN32_ERROR(ERROR_SHARING_VIOLATION as u32).to_hresult().0,
             Ordering::SeqCst,
         );
         STOP_FAILURES_REMAINING.store(2, Ordering::SeqCst);

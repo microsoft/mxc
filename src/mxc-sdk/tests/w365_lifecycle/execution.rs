@@ -151,16 +151,17 @@ fn limit_receive_buffer(socket: &std::net::TcpStream) {
     let buffer = 65536_i32;
     #[cfg(windows)]
     {
+        use mxc_sdk::windows::*;
         use std::os::windows::io::AsRawSocket;
-        use windows::Win32::Networking::WinSock::{setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF};
         // SAFETY: the stream owns this socket and the option bytes live through the call.
         assert_eq!(
             unsafe {
                 setsockopt(
-                    SOCKET(socket.as_raw_socket() as usize),
+                    socket.as_raw_socket() as SOCKET,
                     SOL_SOCKET,
                     SO_RCVBUF,
-                    Some(&buffer.to_ne_bytes()),
+                    buffer.to_ne_bytes().as_ptr().cast(),
+                    std::mem::size_of_val(&buffer) as i32,
                 )
             },
             0
@@ -558,20 +559,19 @@ impl Drop for SharedHostStdio {
 
 #[cfg(windows)]
 struct TestConsole {
-    original: [windows::Win32::Foundation::HANDLE; 3],
+    original: [mxc_sdk::windows::HANDLE; 3],
     _files: [std::fs::File; 2],
 }
 
 #[cfg(windows)]
 impl TestConsole {
     fn new() -> Self {
+        use mxc_sdk::windows::*;
         use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::Console::*;
         // SAFETY: only this isolated subprocess changes its console and standard handles.
         unsafe {
             let original = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
-                .map(|kind| GetStdHandle(kind).unwrap());
+                .map(|kind| check_handle(GetStdHandle(kind)).unwrap());
             let _ = FreeConsole();
             AllocConsole().unwrap();
             let input = std::fs::OpenOptions::new()
@@ -584,9 +584,9 @@ impl TestConsole {
                 .write(true)
                 .open("CONOUT$")
                 .unwrap();
-            SetStdHandle(STD_INPUT_HANDLE, HANDLE(input.as_raw_handle())).unwrap();
-            SetStdHandle(STD_OUTPUT_HANDLE, HANDLE(output.as_raw_handle())).unwrap();
-            SetStdHandle(STD_ERROR_HANDLE, HANDLE(output.as_raw_handle())).unwrap();
+            SetStdHandle(STD_INPUT_HANDLE, input.as_raw_handle()).unwrap();
+            SetStdHandle(STD_OUTPUT_HANDLE, output.as_raw_handle()).unwrap();
+            SetStdHandle(STD_ERROR_HANDLE, output.as_raw_handle()).unwrap();
             Self {
                 original,
                 _files: [input, output],
@@ -595,7 +595,7 @@ impl TestConsole {
     }
 
     fn input(text: &str) {
-        use windows::Win32::System::Console::*;
+        use mxc_sdk::windows::*;
         let records: Vec<_> = text
             .encode_utf16()
             .map(|character| INPUT_RECORD {
@@ -618,7 +618,7 @@ impl TestConsole {
                             UnicodeChar: character,
                         },
                         dwControlKeyState: if character == 26 {
-                            LEFT_CTRL_PRESSED
+                            LEFT_CTRL_PRESSED as u32
                         } else {
                             0
                         },
@@ -630,8 +630,9 @@ impl TestConsole {
         // SAFETY: the allocated console owns the input handle; records remain live.
         unsafe {
             WriteConsoleInputW(
-                GetStdHandle(STD_INPUT_HANDLE).unwrap(),
-                &records,
+                check_handle(GetStdHandle(STD_INPUT_HANDLE)).unwrap(),
+                records.as_ptr(),
+                records.len() as u32,
                 &mut written,
             )
             .unwrap();
@@ -643,7 +644,7 @@ impl TestConsole {
 #[cfg(windows)]
 impl Drop for TestConsole {
     fn drop(&mut self) {
-        use windows::Win32::System::Console::*;
+        use mxc_sdk::windows::*;
         // SAFETY: restore the subprocess's still-owned inherited handles for its test harness.
         unsafe {
             FreeConsole().unwrap();
@@ -1664,18 +1665,17 @@ fn shared_host_output(fixture: &ExecFixture, command: impl Fn() -> std::process:
         let (mut reader, writer) = std::io::pipe().unwrap();
         #[cfg(windows)]
         let (mut reader, writer) = {
+            use mxc_sdk::windows::*;
             use std::os::windows::io::FromRawHandle;
-            use windows::Win32::Foundation::HANDLE;
-            use windows::Win32::System::Pipes::CreatePipe;
             let mut read = HANDLE::default();
             let mut write = HANDLE::default();
             // Leave room for a prefix before the synchronous host write blocks.
             // SAFETY: fresh pipe handles transfer immediately to their owning files.
             unsafe {
-                CreatePipe(&mut read, &mut write, None, 65536).unwrap();
+                CreatePipe(&mut read, &mut write, std::ptr::null_mut(), 65536).unwrap();
                 (
-                    std::fs::File::from_raw_handle(read.0),
-                    std::fs::File::from_raw_handle(write.0),
+                    std::fs::File::from_raw_handle(read),
+                    std::fs::File::from_raw_handle(write),
                 )
             }
         };

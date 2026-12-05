@@ -1575,11 +1575,7 @@ fn forward_with_abort<P: std::io::Write + Send + 'static>(
         let stopped = stop_run();
         if !stopped {
             // SAFETY: `signal_abort` is a live event handle owned here.
-            let _ = unsafe {
-                windows::Win32::System::Threading::SetEvent(windows::Win32::Foundation::HANDLE(
-                    signal_abort.as_raw_handle(),
-                ))
-            };
+            let _ = unsafe { crate::windows::SetEvent(signal_abort.as_raw_handle()) };
         }
         stopped
     })?;
@@ -1672,26 +1668,26 @@ unsafe fn wait_for_exit_or_abort(
     abort_event: HANDLE,
     wait_ms: u32,
 ) -> Result<ExitWait, String> {
-    use windows::Win32::Foundation::{GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows::Win32::System::Threading::WaitForMultipleObjects;
+    use crate::windows::*;
 
-    let mut events = vec![windows::Win32::Foundation::HANDLE(exit_event)];
+    let mut events = vec![exit_event];
     if !abort_event.is_null() {
-        events.push(windows::Win32::Foundation::HANDLE(abort_event));
+        events.push(abort_event);
     }
-    let result = WaitForMultipleObjects(&events, false, wait_ms);
+    let result =
+        WaitForMultipleObjects(events.len() as u32, events.as_ptr(), false.into(), wait_ms);
     match result {
-        WAIT_OBJECT_0 => Ok(ExitWait::Exited),
-        WAIT_TIMEOUT => Ok(ExitWait::TimedOut),
-        _ if events.len() == 2 && result.0 == WAIT_OBJECT_0.0 + 1 => Ok(ExitWait::Aborted),
+        value if value == WAIT_OBJECT_0.0 as u32 => Ok(ExitWait::Exited),
+        value if value == WAIT_TIMEOUT as u32 => Ok(ExitWait::TimedOut),
+        _ if events.len() == 2 && result == WAIT_OBJECT_0.0 as u32 + 1 => Ok(ExitWait::Aborted),
 
         // The wait told us nothing about the process, so neither "exited" nor
         // "timed out" can be claimed.
         _ => Err(format!(
             "waiting on the WSLC process exit event failed: WaitForMultipleObjects returned \
              0x{:08X} (GetLastError 0x{:08X})",
-            result.0,
-            GetLastError().0
+            result,
+            GetLastError()
         )),
     }
 }
@@ -1701,17 +1697,17 @@ fn manual_reset_event() -> std::io::Result<std::os::windows::io::OwnedHandle> {
 
     // SAFETY: creates a new unnamed event.
     let event = unsafe {
-        windows::Win32::System::Threading::CreateEventW(
-            None,
-            true,
-            false,
-            windows::core::PCWSTR::null(),
-        )
+        crate::windows::check_handle(crate::windows::CreateEventW(
+            std::ptr::null_mut(),
+            true.into(),
+            false.into(),
+            windows_core::PCWSTR::null(),
+        ))
     }
     .map_err(std::io::Error::other)?;
 
     // SAFETY: `CreateEventW` returned a new handle that nothing else owns.
-    Ok(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(event.0) })
+    Ok(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(event) })
 }
 
 /// Signal a container's processes; `timeout_secs` is how long the SDK waits for
@@ -1761,12 +1757,12 @@ impl ContainerStopper {
         exit_event.is_some_and(|event| {
             // SAFETY: `event` is a live handle owned here.
             let result = unsafe {
-                windows::Win32::System::Threading::WaitForSingleObject(
-                    windows::Win32::Foundation::HANDLE(event.as_raw_handle()),
+                crate::windows::WaitForSingleObject(
+                    event.as_raw_handle(),
                     STOP_CONFIRM_TIMEOUT.as_millis() as u32,
                 )
             };
-            result == windows::Win32::Foundation::WAIT_OBJECT_0
+            result == crate::windows::WAIT_OBJECT_0.0 as u32
         })
     }
 }
@@ -1951,33 +1947,33 @@ impl StartedContainer {
     pub(crate) fn duplicate_exit_event(
         &self,
     ) -> Result<Option<std::os::windows::io::OwnedHandle>, String> {
+        use crate::windows::*;
         use std::os::windows::io::FromRawHandle;
-        use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
-        use windows::Win32::System::Threading::GetCurrentProcess;
 
         let event = self.exit_event().map_err(|error| error.error_message)?;
         if event.is_null() {
             return Ok(None);
         }
-        let mut copy = windows::Win32::Foundation::HANDLE::default();
+        let mut copy = crate::windows::HANDLE::default();
 
         // SAFETY: the SDK keeps the event valid while the process handle lives.
         unsafe {
             DuplicateHandle(
                 GetCurrentProcess(),
-                windows::Win32::Foundation::HANDLE(event),
+                event,
                 GetCurrentProcess(),
                 &mut copy,
                 0,
-                false,
-                DUPLICATE_SAME_ACCESS,
+                false.into(),
+                DUPLICATE_SAME_ACCESS as u32,
             )
+            .ok()
         }
         .map_err(|error| format!("duplicating the WSLC process exit event failed: {error}"))?;
 
         // SAFETY: `DuplicateHandle` returned a new handle that nothing else owns.
         Ok(Some(unsafe {
-            std::os::windows::io::OwnedHandle::from_raw_handle(copy.0)
+            std::os::windows::io::OwnedHandle::from_raw_handle(copy)
         }))
     }
 
@@ -2013,12 +2009,12 @@ impl StartedContainer {
             Ok(event) if !event.is_null() => {
                 // SAFETY: the SDK keeps the event valid while the process handle lives.
                 let result = unsafe {
-                    windows::Win32::System::Threading::WaitForSingleObject(
-                        windows::Win32::Foundation::HANDLE(event),
+                    crate::windows::WaitForSingleObject(
+                        event,
                         wait.as_millis().try_into().unwrap_or(u32::MAX),
                     )
                 };
-                result == windows::Win32::Foundation::WAIT_OBJECT_0
+                result == crate::windows::WAIT_OBJECT_0.0 as u32
             }
             _ => false,
         }
@@ -3151,12 +3147,7 @@ mod tests {
 
         let set = |event: &std::os::windows::io::OwnedHandle| {
             // SAFETY: `event` is a live event handle.
-            unsafe {
-                windows::Win32::System::Threading::SetEvent(windows::Win32::Foundation::HANDLE(
-                    event.as_raw_handle(),
-                ))
-            }
-            .unwrap();
+            unsafe { crate::windows::SetEvent(event.as_raw_handle()) }.unwrap();
         };
         let wait = |exit: &std::os::windows::io::OwnedHandle, abort: HANDLE| {
             // SAFETY: both handles are live events or null.

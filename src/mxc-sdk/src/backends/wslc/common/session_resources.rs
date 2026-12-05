@@ -183,7 +183,7 @@ pub(crate) unsafe fn list_networks(
             }
         })
         .collect();
-    windows::Win32::System::Com::CoTaskMemFree(Some(networks as *const std::ffi::c_void));
+    crate::windows::CoTaskMemFree(networks as *mut std::ffi::c_void);
     Ok(listed)
 }
 

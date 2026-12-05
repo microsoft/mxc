@@ -5,8 +5,6 @@ use super::*;
 use crate::core_modules::process_security_environment_policy_result::experimental_process_security_environment_policy_result as layout;
 use crate::mxc_common::policy_failures::{PolicyFailureDetail, MAX_RESULTS};
 use std::cell::{Cell, RefCell};
-use windows::Win32::Foundation::{E_FAIL, S_OK};
-use windows::Win32::System::Com::CoTaskMemAlloc;
 
 #[path = "policy_preparation_backend_tests.rs"]
 mod preparation;
@@ -136,7 +134,7 @@ unsafe extern "system" fn create(
         });
         if state.handle {
             // SAFETY: fake output storage is provided by the tested API.
-            unsafe { *output = HANDLE(0x1000usize as *mut c_void) };
+            unsafe { *output = 0x1000usize as *mut c_void };
         }
         state.status
     })
@@ -189,13 +187,10 @@ impl crate::process_container_common::base_container_runner::CaptureSessionFacto
 fn launch_fixed_fixture(
     launch: crate::process_container_common::base_container_runner::BaseProcessLaunch<'_>,
 ) -> windows_core::Result<()> {
-    use windows::Win32::System::Threading::{
-        CreateProcessW, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT, PROCESS_CREATION_FLAGS,
-        STARTUPINFOW,
-    };
+    use crate::windows::*;
     use windows_core::{PCWSTR, PWSTR};
-    assert_eq!(launch.startup.environment_for_test().0 as usize, 0x1000);
-    assert_ne!(launch.creation_flags.0 & CREATE_NO_WINDOW.0, 0);
+    assert_eq!(launch.startup.environment_for_test() as usize, 0x1000);
+    assert_ne!(launch.creation_flags & (CREATE_NO_WINDOW as u32), 0);
     assert_eq!(
         String::from_utf16(launch.command_line)
             .unwrap()
@@ -210,18 +205,19 @@ fn launch_fixed_fixture(
     unsafe {
         CreateProcessW(
             PCWSTR::null(),
-            Some(PWSTR(launch.command_line.as_mut_ptr())),
-            None,
-            None,
-            launch.inherit_handles,
-            PROCESS_CREATION_FLAGS(launch.creation_flags.0 & !EXTENDED_STARTUPINFO_PRESENT.0),
-            launch
-                .environment
-                .map(|block| block.as_ptr().cast::<c_void>()),
+            PWSTR(launch.command_line.as_mut_ptr()),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            launch.inherit_handles.into(),
+            launch.creation_flags & (!EXTENDED_STARTUPINFO_PRESENT as u32),
+            launch.environment.map_or(std::ptr::null_mut(), |block| {
+                block.as_ptr().cast_mut().cast::<c_void>()
+            }),
             PCWSTR(launch.working_directory.as_ptr()),
-            &startup,
+            std::ptr::from_ref(&startup).cast_mut(),
             launch.process_information,
         )
+        .ok()
     }
 }
 
@@ -233,8 +229,8 @@ fn merged_output_uses_independent_inheritable_handles_at_launch() {
         BaseContainerRunner, BaseProcessLaunch,
     };
     use crate::process_container_common::test_env::CaptureCapabilityGuard;
+    use crate::windows::*;
     use std::sync::Arc;
-    use windows::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
 
     fn launch(launch: BaseProcessLaunch<'_>) -> windows_core::Result<()> {
         let startup = &launch.startup.startup_info().StartupInfo;
@@ -242,8 +238,8 @@ fn merged_output_uses_independent_inheritable_handles_at_launch() {
         for handle in [startup.hStdOutput, startup.hStdError] {
             let mut flags = 0;
             // SAFETY: The runner owns both output handles throughout launch.
-            unsafe { GetHandleInformation(handle, &mut flags) }?;
-            assert_ne!(flags & HANDLE_FLAG_INHERIT.0, 0);
+            unsafe { GetHandleInformation(handle, &mut flags).ok() }?;
+            assert_ne!(flags & (HANDLE_FLAG_INHERIT as u32), 0);
         }
         launch_fixed_fixture(launch)
     }

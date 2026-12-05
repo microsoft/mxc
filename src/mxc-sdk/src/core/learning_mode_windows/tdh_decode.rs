@@ -12,11 +12,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use windows::core::GUID;
-use windows::Win32::System::Diagnostics::Etw::{
-    TdhGetEventInformation, EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL, EVENT_PROPERTY_INFO,
-    EVENT_RECORD, TRACE_EVENT_INFO,
-};
+use crate::windows::*;
+use windows_core::GUID;
 
 use crate::learning_mode_windows::extractors::DecodedEventParts;
 
@@ -344,14 +341,22 @@ fn map_property_decode_error(
 fn schema_event_name(info_buf: &[u8], info: &TRACE_EVENT_INFO) -> Option<String> {
     // SAFETY: `info` points into the TDH buffer and this union member is the
     // event-name offset for the decoding sources used by these providers.
-    let event_name_offset = unsafe { info.Anonymous1.EventNameOffset };
+    let event_name_offset = unsafe { info.Anonymous.EventNameOffset };
     wide_str_at(info_buf, event_name_offset).or_else(|| wide_str_at(info_buf, info.TaskNameOffset))
 }
 
 unsafe fn load_event_schema(event_record: *mut EVENT_RECORD) -> Result<TdhInfoBuffer, DecodeError> {
     let mut buf_size: u32 = 0;
     // First call: discover required buffer size. ERROR_INSUFFICIENT_BUFFER = 122.
-    let status = unsafe { TdhGetEventInformation(event_record, None, None, &mut buf_size) };
+    let status = unsafe {
+        TdhGetEventInformation(
+            event_record,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut buf_size,
+        )
+    };
     match status {
         122 => {}
         1168 => return Err(DecodeError::SchemaNotFound),
@@ -364,8 +369,15 @@ unsafe fn load_event_schema(event_record: *mut EVENT_RECORD) -> Result<TdhInfoBu
 
     let mut buffer = TdhInfoBuffer::new(buf_size as usize);
     let info_ptr = buffer.as_mut_ptr();
-    let status =
-        unsafe { TdhGetEventInformation(event_record, None, Some(info_ptr), &mut buf_size) };
+    let status = unsafe {
+        TdhGetEventInformation(
+            event_record,
+            0,
+            std::ptr::null_mut(),
+            info_ptr,
+            &mut buf_size,
+        )
+    };
     if status != 0 {
         return Err(DecodeError::Schema(format!(
             "TdhGetEventInformation(data) failed with Win32 error {status}"
@@ -389,7 +401,7 @@ unsafe fn has_trace_logging_schema(event_record: &EVENT_RECORD) -> bool {
     };
     items
         .iter()
-        .any(|item| u32::from(item.ExtType) == EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL)
+        .any(|item| u32::from(item.ExtType) == EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL as u32)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,7 +591,7 @@ fn decode_property(
     let prop_info = event_property_info(context.info, index);
     let prop_name = wide_str_at(context.info_buf, prop_info.NameOffset)
         .unwrap_or_else(|| format!("prop{index}"));
-    let flags = prop_info.Flags.0;
+    let flags = prop_info.Flags;
     let count = resolve_property_count(prop_info, flags, numeric_values, index)?;
     if count > MAX_PROPERTY_ELEMENTS {
         return Err(PropertyDecodeError::limit(format!(
@@ -588,8 +600,8 @@ fn decode_property(
     }
 
     if flags & PROPERTY_STRUCT != 0 {
-        let start_index = unsafe { prop_info.Anonymous1.structType.StructStartIndex } as usize;
-        let member_count = unsafe { prop_info.Anonymous1.structType.NumOfStructMembers } as usize;
+        let start_index = unsafe { prop_info.Anonymous.structType.StructStartIndex } as usize;
+        let member_count = unsafe { prop_info.Anonymous.structType.NumOfStructMembers } as usize;
         let end_index = start_index.checked_add(member_count).ok_or_else(|| {
             PropertyDecodeError::schema(format!(
                 "property '{prop_name}' struct member range overflows"
@@ -623,7 +635,7 @@ fn decode_property(
         return Ok(());
     }
 
-    let in_type = unsafe { prop_info.Anonymous1.nonStructType.InType };
+    let in_type = unsafe { prop_info.Anonymous.nonStructType.InType };
     let declared_length = if flags & PROPERTY_PARAM_LENGTH != 0 {
         let length_index = unsafe { prop_info.Anonymous3.lengthPropertyIndex } as usize;
         resolved_metadata(numeric_values, length_index, "length", index)?
@@ -1077,7 +1089,7 @@ mod tests {
         for (index, ((_, in_type, length), offset)) in definitions.iter().zip(offsets).enumerate() {
             let property = unsafe { &mut *properties.add(index) };
             property.NameOffset = offset as u32;
-            property.Anonymous1.nonStructType.InType = *in_type;
+            property.Anonymous.nonStructType.InType = *in_type;
             property.Anonymous2.count = 1;
             property.Anonymous3.length = *length;
         }
@@ -1278,14 +1290,14 @@ mod tests {
             std::ptr::addr_of_mut!(info.EventPropertyInfoArray) as *mut EVENT_PROPERTY_INFO;
         unsafe {
             (*properties).NameOffset = struct_name_offset as u32;
-            (*properties).Flags.0 = PROPERTY_STRUCT;
-            (*properties).Anonymous1.structType.StructStartIndex = 1;
-            (*properties).Anonymous1.structType.NumOfStructMembers = 1;
+            (*properties).Flags = PROPERTY_STRUCT;
+            (*properties).Anonymous.structType.StructStartIndex = 1;
+            (*properties).Anonymous.structType.NumOfStructMembers = 1;
             (*properties).Anonymous2.count = 1;
 
             let child = properties.add(1);
             (*child).NameOffset = child_name_offset as u32;
-            (*child).Anonymous1.nonStructType.InType = TDH_INTYPE_UINT32;
+            (*child).Anonymous.nonStructType.InType = TDH_INTYPE_UINT32;
             (*child).Anonymous2.count = 1;
             (*child).Anonymous3.length = 4;
         }
@@ -1409,9 +1421,9 @@ mod tests {
             std::ptr::addr_of_mut!(info.EventPropertyInfoArray) as *mut EVENT_PROPERTY_INFO;
         unsafe {
             (*property).NameOffset = name_offset as u32;
-            (*property).Flags.0 = PROPERTY_STRUCT;
-            (*property).Anonymous1.structType.StructStartIndex = 1;
-            (*property).Anonymous1.structType.NumOfStructMembers = 1;
+            (*property).Flags = PROPERTY_STRUCT;
+            (*property).Anonymous.structType.StructStartIndex = 1;
+            (*property).Anonymous.structType.NumOfStructMembers = 1;
             (*property).Anonymous2.count = 1;
         }
 
@@ -1433,9 +1445,9 @@ mod tests {
             std::ptr::addr_of_mut!(info.EventPropertyInfoArray) as *mut EVENT_PROPERTY_INFO;
         unsafe {
             (*property).NameOffset = name_offset as u32;
-            (*property).Flags.0 = PROPERTY_STRUCT;
-            (*property).Anonymous1.structType.StructStartIndex = 0;
-            (*property).Anonymous1.structType.NumOfStructMembers = 0;
+            (*property).Flags = PROPERTY_STRUCT;
+            (*property).Anonymous.structType.StructStartIndex = 0;
+            (*property).Anonymous.structType.NumOfStructMembers = 0;
             (*property).Anonymous2.count = 4096;
         }
 
@@ -1457,9 +1469,9 @@ mod tests {
             std::ptr::addr_of_mut!(info.EventPropertyInfoArray) as *mut EVENT_PROPERTY_INFO;
         unsafe {
             (*property).NameOffset = name_offset as u32;
-            (*property).Flags.0 = PROPERTY_STRUCT;
-            (*property).Anonymous1.structType.StructStartIndex = 0;
-            (*property).Anonymous1.structType.NumOfStructMembers = 1;
+            (*property).Flags = PROPERTY_STRUCT;
+            (*property).Anonymous.structType.StructStartIndex = 0;
+            (*property).Anonymous.structType.NumOfStructMembers = 1;
             (*property).Anonymous2.count = 1;
         }
 
@@ -1502,7 +1514,7 @@ mod tests {
             std::ptr::addr_of_mut!(info.EventPropertyInfoArray) as *mut EVENT_PROPERTY_INFO;
         unsafe {
             (*property).NameOffset = name_offset as u32;
-            (*property).Anonymous1.nonStructType.InType = TDH_INTYPE_UINT8;
+            (*property).Anonymous.nonStructType.InType = TDH_INTYPE_UINT8;
             (*property).Anonymous2.count = 1;
             (*property).Anonymous3.length = 1;
         }
@@ -1677,7 +1689,7 @@ mod tests {
         ));
 
         let metadata = [0_u8; 4];
-        let mut item = windows::Win32::System::Diagnostics::Etw::EVENT_HEADER_EXTENDED_DATA_ITEM {
+        let mut item = crate::windows::EVENT_HEADER_EXTENDED_DATA_ITEM {
             ExtType: EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL as u16,
             DataSize: metadata.len() as u16,
             DataPtr: metadata.as_ptr() as u64,

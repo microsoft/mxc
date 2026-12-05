@@ -37,11 +37,8 @@ use crate::learning_mode_core::{
     VerboseLoggingProvider, VerboseLoggingSignature, VerboseLoggingSummary,
     MAX_VERBOSE_LOGGING_GROUPS, MAX_VERBOSE_LOGGING_SIGNATURE_BYTES,
 };
-use windows::core::PWSTR;
-use windows::Win32::System::Diagnostics::Etw::{
-    CloseTrace, OpenTraceW, ProcessTrace, EVENT_RECORD, EVENT_TRACE_LOGFILEW,
-    PROCESS_TRACE_MODE_EVENT_RECORD,
-};
+use crate::windows::*;
+use windows_core::PWSTR;
 
 use crate::learning_mode_windows::extractors::{
     extract_denial, is_learning_mode_event, is_process_scoped_event, DecodedEventParts, RawDenial,
@@ -400,7 +397,7 @@ impl<'visitor> Accumulator<'visitor> {
     /// Handles a TDH decode failure for one event.
     fn record_event_decode_error(
         &mut self,
-        provider: windows::core::GUID,
+        provider: windows_core::GUID,
         event_id: u16,
         pid: u32,
         error: tdh_decode::DecodeError,
@@ -669,7 +666,7 @@ fn process_trace_file(
 
     let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { core::mem::zeroed() };
     logfile.LogFileName = PWSTR(name_wide.as_mut_ptr());
-    logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD;
+    logfile.Anonymous.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD as u32;
     logfile.BufferCallback = Some(trace_buffer_callback);
     logfile.Anonymous2.EventRecordCallback = Some(event_record_callback);
     logfile.Context = std::ptr::from_mut(accumulator).cast();
@@ -678,7 +675,7 @@ fn process_trace_file(
     // callback pointer is valid and the Context points at a live stack
     // value that outlives the ProcessTrace call below.
     let handle = unsafe { OpenTraceW(&mut logfile) };
-    if handle.Value == INVALID_PROCESSTRACE_HANDLE {
+    if handle == INVALID_PROCESSTRACE_HANDLE {
         let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1) as u32;
         return Err(AnalyzeError::Decode(format!(
             "OpenTraceW failed for '{}': Win32 error {code}",
@@ -690,7 +687,14 @@ fn process_trace_file(
     // SAFETY: `handles` is valid for the call. In file mode ProcessTrace
     // processes all buffered events (invoking our callback synchronously
     // on this thread) and returns at end-of-file.
-    let status = unsafe { ProcessTrace(&handles, None, None) };
+    let status = unsafe {
+        ProcessTrace(
+            handles.as_ptr(),
+            handles.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
 
     // SAFETY: closing the consumer handle we opened above. Idempotent.
     unsafe {
@@ -704,13 +708,13 @@ fn process_trace_file(
     // ERROR_SUCCESS (0) is end-of-file. ERROR_CANCELLED (1223) is expected
     // when our buffer callback stops after a processing bound or fatal error.
     if !process_trace_succeeded(
-        status.0,
+        status,
         accumulator.stop_requested || accumulator.decode_error.is_some(),
     ) {
         return Err(AnalyzeError::Decode(format!(
             "ProcessTrace failed for '{}': Win32 error {}",
             source_path.display(),
-            status.0
+            status
         )));
     }
 
@@ -798,7 +802,7 @@ unsafe fn process_event_record(event_record: *mut EVENT_RECORD, acc: &mut Accumu
             // (not aggregated as an excluded Learning Mode outcome).
             return;
         }
-        let Some(filetime) = normalized_filetime(header.TimeStamp, acc) else {
+        let Some(filetime) = normalized_filetime(unsafe { header.TimeStamp.QuadPart }, acc) else {
             return;
         };
         analyze_filetime = Some(filetime);
@@ -1020,7 +1024,7 @@ mod tests {
 
     #[test]
     fn network_decision_is_retained_in_native_analysis() {
-        let provider = windows::core::GUID::from_u128(0x301ec03d_2951_5efb_6d99_59c64628bbfc);
+        let provider = windows_core::GUID::from_u128(0x301ec03d_2951_5efb_6d99_59c64628bbfc);
         assert!(is_learning_mode_event(provider, 1));
         for event_id in [0, 2, 14, 28] {
             assert!(!is_learning_mode_event(provider, event_id));
@@ -1067,7 +1071,7 @@ mod tests {
         record.EventHeader.ProviderId = provider;
         record.EventHeader.EventDescriptor.Id = 1;
         record.EventHeader.ProcessId = SCOPED_PID;
-        record.EventHeader.TimeStamp = SCOPED_EVENT_FILETIME as i64;
+        record.EventHeader.TimeStamp.QuadPart = SCOPED_EVENT_FILETIME as i64;
         let payload = 100u32.to_le_bytes();
         record.UserData = payload.as_ptr().cast_mut().cast();
         record.UserDataLength = payload.len() as u16;
@@ -1090,7 +1094,7 @@ mod tests {
     fn network_decode_failure_does_not_attribute_the_broker_pid() {
         let mut accumulator = Accumulator::analyze();
         accumulator.record_event_decode_error(
-            windows::core::GUID::from_u128(0x301ec03d_2951_5efb_6d99_59c64628bbfc),
+            windows_core::GUID::from_u128(0x301ec03d_2951_5efb_6d99_59c64628bbfc),
             1,
             SCOPED_PID,
             tdh_decode::DecodeError::event(
@@ -1125,9 +1129,9 @@ mod tests {
             (kernel, 4907, true),
             (privacy, 28, true),
             (kernel, 999, true),
-            (windows::core::GUID::from_u128(1), 14, false),
+            (windows_core::GUID::from_u128(1), 14, false),
             (
-                windows::core::GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c),
+                windows_core::GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c),
                 0,
                 false,
             ),
@@ -1137,7 +1141,7 @@ mod tests {
             record.EventHeader.ProviderId = provider;
             record.EventHeader.EventDescriptor.Id = event_id;
             record.EventHeader.ProcessId = SCOPED_PID;
-            record.EventHeader.TimeStamp = SCOPED_EVENT_FILETIME as i64;
+            record.EventHeader.TimeStamp.QuadPart = SCOPED_EVENT_FILETIME as i64;
             let payload = SCOPED_PID.to_le_bytes();
             record.UserData = payload.as_ptr().cast_mut().cast();
             record.UserDataLength = payload.len() as u16;
@@ -1167,7 +1171,7 @@ mod tests {
         let mut accumulator = Accumulator::raw(&mut visitor);
         let mut record = EVENT_RECORD::default();
         record.EventHeader.ProviderId =
-            windows::core::GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518);
+            windows_core::GUID::from_u128(0x2cb15d1d_5fc1_11d2_abe1_00a0c911f518);
         accumulator
             .schema_cache
             .insert_test_schema(&record, &["FutureValue"]);
@@ -1246,7 +1250,7 @@ mod tests {
                 record.EventHeader.EventDescriptor.Id = event_id;
                 record.EventHeader.EventDescriptor.Version = u8::MAX;
                 record.EventHeader.ProcessId = 42;
-                record.EventHeader.TimeStamp = time;
+                record.EventHeader.TimeStamp.QuadPart = time;
                 record.UserData = payload.as_ptr().cast_mut().cast();
                 record.UserDataLength = payload.len() as u16;
                 if let Some(names) = &names {
@@ -1386,7 +1390,7 @@ mod tests {
                 28,
                 true,
             ),
-            (windows::core::GUID::from_u128(1), 28, false),
+            (windows_core::GUID::from_u128(1), 28, false),
         ] {
             let mut accumulator = Accumulator::analyze();
             let mut record = EVENT_RECORD::default();
@@ -1394,7 +1398,7 @@ mod tests {
             record.EventHeader.EventDescriptor.Id = event_id;
             record.EventHeader.EventDescriptor.Version = u8::MAX;
             record.EventHeader.ProcessId = 9000;
-            record.EventHeader.TimeStamp = 150;
+            record.EventHeader.TimeStamp.QuadPart = 150;
             if incomplete {
                 for id in 0..4096 {
                     let mut cached = EVENT_RECORD::default();
@@ -1447,7 +1451,7 @@ mod tests {
             |_: &DecodedEventParts| -> std::io::Result<()> { panic!("simulated visitor panic") };
         let mut accumulator = Accumulator::raw(&mut visitor);
         let parts = DecodedEventParts {
-            provider: windows::core::GUID::from_u128(0),
+            provider: windows_core::GUID::from_u128(0),
             event_name: None,
             event_id: 1,
             props: Vec::new(),
@@ -1490,7 +1494,7 @@ mod tests {
         let mut visitor = |_: &DecodedEventParts| Ok(());
         let mut accumulator = Accumulator::raw(&mut visitor);
         accumulator.record_event_decode_error(
-            windows::core::GUID::from_u128(1),
+            windows_core::GUID::from_u128(1),
             14,
             1,
             tdh_decode::DecodeError::event(
@@ -1548,7 +1552,7 @@ mod tests {
             ),
             (kernel, 999, true, false),
             (privacy, 28, true, false),
-            (windows::core::GUID::from_u128(1), 14, false, false),
+            (windows_core::GUID::from_u128(1), 14, false, false),
         ] {
             let mut accumulator = Accumulator::analyze();
             accumulator.record_event_decode_error(
@@ -1857,7 +1861,7 @@ mod tests {
     // needs the provider manifests registered on the machine.
 
     fn event_with_provider(
-        provider: windows::core::GUID,
+        provider: windows_core::GUID,
         event_id: u16,
         pid: u32,
         filetime: u64,
@@ -2836,7 +2840,7 @@ mod tests {
     #[test]
     fn unknown_provider_is_ignored_even_with_a_learning_mode_event_id() {
         let events = vec![event_with_provider(
-            windows::core::GUID::from_u128(0xdead_beef),
+            windows_core::GUID::from_u128(0xdead_beef),
             14,
             1,
             1,

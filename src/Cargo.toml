@@ -10,6 +10,7 @@ members = [
     "tools/mxc_darwin",
     "tools/mxc_diagnostic_console",
     "tools/mxc_schema_gen",
+    "tools/mxc_windows_bindgen",
     "tools/wslc_gateway",
     "tools/wxc",
 ]
@@ -72,37 +73,10 @@ unicode-general-category = "1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 widestring = "1"
-windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_Networking_WinSock",
-    "Win32_NetworkManagement_WindowsFirewall",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_Security_Credentials",
-    "Win32_Security_Isolation",
-    "Win32_Storage_FileSystem",
-    "Win32_System_Com",
-    "Win32_System_Console",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_Diagnostics_Etw",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Environment",
-    "Win32_System_IO",
-    "Win32_System_JobObjects",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_Ole",
-    "Win32_System_Pipes",
-    "Win32_System_ProcessStatus",
-    "Win32_System_Registry",
-    "Win32_System_SystemInformation",
-    "Win32_System_SystemServices",
-    "Win32_System_Threading",
-    "Win32_System_Time",
-    "Win32_System_Variant",
-    "Win32_System_WindowsProgramming",
-    "Win32_UI_Shell",
-] }
-windows-core = "0.62"
+windows-core = "0.101"
+windows-collections = "0.101"
+windows-future = "0.101"
+windows-bindgen = "=0.102.0"
+windows-default = "=0.102.1"
 winreg = "0.55"
 winresource = { version = "0.1.31", default-features = false }

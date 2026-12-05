@@ -6,6 +6,11 @@
 use aci_edge_sandboxes::agent::{AgentBackend, BundledAgent};
 use aci_edge_sandboxes::ErrorCode;
 
+// Only signature verification uses these build-script bindings here.
+#[allow(dead_code)]
+#[path = "../../build/windows/mod.rs"]
+mod windows;
+
 #[path = "../../build/verify_nvx_runtime_signatures.rs"]
 mod verify_nvx_runtime_signatures;
 use verify_nvx_runtime_signatures::signature_verification;

@@ -1348,14 +1348,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn atomic_write_protects_parent_directory() {
+        use crate::windows::*;
         use std::os::windows::ffi::OsStrExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
-        use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
-        use windows::Win32::Security::{
-            GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-            SE_DACL_PROTECTED,
-        };
+        use windows_core::PCWSTR;
 
         let dir = tempfile::tempdir().unwrap();
         // A nested parent that `atomic_write_json` must create + secure itself,
@@ -1375,22 +1370,25 @@ mod tests {
             GetNamedSecurityInfoW(
                 PCWSTR(wide.as_ptr()),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                None,
-                None,
+                DACL_SECURITY_INFORMATION as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 &mut sd,
             )
         };
-        assert_eq!(rc, ERROR_SUCCESS, "GetNamedSecurityInfoW failed: {rc:?}");
+        assert_eq!(
+            rc, ERROR_SUCCESS as u32,
+            "GetNamedSecurityInfoW failed: {rc:?}"
+        );
 
         let mut control = 0u16;
         let mut revision = 0u32;
-        let got = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) };
-        let protected = (control & SE_DACL_PROTECTED.0) != 0;
+        let got = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision).ok() };
+        let protected = (control & (SE_DACL_PROTECTED as u16)) != 0;
         unsafe {
-            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            let _ = LocalFree(sd);
         }
         got.expect("GetSecurityDescriptorControl");
         assert!(

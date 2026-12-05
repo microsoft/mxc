@@ -95,6 +95,12 @@ jobs:
       - name: Check PSEC generated contract (provenance + drift)
         run: node scripts/versioning/check-psec-codegen.js
 
+      - name: Check generated Windows bindings
+        working-directory: src
+        run: |
+          cargo test --locked -p mxc_windows_bindgen generate_bindings
+          git diff --exit-code -- mxc-sdk/src/windows/bindings.rs mxc-sdk/build/windows/bindings.rs mxc-sdk/src/backends/isolation_session/bindings/bindings.rs testing/wxc_test_proxy/src/windows/bindings.rs
+
       - name: Check telemetry policy binding parity
         run: node scripts/check-telemetry-policy-parity.js
 

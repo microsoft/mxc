@@ -367,7 +367,7 @@ mod tests {
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;
-                command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+                command.creation_flags(crate::windows::CREATE_NO_WINDOW as u32);
             }
             let output = command.output().unwrap();
             assert_eq!(

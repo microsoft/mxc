@@ -1459,20 +1459,9 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
     #[ignore = "VM: requires separately built wxc-exec.exe, WHP and exact signed official bundle"]
     fn signed_bundle_executor_console_interrupt() {
         use mxc_sdk::mxc_common::process_util::OwnedHandle;
+        use mxc_sdk::windows::*;
         use std::os::windows::process::CommandExt;
         use std::time::Duration;
-        use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows::Win32::System::Console::{
-            GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_C_EVENT,
-        };
-        use windows::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
-        };
-        use windows::Win32::System::Threading::{
-            OpenProcess, TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE,
-            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        };
 
         const CHILD_ENV: &str = "MXC_NVX_CONSOLE_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
@@ -1485,7 +1474,7 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
                         "--ignored",
                         "--nocapture",
                     ])
-                    .creation_flags(CREATE_NEW_CONSOLE.0)
+                    .creation_flags(CREATE_NEW_CONSOLE as u32)
                     .env(CHILD_ENV, phase)
                     .output()
                     .expect("isolated console helper");
@@ -1502,12 +1491,12 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
             return;
         }
 
-        unsafe extern "system" fn helper_handler(event: u32) -> windows::core::BOOL {
-            windows::core::BOOL(i32::from(event == CTRL_C_EVENT))
+        unsafe extern "system" fn helper_handler(event: u32) -> windows_core::BOOL {
+            windows_core::BOOL(i32::from(event == CTRL_C_EVENT as u32))
         }
         // An inherited ignore-Ctrl-C flag also propagates to the executor.
-        unsafe { SetConsoleCtrlHandler(None, false) }.expect("enable child Ctrl-C delivery");
-        unsafe { SetConsoleCtrlHandler(Some(helper_handler), true) }
+        unsafe { SetConsoleCtrlHandler(None, false.into()) }.expect("enable child Ctrl-C delivery");
+        unsafe { SetConsoleCtrlHandler(Some(helper_handler), true.into()) }
             .expect("helper control handler");
 
         struct ExecutorGuard {
@@ -1528,10 +1517,11 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
                     }
                 }
                 if let Some(vmm) = &self.vmm {
-                    if unsafe { WaitForSingleObject(vmm.get(), 0) } == WAIT_TIMEOUT {
-                        if let Err(error) = unsafe { TerminateProcess(vmm.get(), 1) } {
+                    if unsafe { WaitForSingleObject(vmm.get(), 0) } == WAIT_TIMEOUT as u32 {
+                        if let Err(error) = unsafe { TerminateProcess(vmm.get(), 1).ok() } {
                             eprintln!("failed-test owned VMM cleanup failed: {error}");
-                        } else if unsafe { WaitForSingleObject(vmm.get(), 30_000) } != WAIT_OBJECT_0
+                        } else if unsafe { WaitForSingleObject(vmm.get(), 30_000) }
+                            != WAIT_OBJECT_0.0 as u32
                         {
                             eprintln!("failed-test owned VMM cleanup did not complete");
                         }
@@ -1542,7 +1532,7 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
 
         fn owned_vmms(pid: u32) -> Vec<OwnedHandle> {
             let snapshot = OwnedHandle::new(
-                unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+                unsafe { check_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0)) }
                     .expect("process snapshot"),
             );
             let mut entry = PROCESSENTRY32W {
@@ -1550,11 +1540,17 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
                 ..Default::default()
             };
             let mut vmms = Vec::new();
-            let mut next = unsafe { Process32FirstW(snapshot.get(), &mut entry) };
+            let mut next = unsafe { Process32FirstW(snapshot.get(), &mut entry).ok() };
             loop {
                 match next {
                     Ok(()) => {}
-                    Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return vmms,
+                    Err(error)
+                        if error.code()
+                            == windows_core::WIN32_ERROR(ERROR_NO_MORE_FILES as u32)
+                                .to_hresult() =>
+                    {
+                        return vmms
+                    }
                     Err(error) => panic!("process enumeration failed: {error}"),
                 }
                 let end = entry
@@ -1566,16 +1562,16 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
                 if entry.th32ParentProcessID == pid && name.eq_ignore_ascii_case("openvmm.exe") {
                     // A template capture's VM can exit before it is opened.
                     if let Ok(handle) = unsafe {
-                        OpenProcess(
-                            PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
-                            false,
+                        check_handle(OpenProcess(
+                            (SYNCHRONIZE | PROCESS_TERMINATE) as u32,
+                            false.into(),
                             entry.th32ProcessID,
-                        )
+                        ))
                     } {
                         vmms.push(OwnedHandle::new(handle));
                     }
                 }
-                next = unsafe { Process32NextW(snapshot.get(), &mut entry) };
+                next = unsafe { Process32NextW(snapshot.get(), &mut entry).ok() };
             }
         }
 
@@ -1658,7 +1654,7 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
             std::thread::sleep(Duration::from_millis(20));
         }
         let interrupted = Instant::now();
-        unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }.expect("real Ctrl-C delivery");
+        unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT as u32, 0) }.expect("real Ctrl-C delivery");
         let exit = loop {
             if let Some(exit) = guard.child.try_wait().expect("cancelled executor status") {
                 break exit;
@@ -1676,13 +1672,13 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
         );
         assert_eq!(
             unsafe { WaitForSingleObject(guard.vmm.as_ref().expect("owned VM").get(), 0) },
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0.0 as u32,
             "owned OpenVMM is still running",
         );
         for vmm in owned_vmms(guard.child.id()) {
             assert_eq!(
                 unsafe { WaitForSingleObject(vmm.get(), 0) },
-                WAIT_OBJECT_0,
+                WAIT_OBJECT_0.0 as u32,
                 "an OpenVMM that the executor started is still running",
             );
         }
@@ -1713,7 +1709,7 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
         } else {
             assert!(log.contains("mxc.SandboxTornDown"), "{log}");
         }
-        unsafe { SetConsoleCtrlHandler(Some(helper_handler), false) }
+        unsafe { SetConsoleCtrlHandler(Some(helper_handler), false.into()) }
             .expect("remove helper handler");
     }
 

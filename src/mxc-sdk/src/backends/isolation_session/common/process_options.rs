@@ -172,7 +172,7 @@ pub(super) fn build_iso_process_options(
 
     if !options.working_directory.is_empty() {
         proc_options
-            .SetWorkingDirectory(&HSTRING::from(&options.working_directory))
+            .SetWorkingDirectory(&options.working_directory)
             .map_err(|e| transport_err(op::OPTIONS_WORKING_DIR, "set failed", &e))?;
     }
 

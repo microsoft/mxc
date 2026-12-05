@@ -40,14 +40,7 @@ use crate::mxc_common::models::{FailurePhase, ScriptResponse};
 use crate::mxc_common::mxc_error::{ApiFailure, MxcError};
 use crate::mxc_common::policy_failures::{PolicyFailureResult, PolicyFailures};
 use crate::mxc_common::string_util;
-use windows::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, HANDLE, HMODULE};
-use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
-};
-use windows::Win32::System::Threading::{
-    DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTUPINFOEXW, STARTUPINFOW,
-};
+use crate::windows::*;
 use windows_core::{HRESULT, PCSTR, PCWSTR};
 
 use crate::learning_mode_windows::LearningModeError;
@@ -180,7 +173,7 @@ impl CreationError {
             );
             if *function == "CreateProcessSecurityEnvironment"
                 && *code
-                    == windows::Win32::Foundation::ERROR_ACCESS_DISABLED_BY_POLICY
+                    == WIN32_ERROR(crate::windows::ERROR_ACCESS_DISABLED_BY_POLICY as u32)
                         .to_hresult()
                         .0
             {
@@ -271,14 +264,14 @@ impl ProcessSecurityEnvironment {
     }
 
     fn close_inner(&mut self) {
-        if self.handle.0.is_null() {
+        if self.handle.is_null() {
             return;
         }
 
         // SAFETY: `close` was resolved from `processmodel.dll`; `self.handle`
         // came from a successful create call and remains owned by this wrapper.
         unsafe { (self.close)(self.handle) };
-        self.handle = HANDLE(ptr::null_mut());
+        self.handle = ptr::null_mut();
     }
 }
 
@@ -314,10 +307,18 @@ impl SecurityEnvironmentStartupInfo {
         // SAFETY: the documented sizing call uses a null list and writes only
         // the required byte count.
         let sizing_result = unsafe {
-            InitializeProcThreadAttributeList(None, attribute_count, None, &mut byte_count)
+            InitializeProcThreadAttributeList(
+                std::ptr::null_mut(),
+                attribute_count,
+                0,
+                &mut byte_count,
+            )
         };
         let sizing_error = last_error();
-        if sizing_result.is_ok() || sizing_error != ERROR_INSUFFICIENT_BUFFER.0 || byte_count == 0 {
+        if sizing_result.as_bool()
+            || sizing_error != ERROR_INSUFFICIENT_BUFFER as u32
+            || byte_count == 0
+        {
             return Err(LearningModeError::ApiCall {
                 function: "InitializeProcThreadAttributeList(size)",
                 code: sizing_error,
@@ -326,17 +327,15 @@ impl SecurityEnvironmentStartupInfo {
 
         let word_count = byte_count.div_ceil(std::mem::size_of::<usize>());
         let mut storage = vec![0usize; word_count];
-        let attribute_list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+        let attribute_list = storage
+            .as_mut_ptr()
+            .cast::<crate::windows::_PROC_THREAD_ATTRIBUTE_LIST>();
 
         // SAFETY: `storage` is aligned for pointers, has at least
         // `byte_count` writable bytes, and remains owned by the returned value.
         unsafe {
-            InitializeProcThreadAttributeList(
-                Some(attribute_list),
-                attribute_count,
-                None,
-                &mut byte_count,
-            )
+            InitializeProcThreadAttributeList(attribute_list, attribute_count, 0, &mut byte_count)
+                .ok()
         }
         .map_err(|_| LearningModeError::ApiCall {
             function: "InitializeProcThreadAttributeList",
@@ -357,11 +356,12 @@ impl SecurityEnvironmentStartupInfo {
                     attribute_list,
                     0,
                     PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT,
-                    Some((&raw const *environment_value).cast()),
+                    (&raw const *environment_value).cast_mut().cast(),
                     std::mem::size_of::<HANDLE>(),
-                    None,
-                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
                 )
+                .ok()
             }
         };
         if update_environment().is_err() {
@@ -376,18 +376,18 @@ impl SecurityEnvironmentStartupInfo {
 
         let inherited_handles = inherited_handles.to_vec();
         if !inherited_handles.is_empty()
-            && unsafe {
+            && !unsafe {
                 UpdateProcThreadAttribute(
                     attribute_list,
                     0,
                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                    Some(inherited_handles.as_ptr().cast()),
+                    inherited_handles.as_ptr().cast_mut().cast(),
                     std::mem::size_of_val(inherited_handles.as_slice()),
-                    None,
-                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
                 )
             }
-            .is_err()
+            .as_bool()
         {
             let code = last_error();
             // SAFETY: balances the successful initialization above.
@@ -401,7 +401,7 @@ impl SecurityEnvironmentStartupInfo {
         startup_info.cb = u32::try_from(std::mem::size_of::<STARTUPINFOEXW>()).map_err(|_| {
             LearningModeError::ApiCall {
                 function: "STARTUPINFOEXW size",
-                code: windows::Win32::Foundation::ERROR_INVALID_PARAMETER.0,
+                code: crate::windows::ERROR_INVALID_PARAMETER as u32,
             }
         })?;
         let startup_info = STARTUPINFOEXW {
@@ -445,7 +445,7 @@ impl std::fmt::Debug for SecurityEnvironmentStartupInfo {
 
 impl Drop for SecurityEnvironmentStartupInfo {
     fn drop(&mut self) {
-        if !self.attribute_list.is_invalid() {
+        if !self.attribute_list.is_null() {
             // SAFETY: the list was successfully initialized and has not been
             // deleted yet.
             unsafe { DeleteProcThreadAttributeList(self.attribute_list) };
@@ -556,8 +556,12 @@ impl SecurityEnvironmentApi {
         // resident). Each resolved pointer is transmuted to a signature matching the C
         // declaration of the corresponding export exactly.
         unsafe {
-            let hmodule = LoadLibraryExW(PCWSTR(dll.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-                .map_err(|e| LearningModeError::DllLoad(e.to_string()))?;
+            let hmodule = check_handle(LoadLibraryExW(
+                PCWSTR(dll.as_ptr()),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32 as u32,
+            ))
+            .map_err(|e| LearningModeError::DllLoad(e.to_string()))?;
 
             let create_proc = resolve_any(hmodule, CREATE_NAMES)?;
             let query_support_proc = resolve_any(hmodule, QUERY_SUPPORT_NAMES)?;
@@ -742,11 +746,11 @@ impl SecurityEnvironmentApi {
             LearningModeError,
         >,
     ) -> Result<ProcessSecurityEnvironment, CreationError> {
-        let mut env = HANDLE(ptr::null_mut());
+        let mut env = ptr::null_mut();
         let spec_len = u32::try_from(sandbox_specification.len()).map_err(|_| {
             LearningModeError::HResultCall {
                 function: "CreateProcessSecurityEnvironment",
-                code: windows::Win32::Foundation::E_INVALIDARG.0,
+                code: crate::windows::E_INVALIDARG.0,
             }
         })?;
 
@@ -762,7 +766,7 @@ impl SecurityEnvironmentApi {
                 &mut env,
             )
         };
-        let environment = (!env.0.is_null()).then_some(ProcessSecurityEnvironment {
+        let environment = (!env.is_null()).then_some(ProcessSecurityEnvironment {
             handle: env,
             close: self.close,
         });
@@ -771,7 +775,7 @@ impl SecurityEnvironmentApi {
                 function: "CreateProcessSecurityEnvironment",
                 code: result.0,
             });
-            if result == windows::Win32::Foundation::ERROR_ACCESS_DISABLED_BY_POLICY.to_hresult() {
+            if result == WIN32_ERROR(ERROR_ACCESS_DISABLED_BY_POLICY as u32).to_hresult() {
                 match get_last_policy_result {
                     Ok(Some(get_result)) => {
                         // The snapshot belongs to this native thread. Retrieve it before
@@ -797,7 +801,7 @@ impl SecurityEnvironmentApi {
         environment.ok_or_else(|| {
             CreationError::from(LearningModeError::HResultCall {
                 function: "CreateProcessSecurityEnvironment",
-                code: windows::Win32::Foundation::E_UNEXPECTED.0,
+                code: crate::windows::E_UNEXPECTED.0,
             })
         })
     }
@@ -816,7 +820,7 @@ fn policy_failure_diagnostic(
             function: "Experimental_GetLastProcessSecurityEnvironmentPolicyResult",
             code: status.0,
         };
-        let reason = if status == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult() {
+        let reason = if status == WIN32_ERROR(ERROR_NOT_FOUND as u32).to_hresult() {
             "Windows retained no policy result for this creation attempt. "
         } else {
             ""
@@ -856,7 +860,7 @@ impl Drop for PolicyResultBuffer {
         if !self.0.is_null() {
             // SAFETY: ownership transfers from the getter exactly once, including
             // unexpected non-null outputs on failure or invalid serialized data.
-            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(self.0.cast())) };
+            unsafe { crate::windows::CoTaskMemFree(self.0.cast()) };
             #[cfg(test)]
             policy_diagnostics_tests::policy_buffer_freed(self.0);
         }
@@ -956,7 +960,7 @@ unsafe fn resolve_any(
 fn last_error() -> u32 {
     // SAFETY: `GetLastError` has no preconditions and no side effects beyond reading
     // the calling thread's last-error slot.
-    unsafe { GetLastError().0 }
+    unsafe { GetLastError() }
 }
 
 /// Diagnostic probe reporting which official security-environment exports
@@ -970,11 +974,16 @@ pub fn probe_security_environment_exports() -> SecurityEnvironmentExportReport {
     let dll = string_util::to_wide(PROCESSMODEL_DLL);
     // SAFETY: `dll` is a valid null-terminated wide string that outlives the call;
     // `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the search to System32.
-    let hmodule =
-        match unsafe { LoadLibraryExW(PCWSTR(dll.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) } {
-            Ok(h) => h,
-            Err(_) => return SecurityEnvironmentExportReport::default(),
-        };
+    let hmodule = match unsafe {
+        check_handle(LoadLibraryExW(
+            PCWSTR(dll.as_ptr()),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32 as u32,
+        ))
+    } {
+        Ok(h) => h,
+        Err(_) => return SecurityEnvironmentExportReport::default(),
+    };
 
     // SAFETY: `hmodule` is valid; `first_present` only reads exports.
     unsafe {
@@ -1030,7 +1039,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use windows::Win32::Foundation::{E_FAIL, S_OK};
 
     static CLOSE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1124,7 +1132,7 @@ mod tests {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
             ..Default::default()
         };
-        let environment = HANDLE(std::ptr::dangling_mut::<c_void>());
+        let environment = std::ptr::dangling_mut::<c_void>();
 
         match SecurityEnvironmentStartupInfo::new(startup_info, environment, &[]) {
             Ok(extended) => {
@@ -1132,11 +1140,11 @@ mod tests {
                     extended.startup_info().StartupInfo.cb as usize,
                     std::mem::size_of::<STARTUPINFOEXW>()
                 );
-                assert!(!extended.startup_info().lpAttributeList.is_invalid());
+                assert!(!extended.startup_info().lpAttributeList.is_null());
             }
             Err(LearningModeError::ApiCall { code, .. })
-                if code == windows::Win32::Foundation::ERROR_NOT_SUPPORTED.0
-                    || code == windows::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED.0 =>
+                if code == crate::windows::ERROR_NOT_SUPPORTED as u32
+                    || code == crate::windows::ERROR_CALL_NOT_IMPLEMENTED as u32 =>
             {
                 // Off-feature Windows builds reject the private attribute at
                 // UpdateProcThreadAttribute time.
@@ -1149,7 +1157,7 @@ mod tests {
     fn explicit_close_is_exactly_once() {
         CLOSE_CALLS.store(0, Ordering::SeqCst);
         let environment = ProcessSecurityEnvironment {
-            handle: HANDLE(std::ptr::dangling_mut::<c_void>()),
+            handle: std::ptr::dangling_mut::<c_void>(),
             close: fake_close,
         };
 

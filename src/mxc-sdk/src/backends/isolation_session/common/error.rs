@@ -564,15 +564,15 @@ mod tests {
         // HRESULT_FROM_WIN32(ERROR_NOT_FOUND) = 0x80070000 | (1168 & 0xFFFF)
         // = 0x80070490. A regression in this constant would silently downgrade
         // stale-id detection to backend_error.
-        use windows::Win32::Foundation::ERROR_NOT_FOUND;
-        let expected = 0x8007_0000u32 | (ERROR_NOT_FOUND.0 & 0xFFFF);
+        use crate::windows::*;
+        let expected = 0x8007_0000u32 | ((ERROR_NOT_FOUND & 0xFFFF) as u32);
         assert_eq!(ERROR_NOT_FOUND_HRESULT, expected);
         assert_eq!(ERROR_NOT_FOUND_HRESULT, 0x80070490);
     }
 
     #[test]
     fn activation_hresult_constants_match_win32() {
-        use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, REGDB_E_CLASSNOTREG};
+        use crate::windows::*;
         assert_eq!(
             CLASS_E_CLASSNOTAVAILABLE_HRESULT,
             CLASS_E_CLASSNOTAVAILABLE.0 as u32
@@ -868,7 +868,7 @@ mod tests {
 
     #[test]
     fn the_identity_refusal_carries_a_hint_and_no_operation_or_native_code() {
-        use windows::Win32::Foundation::E_ACCESSDENIED;
+        use crate::windows::*;
 
         let mapped = map_lifecycle_error(identity_refusal(E_ACCESSDENIED.into()));
         assert_eq!(mapped.code, MxcErrorCode::BackendError);
@@ -886,7 +886,7 @@ mod tests {
 
     #[test]
     fn the_identity_refusal_folds_its_hint_into_the_one_shot_rendering() {
-        use windows::Win32::Foundation::E_ACCESSDENIED;
+        use crate::windows::*;
 
         let rendered = identity_refusal(E_ACCESSDENIED.into()).to_string();
         assert!(rendered.contains("impersonation token"), "{rendered}");
