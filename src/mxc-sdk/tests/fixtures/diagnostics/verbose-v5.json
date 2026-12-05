@@ -1,0 +1,32 @@
+{
+  "version": 5,
+  "signatures": [{
+    "signature": {
+      "provider": "learningModeNetworkDecision",
+      "providerGuid": "{301EC03D-2951-5EFB-6D99-59C64628BBFC}",
+      "eventId": 1,
+      "eventName": "NetworkDecisionV1",
+      "reason": "intentionalNetworkPolicyDeny",
+      "pid": 0,
+      "accessType": "unknown",
+      "resourceType": "network",
+      "networkDecisionReason": "authoredExplicitDeny",
+      "configurationRecommendation": "reviewEgressDeny",
+      "networkEndpoint": {
+        "protocol": "tcp",
+        "remoteAddress": "203.0.113.10",
+        "remotePort": 443
+      },
+      "properties": []
+    },
+    "count": 9007199254740993
+  }],
+  "summary": {
+    "totalOccurrences": 18446744073709551615,
+    "overflowOccurrences": 9007199254740993,
+    "actionableOverflowOccurrences": 18446744073709551615,
+    "aggregateGroupsTruncated": true,
+    "processedEventsTruncated": true,
+    "actionableLimitReached": true
+  }
+}

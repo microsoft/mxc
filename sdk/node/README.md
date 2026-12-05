@@ -82,6 +82,41 @@ retried rather than cached as permanent lack of host support. Request probing
 reports host-capability serviceability; launch still validates the environment,
 network policy, and required PSEC contract version.
 
+## Read capture diagnostics
+
+Read the verbose sibling of a successful capture's actual `outputPath`
+(`denials.<run-id>.json` -> `denials.<run-id>.verbose.json`), then parse it:
+
+```typescript
+import { readFileSync } from 'node:fs';
+import {
+  parseVerboseLoggingDocument, VerboseLoggingOutcomeReason,
+} from '@microsoft/mxc-sdk/v1';
+
+const document = parseVerboseLoggingDocument(
+  readFileSync('denials.example.verbose.json', 'utf8'),
+);
+for (const group of document.signatures) {
+  if (group.signature.reason === VerboseLoggingOutcomeReason.SchemaUnavailable)
+    console.log(`Schema unavailable: ${group.count} occurrences`);
+}
+```
+
+The synchronous reader supports artifact versions 3-6, preserves optional
+fields, and returns exact `bigint` counts. Do not pass results directly to
+ordinary `JSON.stringify`. It uses the matching native library but needs no
+backend or capture support on the current host. Importing the constants does
+not load that library. Unsupported versions, fields, and vocabulary throw
+`MxcError` with code `malformed_request`; missing or incompatible native
+libraries produce `backend_error`. Non-string input throws `TypeError`.
+Parsing performs no file I/O, probing, or redaction. See the
+[diagnostics types](https://github.com/microsoft/mxc/blob/main/docs/api-reference/node/v1/types.md#capture-diagnostics)
+and [capture guide](https://github.com/microsoft/mxc/blob/main/docs/learning-mode.md#verbose-logging-event-signatures).
+
+The reader loads and retains its native library on first successful setup.
+Failed setup can be retried; changing the native library location after success
+requires restarting the process.
+
 ## Spawn with streaming output
 
 ```typescript

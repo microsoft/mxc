@@ -194,12 +194,13 @@ function Invoke-ProcessContainerStreamingTests {
     $dotnetTests = Join-Path $bundle 'dotnet\Microsoft.Mxc.Sdk.Tests.exe'
     $node = Join-Path $bundle 'node\node.exe'
     $nodeSuiteRoot = Join-Path $bundle 'sdk-integration'
-    foreach ($file in $rustTests, $dotnetTests, $node, (Join-Path $nodeSuiteRoot 'dist\windows-process-container.test.js'), (Join-Path $nodeSuiteRoot 'dist\dev.test.js')) {
+    foreach ($file in $rustTests, $dotnetTests, $node, (Join-Path $nodeSuiteRoot 'dist\windows-process-container.test.js'), (Join-Path $nodeSuiteRoot 'dist\capture-diagnostics.test.js'), (Join-Path $nodeSuiteRoot 'dist\dev.test.js')) {
         Assert-File -Path $file
     }
 
     foreach ($rustCase in 'streaming_processcontainer_bidirectional_stdio', 'dev_json_processcontainer_capture_and_pipes',
         'dev_json_processcontainer_policy_feedback_restricts_current_request',
+        'processcontainer_capture_returns_typed_diagnostics',
         'inherited_stdio_processcontainer_uses_caller_stdio',
         'merged_pipes_processcontainer_preserves_order_and_stdin_eof',
         'merged_pipes_processcontainer_keeps_other_output_handle_open',
@@ -232,6 +233,7 @@ function Invoke-ProcessContainerStreamingTests {
                 'Kill_DuringWaitAsync_Unblocks', 'Wait_EnforcesPolicyTimeout',
                 'WaitForExitWithOutputAsync_Cancellation_DoesNotDeadlock',
                 'DevJson_CapturesOutputAndStreamsInput',
+                'CaptureDenials_ReturnsTypedVerboseDiagnosticsWhileReadStaysDenied',
                 'SpawnWithExtendedOptions_ConnectsPipesAndCallerStdio',
                 'SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof',
                 'NativeMergedPipes_PreservesOrderAndStdinEof') `
@@ -252,6 +254,9 @@ function Invoke-ProcessContainerStreamingTests {
         if (Test-Path -LiteralPath $junit) { Remove-Item -LiteralPath $junit }
         $requiredNodeTests = @(
             'public run captures output and the workload exit code',
+            'public capture returns typed verbose diagnostics while file access stays denied',
+            'reads supported versions and all typed outcomes with exact 64-bit counts',
+            'rejects unsupported contracts without weakening the native version rules',
             'public spawn returns an SDK process with live standard streams',
             'public tool discovery allows tool reads but denies sibling private files',
             'V1.Dev runJson captures output and exit status',
@@ -268,7 +273,7 @@ function Invoke-ProcessContainerStreamingTests {
                     '--test-name-pattern', ($requiredNodeTests -join '|'),
                     '--test-reporter=spec', '--test-reporter-destination=stdout',
                     '--test-reporter=junit', "--test-reporter-destination=$junit",
-                    'dist/windows-process-container.test.js', 'dist/dev.test.js')
+                    'dist/windows-process-container.test.js', 'dist/capture-diagnostics.test.js', 'dist/dev.test.js')
         } finally {
             Pop-Location
         }

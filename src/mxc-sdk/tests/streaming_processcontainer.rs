@@ -349,6 +349,70 @@ fn merged_pipes_processcontainer_keeps_other_output_handle_open() {
 
 #[test]
 #[ignore = "requires a PSEC-capable Windows host"]
+fn processcontainer_capture_returns_typed_diagnostics() {
+    use mxc_sdk::v1::configs::CaptureDenials;
+    use mxc_sdk::v1::diagnostics::{
+        parse_verbose_logging_document, AccessType, ResourceType, VerboseLoggingOutcomeReason,
+    };
+
+    assert!(
+        mxc_sdk::v1::probe(None)
+            .expect("probe capture support")
+            .probes
+            .native_capture_available,
+        "this scenario requires native ProcessContainer capture"
+    );
+    let directory = tempfile::tempdir().expect("capture workspace");
+    mxc_sdk::mxc_common::filesystem_security::set_owner_only_dacl(directory.path(), true)
+        .expect("protect capture workspace");
+    let secret = directory.path().join("private.txt");
+    std::fs::write(&secret, "MXC_CAPTURE_PRIVATE_CONTENT").expect("write fixture");
+    let mut capture = CaptureDenials::default();
+    capture.output_path = Some(
+        directory
+            .path()
+            .join("denials.json")
+            .to_string_lossy()
+            .into(),
+    );
+    let mut config = ProcessContainerConfig::default();
+    config.capture_denials = Some(capture);
+    let output = mxc_sdk::v1::run(
+        ContainerRequest {
+            containment: Containment::ProcessContainer(config),
+            working_directory: Some(format!(
+                "{}\\System32",
+                std::env::var("SystemRoot").expect("SystemRoot")
+            )),
+            timeout_ms: Some(30_000),
+            ..ContainerRequest::new(format!("cmd.exe /d /c type \"{}\"", secret.display()))
+        },
+        Default::default(),
+    )
+    .expect("run with block-mode capture");
+    assert_eq!(output.outcome, WaitResult::Exited(1));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("MXC_CAPTURE_PRIVATE_CONTENT"));
+    let metadata = output.output_metadata.expect("capture metadata");
+    assert!(metadata.capture_denials_error.is_none(), "{metadata:?}");
+    let capture = metadata.capture_denials.expect("capture result");
+    let verbose = std::path::Path::new(&capture.output_path).with_extension("verbose.json");
+    let document = parse_verbose_logging_document(
+        &std::fs::read_to_string(verbose).expect("read actual stamped verbose sibling"),
+    )
+    .expect("parse emitted artifact");
+    assert!(
+        document.signatures().iter().any(|group| {
+            group.count() > 0
+                && group.signature().reason() == VerboseLoggingOutcomeReason::Actionable
+                && group.signature().access_type() == Some(AccessType::Read)
+                && group.signature().resource_type() == Some(ResourceType::File)
+        }),
+        "{document:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a PSEC-capable Windows host"]
 fn dev_json_processcontainer_capture_and_pipes() {
     use mxc_sdk::v1::dev::{self, JsonOptions};
     use std::io::{Read, Write};
