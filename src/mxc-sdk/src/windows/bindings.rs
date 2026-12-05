@@ -77,6 +77,7 @@ windows_core::link!("advapi32.dll" "system" fn GetTokenInformation(tokenhandle :
 windows_core::link!("kernel32.dll" "system" fn GlobalMemoryStatusEx(lpbuffer : LPMEMORYSTATUSEX) -> windows_core::BOOL);
 windows_core::link!("advapi32.dll" "system" fn ImpersonateSelf(impersonationlevel : SECURITY_IMPERSONATION_LEVEL) -> windows_core::BOOL);
 windows_core::link!("kernel32.dll" "system" fn InitializeProcThreadAttributeList(lpattributelist : LPPROC_THREAD_ATTRIBUTE_LIST, dwattributecount : DWORD, dwflags : DWORD, lpsize : PSIZE_T) -> windows_core::BOOL);
+windows_core::link!("api-ms-win-core-apiquery-l2-1-0.dll" "system" fn IsApiSetImplemented(contract : windows_core::PCSTR) -> windows_core::BOOL);
 windows_core::link!("advapi32.dll" "system" fn IsTokenRestricted(tokenhandle : HANDLE) -> windows_core::BOOL);
 windows_core::link!("advapi32.dll" "system" fn IsValidSid(psid : PSID) -> windows_core::BOOL);
 windows_core::link!("kernel32.dll" "system" fn LoadLibraryExW(lplibfilename : windows_core::PCWSTR, hfile : HANDLE, dwflags : DWORD) -> HMODULE);

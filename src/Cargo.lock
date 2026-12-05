@@ -3019,9 +3019,9 @@ dependencies = [
 
 [[package]]
 name = "windows-default"
-version = "0.102.0"
+version = "0.102.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa135519c05846054ff57a55da26e32401847713c5a524864cb419d4bb80cf99"
+checksum = "647413398b9a677ab6a4b532c5d7ccbbaa4b67b32c144a57d439af83b7e86c1f"
 
 [[package]]
 name = "windows-future"

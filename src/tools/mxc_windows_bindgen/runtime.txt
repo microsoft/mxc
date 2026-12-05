@@ -188,6 +188,7 @@ INPUT_RECORD
 INVALID_HANDLE_VALUE
 ImpersonateSelf
 InitializeProcThreadAttributeList
+IsApiSetImplemented
 IsTokenRestricted
 IsValidSid
 JOBOBJECTINFOCLASS::{JobObjectBasicAccountingInformation, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation}
