@@ -38,16 +38,20 @@ sessions available by including the IsolationSession backend:
 | .NET | `Microsoft.Mxc.Sdk.V1.MxcPlatform.GetAvailableBackends` | `Microsoft.Mxc.Sdk.V1.MxcPlatform.GetPlatformSupport` |
 | Node | `@microsoft/mxc-sdk/v1::getAvailableBackends` | `@microsoft/mxc-sdk/v1::getPlatformSupport` |
 
-The request probe reports the same answer: `isolation_session_available` in
-Rust, `IsolationSessionAvailable` in .NET, and `isolationSessionAvailable` in
-Node and in `wxc-exec --probe` output.
+When the request does not select an implementation, the request probe reports
+the same availability as discovery: `isolation_session_available` in Rust,
+`IsolationSessionAvailable` in .NET, and `isolationSessionAvailable` in Node
+and in plain `wxc-exec --probe` output.
 
 ## Experimental: selecting the new IsolationSession implementation
 
 `wxc-exec.exe` uses the legacy implementation by default. To test the
 experimental implementation, pass `--experimental --use-new-isosession` on
 each command, including cleanup. `--experimental` alone does not select it.
-Implementation selection does not change availability reported by `--probe`.
+`wxc-exec --probe --experimental --use-new-isosession` reports the new
+implementation's availability in `probes.isolationSessionAvailable`. Plain
+`wxc-exec --probe` checks the legacy implementation. The flag does not affect
+the other probe results or select an implementation for subsequent commands.
 
 ## When creating an isolation session fails
 

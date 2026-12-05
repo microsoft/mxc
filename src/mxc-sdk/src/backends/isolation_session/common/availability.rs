@@ -17,33 +17,28 @@ use super::{owned_thread, use_new_implementation};
 static AVAILABLE_LEGACY: OnceLock<bool> = OnceLock::new();
 static AVAILABLE_NEW: OnceLock<bool> = OnceLock::new();
 
-/// The host's answer is cached per implementation for the process; never requires elevation.
-/// Each branch is written out in full so the new path can change without touching the legacy path.
+/// Reports whether the default implementation is available.
 pub fn is_isolation_session_available() -> bool {
-    if use_new_implementation(None) {
-        if let Some(available) = AVAILABLE_NEW.get() {
-            return *available;
-        }
-        let probed = owned_thread::Impersonation::of_this_thread().and_then(|impersonation| {
-            owned_thread::call(&impersonation, || Ok(probe_feature_level_new()))
-        });
-        match probed {
-            Ok(level) => *AVAILABLE_NEW.get_or_init(|| available_from(level)),
-            // The probe did not run, so there is no answer to cache.
-            Err(_) => false,
-        }
+    is_isolation_session_available_for(None)
+}
+
+/// Checks availability without elevation and caches the result per implementation for this process.
+/// `None` uses the default implementation.
+pub(crate) fn is_isolation_session_available_for(selection: Option<bool>) -> bool {
+    let (cache, probe): (_, fn() -> Result<i32, HRESULT>) = if use_new_implementation(selection) {
+        (&AVAILABLE_NEW, probe_feature_level_new)
     } else {
-        if let Some(available) = AVAILABLE_LEGACY.get() {
-            return *available;
-        }
-        let probed = owned_thread::Impersonation::of_this_thread().and_then(|impersonation| {
-            owned_thread::call(&impersonation, || Ok(probe_feature_level_legacy()))
-        });
-        match probed {
-            Ok(level) => *AVAILABLE_LEGACY.get_or_init(|| available_from(level)),
-            // The probe did not run, so there is no answer to cache.
-            Err(_) => false,
-        }
+        (&AVAILABLE_LEGACY, probe_feature_level_legacy)
+    };
+    if let Some(available) = cache.get() {
+        return *available;
+    }
+    let probed = owned_thread::Impersonation::of_this_thread()
+        .and_then(|impersonation| owned_thread::call(&impersonation, || Ok(probe())));
+    match probed {
+        Ok(level) => *cache.get_or_init(|| available_from(level)),
+        // The probe did not run, so there is no answer to cache.
+        Err(_) => false,
     }
 }
 
@@ -71,15 +66,28 @@ mod tests {
     use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, REGDB_E_CLASSNOTREG};
 
     #[test]
-    fn availability_fills_only_the_selected_cache() {
+    fn availability_and_request_probe_use_the_selected_cache() {
+        use crate::mxc_common::models::ExecutionRequest;
+
         let available = is_isolation_session_available();
-        let (selected, other) = if use_new_implementation(None) {
+        let default_is_new = use_new_implementation(None);
+        let (selected, other) = if default_is_new {
             (&AVAILABLE_NEW, &AVAILABLE_LEGACY)
         } else {
             (&AVAILABLE_LEGACY, &AVAILABLE_NEW)
         };
         assert_eq!(selected.get(), Some(&available));
         assert_eq!(other.get(), None);
+
+        let request = ExecutionRequest {
+            use_new_isosession: Some(!default_is_new),
+            ..Default::default()
+        };
+        let output = crate::mxc_engine::probe_execution_request(Some(&request)).unwrap();
+        assert_eq!(
+            other.get(),
+            Some(&output.probes.isolation_session_available)
+        );
     }
 
     #[test]
