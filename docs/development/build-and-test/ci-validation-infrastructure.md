@@ -724,6 +724,24 @@ stdin, stdout, stderr, large output, cancellation, kill, and timeout behavior.
 Required test names and methods must pass; empty selections and skipped
 required cases fail the job even when the runner exits successfully.
 
+Typed capture diagnostics are also required in this lane. Rust
+`processcontainer_capture_returns_typed_diagnostics`, .NET
+`CaptureDenials_ReturnsTypedVerboseDiagnosticsWhileReadStaysDenied`, and Node
+`public capture returns typed verbose diagnostics while file access stays denied`
+each run a private-file read with block-mode capture, verify that the workload
+cannot read it, then read the actual stamped verbose sibling through the public
+SDK parser. Each must find a nonzero actionable file-read signature. The host
+must advertise native capture; absence is a failure, not a successful skip.
+The bundle builder requires discovery of these cases. It also stages
+`capture-diagnostics.test.js`; scheduled Node validation runs its native parser
+version/vocabulary rejection and lossless 64-bit count scenarios without skips.
+The Rust and .NET SDK jobs cover the shared version 3-6 artifact fixtures;
+the .NET JSON transport also runs through the Native AOT smoke gate.
+Linux native jobs explicitly select `capture_diagnostics_api` and the FFI
+`diagnostics_tests` from `src`, since their main test step covers only `lxc`.
+The GitHub macOS job also explicitly selects the FFI diagnostics tests; its
+main SDK test step and the Azure macOS package selection cover the other targets.
+
 ### IsolationSession lifecycle telemetry
 
 Every scheduled `isolation-session` job runs

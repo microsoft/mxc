@@ -40,6 +40,34 @@ describe(`Windows Process Container (schema ${schemaVersion})`, {
     }
   });
 
+  it('public capture returns typed verbose diagnostics while file access stays denied', { skip: sandboxSkipReason }, async () => {
+    assert.ok(sdk.probe().probes.nativeCaptureAvailable, 'native ProcessContainer capture is required');
+    tempDir = createPrivateWindowsTempDir('mxc-capture-diagnostics', import.meta.dirname);
+    const secret = path.join(tempDir, 'private.txt');
+    fs.writeFileSync(secret, 'MXC_CAPTURE_PRIVATE_CONTENT');
+    const result = await sdk.run({
+      containment: {
+        type: 'processcontainer',
+        config: { captureDenials: { mode: 'block', outputPath: path.join(tempDir, 'denials.json') } },
+      },
+      command: `cmd.exe /d /c type "${secret}"`,
+      workingDirectory: path.join(process.env.SystemRoot || 'C:\\Windows', 'System32'),
+      timeoutMs: 30000,
+    });
+    assert.strictEqual(result.timedOut, false);
+    assert.strictEqual(result.exitCode, 1);
+    assert.ok(!result.stdout.includes('MXC_CAPTURE_PRIVATE_CONTENT'));
+    assert.strictEqual(result.outputMetadata?.captureDenialsError, undefined);
+    const capture = result.outputMetadata?.captureDenials;
+    assert.ok(capture, 'capture metadata is required');
+    const verbosePath = capture.outputPath.replace(/\.json$/i, '.verbose.json');
+    const document = sdk.parseVerboseLoggingDocument(fs.readFileSync(verbosePath, 'utf8'));
+    assert.ok(document.signatures.some(({ signature, count }) =>
+      count > 0n && signature.reason === sdk.VerboseLoggingOutcomeReason.Actionable &&
+      signature.accessType === sdk.AccessType.Read && signature.resourceType === sdk.ResourceType.File),
+    'the emitted artifact must contain an actionable file-read signature');
+  });
+
   for (const [name, operation] of [['run', sdk.run]] as const) {
     it(`public ${name} captures output and the workload exit code`, { skip: sandboxSkipReason }, async () => {
       const result = await operation({
