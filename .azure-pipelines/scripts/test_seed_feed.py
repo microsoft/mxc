@@ -83,6 +83,30 @@ class SeedFeedTests(unittest.TestCase):
                 self.get.assert_not_called()
                 self.urlopen.assert_not_called()
 
+    def test_invalid_entries_cannot_emit_logging_commands(self):
+        marker = "##vso[task.setvariable variable=Injected;]x"
+        self.write_lock({"name": marker, "version": marker, "source": CRATES_IO})
+        result, output = self.run_main()
+        self.assertEqual(result, 1)
+        self.assertNotIn("##vso[", output)
+        self.get.assert_not_called()
+        self.urlopen.assert_not_called()
+
+    def test_download_template_failure_fails_before_any_crate_request(self):
+        responses = [
+            ("unreachable", seed.urllib.error.URLError("unreachable")),
+            ("missing dl", io.BytesIO(b"{}")),
+            ("not JSON", io.BytesIO(b"<html>")),
+        ]
+        self.write_lock({"name": "serde", "version": "1.0.0", "source": CRATES_IO})
+        for label, response in responses:
+            with self.subTest(label):
+                self.urlopen.side_effect = [response]
+                result, output = self.run_main()
+                self.assertEqual(result, 1)
+                self.assertIn("Failed to read the feed's download URL template", output)
+                self.get.assert_not_called()
+
     def test_only_exact_crates_io_sources_are_seeded(self):
         self.write_lock(
             {"name": "serde", "version": "1.0.0", "source": CRATES_IO},
