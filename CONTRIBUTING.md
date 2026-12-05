@@ -58,8 +58,12 @@ that outcome.
 For a small, unambiguous documentation or test-only change, it may also create
 one draft PR. It never merges, releases, assigns owners, changes labels, or
 updates an existing PR. It does not create PRs for production code, schemas,
-generated SDK files, containment behavior, CI, dependencies, versioning, or
-security-sensitive work.
+generated SDK files, containment behavior, CI, test scripts or end-to-end
+configs, build or project files, dependencies, versioning, security-sensitive
+work, or files with protected names such as `README.md` in any folder. CI does
+not start automatically on its draft PR.
+After reviewing the changes, close and reopen the PR or push a commit to it to
+run CI.
 
 Do not use `/investigate` for a security report. Follow
 [SECURITY.md](./SECURITY.md) instead.
