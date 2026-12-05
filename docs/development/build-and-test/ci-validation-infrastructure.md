@@ -355,7 +355,7 @@ for about 30 seconds. The test requires every line, both final markers, and
 workload exit code 42. The streaming smoke test, by contrast, checks output
 while the workload is still running.
 
-Bubblewrap, LXC, and WSLC also run the prebuilt
+Bubblewrap, LXC, Seatbelt, and WSLC also run the prebuilt
 `mxc-filesystem-probe-tests` executable from their build artifact. These public
 SDK regressions block each policy probe in a subprocess, require a bounded
 path-specific rejection, and check that no workload ran. They cover both shared
@@ -378,6 +378,10 @@ upload the recent `lxc-net` and dnsmasq journals. While one reservation keeps
 receiving a wrong lease duration, the regression requires another container to
 reserve an address, run its workload, and release its reservation without
 waiting for the first reservation's activation deadline.
+
+A network-manager fixture models a pending MAC rewrite for DHCP acquisition
+interfaces created without an explicit MAC address. The reservation must
+activate and the workload must run despite that host initialization behavior.
 
 The PR LXC workflow captures DHCP/ARP packets and samples published reservations,
 dnsmasq arguments and leases, container MAC/address settings, and host networking
