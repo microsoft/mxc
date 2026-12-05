@@ -172,13 +172,25 @@ jobs:
           $directory = Join-Path $env:RUNNER_TEMP 'x64-ci-verifier\x86_64-pc-windows-msvc\release\deps'
           $executables = @(Get-ChildItem -LiteralPath $directory -File -Filter 'nvx_bundle_integrity-*.exe')
           if ($executables.Count -ne 1) { throw 'Expected one runtime signature test executable.' }
-          $output = @(& $executables[0].FullName --exact `
-            crate_staged_bundle_opens_and_rejects_an_unverified_library --nocapture 2>&1)
-          $exitCode = $LASTEXITCODE
-          $output | Write-Output
-          if ($exitCode -eq 0 -or -not (($output -join "`n") -match 'inventory differs')) {
+          $stdout = Join-Path $env:RUNNER_TEMP 'x64-ci-tampered.stdout'
+          $stderr = Join-Path $env:RUNNER_TEMP 'x64-ci-tampered.stderr'
+          $process = Start-Process -FilePath $executables[0].FullName -Wait -PassThru -NoNewWindow `
+            -ArgumentList @('--exact', 'crate_staged_bundle_opens_and_rejects_an_unverified_library', '--nocapture') `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          $output = (Get-Content -LiteralPath $stdout -Raw) + "`n" + (Get-Content -LiteralPath $stderr -Raw)
+          Write-Output $output
+          if ($process.ExitCode -eq 0 -or $output -notmatch 'inventory differs') {
             throw 'The signature gate did not reject the tampered runtime.'
           }
+
+      - name: Remove temporary verifier build
+        shell: pwsh
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'x64-ci-verifier'
+          if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+            throw 'The temporary verifier build is missing.'
+          }
+          Remove-Item -LiteralPath $directory -Recurse -Force
 
       - name: Install pinned local sccache
         id: install-sccache
