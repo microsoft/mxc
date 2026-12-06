@@ -48,13 +48,25 @@ fn available_from(probe: Result<i32, HRESULT>) -> bool {
     matches!(probe, Ok(level) if level > 0)
 }
 
+#[cfg(feature = "isosession-test-support")]
+fn report_probe(implementation: &str) {
+    if std::env::var_os("MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL").is_some() {
+        // The nightly validation script reads this line to confirm which probe ran.
+        eprintln!("IsolationSession availability probe: {implementation}");
+    }
+}
+
 fn probe_feature_level_legacy() -> Result<i32, HRESULT> {
+    #[cfg(feature = "isosession-test-support")]
+    report_probe("legacy");
     let ops = IsoSessionOps::new().map_err(|e| e.code())?;
     ops.GetFeatureLevel(IsoSessionFeature::LocalAgentUser)
         .map_err(|e| e.code())
 }
 
 fn probe_feature_level_new() -> Result<i32, HRESULT> {
+    #[cfg(feature = "isosession-test-support")]
+    report_probe("new");
     let ops = IsoSessionOps::new().map_err(|e| e.code())?;
     ops.GetFeatureLevel(IsoSessionFeature::LocalAgentUser)
         .map_err(|e| e.code())
