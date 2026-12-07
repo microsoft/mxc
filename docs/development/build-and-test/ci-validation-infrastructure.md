@@ -41,8 +41,7 @@ W365 fixtures run against loopback TLS services. In GitHub Actions,
 `W365.Fixture.Test.Job.yml` runs native engine and execution-example coverage
 independently of binary production on Windows x64/ARM64, Ubuntu 24.04 and 26.04
 x64/ARM64, and macOS 15 ARM64. Both `Build.yml` and the scheduled validation
-workflow call it after the feed check. It requires ten scenarios on Windows
-and nine on Linux/macOS, including explicitly enabled ignored cases. Every
+workflow call it after the feed check, including explicitly enabled ignored cases. Every
 required case must be discovered and pass; failure, cancellation or skips fail
 the aggregate. Packaging and backend validation do not wait for it; see
 [required status checks](pull-requests.md#required-status-checks).

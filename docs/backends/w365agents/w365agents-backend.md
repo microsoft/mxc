@@ -31,12 +31,16 @@ settings under `w365Agents.provision`:
 
 | Field | Meaning |
 | --- | --- |
-| `poolId` | Required hyphenated ASCII GUID of the authorized pool. |
-| `userType` | Optional: `Local`, `HumanUser`, or `Agentic`. |
-| `userObjectId` | Optional hyphenated ASCII GUID. |
+| `poolId` | Optional non-nil hyphenated ASCII GUID. When supplied, use only that pool; otherwise try the Graph token principal's assigned pools in list order. Explicit null and empty values are invalid. |
+| `userType` | Optional: `Local` or `HumanUser`. `Agentic` is parsed but rejected because its auxiliary authentication is unsupported. |
+| `userObjectId` | Required non-nil hyphenated ASCII GUID for API 3.0 checkout, including `Local`. |
 
-Omitted identity fields are left to the service; MXC does not infer a user or
-select `Local`. Supply `w365Agents.provision` only for provision operations.
+MXC does not infer a user or select `Local`. Supply `w365Agents.provision` only for provision operations.
+The requested identity is passed to checkout without parsing token claims or
+comparing it with the Graph principal. The service validates identity
+relationships and authorization; discovery never infers another user's
+assignments from `userObjectId`. A different identity alone does not require
+an explicit pool.
 Per-call endpoint, token and lifecycle timeout overrides are not supported.
 Local filesystem, network, UI, clipboard and proxy policies are rejected before
 service work because MXC cannot enforce them on the Cloud PC.
@@ -45,25 +49,125 @@ Supply configuration in the **caller environment**:
 
 | Variable | Requirement |
 | --- | --- |
-| `W365A_CONTROLPLANE_URL` | Control-plane ASCII DNS hostname only, without scheme, port or path. HTTPS uses port 443. |
-| `W365A_CP_TOKEN` | Nonempty resource-specific bearer token, without whitespace or control characters. |
-| `W365A_DP_SUFFIX` | Bare ASCII data-plane DNS suffix, for example `northeurope.remotinginterface.regional.cloudinferenceplatform-int.azure.com`. MXC prefixes the reservation's pool GUID. Required for start/exec only. |
-| `W365A_DP_TOKEN` | Nonempty resource-specific data-plane bearer token with the same character constraints. Required for start/exec only; no control-plane token fallback. |
+| `W365A_GRAPH_TOKEN` | Separate caller-supplied Graph bearer token, required only for provision. Use a token for the selected Graph environment. |
+| `W365A_GRAPH_ENVIRONMENT` | `public` (default) or `canary`. Selects a fixed Graph deployment, not an arbitrary URL. |
+| `W365A_CP_TOKEN` | Nonempty resource-specific control-plane bearer token, without whitespace or control characters. Required for provision and release; also used for start/exec when `W365A_DP_TOKEN` is absent. |
+| `W365A_DP_TOKEN` | Optional data-plane bearer token for start/exec, overriding `W365A_CP_TOKEN`. An explicitly set empty or invalid value fails validation rather than falling back. |
 
 For example, with an approved token already in `$controlPlaneToken`:
 
 ```powershell
-$env:W365A_CONTROLPLANE_URL = 'northeurope.sessionmanagement.regional.cloudinferenceplatform.azure.com'
 $env:W365A_CP_TOKEN = $controlPlaneToken
+$env:W365A_GRAPH_TOKEN = $graphToken
 ```
 
-Set the variables before launching the caller. Use the endpoints authorized for
-your pool; the hostname above is only an example. Never put tokens in request
+Set the variables before launching the caller. Never put tokens in request
 JSON, command-line arguments, shell history or logs.
 
 The caller must acquire and renew tokens, including before cleanup. Each call
-rereads the environment. Checkout has a 45-second client budget; release has
-30 seconds.
+rereads only the credentials it needs. Listing assigned pools has a 30-second
+budget across pages; each pool-resource fetch has a 30-second budget.
+One 120-second selection deadline caps all Graph requests and candidate
+checkouts. Each pool checkout has at most 45 seconds, and release has 30 seconds. Checkout
+sends API 3.0 JSON `userObjectId` and optional `sessionKind` (`local` or `human`).
+`Created` completes using the same session ID and client request ID inside that
+checkout budget; it never triggers a replacement allocation.
+
+### Endpoint discovery and local routing
+
+When `poolId` is supplied, provision fetches its resource directly without
+listing assigned pools. When it is omitted, MXC first lists
+`/beta/me/cloudPcPools` on `graph.microsoft.com`, or
+`/testprodbeta_cpc_sh/me/cloudPcPools` on `canary.graph.microsoft.com`, following
+pagination only within that collection. Malformed or duplicate pool IDs fail
+before checkout. An empty list returns `no_assigned_pools`, not a CP fallback.
+
+For each candidate, MXC fetches `/beta/deviceManagement/virtualEndpoint/cloudPcPools/{poolId}`
+on public Graph, or
+`/testprodbeta_cpc_sh/deviceManagement/virtualEndpoint/cloudPcPools/{poolId}`
+on Canary, and reads `poolUrl` from that resource, not the list entry. The
+resource's `id` must match the candidate pool. Listing and resource fetches use
+the same Graph token; the caller must authorize the endpoints used.
+Authentication, transport, HTTP (including resource GET 404), malformed-response
+and pagination failures are errors, not fallback conditions. No administrative
+pool-list fallback is used.
+
+MXC reads `sessionUsage.availableSessionsCount` from each fetched pool resource.
+Checkout is attempted only when this Int32 count is greater than zero;
+nonpositive counts skip that pool without a checkout request. Automatic
+selection continues to the next assigned pool. An explicitly selected pool
+with no capacity, or an assigned-pool list with no available capacity, returns
+`no_available_sessions`. Missing or malformed usage metadata is a discovery
+error, not assumed capacity. Availability is a snapshot, not a reservation;
+checkout can still fail after a positive count.
+
+Graph is the only source of checkout endpoints. MXC uses `poolUrl`'s destination,
+path and existing query as returned, adding `api-version=3.0` only when absent.
+A single matching parameter is retained; conflicting or duplicate versions
+fail before checkout. The stored URL is the original Graph URL, not the
+augmented request URL. MXC does not rewrite pool IDs, regions or hosts, or impose
+a service host or path pattern. URLs require HTTPS port 443, an ASCII DNS host,
+and no credentials or fragment. For a pool with capacity, missing, null, empty
+or invalid `poolUrl` fails before checkout; there is no endpoint environment
+fallback. MXC saves the selected pool identity and complete checkout URL for
+later lifecycle calls. Authentication query parameters are rejected.
+
+Without a supplied `poolId`, MXC fetches each candidate's details and attempts
+checkout in list order, stopping at the first successful checkout whose routing
+was saved. It advances only after a definitive HTTP 4xx checkout rejection
+(excluding 408 and 429) with `possiblySucceeded=false` and no allocated session ID.
+This includes pool-specific 401/403 rejections. Checkout 429 stops selection,
+returns an available `Retry-After` header in `error.details.retryAfter` and
+the diagnostic message (including SDKs that expose only message text), and
+does not sleep, retry or try another pool.
+If every pool is rejected, the error retains the last failure and `poolAttempts`
+details. With an explicit ID, any checkout failure is returned immediately.
+
+Transport errors, timeouts, redirects, server errors, any returned session ID,
+invalid successful responses and routing-publication failures stop provisioning;
+they never trigger another pool allocation. Retain the reported cleanup ID and
+CP destination. Graph resource/authentication/validation errors also stop the
+operation rather than skipping a pool. No automatic release is performed.
+
+Successful checkout must supply a `computerUrl` identifying
+`/.../computers/{sessionId}`. This is a computer-resource URL, not a bare
+origin or MCP endpoint. MXC appends `/status` or `/microsoft.exec` before its
+query, preserving the path prefix, query and API version. Desktop Exec uses
+HTTP upgrade, not WebSocket.
+
+Verified-TLS Graph responses establish the selected checkout destination;
+checkout establishes the computer destination. Both undergo the same local
+URL safety checks, including rejection of authentication query parameters.
+Their DNS hosts may differ, and unfamiliar hostnames alone are not rejected.
+No redirects are followed. Later calls trust only protected records after
+checking ownership, links, identity and URLs; a source label alone is not
+proof of provenance. Controlled fixtures do not establish deployed Graph
+permissions or service compatibility.
+
+MXC stores versioned, nonsecret `connection.json` records under
+`%LOCALAPPDATA%\Microsoft\MXC\w365\{poolId}\{sessionId}` on Windows,
+`${XDG_DATA_HOME:-$HOME/.local/share}/Microsoft/MXC/w365/{poolId}/{sessionId}`
+on Linux, and `$HOME/Library/Application Support/Microsoft/MXC/w365/{poolId}/{sessionId}`
+on macOS. Records contain identity, the complete validated `poolUrl` and
+`computerUrl`, and CP source. Release uses the saved control-plane authority
+with `/api/sessions/{sessionId}?api-version=2.0`, not the checkout path.
+Hostname-only records are unsupported. Records never contain tokens, tickets
+or complete service responses. Private ownership and permissions, per-record
+locks and atomic publication protect the records.
+Local lock contention fails explicitly with `routing_state_lock`; retry an
+existing-ID operation only after contention clears. A provisioning error is
+never permission to repeat allocation.
+
+Later operations require the matching local record and ignore ambient endpoint
+variables, including `W365A_DP_SUFFIX`. They do not call Graph. Credentials
+remain caller-owned and resource-specific; CP credentials are reused for DP
+only when no explicit DP token is set. The caller must ensure the reused token
+is authorized for the data plane. No token cache or renewal provider is added.
+Do not copy records between users or machines. Missing,
+corrupt, unsupported-version, foreign-owned or conflicting records fail
+explicitly; automatic import, endpoint refresh and legacy-ID fallback are not
+implemented. Backend storage errors require correction or service-operator
+reconciliation, not another allocation.
 
 HTTP proxy configuration is not supported.
 
@@ -124,19 +228,35 @@ automatically replay commands after a disconnect or timeout.
 ## Reservation ownership and error recovery
 
 Retain the returned `result.sandboxId` (`w365:{poolId}:{sessionId}`) and pass it
-unchanged to later operations. MXC does not keep a local reservation registry.
+unchanged to later operations. MXC retains a local routing cache, not a registry
+of authoritative remote reservation status.
 
 Checkout can fail after allocating a session. Retain any cleanup ID from
 `error.details.sandboxId` or the SDK error message and explicitly release it.
 If no ID was returned, give the service operator the `clientRequestId`, any
 service `requestId` and `possiblySucceeded` value for reconciliation. Do not
 repeat checkout automatically. SDK messages are diagnostic text, not a parsing API.
+Any failed checkout yielding a valid cleanup ID, including HTTP 408/500 or an
+invalid `computerUrl`, saves CP-only routing for explicit release, even if the
+selection deadline has expired. This does not prove that allocation occurred.
+Start/exec reject CP-only records. If writing the routing
+record itself fails after allocation, retain the reported ID and CP host for
+service-operator cleanup: ordinary lifecycle calls cannot recover without a
+valid local record. MXC does not auto-release, replay checkout or discard the ID.
 
 Stop and deprovision are terminal release alternatives, not suspension.
 `result.metadata.releaseRequested: true` means release was accepted or the
 session was already absent; it does not confirm reset, sanitization or reusable
 capacity. If release fails or is uncertain, retain the same ID for an explicit
 retry with renewed credentials. A new checkout does not clean up an earlier one.
+Stop retains routing so a later process can deprovision the same ID.
+Successful deprovision removes the matching local record after any accepted
+release response (200/202/204/404), without waiting for reset. Failed or
+uncertain release retains routing. If remote release succeeds but local
+deletion fails, the operation reports both outcomes and retains the ID for
+cleanup; it does not report complete deprovision success. After removal, later
+calls fail locally without service requests or rediscovery. Record presence
+never means the reservation is still usable.
 
 ## Dev SDK lifecycle and execution
 
@@ -211,7 +331,8 @@ Save this as `provision.json`, replacing the synthetic pool GUID:
   "w365Agents": {
     "provision": {
       "poolId": "11111111-1111-1111-1111-111111111111",
-      "userType": "Local"
+      "userType": "Local",
+      "userObjectId": "22222222-2222-2222-2222-222222222222"
     }
   }
 }
@@ -232,7 +353,7 @@ commands.
 ### Run commands on the same reservation
 
 After the single Local provision above, retain its ID as `$id`. Supply both
-data-plane environment variables through the caller's approved credential
+data-plane token through the caller's approved credential
 mechanism and run readiness explicitly:
 
 ```powershell
@@ -283,9 +404,24 @@ is accepted.
 
 The `w365_lifecycle` integration target tests lifecycle recovery, readiness,
 binary I/O, backpressure, timeouts and cleanup against loopback TLS services.
+It also tests separate Graph/CP/DP credentials, public/Canary list pagination
+followed by pool-resource retrieval, resource identity validation,
+required discovery metadata, skipping unavailable pools, invalid capacity,
+authoritative checkout paths/queries and same-ID
+completion, explicit and automatic pool selection, ordered checkout failover
+and exhaustion, throttle handling, the shared selection deadline,
+refusal to fail over after uncertain allocation or publication
+failure, API 3.0 same-ID completion, checkout-derived routing,
+private routing records, contention, missing/corrupt/mismatched/linked records,
+atomic-write failure after allocation, release-time record retirement and
+deletion failure, and fresh SDK-process provision/start/exec/stop/deprovision
+without endpoint variables. Fresh-process cleanup also covers CP-only 408/500
+recovery. Each fixture uses an
+isolated private state root and synthetic credentials; it must never read a
+user's real routing store. It needs no live tenant. Separate .NET and Node
+fixtures cover Dev JSON APIs.
 The fixture services accept IPv4 and IPv6 loopback connections at the same
 port, with certificate and hostname verification enabled for both.
-It needs no live tenant. Separate .NET and Node fixtures cover Dev JSON APIs.
 The Node and .NET fixtures also verify TLS on both loopback families, using
 one port and shared service handlers for their lifecycle and execution scenarios.
 For CI hosts and job wiring, see the
@@ -296,14 +432,15 @@ From `src\` on Windows:
 ```powershell
 # Requires openssl on PATH, or MXC_W365_TEST_OPENSSL set to its executable path.
 cargo build --locked -p wxc --features test-support --target-dir target\w365-fixture
-cargo build --locked -p mxc-sdk --example w365_execution --features test-support --target-dir target\w365-fixture
+cargo build --locked -p mxc-sdk --example w365_execution --example w365_lifecycle_fixture --features test-support --target-dir target\w365-fixture
 $env:MXC_W365_TEST_EXECUTOR = (Resolve-Path target\w365-fixture\debug\wxc-exec.exe).Path
 cargo test --locked -p mxc-sdk --test w365_lifecycle --features test-support --target-dir target\w365-fixture -- --include-ignored
 ```
 
 Keep fixture artifacts separate from shipping builds. Fresh-executor tests are
-ignored unless explicitly included as above. Linux/macOS jobs build the execution
-example but do not require a fixture executor. All fixture hosts require
+ignored unless explicitly included as above. Linux/macOS jobs build both SDK
+helpers and require the fresh-process lifecycle fixture, without adding Unix
+executor lifecycle support. All fixture hosts require
 the OpenSSL CLI on `PATH` or selected by `MXC_W365_TEST_OPENSSL`.
-Test certificate and deadline overrides work only in `test-support` builds;
+Test certificate, endpoint, state-root, publication/deletion-failure and deadline overrides work only in `test-support` builds;
 shipping builds ignore them.
