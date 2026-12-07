@@ -566,6 +566,9 @@ pub struct Wslc {
     /// parser rejects `udp` because the WSLC SDK runtime returns `E_NOTIMPL`
     /// for UDP port mappings.
     pub port_mappings: Option<Vec<PortMapping>>,
+    /// Durable volumes created in the session store and mounted into the
+    /// container. Only the development contract carries them.
+    pub named_volumes: Option<Vec<NamedVolume>>,
     /// State-aware provision-phase normalization input constructed from the
     /// exact `wslc.provision` contract. Carries the container-creation knobs for
     /// the state-aware lifecycle; the flat sibling fields above remain the
@@ -606,6 +609,20 @@ pub struct PortMapping {
 #[serde(rename_all = "lowercase")]
 pub enum TransportProtocol {
     Tcp,
+}
+
+/// A WSLC named volume retained in normalized WSLC settings.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NamedVolume {
+    /// Volume name in the session store.
+    pub name: String,
+    /// Absolute mount path inside the container.
+    pub container_path: String,
+    /// Mount the volume read-only; omitted means read-write.
+    pub read_only: Option<bool>,
+    /// `(uid, gid)` for the volume's root directory when it is created.
+    pub owner: Option<(u32, u32)>,
 }
 
 #[cfg(test)]

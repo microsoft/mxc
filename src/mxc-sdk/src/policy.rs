@@ -1700,12 +1700,6 @@ mod tests {
             gpu: true,
             storage_path: Some("C:\\wslc-store".to_string()),
             port_mappings: vec![(8080, 80)],
-            named_volumes: vec![crate::configs::WslcNamedVolume {
-                name: "cache".to_string(),
-                container_path: "/work/node_modules".to_string(),
-                read_only: false,
-                owner: Some((1000, 1000)),
-            }],
             ..Default::default()
         };
         let request = build_request_with_containment(
@@ -1727,15 +1721,6 @@ mod tests {
         assert_eq!(config.port_mappings[0].windows_port, 8080);
         assert_eq!(config.port_mappings[0].container_port, 80);
         assert_eq!(config.port_mappings[0].protocol, "tcp");
-        assert_eq!(
-            config.named_volumes,
-            vec![crate::mxc_common::models::NamedVolume {
-                name: "cache".to_string(),
-                container_path: "/work/node_modules".to_string(),
-                read_only: false,
-                owner: Some((1000, 1000)),
-            }]
-        );
     }
 
     #[test]

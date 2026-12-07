@@ -334,6 +334,21 @@ fn convert_wslc_port_mapping(value: contract::PortMapping) -> wire::PortMapping 
     }
 }
 
+fn convert_wslc_named_volume(value: contract::NamedVolume) -> wire::NamedVolume {
+    let contract::NamedVolume {
+        name,
+        container_path,
+        read_only,
+        owner,
+    } = value;
+    wire::NamedVolume {
+        name,
+        container_path,
+        read_only: read_only.into_option(),
+        owner: owner.into_option().map(|owner| (owner.uid, owner.gid)),
+    }
+}
+
 fn convert_wslc(value: contract::OneShotWslc) -> wire::Wslc {
     let contract::OneShotWslc {
         target_os,
@@ -344,6 +359,7 @@ fn convert_wslc(value: contract::OneShotWslc) -> wire::Wslc {
         gpu,
         storage_path,
         port_mappings,
+        named_volumes,
     } = value;
     wire::Wslc {
         provision: None,
@@ -360,6 +376,9 @@ fn convert_wslc(value: contract::OneShotWslc) -> wire::Wslc {
                 .map(convert_wslc_port_mapping)
                 .collect()
         }),
+        named_volumes: named_volumes
+            .into_option()
+            .map(|volumes| volumes.into_iter().map(convert_wslc_named_volume).collect()),
     }
 }
 

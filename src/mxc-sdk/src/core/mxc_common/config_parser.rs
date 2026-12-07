@@ -8,8 +8,8 @@ use crate::mxc_common::error::WxcError;
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::models::{
     CaptureDenialsConfig, CaptureDenialsMode, ContainerPolicy, ContainmentBackend,
-    ExecutionRequest, HyperlightConfig, LifecycleConfig, LxcConfig, PortMapping, SeatbeltConfig,
-    SeatbeltCustomDefault, SeatbeltCustomMachRegisters, SeatbeltCustomPosixShm,
+    ExecutionRequest, HyperlightConfig, LifecycleConfig, LxcConfig, NamedVolume, PortMapping,
+    SeatbeltConfig, SeatbeltCustomDefault, SeatbeltCustomMachRegisters, SeatbeltCustomPosixShm,
     SeatbeltCustomRules, SeatbeltPosixShmAccess, TelemetryConfig, TestFeatureConfig,
     UiFieldsSpecified, UiPolicy, WindowsSandboxConfig, WslcConfig,
 };
@@ -1700,6 +1700,17 @@ fn normalize_common_request_ir(
                 .collect();
             crate::mxc_common::validator::validate_port_mappings("wslc.portMappings", &converted)?;
             config.port_mappings = converted;
+        }
+        if let Some(volumes) = cc.named_volumes {
+            config.named_volumes = volumes
+                .into_iter()
+                .map(|v| NamedVolume {
+                    name: v.name,
+                    container_path: v.container_path,
+                    read_only: v.read_only.unwrap_or(false),
+                    owner: v.owner,
+                })
+                .collect();
         }
         Some(config)
     } else {

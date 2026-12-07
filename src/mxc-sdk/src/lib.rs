@@ -254,7 +254,6 @@ pub mod v1 {
             CaptureDenials, CaptureDenialsMode, LxcConfig, ProcessContainerConfig,
             ProcessContainerFilesystem, ProcessContainerNetwork, ProcessContainerSystemSettings,
             ProcessContainerUi, ProcessContainerUiIsolation, SeatbeltConfig, WslcConfig,
-            WslcNamedVolume,
         };
     }
 

@@ -535,7 +535,7 @@ impl ScriptRunner for WSLContainerRunner {
         let network_mode = self.network_mode(request).map_err(as_wslc_rejection)?;
         policy::reject_proxy_credentials_in_argv(request).map_err(as_wslc_rejection)?;
         resolve_custom_proxy(&network_mode)?;
-        validate_named_volumes(&self.config.named_volumes)
+        validate_named_volumes(&self.config)
             .map_err(|msg| WslcError::Rejected(msg).into_response())?;
         Ok(())
     }
@@ -620,7 +620,20 @@ const GENERATED_SESSION_NAME_PREFIX: &str = "mxc-wslc-";
 const NAMED_VOLUME_SIZE_BYTES: u64 = 128 << 30;
 
 /// Refuse named volumes WSLc or Docker would reject only once the session is up.
-fn validate_named_volumes(volumes: &[NamedVolume]) -> Result<(), String> {
+fn validate_named_volumes(config: &WslcConfig) -> Result<(), String> {
+    let volumes = &config.named_volumes;
+    if volumes.is_empty() {
+        return Ok(());
+    }
+    // Volumes live in the session store; the default store is under %TEMP%,
+    // where temporary-file cleanup could delete them.
+    if config.storage_path.as_deref().is_none_or(str::is_empty) {
+        return Err(
+            "WSLc: wslc.namedVolumes requires wslc.storagePath, a persistent directory \
+             that keeps the volumes between runs."
+                .to_string(),
+        );
+    }
     let mut paths = std::collections::HashSet::new();
     for volume in volumes {
         let mut chars = volume.name.chars();
@@ -1005,7 +1018,7 @@ impl WSLContainerRunner {
     ) -> Result<StartedContainer, ScriptResponse> {
         self.validate_target_os()?;
         // Backstop for a direct `execute` that skipped `validate_runner`.
-        validate_named_volumes(&self.config.named_volumes)
+        validate_named_volumes(&self.config)
             .map_err(|msg| WslcError::Rejected(msg).into_response())?;
         let _ = writeln!(logger, "{START_CONTAINER_BANNER}");
 
@@ -3543,6 +3556,14 @@ mod tests {
         assert_ne!(resolve_session_name(""), resolve_session_name(""));
     }
 
+    fn volume_config(volumes: Vec<NamedVolume>, storage_path: Option<&str>) -> WslcConfig {
+        WslcConfig {
+            named_volumes: volumes,
+            storage_path: storage_path.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn named_volumes_are_validated() {
         let volume = |name: &str, path: &str| NamedVolume {
@@ -3550,10 +3571,11 @@ mod tests {
             container_path: path.to_string(),
             ..Default::default()
         };
-        assert!(validate_named_volumes(&[
+        let stored = |volumes| volume_config(volumes, Some(r"C:\mxc-store"));
+        assert!(validate_named_volumes(&stored(vec![
             volume("node_modules", "/work/node_modules"),
             volume("9.cache-x", "/cache"),
-        ])
+        ]))
         .is_ok());
         for bad in [
             vec![volume("", "/a")],
@@ -3565,20 +3587,40 @@ mod tests {
             vec![volume("a", "/a\0b")],
             vec![volume("a", "/a"), volume("b", "/a/")],
         ] {
-            assert!(validate_named_volumes(&bad).is_err(), "{bad:?}");
+            assert!(
+                validate_named_volumes(&stored(bad.clone())).is_err(),
+                "{bad:?}"
+            );
         }
     }
 
     #[test]
+    fn named_volumes_require_an_explicit_storage_path() {
+        let volumes = || {
+            vec![NamedVolume {
+                name: "cache".to_string(),
+                container_path: "/cache".to_string(),
+                ..Default::default()
+            }]
+        };
+        for storage_path in [None, Some("")] {
+            let error = validate_named_volumes(&volume_config(volumes(), storage_path))
+                .expect_err("volumes in the default %TEMP% store must be rejected");
+            assert!(error.contains("wslc.storagePath"), "{error}");
+        }
+        assert!(validate_named_volumes(&volume_config(Vec::new(), None)).is_ok());
+    }
+
+    #[test]
     fn validate_runner_rejects_an_invalid_named_volume() {
-        let runner = WSLContainerRunner::new(&WslcConfig {
-            named_volumes: vec![NamedVolume {
+        let runner = WSLContainerRunner::new(&volume_config(
+            vec![NamedVolume {
                 name: "../x".to_string(),
                 container_path: "/x".to_string(),
                 ..Default::default()
             }],
-            ..Default::default()
-        });
+            Some(r"C:\mxc-store"),
+        ));
         let request = ExecutionRequest {
             containment: crate::mxc_common::models::ContainmentBackend::Wslc,
             ..Default::default()

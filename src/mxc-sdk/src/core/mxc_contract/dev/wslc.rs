@@ -27,6 +27,35 @@ pub struct PortMapping {
     pub protocol: OptionalField<TransportProtocol>,
 }
 
+/// Owner applied to a WSLC named volume's root directory when it is created.
+#[derive(Debug, serde::Deserialize)]
+#[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NamedVolumeOwner {
+    /// Linux user ID.
+    pub uid: u32,
+    /// Linux group ID.
+    pub gid: u32,
+}
+
+/// A durable WSLC volume, kept in the session store and mounted into the container.
+#[derive(Debug, serde::Deserialize)]
+#[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NamedVolume {
+    /// Volume name: an ASCII letter or digit, then letters, digits, `_`, `.`, or `-`.
+    pub name: String,
+    /// Absolute mount path inside the container.
+    pub container_path: String,
+    /// Whether to mount the volume read-only. Defaults to `false`.
+    #[serde(default)]
+    pub read_only: OptionalField<bool>,
+    /// Owner of the volume's root directory, applied only when the volume is
+    /// created. Defaults to root.
+    #[serde(default)]
+    pub owner: OptionalField<NamedVolumeOwner>,
+}
+
 /// One-shot WSLC backend settings.
 #[derive(Debug, serde::Deserialize)]
 #[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
@@ -56,4 +85,8 @@ pub struct OneShotWslc {
     /// Optional host-to-container TCP port mappings.
     #[serde(default)]
     pub port_mappings: OptionalField<Vec<PortMapping>>,
+    /// Optional durable volumes, created in the store at `storagePath` on
+    /// first use. Requires `storagePath`.
+    #[serde(default)]
+    pub named_volumes: OptionalField<Vec<NamedVolume>>,
 }

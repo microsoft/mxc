@@ -321,9 +321,11 @@ let mut process = v1::spawn(request, Default::default())?;
 let stdout = process.take_stdout().expect("stdout");
 ```
 
-`WslcConfig` mirrors the `wslc` settings below;
-`WslcConfig::default()` matches the SDK default (`alpine:latest`). The typed
-request is validated by the same native engine as executor requests.
+`WslcConfig` mirrors the `wslc` settings of the `1.0.0` contract below;
+`WslcConfig::default()` matches the SDK default (`alpine:latest`). Settings
+added in `1.1.0-alpha`, such as [named volumes](#named-volumes), are available
+only through MXC request JSON. The typed request is validated by the same
+native engine as executor requests.
 
 Notes and limits:
 
@@ -391,6 +393,7 @@ WSLC-specific settings go under `wslc` in the JSON config:
 | `storagePath` | string | System default | Host path for container storage (VHD). Create-and-run execution only |
 | `imageTarPath` | string | — | Path to a local tar file to import as the image |
 | `portMappings` | array | `[]` | Host→container TCP forwards; each entry takes `windowsPort` and `containerPort` |
+| `namedVolumes` | array | `[]` | Durable volumes kept in the `storagePath` store. Requires schema `1.1.0-alpha` and `storagePath`. Create-and-run execution only. See [Named volumes](#named-volumes) |
 
 ### `containerId` names the WSL session
 
@@ -482,6 +485,65 @@ once its sandboxes are gone; it is refused while any remain. See
 for a different reason: the daemon leases its store from a slot pool rather
 than taking a caller-named path, so warming its cache is a separate step. See
 [the lifecycle guide](wslc-state-aware.md#image-store).
+
+### Named volumes
+
+A create-and-run request can mount durable volumes that outlive the run, for
+example a package cache or `node_modules` that later runs reuse. This setting
+requires schema `1.1.0-alpha`, so send it as MXC request JSON: `wxc-exec`, or
+the V1.Dev JSON entry points (`mxc_sdk::v1::dev::run_json` / `spawn_json` in
+Rust, `V1.Dev` in .NET, `v1/dev` in Node). The typed `WslcConfig` does not
+expose it.
+
+```json
+{
+    "version": "1.1.0-alpha",
+    "containment": "wslc",
+    "process": { "commandLine": "sh -c 'npm ci'" },
+    "wslc": {
+        "image": "node:22-alpine",
+        "storagePath": "D:\\mxc\\wslc-store",
+        "namedVolumes": [
+            {
+                "name": "node_modules",
+                "containerPath": "/work/node_modules",
+                "owner": { "uid": 1000, "gid": 1000 }
+            },
+            { "name": "seed", "containerPath": "/seed", "readOnly": true }
+        ]
+    }
+}
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | — | An ASCII letter or digit, then letters, digits, `_`, `.`, or `-`. Identifies the volume within the store |
+| `containerPath` | string | — | Absolute mount path other than `/`. Two volumes cannot share a path |
+| `readOnly` | boolean | `false` | Mount the volume read-only |
+| `owner` | object | root | `uid` and `gid` of the volume's root directory, applied only when the volume is created |
+
+Behavior and limits:
+
+- **`storagePath` is required.** Volumes are stored in the session store at
+  `storagePath`. Without it, the store would be under `%TEMP%`, where
+  temporary-file cleanup could delete the volumes, so the request is rejected
+  before a session is created. Choose a persistent directory, and use the same
+  `storagePath` on every run that should see the same volumes.
+
+- **Created on first use.** A volume that does not exist in the store is
+  created when the run starts; later runs reuse it. A new volume starts with
+  whatever the image has at `containerPath`. Changing `owner` later does not
+  change an existing volume.
+
+- **Size.** Each volume is a dynamically expanding disk that can grow up to
+  128 GiB. It uses host disk space only for the data written to it.
+
+- **Create-and-run execution only.** Container lifecycle operations do not
+  accept `namedVolumes`.
+
+- **Cleanup.** MXC never deletes named volumes. Remove them by deleting the
+  `storagePath` directory once no run is using it; this also removes the
+  store's cached images.
 
 ### Image sources
 

@@ -924,14 +924,13 @@ pub struct WslcConfig {
     pub storage_path: Option<String>,
     /// Host↔container port mappings.
     pub port_mappings: Vec<PortMapping>,
-    /// Durable volumes in the session's store, created on first use.
-    /// Set only through the SDK; not part of any JSON contract.
+    /// Durable volumes in the session store, created on first use. Only the
+    /// development contract's `wslc.namedVolumes` sets them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub named_volumes: Vec<NamedVolume>,
 }
 
-/// A durable volume mounted into a WSLC container; see
-/// `crate::configs::WslcNamedVolume`.
+/// A durable volume mounted into a WSLC container (`wslc.namedVolumes[]`).
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NamedVolume {
     pub name: String,

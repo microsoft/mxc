@@ -216,8 +216,8 @@ Copy-Item -LiteralPath (Get-CargoExecutable $wslcTestArtifacts 'streaming_wslc')
 Copy-Item -LiteralPath (Get-CargoExecutable $probeArtifacts 'sta_probe') -Destination (Join-Path $inproc 'sta_probe.exe')
 
 # The Rust SDK starts the WSLC daemon from beside the running test binary, and
-# both load wslcsdk.dll from there.
-Copy-Item -LiteralPath $wslcDaemon, $wslcSdk -Destination $inproc
+# both load wslcsdk.dll and the egress gateway image from there.
+Copy-Item -LiteralPath $wslcDaemon, $wslcSdk, $wslcGateway -Destination $inproc
 
 $nodeExe = (Get-Command node -CommandType Application | Select-Object -First 1).Source
 Copy-Item -LiteralPath $nodeExe, (Join-Path (Split-Path -Parent $nodeExe) 'LICENSE') -Destination (New-Directory (Join-Path $OutputDirectory 'node'))
@@ -294,6 +294,7 @@ $required = @(
     'inproc\mxc-sdk-wslc-streaming-tests.exe',
     'inproc\wxc-wslc-daemon.exe',
     'inproc\wslcsdk.dll',
+    'inproc\mxc-wslc-gateway.tar',
     'inproc\mxc-final-path-probe.exe',
     'inproc\sta_probe.exe',
     'dotnet\Microsoft.Mxc.Sdk.Tests.exe',
@@ -382,7 +383,7 @@ foreach ($test in $requiredProcessContainerTests) {
 Assert-Discovery 'ProcessContainer merged-pipes rejection' '(?m)^merged_pipes_rejects_unsupported_backends_before_launch: test\r?$' {
     & (Join-Path $inproc 'mxc-sdk-process-container-streaming-tests.exe') --list --exact merged_pipes_rejects_unsupported_backends_before_launch
 }
-foreach ($test in 'streaming_wslc_spawn_forwards_stdin', 'streaming_wslc_run_reads_end_of_file', 'streaming_wslc_lifecycle_stdin') {
+foreach ($test in 'streaming_wslc_spawn_forwards_stdin', 'streaming_wslc_run_reads_end_of_file', 'streaming_wslc_lifecycle_stdin', 'wslc_named_volume_persists_across_runs') {
     Assert-Discovery "WSLC $test" "(?m)^${test}: test\r?$" {
         & (Join-Path $inproc 'mxc-sdk-wslc-streaming-tests.exe') --list --ignored --exact $test
     }

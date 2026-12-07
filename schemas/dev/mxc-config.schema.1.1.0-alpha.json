@@ -756,6 +756,56 @@
       ],
       "type": "object"
     },
+    "NamedVolume": {
+      "additionalProperties": false,
+      "description": "A durable WSLC volume, kept in the session store and mounted into the container.",
+      "properties": {
+        "containerPath": {
+          "description": "Absolute mount path inside the container.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Volume name: an ASCII letter or digit, then letters, digits, `_`, `.`, or `-`.",
+          "type": "string"
+        },
+        "owner": {
+          "$ref": "#/definitions/NamedVolumeOwner",
+          "description": "Owner of the volume's root directory, applied only when the volume is created. Defaults to root."
+        },
+        "readOnly": {
+          "description": "Whether to mount the volume read-only. Defaults to `false`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "containerPath",
+        "name"
+      ],
+      "type": "object"
+    },
+    "NamedVolumeOwner": {
+      "additionalProperties": false,
+      "description": "Owner applied to a WSLC named volume's root directory when it is created.",
+      "properties": {
+        "gid": {
+          "description": "Linux group ID.",
+          "maximum": 4294967295,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "uid": {
+          "description": "Linux user ID.",
+          "maximum": 4294967295,
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "gid",
+        "uid"
+      ],
+      "type": "object"
+    },
     "Network": {
       "additionalProperties": false,
       "description": "Network access policy shared by the stable containment backends.",
@@ -1186,6 +1236,13 @@
           "maximum": 18446744073709551615,
           "minimum": 0.0,
           "type": "integer"
+        },
+        "namedVolumes": {
+          "description": "Optional durable volumes, created in the store at `storagePath` on first use. Requires `storagePath`.",
+          "items": {
+            "$ref": "#/definitions/NamedVolume"
+          },
+          "type": "array"
         },
         "portMappings": {
           "description": "Optional host-to-container TCP port mappings.",

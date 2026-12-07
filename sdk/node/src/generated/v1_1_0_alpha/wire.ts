@@ -291,6 +291,42 @@ export interface MicroVmProvisionRequest {
 }
 
 /**
+ * A durable WSLC volume, kept in the session store and mounted into the container.
+ */
+export interface NamedVolume {
+  /**
+   * Absolute mount path inside the container.
+   */
+  containerPath: string;
+  /**
+   * Volume name: an ASCII letter or digit, then letters, digits, `_`, `.`, or `-`.
+   */
+  name: string;
+  /**
+   * Owner of the volume's root directory, applied only when the volume is created. Defaults to root.
+   */
+  owner?: NamedVolumeOwner;
+  /**
+   * Whether to mount the volume read-only. Defaults to `false`.
+   */
+  readOnly?: boolean;
+}
+
+/**
+ * Owner applied to a WSLC named volume's root directory when it is created.
+ */
+export interface NamedVolumeOwner {
+  /**
+   * Linux group ID.
+   */
+  gid: number;
+  /**
+   * Linux user ID.
+   */
+  uid: number;
+}
+
+/**
  * Network access policy shared by the stable containment backends.
  */
 export interface Network {
@@ -546,6 +582,10 @@ export interface OneShotWslc {
    * Requested memory limit in megabytes.
    */
   memoryMb?: number;
+  /**
+   * Optional durable volumes, created in the store at `storagePath` on first use. Requires `storagePath`.
+   */
+  namedVolumes?: NamedVolume[];
   /**
    * Optional host-to-container TCP port mappings.
    */
