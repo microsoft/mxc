@@ -117,7 +117,7 @@ public enum VerboseLoggingProvider
 public enum AccessType { Read, Write, Execute, Unknown }
 
 /// <summary>Classified resource observed in a signature.</summary>
-public enum ResourceType { File, Ui, Network, Capability, Other }
+public enum VerboseLoggingResourceType { File, Ui, Network, Capability, Other }
 
 /// <summary>Reason-specific classification of a network decision.</summary>
 public enum NetworkDecisionReason
@@ -180,7 +180,7 @@ public sealed class VerboseLoggingSignature
     public VerboseLoggingOutcomeReason Reason { get; }
     public uint Pid { get; }
     public AccessType? AccessType { get; }
-    public ResourceType? ResourceType { get; }
+    public VerboseLoggingResourceType? ResourceType { get; }
     public NetworkDecisionReason? NetworkDecisionReason { get; }
     public ConfigurationRecommendation? ConfigurationRecommendation { get; }
     public NetworkEndpoint? NetworkEndpoint { get; }
@@ -264,7 +264,7 @@ internal static class DiagnosticsJson
         options.Converters.Add(new JsonStringEnumConverter<VerboseLoggingOutcomeReason>(JsonNamingPolicy.CamelCase, false));
         options.Converters.Add(new JsonStringEnumConverter<VerboseLoggingProvider>(JsonNamingPolicy.CamelCase, false));
         options.Converters.Add(new JsonStringEnumConverter<AccessType>(JsonNamingPolicy.CamelCase, false));
-        options.Converters.Add(new JsonStringEnumConverter<ResourceType>(JsonNamingPolicy.CamelCase, false));
+        options.Converters.Add(new JsonStringEnumConverter<VerboseLoggingResourceType>(JsonNamingPolicy.CamelCase, false));
         options.Converters.Add(new JsonStringEnumConverter<NetworkDecisionReason>(JsonNamingPolicy.CamelCase, false));
         options.Converters.Add(new JsonStringEnumConverter<ConfigurationRecommendation>(JsonNamingPolicy.CamelCase, false));
         return options;
@@ -306,7 +306,7 @@ internal sealed class VerboseLoggingSignatureJson
     public required VerboseLoggingOutcomeReason Reason { get; init; }
     public required uint Pid { get; init; }
     public AccessType? AccessType { get; init; }
-    public ResourceType? ResourceType { get; init; }
+    public VerboseLoggingResourceType? ResourceType { get; init; }
     public NetworkDecisionReason? NetworkDecisionReason { get; init; }
     public ConfigurationRecommendation? ConfigurationRecommendation { get; init; }
     public NetworkEndpointJson? NetworkEndpoint { get; init; }

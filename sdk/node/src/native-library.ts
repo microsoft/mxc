@@ -173,7 +173,10 @@ function bootstrapNvxRuntime(handle: LibraryHandle): void {
   });
 }
 
-export function loadMxcFfi(candidates = _mxcFfiCandidates()): MxcNativeLibrary {
+export function loadMxcFfi(
+  candidates = _mxcFfiCandidates(),
+  { initializeRuntime = true }: { initializeRuntime?: boolean } = {},
+): MxcNativeLibrary {
   const libraryPath = findMxcFfiLibrary(candidates);
   if (!libraryPath) {
     throw new Error(
@@ -183,7 +186,9 @@ export function loadMxcFfi(candidates = _mxcFfiCandidates()): MxcNativeLibrary {
   const handle = koffi.load(libraryPath);
   try {
     const version = handle.func('const char *mxc_version(void)') as () => string;
-    if (process.platform === 'win32' && process.arch === 'x64') bootstrapNvxRuntime(handle);
+    if (initializeRuntime && process.platform === 'win32' && process.arch === 'x64') {
+      bootstrapNvxRuntime(handle);
+    }
     return { path: libraryPath, handle, version };
   } catch (error) {
     handle.unload();

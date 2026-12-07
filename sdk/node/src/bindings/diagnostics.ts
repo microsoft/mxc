@@ -49,9 +49,9 @@ export function readVerboseLoggingJsonWithNative(
 function loadDiagnosticsNative() {
   let native: ReturnType<typeof loadMxcFfi>;
   try {
-    native = loadMxcFfi();
-  } catch {
-    throw setupError();
+    native = loadMxcFfi(undefined, { initializeRuntime: false });
+  } catch (error) {
+    throw setupError('load', error);
   }
   try {
     const facade: DiagnosticsNativeFacade = {
@@ -73,9 +73,9 @@ function loadDiagnosticsNative() {
       }),
     };
     return { library: native, facade };
-  } catch {
+  } catch (error) {
     native.handle.unload();
-    throw setupError();
+    throw setupError('bind', error);
   }
 }
 
@@ -86,10 +86,12 @@ export function readVerboseLoggingJson(json: string): string {
   return readVerboseLoggingJsonWithNative(native.facade, json);
 }
 
-function setupError(): MxcError {
+function setupError(stage: 'load' | 'bind', error: unknown): MxcError {
+  const diagnostic = error instanceof Error && error.message
+    ? error.message : 'Unknown native library setup error.';
   return new MxcError({
     code: 'backend_error',
-    message: 'Unable to load or bind the MXC native diagnostics reader.',
+    message: `Unable to ${stage} the MXC native diagnostics reader: ${diagnostic}`,
     remediation: 'Install or rebuild the matching MXC native library for this SDK, operating system, and architecture.',
   });
 }

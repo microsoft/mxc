@@ -52,7 +52,7 @@ var diagnostics = new VerboseLoggingDocumentJson
                 Reason = VerboseLoggingOutcomeReason.IntentionalNetworkPolicyDeny,
                 Pid = 0,
                 AccessType = AccessType.Unknown,
-                ResourceType = ResourceType.Network,
+                ResourceType = VerboseLoggingResourceType.Network,
                 NetworkDecisionReason = NetworkDecisionReason.AuthoredExplicitDeny,
                 ConfigurationRecommendation = ConfigurationRecommendation.ReviewEgressDeny,
                 NetworkEndpoint = new() { Protocol = "tcp", RemoteAddress = "203.0.113.10", RemotePort = 443 },

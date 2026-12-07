@@ -42,7 +42,7 @@ public enum VerboseLoggingProvider
     Seatbelt,
 }
 public enum AccessType { Read, Write, Execute, Unknown }
-public enum ResourceType { File, Ui, Network, Capability, Other }
+public enum VerboseLoggingResourceType { File, Ui, Network, Capability, Other }
 public enum NetworkDecisionReason
 {
     AppIsolationMissingCapability,
@@ -80,7 +80,7 @@ public sealed class VerboseLoggingSignature
     public VerboseLoggingOutcomeReason Reason { get; }
     public uint Pid { get; }
     public AccessType? AccessType { get; }
-    public ResourceType? ResourceType { get; }
+    public VerboseLoggingResourceType? ResourceType { get; }
     public NetworkDecisionReason? NetworkDecisionReason { get; }
     public ConfigurationRecommendation? ConfigurationRecommendation { get; }
     public NetworkEndpoint? NetworkEndpoint { get; }
@@ -110,8 +110,8 @@ and flags are not recomputed. `ProviderGuid` may be a Seatbelt bundle identifier
 Endpoint protocol/address strings are retained without additional normalization.
 Recommendations are existing capture advice, not applied policy. Enum
 `ToString()` returns the .NET member name, not the artifact's JSON spelling.
-When importing `System.Security.AccessControl` as well, qualify
-`Microsoft.Mxc.Sdk.V1.ResourceType` to distinguish its namesake enum.
+`VerboseLoggingResourceType` does not shadow the framework's
+`System.Security.AccessControl.ResourceType` when both namespaces are imported.
 See the [capture guide](../../../learning-mode.md#verbose-logging-event-signatures)
 for classification meanings and limits. No public JSON serializer is provided.
 

@@ -233,6 +233,7 @@ fn malformed_artifacts_return_bounded_input_free_errors() {
     let control = serde_json::to_string(&format!("{marker}\n\u{1b}[31m")).unwrap();
     let oversized_name = format!("{marker}{}", "x".repeat(1024 * 1024));
     for json in [
+        r#"{"version":7}"#.to_owned(),
         V6.replacen("\"actionable\"", &control, 1),
         V6.replacen("\"version\"", &format!("\"{oversized_name}\""), 1),
     ] {
@@ -244,10 +245,13 @@ fn malformed_artifacts_return_bounded_input_free_errors() {
             .bytes()
             .all(|byte| (0x20..=0x7e).contains(&byte)));
         assert!(!error.message.contains(marker));
+        assert!(!error.message.contains("line 0"));
         assert!(error.details.is_none());
         assert!(error.operation.is_none());
         assert!(error.native_code.is_none());
         assert!(error.remediation.is_none());
         assert!(std::error::Error::source(&error).is_none());
     }
+    let syntax = parse_verbose_logging_document("{").unwrap_err();
+    assert!(syntax.message.contains("at line 1"), "{syntax:?}");
 }

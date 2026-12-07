@@ -45,13 +45,21 @@ describe(`Windows Process Container (schema ${schemaVersion})`, {
     tempDir = createPrivateWindowsTempDir('mxc-capture-diagnostics', import.meta.dirname);
     const secret = path.join(tempDir, 'private.txt');
     fs.writeFileSync(secret, 'MXC_CAPTURE_PRIVATE_CONTENT');
+    const enumeratePaths = [];
+    for (let ancestor = tempDir; ; ancestor = path.dirname(ancestor)) {
+      enumeratePaths.push(ancestor);
+      if (path.dirname(ancestor) === ancestor) break;
+    }
     const result = await sdk.run({
       containment: {
         type: 'processcontainer',
-        config: { captureDenials: { mode: 'block', outputPath: path.join(tempDir, 'denials.json') } },
+        config: {
+          captureDenials: { mode: 'block', outputPath: path.join(tempDir, 'denials.json') },
+          filesystem: { enumeratePaths },
+        },
       },
-      command: `cmd.exe /d /c type "${secret}"`,
-      workingDirectory: path.join(process.env.SystemRoot || 'C:\\Windows', 'System32'),
+      command: 'cmd.exe /d /c type private.txt',
+      workingDirectory: tempDir,
       timeoutMs: 30000,
     });
     assert.strictEqual(result.timedOut, false);
@@ -60,10 +68,19 @@ describe(`Windows Process Container (schema ${schemaVersion})`, {
     assert.strictEqual(result.outputMetadata?.captureDenialsError, undefined);
     const capture = result.outputMetadata?.captureDenials;
     assert.ok(capture, 'capture metadata is required');
+    const actionable = JSON.parse(fs.readFileSync(capture.outputPath, 'utf8'));
+    const deniedPids = actionable.denials
+      .filter((denial: { resource: string; accessType: string; resourceType: string }) =>
+        denial.resource.toLowerCase() === secret.toLowerCase() &&
+        denial.accessType === 'read' && denial.resourceType === 'file')
+      .map((denial: { pid: number }) => denial.pid);
+    assert.ok(deniedPids.length > 0, 'the private-file denial must be captured');
+    assert.ok(deniedPids.every((pid: number) => pid > 0), 'file denials must retain their workload PID');
     const verbosePath = capture.outputPath.replace(/\.json$/i, '.verbose.json');
     const document = sdk.parseVerboseLoggingDocument(fs.readFileSync(verbosePath, 'utf8'));
     assert.ok(document.signatures.some(({ signature, count }) =>
       count > 0n && signature.reason === sdk.VerboseLoggingOutcomeReason.Actionable &&
+      deniedPids.includes(signature.pid) &&
       signature.accessType === sdk.AccessType.Read && signature.resourceType === sdk.ResourceType.File),
     'the emitted artifact must contain an actionable file-read signature');
   });

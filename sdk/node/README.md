@@ -116,6 +116,8 @@ and [capture guide](https://github.com/microsoft/mxc/blob/main/docs/learning-mod
 The reader loads and retains its native library on first successful setup.
 Failed setup can be retried; changing the native library location after success
 requires restarting the process.
+It does not initialize optional backend runtimes. Setup errors identify the
+load or bind stage and preserve the loader's diagnostic context.
 
 ## Spawn with streaming output
 

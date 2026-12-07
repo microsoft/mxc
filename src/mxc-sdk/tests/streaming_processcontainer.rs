@@ -350,7 +350,7 @@ fn merged_pipes_processcontainer_keeps_other_output_handle_open() {
 #[test]
 #[ignore = "requires a PSEC-capable Windows host"]
 fn processcontainer_capture_returns_typed_diagnostics() {
-    use mxc_sdk::v1::configs::CaptureDenials;
+    use mxc_sdk::v1::configs::{CaptureDenials, ProcessContainerFilesystem};
     use mxc_sdk::v1::diagnostics::{
         parse_verbose_logging_document, AccessType, ResourceType, VerboseLoggingOutcomeReason,
     };
@@ -377,15 +377,19 @@ fn processcontainer_capture_returns_typed_diagnostics() {
     );
     let mut config = ProcessContainerConfig::default();
     config.capture_denials = Some(capture);
+    let mut filesystem = ProcessContainerFilesystem::default();
+    filesystem.enumerate_paths = directory
+        .path()
+        .ancestors()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    config.filesystem = Some(filesystem);
     let output = mxc_sdk::v1::run(
         ContainerRequest {
             containment: Containment::ProcessContainer(config),
-            working_directory: Some(format!(
-                "{}\\System32",
-                std::env::var("SystemRoot").expect("SystemRoot")
-            )),
+            working_directory: Some(directory.path().to_string_lossy().into_owned()),
             timeout_ms: Some(30_000),
-            ..ContainerRequest::new(format!("cmd.exe /d /c type \"{}\"", secret.display()))
+            ..ContainerRequest::new("cmd.exe /d /c type private.txt")
         },
         Default::default(),
     )
@@ -395,6 +399,24 @@ fn processcontainer_capture_returns_typed_diagnostics() {
     let metadata = output.output_metadata.expect("capture metadata");
     assert!(metadata.capture_denials_error.is_none(), "{metadata:?}");
     let capture = metadata.capture_denials.expect("capture result");
+    let actionable: mxc_sdk::learning_mode_core::DenialsDocument = serde_json::from_str(
+        &std::fs::read_to_string(&capture.output_path).expect("read actionable capture"),
+    )
+    .expect("parse actionable capture");
+    let denied_pids: Vec<_> = actionable
+        .denials
+        .iter()
+        .filter(|denial| {
+            denial
+                .resource
+                .eq_ignore_ascii_case(&secret.to_string_lossy())
+                && denial.access_type == mxc_sdk::learning_mode_core::AccessType::Read
+                && denial.resource_type == mxc_sdk::learning_mode_core::ResourceType::File
+        })
+        .map(|denial| denial.pid)
+        .collect();
+    assert!(!denied_pids.is_empty(), "{actionable:?}");
+    assert!(denied_pids.iter().all(|pid| *pid > 0), "{actionable:?}");
     let verbose = std::path::Path::new(&capture.output_path).with_extension("verbose.json");
     let document = parse_verbose_logging_document(
         &std::fs::read_to_string(verbose).expect("read actual stamped verbose sibling"),
@@ -403,6 +425,7 @@ fn processcontainer_capture_returns_typed_diagnostics() {
     assert!(
         document.signatures().iter().any(|group| {
             group.count() > 0
+                && denied_pids.contains(&group.signature().pid())
                 && group.signature().reason() == VerboseLoggingOutcomeReason::Actionable
                 && group.signature().access_type() == Some(AccessType::Read)
                 && group.signature().resource_type() == Some(ResourceType::File)

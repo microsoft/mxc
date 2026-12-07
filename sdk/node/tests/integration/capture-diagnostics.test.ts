@@ -25,7 +25,12 @@ describe('native verbose diagnostics reader', () => {
       [5, VerboseLoggingOutcomeReason.IntentionalNetworkPolicyDeny],
       [6, VerboseLoggingOutcomeReason.Actionable],
     ] as const) {
-      const result = parseVerboseLoggingDocument(artifact(version, reason));
+      const endpoint = { protocol: 'tcp', remoteAddress: '203.0.113.10', remotePort: 443 };
+      const input = version === 5
+        ? artifact(version, reason).replace('"properties":',
+          `"networkEndpoint":${JSON.stringify(endpoint)},"properties":`)
+        : artifact(version, reason);
+      const result = parseVerboseLoggingDocument(input);
       assert.equal(result.version, version);
       assert.equal(result.signatures[0].signature.reason, reason);
       assert.equal(result.signatures[0].count, 9007199254740993n);
@@ -33,6 +38,7 @@ describe('native verbose diagnostics reader', () => {
       assert.equal(result.summary.overflowOccurrences, 9007199254740993n);
       assert.equal(result.summary.actionableOverflowOccurrences, 18446744073709551615n);
       assert.deepEqual(result.signatures[0].signature.properties, [['Name', 'one'], ['Name', 'two\0']]);
+      if (version === 5) assert.deepEqual(result.signatures[0].signature.networkEndpoint, endpoint);
     }
     for (const reason of Object.values(VerboseLoggingOutcomeReason)) {
       assert.equal(parseVerboseLoggingDocument(artifact(6, reason)).signatures[0].signature.reason, reason);
@@ -49,7 +55,8 @@ describe('native verbose diagnostics reader', () => {
       artifact(6, 'actionable').replace('"pid":0', '"pid":0,"unknown":true'),
     ]) {
       assert.throws(() => parseVerboseLoggingDocument(input),
-        (error: unknown) => error instanceof MxcError && error.code === 'malformed_request');
+        (error: unknown) => error instanceof MxcError && error.code === 'malformed_request'
+          && !error.message.includes('line 0'));
     }
   });
 

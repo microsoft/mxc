@@ -2,7 +2,8 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire, Module } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -13,6 +14,7 @@ import {
 } from '../../src/v1/index.js';
 import { decodeVerboseLoggingResult } from '../../src/v1/diagnostics.js';
 import { readVerboseLoggingJsonWithNative } from '../../src/bindings/diagnostics.js';
+import { loadMxcFfi } from '../../src/native-library.js';
 import { MxcError } from '../../src/v1/errors.js';
 
 function transport() {
@@ -112,6 +114,19 @@ describe('typed capture diagnostics', () => {
     const previousDirectory = process.env.MXC_FFI_DIR;
     writeFileSync(path.join(directory, filename), '');
     process.env.MXC_FFI_DIR = directory;
+    const runtimeManifest = path.join(directory, 'runtime', 'package.json');
+    mkdirSync(path.join(directory, 'runtime', 'aci-edge-sandboxes'), { recursive: true });
+    writeFileSync(runtimeManifest, JSON.stringify({
+      version: JSON.parse(readFileSync(path.resolve('package.json'), 'utf8')).version,
+    }));
+    const runtimePackage = '@microsoft/mxc-sdk-nvx-runtime-win32-x64/package.json';
+    const moduleLoader = Module as unknown as {
+      _resolveFilename(request: string, ...args: unknown[]): string;
+    };
+    const originalResolve = moduleLoader._resolveFilename;
+    const resolve = t.mock.method(moduleLoader, '_resolveFilename', (request: string, ...args: unknown[]) =>
+      request === runtimePackage ? runtimeManifest : originalResolve.call(Module, request, ...args));
+    assert.equal(createRequire(import.meta.url).resolve(runtimePackage), runtimeManifest);
     const output = Buffer.from(JSON.stringify(transport()) + '\0');
     let failure: 'load' | 'bind' | undefined = 'load';
     let parseFailure = false;
@@ -120,11 +135,11 @@ describe('typed capture diagnostics', () => {
     let freedResults = 0;
     let freedErrors = 0;
     const load = t.mock.method(koffi, 'load', () => {
-      if (failure === 'load') throw new Error('library unavailable');
+      if (failure === 'load') throw new Error(`library unavailable at ${directory}`);
       return {
         func(symbol: string) {
           if (symbol === 'const char *mxc_version(void)') return () => 'test';
-          if (symbol === 'mxc_register_runtime_directory') return () => 0;
+          if (symbol === 'mxc_register_runtime_directory') assert.fail('this library has no MicroVM runtime');
           if (symbol === 'mxc_parse_verbose_logging_document_json') {
             parseBindings++;
             if (failure === 'bind') throw new Error('helper unavailable');
@@ -148,7 +163,13 @@ describe('typed capture diagnostics', () => {
       for (const stage of ['load', 'bind'] as const) {
         failure = stage;
         assert.throws(() => parseVerboseLoggingDocument('{}'),
-          (error: unknown) => error instanceof MxcError && error.code === 'backend_error');
+          (error: unknown) => {
+            assert.ok(error instanceof MxcError);
+            assert.equal(error.code, 'backend_error');
+            assert.ok(error.message.includes(stage === 'load' ? 'Unable to load' : 'Unable to bind'));
+            assert.ok(error.message.includes(stage === 'load' ? directory : 'helper unavailable'));
+            return true;
+          });
       }
       failure = undefined;
       assert.equal(parseVerboseLoggingDocument('{}').signatures[0].count, 9007199254740993n);
@@ -162,8 +183,13 @@ describe('typed capture diagnostics', () => {
       assert.equal(unloads, 1);
       assert.equal(freedResults, 2);
       assert.equal(freedErrors, 3);
+      if (process.platform === 'win32' && process.arch === 'x64') {
+        assert.throws(() => loadMxcFfi([path.join(directory, filename)]), /this library has no MicroVM runtime/);
+        assert.equal(unloads, 2);
+      }
     } finally {
       load.mock.restore();
+      resolve.mock.restore();
       if (previousDirectory === undefined) delete process.env.MXC_FFI_DIR;
       else process.env.MXC_FFI_DIR = previousDirectory;
       rmSync(directory, { recursive: true, force: true });

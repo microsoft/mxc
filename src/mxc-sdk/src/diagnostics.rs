@@ -381,14 +381,17 @@ fn parse_document(json: &str) -> Result<capture::CaptureVerboseLoggingDocument, 
             serde_json::error::Category::Data => "contract",
             serde_json::error::Category::Eof => "incomplete input",
         };
-        Error::new(
-            ErrorCode::MalformedRequest,
+        let message = format!("invalid verbose logging document ({category})");
+        let message = if error.line() == 0 {
+            message
+        } else {
             format!(
-                "invalid verbose logging document ({category}) at line {}, column {}",
+                "{message} at line {}, column {}",
                 error.line(),
                 error.column()
-            ),
-        )
+            )
+        };
+        Error::new(ErrorCode::MalformedRequest, message)
     })
 }
 

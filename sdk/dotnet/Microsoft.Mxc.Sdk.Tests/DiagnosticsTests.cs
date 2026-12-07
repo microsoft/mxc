@@ -4,6 +4,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text;
+using System.Security.AccessControl;
 using Microsoft.Mxc.Sdk.V1;
 using Xunit;
 
@@ -54,9 +55,21 @@ public class DiagnosticsTests
         Assert.Equal(18, complete.Signatures.Count);
         Assert.Equal(VerboseLoggingProvider.Seatbelt, complete.Signatures[0].Signature.Provider);
         Assert.Equal(AccessType.Read, complete.Signatures[0].Signature.AccessType);
-        Assert.Equal(ResourceType.File, complete.Signatures[0].Signature.ResourceType);
+        Assert.Equal(VerboseLoggingResourceType.File, complete.Signatures[0].Signature.ResourceType);
         Assert.Equal(Enum.GetValues<VerboseLoggingOutcomeReason>().Order(),
             complete.Signatures.Select(x => x.Signature.Reason).Order());
+    }
+
+    [Fact]
+    public void NativeReaderPreservesFrameworkResourceTypeBindings()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            ResourceType resource = ResourceType.FileObject;
+            Assert.Equal(System.Security.AccessControl.ResourceType.FileObject, resource);
+        }
+        var document = MxcDiagnostics.ParseVerboseLoggingDocument(Fixture(6));
+        Assert.Equal(VerboseLoggingResourceType.File, document.Signatures[0].Signature.ResourceType);
     }
 
     [Fact]
@@ -75,6 +88,7 @@ public class DiagnosticsTests
             var error = Assert.Throws<MxcException>(() => MxcDiagnostics.ParseVerboseLoggingDocument(json));
             Assert.Equal(ErrorCode.MalformedRequest, error.Code);
             Assert.DoesNotContain("secret-unsupported-reason", error.Message);
+            Assert.DoesNotContain("line 0", error.Message);
         }
         var value = JsonNode.Parse(Fixture(5))!;
         value["signatures"]![0]!["signature"]!["extra"] = true;
@@ -164,7 +178,7 @@ public class DiagnosticsTests
         }
         Assert.Equal(Enum.GetValues<AccessType>().Order(),
             signatures.Select(x => x.AccessType!.Value).Distinct().Order());
-        Assert.Equal(Enum.GetValues<ResourceType>().Order(),
+        Assert.Equal(Enum.GetValues<VerboseLoggingResourceType>().Order(),
             signatures.Select(x => x.ResourceType!.Value).Order());
         Assert.Equal(Enum.GetValues<NetworkDecisionReason>().Order(),
             signatures.Select(x => x.NetworkDecisionReason!.Value).Order());

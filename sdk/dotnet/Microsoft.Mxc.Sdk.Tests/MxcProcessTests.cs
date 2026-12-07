@@ -51,13 +51,17 @@ public class MxcProcessTests
             workspace.Create(access);
             var secret = Path.Combine(workspace.FullName, "private.txt");
             File.WriteAllText(secret, "MXC_CAPTURE_PRIVATE_CONTENT");
-            var result = await MxcContainer.RunAsync(new ContainerRequest($"cmd.exe /d /c type \"{secret}\"")
+            var enumeratePaths = new List<string>();
+            for (DirectoryInfo? ancestor = workspace; ancestor is not null; ancestor = ancestor.Parent)
+                enumeratePaths.Add(ancestor.FullName);
+            var result = await MxcContainer.RunAsync(new ContainerRequest("cmd.exe /d /c type private.txt")
             {
                 Containment = new Containment.ProcessContainer
                 {
                     CaptureDenials = new() { OutputPath = Path.Combine(workspace.FullName, "denials.json") },
+                    Filesystem = new() { EnumeratePaths = enumeratePaths },
                 },
-                WorkingDirectory = Environment.SystemDirectory,
+                WorkingDirectory = workspace.FullName,
                 TimeoutMs = 30_000,
             }, cancellationToken: TestContext.Current.CancellationToken);
             Assert.False(result.TimedOut);
@@ -65,13 +69,24 @@ public class MxcProcessTests
             Assert.DoesNotContain("MXC_CAPTURE_PRIVATE_CONTENT", result.Stdout);
             Assert.Null(result.OutputMetadata?.CaptureDenialsError);
             var capture = Assert.IsType<CaptureDenialsResult>(result.OutputMetadata?.CaptureDenials);
+            using var actionable = JsonDocument.Parse(
+                await File.ReadAllTextAsync(capture.OutputPath, TestContext.Current.CancellationToken));
+            var deniedPids = actionable.RootElement.GetProperty("denials").EnumerateArray()
+                .Where(denial => string.Equals(denial.GetProperty("resource").GetString(), secret,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    denial.GetProperty("accessType").GetString() == "read" &&
+                    denial.GetProperty("resourceType").GetString() == "file")
+                .Select(denial => denial.GetProperty("pid").GetUInt32()).ToArray();
+            Assert.NotEmpty(deniedPids);
+            Assert.All(deniedPids, pid => Assert.NotEqual(0u, pid));
             var verbose = Path.ChangeExtension(capture.OutputPath, ".verbose.json");
             var document = MxcDiagnostics.ParseVerboseLoggingDocument(
                 await File.ReadAllTextAsync(verbose, TestContext.Current.CancellationToken));
             Assert.Contains(document.Signatures, group => group.Count > 0 &&
+                deniedPids.Contains(group.Signature.Pid) &&
                 group.Signature.Reason == VerboseLoggingOutcomeReason.Actionable &&
                 group.Signature.AccessType == AccessType.Read &&
-                group.Signature.ResourceType == Microsoft.Mxc.Sdk.V1.ResourceType.File);
+                group.Signature.ResourceType == VerboseLoggingResourceType.File);
         }
         finally
         {

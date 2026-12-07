@@ -24,6 +24,8 @@ no file I/O, backend probing, capture, or redaction and does not require a
 capture-capable host. Runtime constants can be imported without native loading.
 The reader retains the native library after its first successful setup; failed
 setup remains retryable. Restart the process to change libraries after success.
+Optional backend runtimes are not initialized. Setup errors retain load/bind
+diagnostics; malformed-input errors remain bounded and input-free.
 Results own their data, need no disposal, and use exact `bigint` counts, which
 cannot be passed directly to ordinary `JSON.stringify`.
 Malformed-input messages contain only a fixed category and numeric location

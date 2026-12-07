@@ -109,7 +109,7 @@ internal sealed class CamelCaseJsonStringEnumConverter<TEnum>
 [JsonSerializable(typeof(VerboseLoggingOutcomeReason))]
 [JsonSerializable(typeof(VerboseLoggingProvider))]
 [JsonSerializable(typeof(AccessType))]
-[JsonSerializable(typeof(ResourceType))]
+[JsonSerializable(typeof(VerboseLoggingResourceType))]
 [JsonSerializable(typeof(NetworkDecisionReason))]
 [JsonSerializable(typeof(ConfigurationRecommendation))]
 [JsonSerializable(typeof(string[][]))]
