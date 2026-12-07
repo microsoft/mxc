@@ -283,6 +283,24 @@ for parent in /tmp "$(cd "$HOME" && pwd -P)"; do
     refused "$R/real/sub/../protected" "contains a '..' segment"
     refused ../shared "contains a '..' segment"
     refused ../shared/m "contains a '..' segment" deniedPaths
+
+    # Relative policy paths use lxc-exec's directory, not process.cwd.
+    mkdir -p "$R/work/sub/shared" "$R/work/shared"
+    echo DECOY_CONTENT >"$R/work/sub/shared/m"
+    echo SECRET_CONTENT >"$R/work/shared/m"
+    echo VISIBLE_CONTENT >"$R/work/shared/ok"
+    probe RELATIVE_GRANT "$(holds "$R/work/shared/ok" VISIBLE_CONTENT)" OPEN
+    probe RELATIVE_DENIAL "$(holds "$R/work/shared/m" SECRET_CONTENT)" BLOCKED
+    probe DECOY "$(holds "$R/work/sub/shared/m" DECOY_CONTENT)" BLOCKED
+    run "relative paths from the directory lxc-exec starts in" \
+        '{"readonlyPaths":["shared"],"deniedPaths":["shared/m"]}' \
+        "" env -C "$R/work"
+
+    probe RELATIVE_DENIAL "$(holds "$R/work/shared/m" SECRET_CONTENT)" BLOCKED
+    probe DECOY "$(holds "$R/work/sub/shared/m" DECOY_CONTENT)" OPEN
+    run "relative denial inside an absolute grant" \
+        "{\"readwritePaths\":[$(json "$R/work")],\"deniedPaths\":[\"shared/m\"]}" \
+        "$R/work/sub" env -C "$R/work"
 done
 
 ln -s "$R/missing" "$R/dangling"
