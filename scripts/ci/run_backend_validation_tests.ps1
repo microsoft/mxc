@@ -503,6 +503,15 @@ function Invoke-IsolationSessionSuites {
     $suites = [ordered]@{
         'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
         'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
+        'probe implementation selection' = {
+            $testExecutor = Join-Path $binaryDirectoryPath 'telemetry-test\wxc-exec.exe'
+            $run = Invoke-LoggedNative -FilePath $testExecutor -ArgumentList (@('--probe') + $isoSessionArgs) -LogName 'isolation-session-probe.log'
+            if ($run.ExitCode -ne 0) { throw "Probe exited $($run.ExitCode)." }
+            $markers = @(Select-String -LiteralPath $run.Log -Pattern '^IsolationSession availability probe:' | ForEach-Object Line)
+            if ($markers.Count -ne 1 -or $markers[0] -cne "IsolationSession availability probe: $Implementation") {
+                throw "Expected only the $Implementation probe; found $($markers.Count) probe markers: $($markers -join '; ')"
+            }
+        }
         'create-and-run implementation selection' = {
             $testExecutor = Join-Path $binaryDirectoryPath 'telemetry-test\wxc-exec.exe'
             & $testExecutor @isoSessionArgs (Join-Path $repoRoot 'tests\configs\isolation_session_exit42.json') | Out-Host

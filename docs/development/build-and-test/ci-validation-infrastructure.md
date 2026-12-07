@@ -326,7 +326,11 @@ In those tests and the telemetry test executor, each concrete manager checks
 Direct library tests set `MXC_TEST_USE_NEW_ISOSESSION=1` only in the new pass.
 The command-line tests do the opposite: the legacy pass sets the variable but omits
 the flag, and the new pass supplies the flag with the variable unset. This checks
-that the executable's choice wins for both create-and-run and lifecycle operations.
+that the executable's choice wins for `--probe`, create-and-run, and lifecycle operations.
+The production executor's `--probe` check confirms that isolation sessions are
+available. It cannot show which probe ran because both probes currently give
+the same answer. Each pass therefore also runs `--probe` with the test executor
+and requires exactly one line naming the expected probe.
 The create-and-run workload must also return its expected exit code, 42.
 
 The IsolationSession command-line suite also checks that piped and file stdin
