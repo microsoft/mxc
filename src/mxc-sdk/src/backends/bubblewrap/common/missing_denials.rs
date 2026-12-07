@@ -25,7 +25,9 @@ const MAX_MOUNTINFO_ENTRIES: usize = 4096;
 #[derive(Debug)]
 struct MountInfoEntry {
     device: (u32, u32),
-    root: PathBuf,
+
+    // Filesystem-specific mount roots can be non-path labels.
+    root: Option<PathBuf>,
     mountpoint: PathBuf,
 }
 
@@ -308,7 +310,7 @@ fn parse_mountinfo(contents: &str) -> Result<Vec<MountInfoEntry>, String> {
                 index + 1
             )
         })?);
-        if !root.is_absolute() || !mountpoint.is_absolute() {
+        if !mountpoint.is_absolute() {
             return Err(format!(
                 "mount information entry {} contains a non-absolute path",
                 index + 1
@@ -316,7 +318,7 @@ fn parse_mountinfo(contents: &str) -> Result<Vec<MountInfoEntry>, String> {
         }
         entries.push(MountInfoEntry {
             device,
-            root,
+            root: root.is_absolute().then_some(root),
             mountpoint,
         });
     }
@@ -372,6 +374,13 @@ fn mount_aliases(path: &Path, entries: &[MountInfoEntry]) -> Result<BTreeSet<Pat
         })?;
     let root = containing
         .root
+        .as_ref()
+        .ok_or_else(|| {
+            format!(
+                "private temporary storage '{}' is on a mount without a filesystem root",
+                path.display()
+            )
+        })?
         .join(path.strip_prefix(&containing.mountpoint).map_err(|error| {
             format!(
                 "could not locate private temporary storage '{}' in mount information: {error}",
@@ -380,9 +389,9 @@ fn mount_aliases(path: &Path, entries: &[MountInfoEntry]) -> Result<BTreeSet<Pat
         })?);
     let mut aliases = entries
         .iter()
-        .filter(|entry| entry.device == containing.device && root.starts_with(&entry.root))
+        .filter(|entry| entry.device == containing.device)
         .filter_map(|entry| {
-            root.strip_prefix(&entry.root)
+            root.strip_prefix(entry.root.as_ref()?)
                 .ok()
                 .map(|relative| entry.mountpoint.join(relative))
         })
