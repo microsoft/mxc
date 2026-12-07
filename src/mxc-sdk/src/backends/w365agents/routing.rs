@@ -63,16 +63,23 @@ pub(super) fn validate_url(value: &str) -> Result<Url, MxcError> {
 fn service_url(value: &str) -> Result<Url, MxcError> {
     let url = validate_url(value)?;
     if url.query_pairs().any(|(name, _)| {
+        let name: String = name
+            .chars()
+            .filter(|character| !matches!(character, '_' | '-'))
+            .map(|character| character.to_ascii_lowercase())
+            .collect();
         matches!(
-            name.to_ascii_lowercase().as_str(),
-            "access_token"
-                | "refresh_token"
-                | "id_token"
+            name.as_str(),
+            "accesstoken"
+                | "refreshtoken"
+                | "idtoken"
                 | "token"
                 | "ticket"
                 | "authorization"
-                | "client_secret"
-                | "client_assertion"
+                | "clientsecret"
+                | "clientassertion"
+                | "apikey"
+                | "xapikey"
                 | "sig"
                 | "signature"
         )
@@ -106,10 +113,9 @@ pub(super) fn control_plane_url(value: &str) -> Result<Url, MxcError> {
 
 pub(super) fn computer_url(value: &str, identity: &Identity) -> Result<Url, MxcError> {
     let url = service_url(value)?;
-    if !url
-        .path()
-        .ends_with(&format!("/computers/{}", identity.session_id))
-    {
+    if !url.path().rsplit_once('/').is_some_and(|(prefix, id)| {
+        prefix.ends_with("/computers") && id.eq_ignore_ascii_case(&identity.session_id)
+    }) {
         return Err(error(
             "invalid_computer_url",
             "computerUrl must identify this session's computer resource",
@@ -193,7 +199,7 @@ pub(super) fn save(
     };
     validate_record(&record, identity)?;
     let directory = storage::Directory::session(identity)?;
-    let _lock = directory.lock()?;
+    let _lock = directory.lock(true)?;
     if let Some(previous) = read(&directory, identity)? {
         if previous.control_plane_url != record.control_plane_url
             || (previous.computer_url.is_some()
@@ -245,7 +251,7 @@ pub(super) fn save(
 
 pub(super) fn client(identity: &Identity, data_plane: bool) -> Result<Client, MxcError> {
     let directory = storage::Directory::session(identity)?;
-    let _lock = directory.lock()?;
+    let _lock = directory.lock(false)?;
     let record = read(&directory, identity)?.ok_or_else(|| {
         error(
             "routing_state_missing",
@@ -278,7 +284,7 @@ fn record_client(record: Record, data_plane: bool) -> Result<Client, MxcError> {
 
 pub(super) fn release(identity: &Identity, retire: bool) -> Result<(), MxcError> {
     let directory = storage::Directory::session(identity)?;
-    let _lock = directory.lock()?;
+    let _lock = directory.lock(true)?;
     let record = read(&directory, identity)?.ok_or_else(|| {
         error(
             "routing_state_missing",

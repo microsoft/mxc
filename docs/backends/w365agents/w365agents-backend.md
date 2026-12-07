@@ -68,10 +68,16 @@ The caller must acquire and renew tokens, including before cleanup. Each call
 rereads only the credentials it needs. Listing assigned pools has a 30-second
 budget across pages; each pool-resource fetch has a 30-second budget.
 One 120-second selection deadline caps all Graph requests and candidate
-checkouts. Each pool checkout has at most 45 seconds, and release has 30 seconds. Checkout
-sends API 3.0 JSON `userObjectId` and optional `sessionKind` (`local` or `human`).
-`Created` completes using the same session ID and client request ID inside that
-checkout budget; it never triggers a replacement allocation.
+checkouts. Each pool checkout has at most 45 seconds, and release has 30 seconds.
+Each checkout response body has a two-second receive budget after its headers,
+also capped by the remaining checkout/selection budget. An incomplete response
+retains its HTTP status and reports uncertainty rather than permitting failover.
+Checkout sends one allocation POST with API 3.0 JSON `userObjectId` and optional
+`sessionKind` (`local` or `human`). The service waits for checkout and returns
+`Succeeded` with the session ID and computer URL. MXC does not poll or submit a
+completion POST. An unexpected state such as `Created` returns an uncertain
+provision error and retains any valid session ID with CP-only routing for
+explicit cleanup.
 
 ### Endpoint discovery and local routing
 
@@ -120,6 +126,8 @@ This includes pool-specific 401/403 rejections. Checkout 429 stops selection,
 returns an available `Retry-After` header in `error.details.retryAfter` and
 the diagnostic message (including SDKs that expose only message text), and
 does not sleep, retry or try another pool.
+Reporting may wait up to the response-body budget to recover a cleanup ID;
+an unreadable or malformed body is not proof that no reservation was allocated.
 If every pool is rejected, the error retains the last failure and `poolAttempts`
 details. With an explicit ID, any checkout failure is returned immediately.
 
@@ -154,8 +162,9 @@ with `/api/sessions/{sessionId}?api-version=2.0`, not the checkout path.
 Hostname-only records are unsupported. Records never contain tokens, tickets
 or complete service responses. Private ownership and permissions, per-record
 locks and atomic publication protect the records.
-Local lock contention fails explicitly with `routing_state_lock`; retry an
-existing-ID operation only after contention clears. A provisioning error is
+Read-only record lookups use shared locks; publication and release use exclusive
+locks. Incompatible lock contention fails explicitly with `routing_state_lock`;
+retry an existing-ID operation only after contention clears. A provisioning error is
 never permission to repeat allocation.
 
 Later operations require the matching local record and ignore ambient endpoint
@@ -168,6 +177,24 @@ corrupt, unsupported-version, foreign-owned or conflicting records fail
 explicitly; automatic import, endpoint refresh and legacy-ID fallback are not
 implemented. Backend storage errors require correction or service-operator
 reconciliation, not another allocation.
+
+### Upgrading an experimental W365 caller
+
+This changes the experimental `1.1.0-alpha` flow used through Rust V1.Dev,
+.NET V1.Dev and Node v1/dev. Published contract behavior and SDK signatures
+are unchanged, but existing development callers need these changes:
+
+- Before upgrading, release outstanding reservations using the previous MXC
+  version and their original credentials/endpoints. IDs created without local
+  routing cannot be imported by the new version. If already upgraded, use the
+  previous version with its original configuration or ask the service operator
+  to reconcile the reservation; do not provision again to recover it.
+- Supply `W365A_GRAPH_TOKEN` for every provision, even with an explicit pool,
+  and a non-nil `userObjectId` even for `Local`. Supply a non-nil explicit
+  `poolId` or omit it for discovery.
+
+Old and cross-machine IDs do not trigger environment fallback or rediscovery.
+These development-behavior changes require maintainer acceptance before merge.
 
 HTTP proxy configuration is not supported.
 
@@ -352,7 +379,7 @@ commands.
 
 ### Run commands on the same reservation
 
-After the single Local provision above, retain its ID as `$id`. Supply both
+After the single Local provision above, retain its ID as `$id`. Supply the
 data-plane token through the caller's approved credential
 mechanism and run readiness explicitly:
 
@@ -407,16 +434,21 @@ binary I/O, backpressure, timeouts and cleanup against loopback TLS services.
 It also tests separate Graph/CP/DP credentials, public/Canary list pagination
 followed by pool-resource retrieval, resource identity validation,
 required discovery metadata, skipping unavailable pools, invalid capacity,
-authoritative checkout paths/queries and same-ID
-completion, explicit and automatic pool selection, ordered checkout failover
+authoritative checkout paths/queries, single-POST allocation,
+explicit and automatic pool selection, ordered checkout failover
 and exhaustion, throttle handling, the shared selection deadline,
 refusal to fail over after uncertain allocation or publication
-failure, API 3.0 same-ID completion, checkout-derived routing,
+failure, unexpected checkout states without polling or failover,
+checkout-derived routing,
 private routing records, contention, missing/corrupt/mismatched/linked records,
-atomic-write failure after allocation, release-time record retirement and
+atomic-write failure after allocation, concurrent routing readers, release-time record retirement and
 deletion failure, and fresh SDK-process provision/start/exec/stop/deprovision
 without endpoint variables. Fresh-process cleanup also covers CP-only 408/500
-recovery. Each fixture uses an
+recovery. Rejection-body scenarios cover truncation, size limits, malformed JSON
+and stalled responses without failover, retaining available cleanup IDs and
+throttle headers. Unix subprocess scenarios cover XDG fallback and trusted
+symlinked data-directory bases while rejecting links inside the protected store.
+Each fixture uses an
 isolated private state root and synthetic credentials; it must never read a
 user's real routing store. It needs no live tenant. Separate .NET and Node
 fixtures cover Dev JSON APIs.

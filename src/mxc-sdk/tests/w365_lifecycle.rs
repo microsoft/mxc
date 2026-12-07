@@ -419,6 +419,7 @@ impl Environment {
             .collect(),
             state,
         );
+        environment.set("W365A_DP_TOKEN", "synthetic-data-plane-token");
         environment.set("W365A_GRAPH_TOKEN", "synthetic-graph-token");
         environment.set("W365A_GRAPH_ENVIRONMENT", "public");
         environment.set("MXC_W365_TEST_GRAPH_LOCALHOST", "1");
@@ -1389,9 +1390,15 @@ fn lifecycle_contract_and_recovery_fixture() {
             assert_eq!(details["code"], code);
             assert_eq!(details["httpStatus"], status);
             assert_eq!(details["possiblySucceeded"], true);
-            assert!(details.get("sandboxId").is_none());
-            assert!(details.get("sessionId").is_none());
+            let cleanup_id = body == valid_body;
+            assert_eq!(details.get("sandboxId").is_some(), cleanup_id);
+            assert_eq!(details.get("sessionId").is_some(), cleanup_id);
             assert_eq!(fixture.count(), n + 1);
+            if cleanup_id {
+                assert_eq!(details["sandboxId"], format!("w365:{POOL}:{A}"));
+                fixture.reply(204, "");
+                invoke(&request("deprovision", A), true).unwrap();
+            }
         }
     }
     for status in [401, 403, 404, 408, 429, 500, 502, 201, 302, 418] {
@@ -1399,17 +1406,11 @@ fn lifecycle_contract_and_recovery_fixture() {
         fixture.reply(status, "ticket-secret-must-not-surface");
         let error = invoke(&provision(), true).unwrap_err();
         assert!(!format!("{error:?}").contains("ticket-secret"));
-        let uncertain = status >= 500 || status == 408 || (200..400).contains(&status);
-        assert!(error
-            .message
-            .contains(&format!("possiblySucceeded={uncertain}")));
+        assert!(error.message.contains("possiblySucceeded=true"));
         let details = error.details.unwrap();
         assert_eq!(details["httpStatus"], status);
         assert_eq!(details["requestId"], "fixture-request");
-        assert_eq!(
-            details["possiblySucceeded"],
-            status >= 500 || status == 408 || (200..400).contains(&status)
-        );
+        assert_eq!(details["possiblySucceeded"], true);
         assert_eq!(fixture.count(), n + 1);
     }
     fixture.drop_reply();
@@ -1487,31 +1488,29 @@ fn lifecycle_contract_and_recovery_fixture() {
         .request(fixture.count() - 1)
         .starts_with(&format!("DELETE /api/sessions/{A}?")));
 
-    // Completion must address the allocated ID, never allocate a replacement.
-    let before = fixture.count();
-    fixture.reply(201, &json!({"sessionId":A,"status":"Created"}).to_string());
-    fixture.reply(
-        200,
-        &json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)}).to_string(),
-    );
-    invoke(&provision(), true).unwrap();
-    let first = fixture.request(before);
-    let completed = fixture.request(before + 1);
-    assert!(completed
-        .to_ascii_lowercase()
-        .contains(&format!("x-ms-sessionid: {A}")));
-    assert_eq!(completed.split_once("\r\n\r\n").unwrap().1, "{}");
-    let client_request_id = |request: &str| {
-        request
-            .lines()
-            .find(|line| {
-                line.to_ascii_lowercase()
-                    .starts_with("x-ms-client-request-id:")
-            })
-            .unwrap()
-            .to_owned()
-    };
-    assert_eq!(client_request_id(&first), client_request_id(&completed));
+    for state in ["Created", "Failed", "Unexpected"] {
+        if env.record(A).exists() {
+            std::fs::remove_file(env.record(A)).unwrap();
+        }
+        let before = fixture.count();
+        fixture.reply(
+            200,
+            &json!({"sessionId":A,"status":state,"computerUrl":computer_url(A)}).to_string(),
+        );
+        let details = invoke(&provision(), true).unwrap_err().details.unwrap();
+        assert_eq!(details["code"], "provision_failed");
+        assert_eq!(details["possiblySucceeded"], true);
+        assert_eq!(details["sandboxId"], format!("w365:{POOL}:{A}"));
+        assert_eq!(fixture.count(), before + 1, "checkout must not be replayed");
+        let record: Value = serde_json::from_slice(&std::fs::read(env.record(A)).unwrap()).unwrap();
+        assert!(record["computerUrl"].is_null());
+        let calls = fixture.count();
+        assert!(invoke(&request("start", A), true).is_err());
+        assert_eq!(fixture.count(), calls, "incomplete checkout cannot start");
+        fixture.reply(204, "");
+        invoke(&request("deprovision", A), true).unwrap();
+        assert!(!env.record(A).exists());
+    }
 
     let graph_before = fixture.graph_requests.lock().unwrap().len();
     let before = fixture.count();
@@ -1634,27 +1633,21 @@ fn lifecycle_contract_and_recovery_fixture() {
         pool["poolUrl"] = json!(&url);
         fixture.graph_reply(200, pool);
         fixture.reply(
-            201,
-            &json!({"sessionId":discovered,"status":"Created"}).to_string(),
-        );
-        fixture.reply(
             200,
             &json!({"sessionId":discovered,"status":"Succeeded","computerUrl":computer_url(discovered)}).to_string(),
         );
         invoke(&provision(), true).unwrap();
-        assert_eq!(fixture.count(), calls + 2);
-        for offset in 0..2 {
-            assert!(
-                fixture
-                    .request(calls + offset)
-                    .starts_with(&format!("POST {target} ")),
-                "checkout and same-ID completion must preserve Graph's path and query"
-            );
-        }
-        assert!(fixture
-            .request(calls + 1)
+        assert_eq!(fixture.count(), calls + 1);
+        assert!(
+            fixture
+                .request(calls)
+                .starts_with(&format!("POST {target} ")),
+            "checkout must preserve Graph's path and query"
+        );
+        assert!(!fixture
+            .request(calls)
             .to_ascii_lowercase()
-            .contains(&format!("x-ms-sessionid: {discovered}")));
+            .contains("x-ms-sessionid:"));
         let stored = std::fs::read_to_string(env.record(discovered)).unwrap();
         let record: Value = serde_json::from_str(&stored).unwrap();
         assert_eq!(record["version"], 2);

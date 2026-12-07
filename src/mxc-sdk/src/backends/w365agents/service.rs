@@ -5,11 +5,13 @@ use super::{CheckoutMetadata, ProvisionResult};
 use crate::mxc_common::models::W365AgentsProvisionConfig;
 use crate::mxc_common::mxc_error::MxcError;
 use serde_json::{json, Value};
+use std::io::Read;
 use std::time::{Duration, Instant};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use url::{Position, Url};
 
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(45);
+const CHECKOUT_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE: u64 = 1024 * 1024;
 pub(super) const USER_AGENT: &str = concat!("mxc/", env!("CARGO_PKG_VERSION"), " (w365_agents)");
@@ -238,9 +240,6 @@ impl Client {
         let request_id = uuid::Uuid::new_v4().to_string();
         let deadline = selection_deadline
             .min(Instant::now() + CHECKOUT_TIMEOUT.min(transport_budget(CHECKOUT_TIMEOUT)?));
-        let mut identity: Option<Identity> = None;
-        let mut last_status = None;
-        let mut server_id = None;
         let mut body = json!({"userObjectId":config.user_object_id});
         if let Some(kind) = config.user_type.as_deref() {
             body["sessionKind"] = json!(match kind {
@@ -252,201 +251,169 @@ impl Client {
                     )),
             });
         }
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(failure(
-                    "checkout_timeout",
-                    "checkout",
-                    last_status,
-                    &request_id,
-                    server_id.as_deref(),
-                    true,
-                    identity.as_ref(),
-                ));
-            }
-            let (agent, base) = self.agent(remaining)?;
-            let target = format!("{base}{}", &url[Position::BeforePath..]);
-            let mut request = agent
-                .post(&target)
-                .header("Authorization", format!("Bearer {}", self.token))
-                .header("x-ms-client-request-id", &request_id)
-                .header("Content-Type", "application/json");
-            if let Some(id) = identity.as_ref() {
-                request = request.header("x-ms-sessionId", &id.session_id);
-            }
-            let continuation = identity.is_some();
-            // Only the first POST allocates; completion addresses the same reservation.
-            let mut response = request.send(body.to_string()).map_err(|_| {
-                failure(
-                    "checkout_transport",
-                    "checkout",
-                    None,
-                    &request_id,
-                    server_id.as_deref(),
-                    true,
-                    identity.as_ref(),
-                )
-            })?;
-            let status = response.status().as_u16();
-            last_status = Some(status);
-            server_id = safe_request_id(&response);
-            let value = response
-                .body_mut()
-                .with_config()
-                .limit(MAX_RESPONSE)
-                .read_to_string()
-                .map_err(|_| {
-                    failure(
-                        "checkout_response",
-                        "checkout",
-                        Some(status),
-                        &request_id,
-                        server_id.as_deref(),
-                        true,
-                        identity.as_ref(),
-                    )
-                })
-                .and_then(|body| {
-                    // Never include response bodies or ticket-bearing metadata in diagnostics.
-                    serde_json::from_str::<Value>(&body).map_err(|_| {
-                        failure(
-                            "unparsable_response",
-                            "checkout",
-                            Some(status),
-                            &request_id,
-                            server_id.as_deref(),
-                            true,
-                            identity.as_ref(),
-                        )
-                    })
-                });
-            let session = value
-                .as_ref()
-                .ok()
-                .and_then(|value| value.get("sessionId"))
-                .and_then(Value::as_str)
-                .filter(|id| guid(id))
-                .map(str::to_owned);
-            if identity.is_none() {
-                identity = session.as_deref().map(|id| Identity {
-                    pool_id: pool.clone(),
-                    session_id: id.to_ascii_lowercase(),
-                });
-            }
-            if !(200..300).contains(&status) {
-                let code = match status {
-                    401 | 403 => "auth_denied",
-                    404 => "pool_not_found",
-                    429 => "checkout_throttled",
-                    500 => "provision_timeout",
-                    _ => "checkout_failed",
-                };
-                // Body failures must not replace the HTTP error; a valid ID still permits cleanup.
-                let mut error = failure(
-                    code,
-                    "checkout",
-                    Some(status),
-                    &request_id,
-                    server_id.as_deref(),
-                    continuation || status >= 500 || status == 408 || (200..400).contains(&status),
-                    identity.as_ref(),
-                );
-                if status == 429 {
-                    if let Some(retry_after) = response
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|value| value.to_str().ok())
-                        .filter(|value| {
-                            value.len() <= 128
-                                && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
-                        })
-                    {
-                        error
-                            .message
-                            .push_str(&format!("; retryAfter={retry_after}"));
-                        if let Some(details) = error.details.as_mut() {
-                            details["retryAfter"] = json!(retry_after);
-                        }
-                    }
-                }
-                return Err(error);
-            }
-            let value = value?;
-            let reject = |code| {
-                failure(
-                    code,
-                    "checkout",
-                    Some(status),
-                    &request_id,
-                    server_id.as_deref(),
-                    true,
-                    identity.as_ref(),
-                )
-            };
-            let id = identity
-                .as_ref()
-                .ok_or_else(|| reject("malformed_session_id"))?;
-            if !session
-                .as_deref()
-                .is_some_and(|returned| returned.eq_ignore_ascii_case(&id.session_id))
-            {
-                return Err(reject("checkout_id_mismatch"));
-            }
-            if !matches!(status, 200..=202) {
-                return Err(reject("checkout_failed"));
-            }
-            if Instant::now() >= deadline {
-                return Err(reject("checkout_timeout"));
-            }
-            if let Some(computer) = value.get("computerId") {
-                if !computer.as_str().is_some_and(|computer| {
-                    guid(computer) && computer.eq_ignore_ascii_case(&id.session_id)
-                }) {
-                    return Err(reject("id_mismatch"));
-                }
-            }
-            if value.get("status").and_then(Value::as_str) == Some("Created") {
-                super::routing::save(id, &self.url, source, None).map_err(|state_error| {
-                    let mut error = reject("routing_state_write");
-                    if let Some(details) = error.details.as_mut() {
-                        details["routingError"] = json!(state_error.message);
-                    }
-                    error
-                })?;
-                body = json!({});
-                std::thread::sleep(
-                    Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())),
-                );
-                continue;
-            } else if value.get("status").and_then(Value::as_str) != Some("Succeeded") {
-                return Err(reject("provision_failed"));
-            }
-            let computer_url = value
-                .get("computerUrl")
-                .and_then(Value::as_str)
-                .ok_or_else(|| reject("missing_computer_url"))?;
-            let computer_url = super::routing::computer_url(computer_url, id)
-                .map_err(|_| reject("invalid_computer_url"))?;
-            super::routing::save(id, &self.url, source, Some(computer_url)).map_err(
-                |state_error| {
-                    let mut error = reject("routing_state_write");
-                    if let Some(details) = error.details.as_mut() {
-                        details["routingError"] = json!(state_error.message);
-                    }
-                    error
-                },
-            )?;
-            return Ok(ProvisionResult {
-                sandbox_id: id.encode(),
-                metadata: Some(CheckoutMetadata {
-                    pool_id: pool,
-                    session_id: id.session_id.clone(),
-                    computer_id: id.session_id.clone(),
-                }),
-                warnings: Vec::new(),
-            });
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(failure(
+                "checkout_timeout",
+                "checkout",
+                None,
+                &request_id,
+                None,
+                true,
+                None,
+            ));
         }
+        let (agent, base) = self.agent(remaining)?;
+        let target = format!("{base}{}", &url[Position::BeforePath..]);
+        let request = agent
+            .post(&target)
+            .config()
+            .timeout_recv_body(Some(CHECKOUT_BODY_TIMEOUT))
+            .build()
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("x-ms-client-request-id", &request_id)
+            .header("Content-Type", "application/json");
+        let mut response = request.send(body.to_string()).map_err(|_| {
+            failure(
+                "checkout_transport",
+                "checkout",
+                None,
+                &request_id,
+                None,
+                true,
+                None,
+            )
+        })?;
+        let status = response.status().as_u16();
+        let server_id = safe_request_id(&response);
+        let mut response_body = String::new();
+        let received = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE)
+            .reader()
+            .read_to_string(&mut response_body);
+        // A complete JSON prefix may retain a cleanup ID even when framing fails.
+        let value = serde_json::from_str::<Value>(&response_body);
+        let response_error = if received.is_err() {
+            Some("checkout_response")
+        } else if value.is_err() && !response_body.trim().is_empty() {
+            Some("unparsable_response")
+        } else {
+            None
+        };
+        let identity = value
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|id| guid(id))
+            .map(|id| Identity {
+                pool_id: pool.clone(),
+                session_id: id.to_ascii_lowercase(),
+            });
+        if !(200..300).contains(&status) {
+            let code = match status {
+                401 | 403 => "auth_denied",
+                404 => "pool_not_found",
+                429 => "checkout_throttled",
+                500 => "provision_timeout",
+                _ => "checkout_failed",
+            };
+            let mut error = failure(
+                code,
+                "checkout",
+                Some(status),
+                &request_id,
+                server_id.as_deref(),
+                response_error.is_some()
+                    || status >= 500
+                    || status == 408
+                    || (200..400).contains(&status),
+                identity.as_ref(),
+            );
+            if let Some(code) = response_error {
+                error.message.push_str(&format!("; responseError={code}"));
+                if let Some(details) = error.details.as_mut() {
+                    details["responseError"] = json!(code);
+                }
+            }
+            if status == 429 {
+                if let Some(retry_after) = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|value| {
+                        value.len() <= 128
+                            && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                    })
+                {
+                    error
+                        .message
+                        .push_str(&format!("; retryAfter={retry_after}"));
+                    if let Some(details) = error.details.as_mut() {
+                        details["retryAfter"] = json!(retry_after);
+                    }
+                }
+            }
+            return Err(error);
+        }
+        let reject = |code| {
+            failure(
+                code,
+                "checkout",
+                Some(status),
+                &request_id,
+                server_id.as_deref(),
+                true,
+                identity.as_ref(),
+            )
+        };
+        if let Some(code) = response_error {
+            return Err(reject(code));
+        }
+        let value = value.map_err(|_| reject("unparsable_response"))?;
+        let id = identity
+            .as_ref()
+            .ok_or_else(|| reject("malformed_session_id"))?;
+        if !matches!(status, 200..=202) {
+            return Err(reject("checkout_failed"));
+        }
+        if Instant::now() >= deadline {
+            return Err(reject("checkout_timeout"));
+        }
+        if let Some(computer) = value.get("computerId") {
+            if !computer.as_str().is_some_and(|computer| {
+                guid(computer) && computer.eq_ignore_ascii_case(&id.session_id)
+            }) {
+                return Err(reject("id_mismatch"));
+            }
+        }
+        if value.get("status").and_then(Value::as_str) != Some("Succeeded") {
+            return Err(reject("provision_failed"));
+        }
+        let computer_url = value
+            .get("computerUrl")
+            .and_then(Value::as_str)
+            .ok_or_else(|| reject("missing_computer_url"))?;
+        let computer_url = super::routing::computer_url(computer_url, id)
+            .map_err(|_| reject("invalid_computer_url"))?;
+        super::routing::save(id, &self.url, source, Some(computer_url)).map_err(|state_error| {
+            let mut error = reject("routing_state_write");
+            if let Some(details) = error.details.as_mut() {
+                details["routingError"] = json!(state_error.message);
+            }
+            error
+        })?;
+        Ok(ProvisionResult {
+            sandbox_id: id.encode(),
+            metadata: Some(CheckoutMetadata {
+                pool_id: pool,
+                session_id: id.session_id.clone(),
+                computer_id: id.session_id.clone(),
+            }),
+            warnings: Vec::new(),
+        })
     }
 
     pub(super) fn release(&self, identity: &Identity) -> Result<(), MxcError> {

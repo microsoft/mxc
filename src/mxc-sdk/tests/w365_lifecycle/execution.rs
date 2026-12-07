@@ -1200,34 +1200,40 @@ impl Write for FragmentedHandshake {
 }
 
 #[test]
-fn data_plane_token_fallback_fixture() {
+fn data_plane_credentials_fixture() {
     let _lock = ENV.lock().unwrap();
     let env = Environment::new();
     let fixture = Fixture::new();
     fixture.configure(&env);
-    for (cp, dp, expected) in [
-        ("cp-fallback", None, "cp-fallback"),
-        ("cp-renewed", None, "cp-renewed"),
-        ("cp-unused", Some("dp-explicit"), "dp-explicit"),
+    for (dp, cp) in [
+        (Some("dp-explicit"), None),
+        (Some("dp-renewed"), Some("cp-not-selected")),
+        (None, Some("cp-fallback")),
+        (None, Some("cp-renewed")),
     ] {
-        env.set("W365A_CP_TOKEN", cp);
         match dp {
             Some(token) => env.set("W365A_DP_TOKEN", token),
             None => std::env::remove_var("W365A_DP_TOKEN"),
         }
+        match cp {
+            Some(token) => env.set("W365A_CP_TOKEN", token),
+            None => std::env::remove_var("W365A_CP_TOKEN"),
+        }
+        let token = dp.or(cp).unwrap();
         fixture.reply(200, r#"{"status":"Ready"}"#);
         invoke(&request("start", A), true).unwrap();
         assert!(fixture
             .request(fixture.count() - 1)
-            .contains(&format!("Bearer {expected}\r\n")));
+            .contains(&format!("Bearer {token}\r\n")));
         fixture.reply(401, "");
         let error = spawn(&exec_request()).err().unwrap();
         assert_eq!(error.details.unwrap()["httpStatus"], 401);
         assert!(fixture
             .request(fixture.count() - 1)
-            .contains(&format!("Bearer {expected}\r\n")));
+            .contains(&format!("Bearer {token}\r\n")));
     }
     let calls = fixture.count();
+    env.set("W365A_CP_TOKEN", "cp-must-not-replace-invalid-dp");
     for token in ["", " ", "invalid token"] {
         env.set("W365A_DP_TOKEN", token);
         assert_eq!(
@@ -1240,6 +1246,17 @@ fn data_plane_token_fallback_fixture() {
         );
     }
     std::env::remove_var("W365A_DP_TOKEN");
+    for token in ["", " ", "invalid token"] {
+        env.set("W365A_CP_TOKEN", token);
+        assert_eq!(
+            invoke(&request("start", A), true).unwrap_err().code,
+            MxcErrorCode::PolicyValidation
+        );
+        assert_eq!(
+            spawn(&exec_request()).err().unwrap().code,
+            ErrorCode::PolicyValidation
+        );
+    }
     std::env::remove_var("W365A_CP_TOKEN");
     assert_eq!(
         invoke(&request("start", A), true).unwrap_err().code,

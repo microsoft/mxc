@@ -118,12 +118,16 @@ impl Directory {
             .ok_or_else(|| error("routing_state_write", "temporary file parent is missing"))
     }
 
-    pub(crate) fn lock(&self) -> Result<File, MxcError> {
+    pub(crate) fn lock(&self, exclusive: bool) -> Result<File, MxcError> {
         let file = self
             .file("connection.lock", libc::O_RDWR | libc::O_CREAT)?
             .ok_or_else(|| error("routing_state_lock", "lock parent is missing"))?;
-        file.try_lock()
-            .map_err(|e| error("routing_state_lock", e))?;
+        if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        }
+        .map_err(|e| error("routing_state_lock", e))?;
         Ok(file)
     }
 

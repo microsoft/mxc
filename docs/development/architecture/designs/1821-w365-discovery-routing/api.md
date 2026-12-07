@@ -85,7 +85,7 @@ do not imply unchanged request behavior.
 
 For runtime differences, see [saved-routing compatibility](README.md#contracts-apis-and-compatibility).
 Backend support and execution modes remain [as specified](README.md#execution-and-container-lifecycle-support).
-No authentication fallback/provider changes or endpoint overrides are proposed.
+No authentication provider changes or endpoint overrides are proposed.
 
 ## Validation and documentation
 

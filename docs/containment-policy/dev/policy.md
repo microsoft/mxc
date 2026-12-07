@@ -332,9 +332,9 @@ In `1.1.0-alpha`, provision accepts `containment: "w365_agents"` and
 
 | Field | Requirement |
 |---|---|
-| `poolId` | Required when the provision settings object is supplied; hyphenated ASCII-hex GUID (`8-4-4-4-12`). |
-| `userType` | Optional; `"Local"`, `"HumanUser"`, or `"Agentic"`. |
-| `userObjectId` | Optional; the same GUID format as `poolId`. |
+| `poolId` | Optional non-nil hyphenated ASCII-hex GUID (`8-4-4-4-12`). Omit to discover assigned pools; an explicit pool targets only that pool. Explicit null and empty values are invalid. |
+| `userType` | Optional; `"Local"` or `"HumanUser"`. `"Agentic"` is parsed but rejected before network access. |
+| `userObjectId` | Required by checkout, including for `"Local"`; a non-nil GUID in the same format as `poolId`. |
 
 `Local` runs Windows under a local account; `userObjectId` identifies the
 remote-control owner, not the Windows account. `HumanUser` uses a human user's
@@ -348,8 +348,14 @@ human user; `Agentic` requires one representing the selected Agent User.
 This lifecycle slice does not provide auxiliary-token settings, so Agentic
 session authentication is not supported.
 
-Provision checks out a session; stop and deprovision request terminal release.
-These operations require experimental authorization. Start/readiness and
-execution remain unsupported. See the
+Provision requires a caller-owned Graph token even with an explicit pool.
+Later operations use protected local routing, not endpoint environment variables.
+Start/readiness and execution use `W365A_DP_TOKEN` when supplied, otherwise
+`W365A_CP_TOKEN`. An explicitly empty or invalid DP token fails locally.
+
+Provision checks out a session; start waits for readiness, and exec runs commands
+on the same reservation. Stop and deprovision request terminal release; stop
+retains routing and successful deprovision removes it.
+All operations require experimental authorization. See the
 [W365 backend guide](../../backends/w365agents/w365agents-backend.md) for
 configuration and cleanup guidance.

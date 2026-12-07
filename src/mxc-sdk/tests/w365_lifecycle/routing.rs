@@ -90,6 +90,102 @@ pub(super) fn fresh_sdk_process() {
             .success());
         assert!(!env.record(A).exists());
     }
+    #[cfg(unix)]
+    unix_data_directories(&helper, &fixture);
+}
+
+#[cfg(unix)]
+fn unix_data_directories(helper: &std::path::Path, fixture: &Fixture) {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().join("home");
+    let home_link = temporary.path().join("home-link");
+    std::fs::create_dir(&home).unwrap();
+    symlink(&home, &home_link).unwrap();
+    #[cfg(target_os = "linux")]
+    let scenarios = {
+        let data = temporary.path().join("data");
+        let data_link = temporary.path().join("data-link");
+        std::fs::create_dir(&data).unwrap();
+        symlink(&data, &data_link).unwrap();
+        vec![
+            (home.clone(), Some("".into()), home.join(".local/share")),
+            (
+                home.clone(),
+                Some("relative".into()),
+                home.join(".local/share"),
+            ),
+            (home_link, None, home.join(".local/share")),
+            (
+                home,
+                Some(data_link.join("missing/data")),
+                data.join("missing/data"),
+            ),
+        ]
+    };
+    #[cfg(target_os = "macos")]
+    let scenarios = vec![(
+        home_link,
+        None::<std::path::PathBuf>,
+        home.join("Library/Application Support"),
+    )];
+    for (home, xdg, base) in scenarios {
+        let run = |phase: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            let value = if phase == "provision" {
+                provision()
+            } else {
+                request(phase, A)
+            };
+            write!(file, "{value}").unwrap();
+            let mut command = std::process::Command::new(helper);
+            command
+                .args([phase])
+                .arg(file.path())
+                .arg("--user-data-fixture")
+                .env_remove("MXC_W365_TEST_STATE_ROOT")
+                .env("HOME", &home)
+                .stdin(std::process::Stdio::null());
+            match &xdg {
+                Some(path) => command.env("XDG_DATA_HOME", path),
+                None => command.env_remove("XDG_DATA_HOME"),
+            };
+            command.output().unwrap()
+        };
+        fixture.reply(
+            200,
+            &json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)}).to_string(),
+        );
+        let output = run("provision");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let root = base.join("Microsoft/MXC/w365");
+        let record = root.join(POOL).join(A).join("connection.json");
+        assert!(record.is_file(), "production data-directory selection");
+        fixture.reply(200, r#"{"status":"Ready"}"#);
+        assert!(run("start").status.success());
+
+        let saved = root.with_extension("saved");
+        std::fs::rename(&root, &saved).unwrap();
+        symlink(&saved, &root).unwrap();
+        let before = fixture.count();
+        assert!(!run("start").status.success());
+        assert_eq!(
+            fixture.count(),
+            before,
+            "private-store links must not route"
+        );
+        std::fs::remove_file(&root).unwrap();
+        std::fs::rename(&saved, &root).unwrap();
+
+        fixture.reply(204, "");
+        assert!(run("deprovision").status.success());
+        assert!(!record.exists());
+    }
 }
 
 fn delayed(status: u16, body: Value, milliseconds: u64) -> FixtureReply {
@@ -106,6 +202,102 @@ fn delayed(status: u16, body: Value, milliseconds: u64) -> FixtureReply {
 #[test]
 fn selection_deadline_fixture() {
     let _lock = ENV.lock().unwrap();
+    for (body, extra_length) in [
+        (r#"{"sessionId":"#.to_owned(), 100),
+        ("not-json".to_owned(), 0),
+        ("x".repeat(1024 * 1024 + 1), 0),
+    ] {
+        let env = Environment::new();
+        let fixture = Fixture::new();
+        fixture.configure(&env);
+        let mut automatic = provision();
+        automatic["w365Agents"]["provision"]
+            .as_object_mut()
+            .unwrap()
+            .remove("poolId");
+        fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
+        fixture
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(FixtureReply::Delayed(
+                format!(
+                    "HTTP/1.1 403 Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len() + extra_length,
+                ),
+                Duration::ZERO,
+            ));
+        let error = invoke(&automatic, true).unwrap_err();
+        let details = error.details.unwrap();
+        assert_eq!(details["httpStatus"], 403);
+        assert_eq!(details["possiblySucceeded"], true);
+        assert!(details["responseError"].is_string());
+        assert_eq!(fixture.count(), 1);
+        assert_eq!(fixture.graph_requests.lock().unwrap().len(), 2);
+    }
+    for status in [403, 429] {
+        for cleanup_id in [false, true] {
+            let env = Environment::new();
+            let fixture = Fixture::new();
+            fixture.configure(&env);
+            env.set("MXC_W365_TEST_TIMEOUT_MS", "10000");
+            std::fs::remove_file(env.record(A)).unwrap();
+            let mut automatic = provision();
+            automatic["w365Agents"]["provision"]
+                .as_object_mut()
+                .unwrap()
+                .remove("poolId");
+            fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
+            let body = if cleanup_id {
+                json!({"sessionId":A}).to_string()
+            } else {
+                r#"{"sessionId":"#.to_owned()
+            };
+            let prefix = format!(
+                "HTTP/1.1 {status} Fixture\r\nRetry-After: 17\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len() + 100,
+            );
+            let error = std::thread::scope(|scope| {
+                let held = fixture.hold_reply(&prefix);
+                let (completed, result) = mpsc::channel();
+                let client = scope.spawn(move || {
+                    completed.send(invoke(&automatic, true)).unwrap();
+                });
+                held.ready.recv_timeout(Duration::from_secs(15)).unwrap();
+                let started = Instant::now();
+                let outcome = result.recv_timeout(Duration::from_secs(5));
+                drop(held);
+                client.join().unwrap();
+                assert!(started.elapsed() < Duration::from_secs(5));
+                outcome
+                    .expect("body budget must interrupt a stalled rejection")
+                    .unwrap_err()
+            });
+            let details = error.details.unwrap();
+            assert_eq!(details["httpStatus"], status);
+            assert_eq!(details["possiblySucceeded"], true);
+            assert_eq!(details["responseError"], "checkout_response");
+            if status == 429 {
+                assert_eq!(details["retryAfter"], "17");
+                assert!(error.message.contains("retryAfter=17"));
+            }
+            assert_eq!(
+                fixture.count(),
+                1,
+                "an unread body must never cause failover"
+            );
+            assert_eq!(fixture.graph_requests.lock().unwrap().len(), 2);
+            assert_eq!(env.record(A).exists(), cleanup_id);
+            if cleanup_id {
+                assert_eq!(details["sandboxId"], format!("w365:{POOL}:{A}"));
+                let record: Value =
+                    serde_json::from_slice(&std::fs::read(env.record(A)).unwrap()).unwrap();
+                assert!(record["computerUrl"].is_null());
+                fixture.reply(204, "");
+                invoke(&request("deprovision", A), true).unwrap();
+            }
+        }
+    }
     // Each probe owns a store and listener; delayed replies cannot affect the next probe.
     for candidate_loop in [false, true] {
         let env = Environment::new();
@@ -174,30 +366,30 @@ fn selection_deadline_fixture() {
 
     env.set("MXC_W365_TEST_SELECTION_BUDGET_MS", "8000");
     std::fs::remove_file(env.record(A)).unwrap();
+    let mut automatic = provision();
+    automatic["w365Agents"]["provision"]
+        .as_object_mut()
+        .unwrap()
+        .remove("poolId");
+    fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
     fixture.reply(201, &json!({"sessionId":A,"status":"Created"}).to_string());
-    std::thread::scope(|scope| {
-        let held = fixture.hold_reply("");
-        let client = scope.spawn(|| invoke(&provision(), true));
-        held.ready.recv_timeout(Duration::from_secs(15)).unwrap();
-        let error = client.join().unwrap().unwrap_err();
-        assert_eq!(
-            error.details.unwrap()["sandboxId"],
-            format!("w365:{POOL}:{A}")
-        );
-        drop(held);
-    });
+    let details = invoke(&automatic, true).unwrap_err().details.unwrap();
+    assert_eq!(details["code"], "provision_failed");
+    assert_eq!(details["possiblySucceeded"], true);
+    assert_eq!(details["sandboxId"], format!("w365:{POOL}:{A}"));
     assert_eq!(
         fixture.count(),
-        2,
-        "expiry must not submit replacement checkout"
+        1,
+        "unexpected checkout state must not be polled or try another pool"
     );
+    assert_eq!(fixture.graph_requests.lock().unwrap().len(), 2);
     assert!(env.record(A).exists());
     std::env::remove_var("W365A_GRAPH_TOKEN");
     fixture.reply(204, "");
     invoke(&request("deprovision", A), true).unwrap();
     assert!(
         !env.record(A).exists(),
-        "recovery must survive deadline exhaustion"
+        "unexpected checkout state must preserve explicit cleanup"
     );
 }
 
@@ -207,6 +399,34 @@ fn routing_retirement_fixture() {
     let env = Environment::new();
     let fixture = Fixture::new();
     fixture.configure(&env);
+    {
+        use mxc_sdk::v1::dev::{self, JsonOptions};
+        let source = request("start", A).to_string();
+        let options = JsonOptions { experimental: true };
+        dev::validate_start_json(&source, options).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(env.record(A).with_file_name("connection.lock"))
+            .unwrap();
+        lock.try_lock_shared().unwrap();
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| dev::validate_start_json(&source, options)))
+                .collect();
+            for reader in readers {
+                reader.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(
+            invoke(&request("deprovision", A), true)
+                .unwrap_err()
+                .details
+                .unwrap()["code"],
+            "routing_state_lock",
+        );
+        assert_eq!(fixture.count(), 0, "read locks must still exclude release");
+    }
     for status in [200, 202, 204, 404] {
         env.seed(A);
         fixture.reply(status, "");
@@ -276,11 +496,36 @@ fn service_url_fixture() {
         "api-version=2.0",
         "api-version=3.0&api-version=3.0",
         "API-version=3.0&api-version=3.0",
+        "api_key=synthetic-secret",
+        "accessToken=synthetic-secret",
+        "ACCESS%5FTOKEN=synthetic-secret",
+        "clientSecret=synthetic-secret",
+        "x-api-key=synthetic-secret",
     ] {
         fixture.graph_reply(200, json!({"id":POOL,"poolUrl":format!("https://localhost/checkout?{query}"),"sessionUsage":{"availableSessionsCount":1}}));
         assert!(invoke(&provision(), true).is_err());
         assert_eq!(fixture.count(), before);
     }
+    let mixed = "aAbBcCdD-1234-5678-90aB-aBcDeF123456";
+    let computer = format!("https://localhost/prefix/computers/{mixed}?route=blue");
+    fixture.reply(
+        200,
+        &json!({"sessionId":mixed,"status":"Succeeded","computerUrl":computer}).to_string(),
+    );
+    let selected = invoke(&provision(), true).unwrap();
+    assert_eq!(
+        selected["result"]["sandboxId"],
+        format!("w365:{POOL}:{}", mixed.to_ascii_lowercase())
+    );
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(env.record(&mixed.to_ascii_lowercase())).unwrap())
+            .unwrap();
+    assert_eq!(record["computerUrl"], computer);
+    fixture.reply(200, r#"{"status":"Ready"}"#);
+    invoke(&request("start", mixed), true).unwrap();
+    assert!(fixture
+        .request(fixture.count() - 1)
+        .starts_with(&format!("GET /prefix/computers/{mixed}/status?route=blue ")));
     for field in ["poolId", "userObjectId"] {
         let mut value = provision();
         value["w365Agents"]["provision"][field] = json!("00000000-0000-0000-0000-000000000000");
@@ -319,6 +564,11 @@ fn service_url_fixture() {
         format!("https://localhost:444/computers/{A}"),
         format!("https://localhost/computers/{A}#fragment"),
         format!("https://localhost/computers/{A}?ticket=secret"),
+        format!("https://localhost/computers/{A}?api_key=secret"),
+        format!("https://localhost/computers/{A}?accessToken=secret"),
+        format!("https://localhost/computers/{A}?ACCESS%5FTOKEN=secret"),
+        format!("https://localhost/computers/{A}?clientSecret=secret"),
+        format!("https://localhost/computers/{A}?x-api-key=secret"),
     ] {
         std::fs::remove_file(env.record(A)).unwrap();
         let before = fixture.count();

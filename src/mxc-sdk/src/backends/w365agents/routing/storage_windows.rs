@@ -96,13 +96,17 @@ impl Directory {
             .ok_or_else(|| failure("temporary file parent is missing"))
     }
 
-    pub(crate) fn lock(&self) -> Result<File, MxcError> {
+    pub(crate) fn lock(&self, exclusive: bool) -> Result<File, MxcError> {
         let file = match self.file("connection.lock", false, true)? {
             Some(file) => file,
             None => self.create("connection.lock")?,
         };
-        file.try_lock()
-            .map_err(|e| error("routing_state_lock", e))?;
+        if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        }
+        .map_err(|e| error("routing_state_lock", e))?;
         Ok(file)
     }
 

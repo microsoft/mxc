@@ -9,10 +9,16 @@ use serde_json::{json, Value};
 
 fn run() -> Result<Value, MxcError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.len() != 2
+    let root = std::env::var_os("MXC_W365_TEST_STATE_ROOT");
+    let user_data_fixture = cfg!(unix)
+        && args.len() == 3
+        && args[2] == "--user-data-fixture"
+        && root.is_none()
+        && std::env::var_os("HOME").is_some_and(|home| std::path::Path::new(&home).is_absolute());
+    if (args.len() != 2 && !user_data_fixture)
         || std::env::var_os("MXC_W365_TEST_PORT").is_none()
-        || !std::env::var_os("MXC_W365_TEST_STATE_ROOT")
-            .is_some_and(|root| std::path::Path::new(&root).is_absolute())
+        || !(user_data_fixture
+            || root.is_some_and(|root| std::path::Path::new(&root).is_absolute()))
     {
         return Err(MxcError::policy_validation(
             "offline fixture requires <phase> <request.json>, a private state root and loopback transport",
