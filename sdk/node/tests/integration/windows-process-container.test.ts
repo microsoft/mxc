@@ -106,7 +106,7 @@ describe(`Windows Process Container (schema ${schemaVersion})`, {
         '-NoProfile', '-Command',
         `(Get-CimInstance Win32_Process -Filter "ProcessId=${terminal.id}").CommandLine`,
       ], { encoding: 'utf8' }).trim();
-      assert.match(executorCommandLine, /wxc-exec(\.exe)?"?\s+--config-env/i);
+      assert.match(executorCommandLine, /wxc-exec(\.exe)?"?\s+--config-env(\s+--experimental)?$/i);
       assert.ok(!executorCommandLine.includes('--config-base64'), executorCommandLine);
       assert.ok(!executorCommandLine.includes(secret), executorCommandLine);
       // Carets keep the echoed input from matching the expected output.
