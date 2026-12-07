@@ -1396,7 +1396,12 @@ impl SandboxBackend for BaseContainerRunner {
     }
 
     fn diagnose_exit(&self, request: &ExecutionRequest, exit_code: i32) -> Option<String> {
-        diagnose_process_exit(&request.script_code, exit_code as u32).map(|diag| diag.message)
+        diagnose_process_exit(
+            &request.script_code,
+            exit_code as u32,
+            request.policy.ui.disable,
+        )
+        .map(|diag| diag.message)
     }
 }
 

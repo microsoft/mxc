@@ -284,8 +284,9 @@ The policy suite also runs the native CLI contract boundary cases, including
 the six network-policy rejection shapes and a launched valid control for each
 minimum/stable/development contract, and issue #694's DOS/NT final-path
 regression. The SDK bundle builder compiles the
-final-path fixture into `inproc/mxc-final-path-probe.exe`; validation passes it
-explicitly and does not compile it on test hosts. Native UI coverage includes
+final-path fixture into `inproc/mxc-final-path-probe.exe` and the DLL-init
+exit fixture into `inproc/mxc-dll-init-exit.exe`. Validation passes both
+explicitly and does not compile them on test hosts. Native UI coverage includes
 permissive contained controls and policy permutations for clipboard, input
 injection, system parameters, display-settings validation, and desktop control,
 alongside the existing handle and atom isolation cases. Inconclusive host

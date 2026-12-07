@@ -80,6 +80,8 @@ The `"ui"` section is a sibling of `"processContainer"`, `"filesystem"`, `"netwo
 **When `false`:**
 - The process retains GUI capability — other fields control what it can do.
 
+`STATUS_DLL_INIT_FAILED` (`0xC0000142`) is not always this mitigation. The launch diagnostic does not read the process output. It chooses wording from the executable path. Check the output yourself. A line that reports `NtCreateDirectoryObject` on `\BaseNamedObjects` means an MSYS2 or Cygwin runtime could not create its session directory in the global object namespace. A runtime that creates those objects in the AppContainer namespace is what fixes that case. Enabling UI does not. When UI is still disabled and that line is absent, the Win32k remedy can still apply. When UI is already enabled, the diagnostic does not repeat that remedy.
+
 ---
 
 ### `clipboard`
