@@ -10,8 +10,8 @@ use crate::mxc_common::sandbox_process::StreamCloser;
 use crate::mxc_common::state_aware_backend::{ExecHandle, ExecOutcome};
 
 use crate::isolation_session_bindings::bindings::{
-    IsoSessionFeature, IsoSessionOps, IsoSessionProcess, IsoSessionProcessResult,
-    IsoSessionUserResult,
+    IsoSessionError, IsoSessionFeature, IsoSessionOps, IsoSessionProcess, IsoSessionProcessOptions,
+    IsoSessionProcessResult, IsoSessionResult, IsoSessionUserResult,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{
@@ -23,8 +23,8 @@ use windows_core::{HSTRING, PCWSTR};
 
 use super::console_mode::{get_local_console_size, ConsoleModeRestorer, CtrlHandlerGuard};
 use super::error::{
-    activation_error, check_result, format_iso_error, lifecycle_err, op, transport_err,
-    IsolationSessionError, StalePromotion,
+    activation_error, classify_api_failure, lifecycle_err, op, transport_err,
+    unreadable_code_failure, IsoApiFailure, IsolationSessionError, StalePromotion,
 };
 use super::manager::{
     create_stdin_relay, feature_supported_from, stdin_closer_with_diagnostics, wait_for_relay,
@@ -37,8 +37,118 @@ use super::pipe_relay::{
 use super::process::{ClosingProcess, StartedProcess};
 use super::process_new::StartedProcessNew;
 use super::process_options::{
-    build_iso_process_options, with_service_timeout_grace, ProcessOptions,
+    with_service_timeout_grace, ProcessOptions, REDIRECT_STDERR, REDIRECT_STDIN, REDIRECT_STDOUT,
 };
+
+/// Reads an `IsoSessionError`'s components and classifies them.
+///
+/// Thin by design — the rules live in [`classify_api_failure`] and
+/// [`unreadable_code_failure`]; this only crosses the WinRT boundary.
+fn format_iso_error(
+    operation: &str,
+    err: &IsoSessionError,
+    promotion: StalePromotion,
+) -> IsolationSessionError {
+    // Both getters are best-effort and may also answer with an empty string,
+    // so both collapse to `None` here and `IsoApiFailure::new` decides what an
+    // absent value means for each field.
+    let message = err
+        .Message()
+        .map(|h| h.to_string())
+        .ok()
+        .filter(|m| !m.is_empty());
+    let remediation = err.Remediation().map(|h| h.to_string()).ok();
+
+    // `Code()` is the classification-critical field: it drives the `Stale`
+    // promotion, so fabricating 0 when the getter fails would silently
+    // downgrade a stale sandbox to a generic lifecycle error. Report the
+    // read failure instead and leave the code unknown, which also keeps
+    // `nativeCode` off the wire rather than carrying the getter's own
+    // HRESULT — that would describe reading the field, not the operation.
+    match err.Code() {
+        Ok(code) => classify_api_failure(
+            IsoApiFailure::new(operation, Some(code.0 as u32), message, remediation),
+            promotion,
+        ),
+        Err(read_err) => {
+            unreadable_code_failure(operation, message, remediation, &read_err.to_string())
+        }
+    }
+}
+
+/// Checks the `Error` property of an `IsoSessionResult`. `Ok(())` on no
+/// error; lifecycle (or stale) error with structured details otherwise.
+fn check_result(
+    result: &IsoSessionResult,
+    operation: &str,
+    promotion: StalePromotion,
+) -> Result<(), IsolationSessionError> {
+    let err = result
+        .Error()
+        .map_err(|e| transport_err(operation, "get Error failed", &e))?;
+    let is_error = err
+        .IsError()
+        .map_err(|e| transport_err(operation, "get IsError failed", &e))?;
+    if is_error {
+        Err(format_iso_error(operation, &err, promotion))
+    } else {
+        Ok(())
+    }
+}
+
+/// Translates the MXC-internal `ProcessOptions` into a fresh
+/// `IsoSessionProcessOptions` ready for `RunProcessWithOptionsAsync`.
+fn build_iso_process_options(
+    options: &ProcessOptions,
+) -> Result<IsoSessionProcessOptions, IsolationSessionError> {
+    let proc_options = IsoSessionProcessOptions::new()
+        .map_err(|e| transport_err(op::OPTIONS_NEW, "activation failed", &e))?;
+
+    proc_options
+        .SetTimeoutMilliseconds(options.timeout_ms)
+        .map_err(|e| transport_err(op::OPTIONS_TIMEOUT, "set failed", &e))?;
+
+    if !options.working_directory.is_empty() {
+        proc_options
+            .SetWorkingDirectory(&HSTRING::from(&options.working_directory))
+            .map_err(|e| transport_err(op::OPTIONS_WORKING_DIR, "set failed", &e))?;
+    }
+
+    proc_options
+        .SetInteractiveConsole(options.interactive)
+        .map_err(|e| transport_err(op::OPTIONS_INTERACTIVE, "set failed", &e))?;
+
+    proc_options
+        .SetRedirectStandardInput(options.redirect_flags & REDIRECT_STDIN != 0)
+        .map_err(|e| transport_err(op::OPTIONS_REDIRECT_STDIN, "set failed", &e))?;
+    proc_options
+        .SetRedirectStandardOutput(options.redirect_flags & REDIRECT_STDOUT != 0)
+        .map_err(|e| transport_err(op::OPTIONS_REDIRECT_STDOUT, "set failed", &e))?;
+    proc_options
+        .SetRedirectStandardError(options.redirect_flags & REDIRECT_STDERR != 0)
+        .map_err(|e| transport_err(op::OPTIONS_REDIRECT_STDERR, "set failed", &e))?;
+
+    if !options.env_vars.is_empty() {
+        let env = proc_options
+            .Environment()
+            .map_err(|e| transport_err(op::OPTIONS_ENVIRONMENT, "get failed", &e))?;
+        for (name, value) in &options.env_vars {
+            // The variable name rides in the message, never in `operation` —
+            // that field stays low-cardinality for telemetry grouping.
+            env.Insert(&HSTRING::from(name), &HSTRING::from(value))
+                .map_err(|e| {
+                    transport_err(
+                        op::OPTIONS_ENVIRONMENT,
+                        &format!("insert {name} failed"),
+                        &e,
+                    )
+                })?;
+        }
+    }
+
+    Ok(proc_options)
+}
+
 /// Activates the in-proc IsolationSession runtime factory and returns the
 /// instance.
 fn check_service_available_and_activate() -> Result<IsoSessionOps, IsolationSessionError> {

@@ -1007,6 +1007,35 @@ fn native_execution_failure_and_disposal_fixture() {
     writer.join().unwrap();
     reader.join().unwrap();
 
+    // With telemetry collected, the SDK reports this exit as a timeout.
+    if !mxc_sdk::mxc_telemetry::REQUIRED_COLLECTION_ELIGIBLE {
+        let (observed, observed_rx) = mpsc::channel();
+        fixture.script(move |stream| {
+            started(stream);
+            assert!(eof(stream).is_empty());
+            exit(stream, 7);
+            let mut byte = [0];
+            let _ = observed.send(stream.read(&mut byte).map_err(|error| error.kind()));
+        });
+        let mut process = spawn(&exec_request()).unwrap();
+        drop(process.take_stdin());
+        // The close shows the relay has read EXIT.
+        let observed = observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(
+                observed,
+                Ok(0)
+                    | Err(std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted)
+            ),
+            "{observed:?}"
+        );
+        let error = process.kill_for_timeout().unwrap_err().to_string();
+        assert!(error.contains("remote_termination_unsupported"), "{error}");
+        assert_eq!(process.wait().unwrap(), WaitResult::Exited(7));
+    }
+
     let count = fixture.fixture.count();
     for change in [
         json!({"commandLine":" "}),
