@@ -423,6 +423,11 @@ ln -sfn "$WORK_DIR/private.conf" /etc/resolv.conf
 run_case ungranted-target
 run_case custom-resolver
 
+mkdir -p /var/lib/mxc-resolver
+printf 'nameserver 127.0.0.53\nsearch mxc-test.invalid\n' >/var/lib/mxc-resolver/resolv.conf
+ln -sfn /var/lib/mxc-resolver/resolv.conf /etc/resolv.conf
+run_case pinned
+
 rm /run/NetworkManager/resolv.conf
 ln -s "$WORK_DIR/private.conf" /run/NetworkManager/resolv.conf
 ln -sfn /run/NetworkManager/resolv.conf /etc/resolv.conf

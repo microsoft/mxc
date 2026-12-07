@@ -740,6 +740,7 @@ impl BubblewrapScriptRunner {
                 return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
             }
         };
+        bwrap_command::seal_synthetic_root(&mut args, &mounts);
         let _ = writeln!(
             logger,
             "Bubblewrap: spawning bwrap with {} args",
