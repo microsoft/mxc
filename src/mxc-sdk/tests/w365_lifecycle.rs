@@ -22,6 +22,8 @@ static ENV: Mutex<()> = Mutex::new(());
 
 #[path = "w365_lifecycle/execution.rs"]
 mod execution;
+#[path = "w365_lifecycle/routing.rs"]
+mod routing;
 
 #[test]
 fn readiness_contract_fixture() {
@@ -322,6 +324,8 @@ impl Environment {
                 "MXC_W365_TEST_GRAPH_LOCALHOST",
                 "MXC_W365_TEST_STATE_ROOT",
                 "MXC_W365_TEST_STATE_WRITE_FAIL",
+                "MXC_W365_TEST_STATE_DELETE_FAIL",
+                "MXC_W365_TEST_SELECTION_BUDGET_MS",
                 "MXC_W365_TEST_CA",
                 "MXC_W365_TEST_PORT",
                 "MXC_W365_TEST_TIMEOUT_MS",
@@ -354,6 +358,8 @@ impl Environment {
         std::env::remove_var("MXC_W365_TEST_DNS_DELAY_MS");
         std::env::remove_var("MXC_W365_TEST_EXEC_ELAPSED_MS");
         std::env::remove_var("MXC_W365_TEST_STATE_WRITE_FAIL");
+        std::env::remove_var("MXC_W365_TEST_STATE_DELETE_FAIL");
+        std::env::remove_var("MXC_W365_TEST_SELECTION_BUDGET_MS");
         environment
     }
     fn set(&self, key: &str, value: &str) {
@@ -437,6 +443,7 @@ impl Drop for Environment {
 
 enum FixtureReply {
     Complete(String),
+    Delayed(String, Duration),
     Disconnect,
     Hold {
         prefix: String,
@@ -570,6 +577,12 @@ impl Fixture {
                         stream.write_all(reply.as_bytes()).unwrap();
                         stream.flush().unwrap();
                     }
+                    Some(FixtureReply::Delayed(reply, delay)) => {
+                        std::thread::sleep(delay);
+                        // Deadline probes may have closed the connection before this reply.
+                        let _ = stream.write_all(reply.as_bytes());
+                        let _ = stream.flush();
+                    }
                     Some(FixtureReply::Hold {
                         prefix,
                         ready,
@@ -693,6 +706,12 @@ fn invoke(value: &Value, opt_in: bool) -> Result<Value, MxcError> {
         DispatchOutcome::Envelope(value) => Ok(value),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+#[ignore = "requires a separately built test-support lifecycle helper"]
+fn lifecycle_fresh_sdk_process_fixture() {
+    routing::fresh_sdk_process();
 }
 
 #[test]
@@ -831,13 +850,32 @@ fn lifecycle_contract_and_recovery_fixture() {
     );
     fixture.configure(&env);
     for key in ["W365A_GRAPH_TOKEN", "W365A_CP_TOKEN"] {
+        let graphs = fixture.graph_requests.lock().unwrap().len();
         std::env::remove_var(key);
         assert_eq!(
             invoke(&provision(), true).unwrap_err().code,
             MxcErrorCode::PolicyValidation
         );
+        assert_eq!(fixture.graph_requests.lock().unwrap().len(), graphs);
+        assert_eq!(fixture.count(), 0);
         fixture.configure(&env);
         env.set("W365A_GRAPH_TOKEN", "synthetic-graph-token");
+    }
+    for (key, value) in [
+        ("W365A_GRAPH_TOKEN", ""),
+        ("W365A_GRAPH_TOKEN", "invalid token"),
+        ("W365A_GRAPH_ENVIRONMENT", "unsupported"),
+    ] {
+        let graphs = fixture.graph_requests.lock().unwrap().len();
+        env.set(key, value);
+        assert_eq!(
+            invoke(&provision(), true).unwrap_err().code,
+            MxcErrorCode::PolicyValidation
+        );
+        assert_eq!(fixture.graph_requests.lock().unwrap().len(), graphs);
+        assert_eq!(fixture.count(), 0);
+        env.set("W365A_GRAPH_TOKEN", "synthetic-graph-token");
+        env.set("W365A_GRAPH_ENVIRONMENT", "public");
     }
     let before = fixture.count();
     for phase in ["provision", "start", "exec", "stop", "deprovision"] {
@@ -1304,13 +1342,27 @@ fn lifecycle_contract_and_recovery_fixture() {
 
     for phase in ["stop", "deprovision"] {
         for status in [200, 202, 204, 404] {
+            env.seed(A);
             fixture.reply(status, "");
             let value = invoke(&request(phase, A), true).unwrap();
             assert_eq!(value["result"]["metadata"]["releaseRequested"], true);
             assert_eq!(value["result"]["metadata"]["restartable"], false);
+            assert_eq!(env.record(A).exists(), phase == "stop");
+            if phase == "deprovision" {
+                let before = fixture.count();
+                for later in ["start", "exec", "stop", "deprovision"] {
+                    assert!(invoke(&request(later, A), true).is_err());
+                }
+                assert_eq!(
+                    fixture.count(),
+                    before,
+                    "retired records cannot route requests"
+                );
+            }
         }
     }
     for status in [401, 403, 408, 429, 500, 302, 418] {
+        env.seed(A);
         let before = fixture.count();
         fixture.reply(status, "secret");
         let error = invoke(&request("stop", A), true).unwrap_err();
@@ -1335,6 +1387,7 @@ fn lifecycle_contract_and_recovery_fixture() {
         assert!(sent.starts_with(&format!("DELETE /api/sessions/{A}?api-version=2.0")));
         assert_eq!(fixture.count(), before + 2);
     }
+    env.seed(A);
     fixture.drop_reply();
     assert_eq!(
         invoke(&request("deprovision", A), true)
@@ -1738,22 +1791,18 @@ fn lifecycle_contract_and_recovery_fixture() {
     }
     assert_eq!(fixture.graph_requests.lock().unwrap().len(), graphs + 3);
 
+    let before_throttle = fixture.count();
     fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
-    for pool in [POOL, B] {
-        fixture.graph_reply(200, graph_pool(pool, 1));
-        fixture.reply(429, "{}");
-    }
+    fixture.graph_reply(200, graph_pool(POOL, 1));
+    fixture.replies.lock().unwrap().push_back(FixtureReply::Complete(
+        "HTTP/1.1 429 Fixture\r\nRetry-After: 17\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
+    ));
     let error = invoke(&automatic, true).unwrap_err();
-    assert_eq!(
-        error.details.as_ref().unwrap()["poolAttempts"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    assert!(error.message.contains("retryAfter=17"));
+    assert_eq!(fixture.count(), before_throttle + 1);
+    assert_eq!(error.details.as_ref().unwrap()["retryAfter"], "17");
     assert_eq!(error.details.as_ref().unwrap()["httpStatus"], 429);
     assert!(error.details.as_ref().unwrap().get("sandboxId").is_none());
-    assert!(error.message.contains("pool checkout attempts=2"));
 
     for (status, response, write_failure) in [
         (403, json!({"sessionId":A}), false),
@@ -1930,7 +1979,7 @@ fn lifecycle_contract_and_recovery_fixture() {
         stored.replace(c, B),
         stored.replace(
             &computer_url(c),
-            &format!("https://untrusted.invalid/computers/{c}?api-version=1.0"),
+            &format!("http://untrusted.invalid/computers/{c}?api-version=1.0"),
         ),
     ] {
         std::fs::write(env.record(c), malformed).unwrap();
@@ -1945,14 +1994,63 @@ fn lifecycle_contract_and_recovery_fixture() {
         before,
         "missing record cannot use ambient endpoints"
     );
-    std::fs::hard_link(env.record(A), env.record(c)).unwrap();
+    let linked = env.record(c).with_file_name("linked-fixture.json");
+    std::fs::write(&linked, &stored).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    mxc_sdk::mxc_common::filesystem_security::set_owner_only_dacl(&linked, false).unwrap();
+    std::fs::hard_link(&linked, env.record(c)).unwrap();
     assert!(invoke(&request("deprovision", c), true).is_err());
     std::fs::remove_file(env.record(c)).unwrap();
+    std::fs::remove_file(&linked).unwrap();
     assert_eq!(
         fixture.count(),
         before,
         "linked records cannot route a request"
     );
+    std::fs::write(env.record(c), &stored).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        std::fs::set_permissions(env.record(c), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(env.record(c), &linked).unwrap();
+        symlink(&linked, env.record(c)).unwrap();
+        assert!(invoke(&request("start", c), true).is_err());
+        std::fs::remove_file(env.record(c)).unwrap();
+        std::fs::rename(&linked, env.record(c)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        mxc_sdk::mxc_common::filesystem_security::set_owner_only_dacl(&env.record(c), false)
+            .unwrap();
+        let session = env.record(c).parent().unwrap().to_path_buf();
+        let saved = session.with_extension("fixture");
+        std::fs::rename(&session, &saved).unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(&session)
+            .arg(&saved)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(invoke(&request("start", c), true).is_err());
+        std::fs::remove_dir(&session).unwrap();
+        std::fs::rename(&saved, &session).unwrap();
+    }
+    assert_eq!(
+        fixture.count(),
+        before,
+        "linked destinations must fail before credentials are sent"
+    );
+    std::fs::remove_file(env.record(c)).unwrap();
 
     // An allocated ID survives a failed atomic publication, without a false success.
     env.set("MXC_W365_TEST_STATE_WRITE_FAIL", "1");
@@ -1983,7 +2081,7 @@ fn lifecycle_contract_and_recovery_fixture() {
     for url in [
         format!("https://localhost/computers/{B}?api-version=1.0"),
         format!("https://localhost/computers/{c}?api-version=1.0&ticket=must-not-persist"),
-        format!("https://untrusted.invalid/computers/{c}?api-version=1.0"),
+        format!("http://untrusted.invalid/computers/{c}?api-version=1.0"),
     ] {
         fixture.reply(
             200,

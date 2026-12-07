@@ -9,6 +9,35 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
+const SELECTION_BUDGET: Duration = Duration::from_secs(120);
+
+pub(super) fn selection_deadline() -> Result<Instant, MxcError> {
+    let budget = SELECTION_BUDGET;
+    #[cfg(feature = "test-support")]
+    let budget =
+        match std::env::var("MXC_W365_TEST_SELECTION_BUDGET_MS") {
+            Ok(value) => Duration::from_millis(value.parse().map_err(|_| {
+                MxcError::policy_validation("invalid W365 fixture selection budget")
+            })?),
+            Err(std::env::VarError::NotPresent) => budget,
+            Err(_) => {
+                return Err(MxcError::policy_validation(
+                    "invalid W365 fixture selection budget",
+                ))
+            }
+        };
+    Ok(Instant::now() + budget)
+}
+
+pub(super) fn check_deadline(deadline: Instant) -> Result<(), MxcError> {
+    if Instant::now() >= deadline {
+        return Err(routing::error(
+            "selection_timeout",
+            "W365 pool selection exceeded its total budget",
+        ));
+    }
+    Ok(())
+}
 
 fn configuration() -> Result<(service::Client, Url), MxcError> {
     let (host, path) = match std::env::var("W365A_GRAPH_ENVIRONMENT") {
@@ -50,12 +79,13 @@ pub(super) fn validate() -> Result<(), MxcError> {
 
 pub(super) fn control_plane(
     pool_id: &str,
+    deadline: Instant,
 ) -> Result<Option<(service::Client, &'static str)>, MxcError> {
-    service::with_transport_stack(|| pool_resource(pool_id))
+    service::with_transport_stack(|| pool_resource(pool_id, deadline))
 }
 
-pub(super) fn assigned_pools() -> Result<Vec<String>, MxcError> {
-    service::with_transport_stack(list_assigned_pools)
+pub(super) fn assigned_pools(deadline: Instant) -> Result<Vec<String>, MxcError> {
+    service::with_transport_stack(|| list_assigned_pools(deadline))
 }
 
 fn get(client: &service::Client, url: &Url, deadline: Instant) -> Result<Value, MxcError> {
@@ -93,11 +123,13 @@ fn get(client: &service::Client, url: &Url, deadline: Instant) -> Result<Value, 
         .map_err(|_| routing::error("graph_response", "invalid Graph JSON response"))
 }
 
-fn list_assigned_pools() -> Result<Vec<String>, MxcError> {
+fn list_assigned_pools(selection_deadline: Instant) -> Result<Vec<String>, MxcError> {
+    check_deadline(selection_deadline)?;
     let (client, origin) = configuration()?;
     let mut next = Some(origin.clone());
     let mut visited = HashSet::new();
-    let deadline = Instant::now() + service::transport_budget(DISCOVERY_BUDGET)?;
+    let deadline =
+        selection_deadline.min(Instant::now() + service::transport_budget(DISCOVERY_BUDGET)?);
     let mut pool_ids = Vec::new();
     let mut seen = HashSet::new();
     while let Some(url) = next.take() {
@@ -152,9 +184,14 @@ fn list_assigned_pools() -> Result<Vec<String>, MxcError> {
     Ok(pool_ids)
 }
 
-fn pool_resource(pool_id: &str) -> Result<Option<(service::Client, &'static str)>, MxcError> {
+fn pool_resource(
+    pool_id: &str,
+    selection_deadline: Instant,
+) -> Result<Option<(service::Client, &'static str)>, MxcError> {
+    check_deadline(selection_deadline)?;
     let (client, origin) = configuration()?;
-    let deadline = Instant::now() + service::transport_budget(DISCOVERY_BUDGET)?;
+    let deadline =
+        selection_deadline.min(Instant::now() + service::transport_budget(DISCOVERY_BUDGET)?);
     let resource = origin
         .join(&format!(
             "../deviceManagement/virtualEndpoint/cloudPcPools/{pool_id}"

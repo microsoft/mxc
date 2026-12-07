@@ -119,10 +119,12 @@ impl StatefulSandboxBackend for Runner {
         self.validate_provision(request, config.as_ref())?;
         let config = service::validate_provision(config.as_ref())?;
         routing::preflight()?;
+        let deadline = discovery::selection_deadline()?;
+        discovery::check_deadline(deadline)?;
         let automatic = config.pool_id.is_none();
         let pools = match config.pool_id.as_ref() {
             Some(pool) => vec![pool.clone()],
-            None => discovery::assigned_pools()?,
+            None => discovery::assigned_pools(deadline)?,
         };
         if pools.is_empty() {
             return Err(routing::error(
@@ -136,12 +138,14 @@ impl StatefulSandboxBackend for Runner {
             "Graph reported no available sessions in the selected pools",
         );
         for pool in pools {
-            let Some((client, source)) = discovery::control_plane(&pool)
+            discovery::check_deadline(deadline)
+                .map_err(|error| with_pool_attempts(error, attempts.clone()))?;
+            let Some((client, source)) = discovery::control_plane(&pool, deadline)
                 .map_err(|error| with_pool_attempts(error, attempts.clone()))?
             else {
                 continue;
             };
-            match client.checkout(&pool, config, source) {
+            match client.checkout(&pool, config, source, deadline) {
                 Ok(result) => return Ok(result),
                 Err(error) => {
                     if !automatic || !service::can_try_next_pool(&error) {
@@ -227,7 +231,7 @@ impl StatefulSandboxBackend for Runner {
     ) -> Result<StopResult<Self::StopMetadata>, MxcError> {
         self.validate_stop(id, request, config.as_ref())?;
         let identity = service::Identity::parse(id)?;
-        routing::client(&identity, false)?.release(&identity)?;
+        routing::release(&identity, false)?;
         Ok(StopResult {
             metadata: Some(ReleaseMetadata {
                 release_requested: true,
@@ -242,9 +246,13 @@ impl StatefulSandboxBackend for Runner {
         request: &ExecutionRequest,
         config: Option<()>,
     ) -> Result<DeprovisionResult<Self::DeprovisionMetadata>, MxcError> {
-        let result = self.stop(id, request, config)?;
+        self.validate_deprovision(id, request, config.as_ref())?;
+        routing::release(&service::Identity::parse(id)?, true)?;
         Ok(DeprovisionResult {
-            metadata: result.metadata,
+            metadata: Some(ReleaseMetadata {
+                release_requested: true,
+                restartable: false,
+            }),
         })
     }
 }

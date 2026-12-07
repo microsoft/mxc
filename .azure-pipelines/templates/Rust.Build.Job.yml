@@ -201,9 +201,10 @@ jobs:
       - script: |
           set -euo pipefail
           fixture_target="$(Agent.TempDirectory)/w365-fixture"
-          cargo build --locked --release --target $(triplet) -p mxc-sdk --example w365_execution --features test-support --target-dir "$fixture_target"
+          cargo build --locked --release --target $(triplet) -p mxc-sdk --example w365_execution --example w365_lifecycle_fixture --features test-support --target-dir "$fixture_target"
           tests="$(cargo test --locked --release --target $(triplet) -p mxc-sdk --test w365_lifecycle --features test-support --target-dir "$fixture_target" -- --list)"
           for name in lifecycle_contract_and_recovery_fixture transport_deadlines_fixture \
+            lifecycle_fresh_sdk_process_fixture routing::selection_deadline_fixture routing::routing_retirement_fixture routing::service_url_fixture \
             readiness_contract_fixture execution::native_execution_streams_fixture \
             execution::native_execution_backpressure_fixture \
             execution::native_execution_failure_and_disposal_fixture \
@@ -220,13 +221,15 @@ jobs:
           $fixtureTarget = Join-Path '$(Agent.TempDirectory)' 'w365-fixture'
           cargo build --locked --release --target $(triplet) -p wxc --features test-support --target-dir $fixtureTarget
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --locked --release --target $(triplet) -p mxc-sdk --example w365_execution --features test-support --target-dir $fixtureTarget
+          cargo build --locked --release --target $(triplet) -p mxc-sdk --example w365_execution --example w365_lifecycle_fixture --features test-support --target-dir $fixtureTarget
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:MXC_W365_TEST_EXECUTOR = (Resolve-Path (Join-Path $fixtureTarget '$(triplet)\release\wxc-exec.exe')).Path
           $tests = cargo test --locked --release --target $(triplet) -p mxc-sdk --test w365_lifecycle --features test-support --target-dir $fixtureTarget -- --list
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($name in @(
             'lifecycle_contract_and_recovery_fixture', 'transport_deadlines_fixture', 'lifecycle_fresh_executor_fixture',
+            'lifecycle_fresh_sdk_process_fixture', 'routing::selection_deadline_fixture',
+            'routing::routing_retirement_fixture', 'routing::service_url_fixture',
             'readiness_contract_fixture', 'execution::native_execution_streams_fixture',
             'execution::native_execution_backpressure_fixture',
             'execution::native_execution_failure_and_disposal_fixture',

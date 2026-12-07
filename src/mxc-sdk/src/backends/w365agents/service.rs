@@ -80,7 +80,10 @@ pub(super) fn validate_provision(
     let config = config.ok_or_else(|| {
         MxcError::policy_validation("w365Agents.provision.userObjectId is required")
     })?;
-    if config.pool_id.as_deref().is_some_and(|id| !guid(id))
+    if config
+        .pool_id
+        .as_deref()
+        .is_some_and(|id| !guid(id) || uuid::Uuid::try_parse(id).is_ok_and(|id| id.is_nil()))
         || config.user_object_id.as_deref().is_some_and(|id| !guid(id))
         || config
             .user_type
@@ -195,8 +198,9 @@ impl Client {
         pool_id: &str,
         config: &W365AgentsProvisionConfig,
         source: &str,
+        deadline: Instant,
     ) -> Result<ProvisionResult<CheckoutMetadata>, MxcError> {
-        with_transport_stack(|| self.checkout_once(pool_id, config, source)).map_err(|mut error| {
+        with_transport_stack(|| self.checkout_once(pool_id, config, source, deadline)).map_err(|mut error| {
             if let Some(details) = error.details.as_mut() {
                 details["poolId"] = json!(pool_id.to_ascii_lowercase());
                 details["controlPlaneHost"] = json!(self.host());
@@ -221,12 +225,19 @@ impl Client {
         pool_id: &str,
         config: &W365AgentsProvisionConfig,
         source: &str,
+        selection_deadline: Instant,
     ) -> Result<ProvisionResult<CheckoutMetadata>, MxcError> {
         let pool = pool_id.to_ascii_lowercase();
-        let mut url = self.url.clone();
-        url.query_pairs_mut().append_pair("api-version", "3.0");
+        let mut url = super::routing::control_plane_url(self.url.as_str())?;
+        if !url
+            .query_pairs()
+            .any(|(name, _)| name.eq_ignore_ascii_case("api-version"))
+        {
+            url.query_pairs_mut().append_pair("api-version", "3.0");
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
-        let deadline = Instant::now() + CHECKOUT_TIMEOUT.min(transport_budget(CHECKOUT_TIMEOUT)?);
+        let deadline = selection_deadline
+            .min(Instant::now() + CHECKOUT_TIMEOUT.min(transport_budget(CHECKOUT_TIMEOUT)?));
         let mut identity: Option<Identity> = None;
         let mut last_status = None;
         let mut server_id = None;
@@ -332,7 +343,7 @@ impl Client {
                     _ => "checkout_failed",
                 };
                 // Body failures must not replace the HTTP error; a valid ID still permits cleanup.
-                return Err(failure(
+                let mut error = failure(
                     code,
                     "checkout",
                     Some(status),
@@ -340,7 +351,26 @@ impl Client {
                     server_id.as_deref(),
                     continuation || status >= 500 || status == 408 || (200..400).contains(&status),
                     identity.as_ref(),
-                ));
+                );
+                if status == 429 {
+                    if let Some(retry_after) = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .filter(|value| {
+                            value.len() <= 128
+                                && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                        })
+                    {
+                        error
+                            .message
+                            .push_str(&format!("; retryAfter={retry_after}"));
+                        if let Some(details) = error.details.as_mut() {
+                            details["retryAfter"] = json!(retry_after);
+                        }
+                    }
+                }
+                return Err(error);
             }
             let value = value?;
             let reject = |code| {
@@ -475,7 +505,7 @@ pub(super) fn can_try_next_pool(error: &MxcError) -> bool {
             && details
                 .get("httpStatus")
                 .and_then(Value::as_u64)
-                .is_some_and(|status| (400..500).contains(&status) && status != 408)
+                .is_some_and(|status| (400..500).contains(&status) && !matches!(status, 408 | 429))
     })
 }
 

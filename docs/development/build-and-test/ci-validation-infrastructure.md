@@ -43,8 +43,7 @@ Linux and macOS; Windows also tests fresh executor processes and console input.
 The .NET and Node suites cover the public Dev JSON APIs. The scheduled workflow
 reuses these build jobs.
 
-GitHub Actions requires nine native fixtures on Windows and eight on Linux/macOS.
-Azure executes them on native Windows/Linux x64 and macOS arm64 hosts, not
+Azure runs these fixtures on native Windows/Linux x64 and macOS arm64 hosts, not
 cross-compiled Windows/Linux ARM64 jobs.
 
 The `w365_lifecycle` integration target requires `test-support`. Fixture native

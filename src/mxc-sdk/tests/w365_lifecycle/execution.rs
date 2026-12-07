@@ -12,6 +12,31 @@ type Stream = schannel::tls_stream::TlsStream<std::net::TcpStream>;
 type Stream = native_tls::TlsStream<std::net::TcpStream>;
 type Script = Box<dyn FnOnce(&mut Stream) + Send>;
 
+pub(super) fn fresh_sdk_exec(env: &Environment, run: impl FnOnce() -> std::process::Output) {
+    let fixture = ExecFixture::new(env);
+    fixture.script(|stream| {
+        started(stream);
+        assert!(eof(stream).is_empty());
+        send(stream, 0x12, b"fresh-process-output");
+        send(stream, 0x13, b"fresh-process-error");
+        exit(stream, 7);
+    });
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["exitCode"], 7);
+    assert_eq!(value["stdout"], json!(b"fresh-process-output"));
+    assert_eq!(value["stderr"], json!(b"fresh-process-error"));
+    assert_eq!(fixture.fixture.count(), 1);
+    assert!(fixture.fixture.request(0).starts_with(&format!(
+        "GET /prefix/computers/{A}/microsoft.exec?route=blue%2Fgreen&api-version=1.1 "
+    )));
+}
+
 struct ExecFixture {
     fixture: Fixture,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -1727,7 +1752,7 @@ fn execution_fresh_executor_fixture() {
         "{}",
         String::from_utf8_lossy(&result.stdout)
     );
-    assert!(env.record(A).exists());
+    assert!(!env.record(A).exists());
 }
 
 #[test]
