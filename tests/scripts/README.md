@@ -58,7 +58,7 @@ Linux / macOS (`.sh`):
 | `run_wslc_all_tests.ps1` | All WSLC create-and-run and container-lifecycle E2E tests; delegates the lifecycle half to `run_wslc_state_aware_tests.ps1` | WSL2, WSLC SDK, staged daemon, and registry access for the image preflight, which warms the create-and-run store and daemon store slots 0 through 2 (`-SkipSetup` needs all stores already warm, because the lifecycle fixtures deny egress) |
 | `run_wslc_state_aware_tests.ps1` | WSLC container and session lifecycle E2E suite, including shared sandboxes, identical-session independence, guest CPU/memory sizing, cold-store refusal, warm reuse, exec concurrency and idle teardown; GPU enforcement is not verified | WSL2, WSLC SDK, `wxc-wslc-daemon.exe` staged beside `wxc-exec.exe`, and `alpine:latest` / `python:3.12-alpine` cached in daemon store slots 0 through 2 (warm them with `scripts\setup-wslc.ps1 -DaemonSlots 3`); the fresh cold-store regression requires registry access even with `-SkipSetup` |
 | `run_telemetry_consent_smoke_test.ps1` | Consent maintenance, presentation, policy, and exit-code smoke tests | Debug `wxc-exec.exe` built with `test-support` |
-| `run_telemetry_etw_smoke_test.ps1` | Isolated consent flow plus public-provider ETW capture; `-IsolationSessionLifecycle` checks three real cross-process lifecycles, one per supported contract, and fresh session attribution after cleanup | Local-only debug `wxc-exec.exe` built with `test-support` (also `isolation_session` for lifecycle mode); ETW tooling; Administrator. Missing privileges skip the basic smoke test but fail lifecycle and keyword modes |
+| `run_telemetry_etw_smoke_test.ps1` | Isolated consent flow plus public-provider ETW capture; `-IsolationSessionLifecycle` checks three real cross-process lifecycles, one per supported contract, and fresh session attribution after cleanup | Local-only debug `wxc-exec.exe` built with `test-support` (also `isosession-test-support` for lifecycle implementation checks); ETW tooling; Administrator. Missing privileges skip the basic smoke test but fail lifecycle and keyword modes |
 | `test_telemetry_etw_assertions.ps1` | Offline ETW trace rejection controls, release consent fixture defaults, and real CLI dry-run validation of the lifecycle scenario's requests; no container, consent or registry mutations | PowerShell 7; `-WxcExePath` pointing to a debug executor with `isolation_session` |
 | `run_telemetry_consent_release_test.ps1` | Consent path in a **release** executor, where the debug store/policy overrides are compiled out. Mutates the real consent store and HKLM policy, so it requires `-AcceptRealMachineMutation` and an ephemeral machine | Release `wxc-exec.exe`; Administrator for the HKLM policy section, otherwise that section skips unless `-RequirePolicyCeiling` is passed |
 | `run_on_repeat.ps1` | Stress test (loops core tests) | `wxc-exec.exe` |
@@ -136,12 +136,23 @@ overrides are assigned only to child processes, never to the invoking shell.
 
 | Script | Description | Extra prerequisites |
 |--------|-------------|---------------------|
-| `run_bwrap_all_tests.sh` | All Bubblewrap tests | `lxc-exec`, `bwrap`, Python 3 for terminal isolation |
+| `run_bwrap_all_tests.sh` | All Bubblewrap tests | `lxc-exec`, `bwrap`, Python 3 |
+| `run_bwrap_capabilities_test.sh` | Workload capability removal, refusal when the capability drop is blocked, root UID/GID mapping and grant checks (including a root caller without `CAP_KILL`), the root network supervisor's user namespace, root slirp4netns confinement with the host mount table unchanged, read-only mount protection, firewall tamper resistance, and supervisor networking in all three modes; CI runs as both root and non-root | `lxc-exec`, Python 3, Bubblewrap network prerequisites, x86_64 or aarch64; root runs require reserved subordinate allocations and `setpriv` |
+| `run_bwrap_identity_rejection_test.sh` | Rejection of missing, malformed, unsafe, overlapping, and account-conflicting root allocations against fixed private account databases and a launching baseline, of failed or truncated `getent` results through a `PATH` shim, and of mixed real/effective UIDs and shifted or single-ID user namespaces | Root, `lxc-exec`, Python 3, Bubblewrap, util-linux, `getent`; does not modify host allocation files |
+| `run_bwrap_root_lifetime_test.sh` | No root workload process, including one left in the background, outlives a normal exit, a process timeout, `SIGTERM`/`SIGKILL` of `lxc-exec`, or `SIGKILL` of its process group, in isolated and firewall modes, with and without `CAP_KILL`; each case runs in its own PID namespace | Root, reserved subordinate allocations, `lxc-exec`, Python 3, `setpriv`, `unshare`, Bubblewrap network prerequisites |
 | `run_lxc_all_tests.sh` | All LXC tests | `lxc-exec`, LXC stack, root |
+| `run_lxc_host_network_rejection_test.sh` | Rejects `lxc.net.0.type = none` before startup | `lxc-exec`, LXC stack, root |
 | `run_seatbelt_all_tests.sh` | All Seatbelt tests; missing prerequisites are failures rather than skips | macOS, `mxc-exec-mac`, unprivileged user, backend prerequisites |
 
 Individual `run_bwrap_*.sh`, `run_lxc_*.sh`, and `run_seatbelt_*.sh` scripts
 run focused backend suites; the aggregate scripts above are what CI dispatches to.
+
+The Bubblewrap capability test still runs its isolated and proxy cases when
+no suitable host IPv4 address is available for the firewall fixture. It reports
+the firewall case as skipped and returns 77 after the remaining cases, or 1
+if any case fails. A complete run ends with
+`Bubblewrap capability test complete: isolated, firewall, proxy.`, and CI
+requires that exact line.
 
 Not every script runs in CI: several depend on local OS features such as
 Windows Sandbox, WHP, proxy setup, or stress-test duration. The ones CI does
@@ -183,6 +194,10 @@ capabilities or listeners fail the job rather than silently skipping cases.
 scripts\ci\run_backend_validation_tests.ps1 -Backend process `
     -BinaryDirectory <dir> -Architecture x64
 ```
+
+For `wslc`, the Node lifecycle and .NET suites run only with
+`-AllowMachineMutation`, because their cleanup stops every `wslcsession.exe` on
+the host, including WSLC sessions MXC did not start. CI passes it.
 
 ```bash
 scripts/ci/run_backend_validation_tests.sh bubblewrap <binary-directory>

@@ -51,7 +51,7 @@ fn run_phase(
 pub fn run_in_container_json(json: &str, options: JsonOptions) -> Result<ExecutionResult, Error> {
     require_phase(json, Phase::Exec, "run_in_container_json")?;
     crate::wait_with_output(MxcProcess::new(
-        crate::mxc_engine::exec_state_aware_capture_json(json, options.experimental)?,
+        crate::mxc_engine::exec_state_aware_buffered_json(json, options.experimental)?,
     ))
 }
 

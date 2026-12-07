@@ -524,6 +524,10 @@ recovery. Each fixture uses an
 isolated private state root and synthetic credentials; it must never read a
 user's real routing store. It needs no live tenant. Separate .NET and Node
 fixtures cover Dev JSON APIs.
+The fixture services accept IPv4 and IPv6 loopback connections at the same
+port, with certificate and hostname verification enabled for both.
+The Node and .NET fixtures also verify TLS on both loopback families, using
+one port and shared service handlers for their lifecycle and execution scenarios.
 For CI hosts and job wiring, see the
 [validation runbook](../../development/build-and-test/ci-validation-infrastructure.md#offline-tls-fixtures).
 

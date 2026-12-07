@@ -34,9 +34,8 @@ use crate::mxc_common::telemetry::session;
 use crate::mxc_common::validator::validate_common;
 
 use super::error::{lifecycle_err, IsolationSessionError};
-use super::manager::{
-    log_sandbox_torn_down, ClosingProcess, IsolationSessionManager, TeardownOutcome,
-};
+use super::manager::{self, log_sandbox_torn_down, IsolationSessionManager, TeardownOutcome};
+use super::process::ClosingProcess;
 use super::process_options::{
     build_process_options, build_pty_process_options, with_service_timeout_grace,
 };
@@ -115,6 +114,9 @@ impl SandboxBackend for IsolationSessionRunner {
     ) -> Result<Box<dyn SandboxProcess>, ScriptResponse> {
         match stdio {
             StdioMode::Inherit => Err(inherit_not_served()),
+            StdioMode::MergedPipes => Err(ScriptResponse::rejected(
+                "IsolationSession does not support merged-stdio spawning",
+            )),
             StdioMode::Pty(size) => {
                 spawn_one_shot_pty(request, logger, size).map_err(|error| match error {
                     OneShotSpawnFailure::Refused(response) => response,
@@ -139,7 +141,7 @@ pub fn spawn_one_shot_pty(
     ScriptRunner::validate_runner(&IsolationSessionRunner::new(), request)
         .map_err(OneShotSpawnFailure::Refused)?;
 
-    let (_provisioned, manager) = IsolationSessionManager::add_user(None)
+    let (_provisioned, manager) = manager::add_user(request.use_new_isosession, None)
         .map_err(super::error::map_lifecycle_error)
         .map_err(OneShotSpawnFailure::Launch)?;
     let _ = writeln!(logger, "Isolation Session: agent user provisioned");
@@ -152,7 +154,7 @@ pub fn spawn_one_shot_pty(
     }
 
     let (process, waiter) = match start_pty_process(
-        &session.manager,
+        session.manager.as_ref(),
         request,
         size,
         PtySetupFailureCleanup::ReclaimSession,
@@ -181,12 +183,12 @@ pub fn spawn_one_shot_pty(
 }
 
 pub(super) fn spawn_existing_session_pty(
-    manager: IsolationSessionManager,
+    manager: Box<dyn IsolationSessionManager>,
     request: &ExecutionRequest,
     size: PtySize,
 ) -> Result<Box<dyn SandboxProcess>, MxcError> {
     let (process, waiter) = start_pty_process(
-        &manager,
+        manager.as_ref(),
         request,
         size,
         PtySetupFailureCleanup::ConfirmTermination,
@@ -212,7 +214,7 @@ enum PtySetupFailureCleanup {
 }
 
 fn start_pty_process(
-    manager: &IsolationSessionManager,
+    manager: &dyn IsolationSessionManager,
     request: &ExecutionRequest,
     size: PtySize,
     cleanup: PtySetupFailureCleanup,
@@ -257,7 +259,7 @@ fn start_pty_process(
 }
 
 fn release_pty_start_gate(process: &ClosingProcess) -> Result<(), MxcError> {
-    let input = IsolationPtyProcess::duplicate_pipe(process.stdin, "input")
+    let input = IsolationPtyProcess::duplicate_pipe(process.stdin(), "input")
         .map_err(|error| MxcError::backend_error(error.to_string()))?;
     let mut input = std::fs::File::from(input);
     input
@@ -300,7 +302,7 @@ fn spawn_piped(
 
     // The manager comes from `add_user` rather than a separate `new()` — see
     // its doc for why a second activation can strand the account it just minted.
-    let (_provisioned, manager) = IsolationSessionManager::add_user(None)?;
+    let (_provisioned, manager) = manager::add_user(request.use_new_isosession, None)?;
     let _ = writeln!(logger, "Isolation Session: agent user provisioned");
 
     // From here the account exists, so every failure reclaims it rather than
@@ -357,7 +359,7 @@ fn with_cleanup_failures(err: IsolationSessionError, warnings: &[String]) -> Iso
 
 /// A provisioned session, and the one place that gives it back.
 struct OwnedSession {
-    manager: IsolationSessionManager,
+    manager: Box<dyn IsolationSessionManager>,
     /// `Some` once the account is gone, which is also what disarms the retry.
     outcome: Option<TeardownOutcome>,
     /// Set once the session has been stopped, so the retry that the account
@@ -373,7 +375,7 @@ struct OwnedSession {
 }
 
 impl OwnedSession {
-    fn new(manager: IsolationSessionManager) -> Self {
+    fn new(manager: Box<dyn IsolationSessionManager>) -> Self {
         Self {
             manager,
             outcome: None,
@@ -589,7 +591,7 @@ impl IsolationPtyProcess {
                 "the PTY writer has already been taken",
             ));
         }
-        let input = Self::duplicate_pipe(self.process.stdin, "input")?;
+        let input = Self::duplicate_pipe(self.process.stdin(), "input")?;
         self.process
             .close_standard_input()
             .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -598,7 +600,7 @@ impl IsolationPtyProcess {
     }
 
     fn clone_output_reader(&self) -> std::io::Result<(InterruptiblePipeReader, PipeReadCanceller)> {
-        let output = Self::duplicate_pipe(self.process.stdout, "output")?;
+        let output = Self::duplicate_pipe(self.process.stdout(), "output")?;
         let raw = output.into_raw_handle();
         let reader = InterruptiblePipeReader::new(ProcessOwnedHandle::new(HANDLE(raw)));
         let closer = reader.canceller();
@@ -688,7 +690,7 @@ impl SandboxProcess for IsolationPtyProcess {
     }
 
     fn take_native_stdio(&mut self) -> std::io::Result<Option<NativeStdio>> {
-        let output = Self::duplicate_pipe(self.process.stdout, "output")?;
+        let output = Self::duplicate_pipe(self.process.stdout(), "output")?;
         let input = self.take_input_handle()?;
         Ok(Some(NativeStdio {
             stdin: Some(input),

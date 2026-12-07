@@ -18,7 +18,7 @@ use std::fmt::Write as FmtWrite;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ use crate::mxc_common::sandbox_process::{
     spawn_discard, take_boxed_read, take_boxed_write, wait_with_timeout, NativeStdio, PtySize,
     SandboxBackend, SandboxProcess, StdioMode, StreamCloser, WaitError,
 };
+use crate::mxc_common::termination_signals;
 use crate::mxc_common::validator::{
     validate_common, validate_network_policy_support, NetworkPolicySupport,
 };
@@ -39,7 +40,9 @@ use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 
 use crate::bwrap_common::{
     bwrap_command::{self, ResolvedNetworkMode},
-    bwrap_version, lifetime_spawner, missing_denials, network_rules,
+    bwrap_version, capability_check,
+    identity::{RootIdentity, SandboxWatchdog},
+    lifetime_spawner, missing_denials, network_rules,
     provider_monitor::ProviderMonitor,
     proxy_network,
     resolver_file::{self, ResolverFile},
@@ -122,6 +125,11 @@ impl SandboxBackend for BubblewrapScriptRunner {
         logger: &mut Logger,
         stdio: StdioMode,
     ) -> Result<Box<dyn SandboxProcess>, ScriptResponse> {
+        if stdio == StdioMode::MergedPipes {
+            return Err(ScriptResponse::rejected(
+                "Bubblewrap does not support merged-stdio spawning",
+            ));
+        }
         let caller_stdio = crate::mxc_common::sandbox_process::open_caller_stdio();
         validate_common(request)?;
         let launch = self.validate_prepared(request)?;
@@ -151,6 +159,11 @@ impl SandboxBackend for BubblewrapScriptRunner {
         // so it sees the already-tightened intents.
         crate::mxc_common::filesystem_access::check_delegation(&request.policy)
             .map_err(|error| error.into_response())?;
+        if let Some(identity) = launch.root_identity {
+            identity
+                .check_delegation(&request.policy)
+                .map_err(|error| error.into_response())?;
+        }
         // Resolve denied paths that traverse a symlink to their real host path
         // and classify each as a file/dir mask (see [`resolve_denied_paths`]).
         // Only clones the request when a path needs rewriting (common case:
@@ -220,6 +233,7 @@ struct ValidatedLaunch {
     bwrap_version: bwrap_version::BwrapVersion,
     bwrap_is_setuid: bool,
     network_tools: Option<proxy_network::NetworkTools>,
+    root_identity: Option<RootIdentity>,
 }
 
 impl BubblewrapScriptRunner {
@@ -247,6 +261,8 @@ impl BubblewrapScriptRunner {
     where
         F: FnOnce() -> Result<bwrap_version::ProbedBwrap, bwrap_version::BwrapUnavailable>,
     {
+        crate::mxc_common::filesystem_resolve::validate_mount_paths(&request.policy)
+            .map_err(|message| ScriptResponse::rejected(&message))?;
         validate_network_policy_support(request, self.network_policy_support())?;
 
         // User-input validation runs before the environmental `bwrap`
@@ -361,6 +377,8 @@ impl BubblewrapScriptRunner {
             // SDK v2: unavailable (backend_unavailable). See docs/development/plans/sdk-v2-error-codes.md.
             ScriptResponse::error(&err.to_string())
         })?;
+        let root_identity =
+            RootIdentity::for_caller().map_err(|error| ScriptResponse::error(&error))?;
         let network_tools = if proxy_only || firewall_enforced {
             // Proxy and firewall are mutually exclusive, so this names the one
             // the caller actually asked for.
@@ -385,6 +403,7 @@ impl BubblewrapScriptRunner {
             bwrap_version: bwrap.version,
             bwrap_is_setuid: bwrap.is_setuid,
             network_tools,
+            root_identity,
         })
     }
 }
@@ -532,7 +551,12 @@ impl BubblewrapScriptRunner {
             bwrap_version,
             bwrap_is_setuid,
             network_tools,
+            root_identity,
         } = launch;
+        let workload_userns = root_identity
+            .map(RootIdentity::create_namespace)
+            .transpose()
+            .map_err(|error| ScriptResponse::failed(FailurePhase::LaunchFailed, &error))?;
         let checked_network_tools = || {
             network_tools.as_ref().ok_or_else(|| {
                 ScriptResponse::error(
@@ -552,7 +576,7 @@ impl BubblewrapScriptRunner {
         }
 
         let network_mode = ResolvedNetworkMode::from_request(request, configured_proxy.is_some());
-        let resolver_file = ResolverFile::for_host(&request.policy, logger);
+        let resolver_file = ResolverFile::for_host(&request.policy, root_identity, logger);
         let mut mounts = bwrap_command::policy_mounts(&request.policy);
         let resolver_args = match &resolver_file {
             Some(resolver) => resolver
@@ -563,6 +587,13 @@ impl BubblewrapScriptRunner {
         let deny_mountpoints =
             missing_denials::prepare(&mut mounts, baseline_links, bwrap_version, bwrap_is_setuid)
                 .map_err(|error| error.into_response())?;
+
+        // Bubblewrap mounts the overlay layers as the mapped identity.
+        if let (Some(identity), Some(storage)) = (root_identity, &deny_mountpoints) {
+            identity
+                .share_with_workload(storage.path())
+                .map_err(|error| FilesystemPolicyError::Host(error).into_response())?;
+        }
         let sandbox_proxy = if network_mode == ResolvedNetworkMode::ProxyOnly {
             let address = configured_proxy.ok_or_else(|| {
                 ScriptResponse::error(
@@ -598,6 +629,8 @@ impl BubblewrapScriptRunner {
                     resolver,
                     logger,
                     request.script_timeout,
+                    workload_userns.as_ref(),
+                    root_identity,
                 ) {
                     Ok(network) => Some(network),
                     Err(error) => {
@@ -619,8 +652,12 @@ impl BubblewrapScriptRunner {
                         Err(error) => return Err(ScriptResponse::error(&error)),
                     },
                 };
-                let resolver =
-                    proxy_network::ResolverPin::for_host(&request.policy, &mounts, logger);
+                let resolver = proxy_network::ResolverPin::for_host(
+                    &request.policy,
+                    &mounts,
+                    root_identity,
+                    logger,
+                );
                 match proxy_network::ProxyNetworkNamespace::start(
                     checked_network_tools()?,
                     &plan,
@@ -629,6 +666,8 @@ impl BubblewrapScriptRunner {
                     resolver.as_ref(),
                     logger,
                     request.script_timeout,
+                    workload_userns.as_ref(),
+                    root_identity,
                 ) {
                     Ok(network) => {
                         warn_resolver_blocked_by_egress(&plan, network.resolver_pinned(), logger);
@@ -675,18 +714,31 @@ impl BubblewrapScriptRunner {
             ));
         }
 
+        if let Some(identity) = root_identity {
+            identity.configure_args(&mut args);
+            if proxy_network.is_none() {
+                let namespace = workload_userns.as_ref().ok_or_else(|| {
+                    ScriptResponse::failed(
+                        FailurePhase::LaunchFailed,
+                        "Bubblewrap: mapped workload user namespace is missing",
+                    )
+                })?;
+                args.splice(0..0, ["--userns".into(), namespace.as_raw_fd().to_string()]);
+            }
+        }
         if stdio == StdioMode::Inherit {
             args.insert(0, "--new-session".into());
         }
-        let mut network_startup = match proxy_network.as_ref() {
-            Some(network) => match network.configure_bwrap(&mut args, logger) {
-                Ok(startup) => Some(startup),
-                Err(error) => {
-                    stop_proxy_network(&mut proxy_network, logger);
-                    return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
-                }
-            },
-            None => None,
+        let startup = match proxy_network.as_ref() {
+            Some(network) => network.configure_bwrap(&mut args, logger),
+            None => proxy_network::BwrapStartup::configure(&mut args),
+        };
+        let mut startup = match startup {
+            Ok(startup) => startup,
+            Err(error) => {
+                stop_proxy_network(&mut proxy_network, logger);
+                return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
+            }
         };
         let _ = writeln!(
             logger,
@@ -696,15 +748,29 @@ impl BubblewrapScriptRunner {
 
         // 3. Spawn `bwrap`.
         let mut command = Command::new(&bwrap);
-        command.args(&args);
+        // The confined command can read bwrap's exec-time environment through
+        // /proc, so bwrap must not inherit the host's. The command's own
+        // environment is passed as --clearenv/--setenv arguments.
+        command.env_clear().args(&args);
+        if let Some(identity) = root_identity {
+            identity.configure_command(&mut command);
+        }
+        // bwrap passes its signal mask on to the workload, so left as
+        // `lxc-exec`'s watchdog set it, the workload would ignore SIGTERM,
+        // SIGINT and SIGHUP in every stdio mode.
+        termination_signals::unblock_in_child(&mut command);
+        let mut pipes = None;
         let pty = match stdio {
-            StdioMode::Pipes => {
-                command
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                None
-            }
+            StdioMode::Pipes => match attach_stdio_pipes(&mut command) {
+                Ok(parent_ends) => {
+                    pipes = Some(parent_ends);
+                    None
+                }
+                Err(error) => {
+                    stop_proxy_network(&mut proxy_network, logger);
+                    return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
+                }
+            },
             StdioMode::Inherit => {
                 // The child (bwrap) inherits the binary's stdio directly — a
                 // TTY when the binary has one.
@@ -718,6 +784,7 @@ impl BubblewrapScriptRunner {
                 );
                 None
             }
+            StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
             StdioMode::Pty(size) => match LivePty::attach(
                 &mut command,
                 UnixPtySize {
@@ -743,7 +810,7 @@ impl BubblewrapScriptRunner {
 
         // Keep namespace init in the killable group before parent-death cleanup is armed.
         // SAFETY: setsid is async-signal-safe and runs only in the forked child.
-        if stdio == StdioMode::Pipes || (stdio == StdioMode::Inherit && network_startup.is_some()) {
+        if matches!(stdio, StdioMode::Pipes | StdioMode::Inherit) {
             unsafe {
                 command.pre_exec(|| {
                     nix::unistd::setsid()
@@ -752,10 +819,13 @@ impl BubblewrapScriptRunner {
                 });
             }
         }
-        if let Some(startup) = network_startup.as_ref() {
-            startup.prepare_command(&mut command);
-        }
+        startup.prepare_command(&mut command);
         let mut descriptors = vec![seccomp_filter.as_raw_fd()];
+        if proxy_network.is_none() {
+            if let Some(namespace) = &workload_userns {
+                descriptors.push(namespace.as_raw_fd());
+            }
+        }
         if let Some(fd) = resolver_file.as_ref().and_then(ResolverFile::snapshot_fd) {
             descriptors.push(fd);
         }
@@ -773,59 +843,73 @@ impl BubblewrapScriptRunner {
                 ));
             }
         };
+        if let Some((stdin, stdout, stderr)) = pipes {
+            child.stdin = Some(stdin);
+            child.stdout = Some(stdout);
+            child.stderr = Some(stderr);
+        }
 
-        if let Some(mut startup) = network_startup.take() {
-            startup.child_spawned();
-            if let Some(network) = proxy_network.as_mut() {
-                network.userns_handed_off();
-            }
-            let startup_result = startup
-                .child_pid(&child)
-                .map_err(|error| {
-                    format!(
-                        "{error}. If Bubblewrap cannot create a network namespace, \
-                         check user.max_net_namespaces and the host's namespace policy"
-                    )
-                })
-                .and_then(|child_pid| {
-                    let network = proxy_network.as_mut().ok_or_else(|| {
-                        "Bubblewrap: proxy network lifecycle disappeared during startup".to_string()
-                    })?;
-                    network.attach(child_pid, logger)?;
-                    network.check_alive()
-                })
-                .and_then(|()| startup.release());
+        startup.child_spawned();
+        if let Some(network) = proxy_network.as_mut() {
+            network.userns_handed_off();
+        }
+        let mut watchdog = None;
+        let startup_result = startup
+            .child_pid(&child)
+            .map_err(|error| {
+                format!(
+                    "{error}. If Bubblewrap cannot create a network namespace, \
+                     check user.max_net_namespaces and the host's namespace policy"
+                )
+            })
+            .and_then(|child_pid| {
+                capability_check::wait_for_capability_drop(child_pid, &child)?;
+                if let Some(identity) = root_identity {
+                    // Bubblewrap's parent-death signal cannot reach a sandbox running as
+                    // another host UID.
+                    watchdog = Some(identity.watch_sandbox(child_pid, child.id())?);
+                }
+                match proxy_network.as_mut() {
+                    Some(network) => {
+                        network.attach(child_pid, logger)?;
+                        network.check_alive()
+                    }
+                    None => Ok(()),
+                }
+            })
+            .and_then(|()| startup.release());
 
-            // Closing --block-fd releases the child before --die-with-parent is armed.
-            if let Err(mut error) = startup_result {
-                if let Err(cleanup_error) = group_kill(&mut child) {
-                    error.push_str(&format!(
-                        "; failed to terminate Bubblewrap startup: {cleanup_error}"
-                    ));
-                }
-                if let Err(cleanup_error) = child.wait() {
-                    error.push_str(&format!(
-                        "; failed to reap Bubblewrap startup: {cleanup_error}"
-                    ));
-                }
-                drop(startup);
-                let error = match proxy_network::startup_output(&mut child, pty.as_ref()) {
-                    Ok(detail) if !detail.is_empty() => format!("{error}: {detail}"),
-                    Ok(_) => error,
-                    Err(detail) => format!("{error}; {detail}"),
-                };
-                stop_proxy_network(&mut proxy_network, logger);
-                return Err(ScriptResponse::failed(
-                    FailurePhase::PostLaunchFailed,
-                    &error,
+        // Closing --block-fd releases the child before --die-with-parent is armed.
+        if let Err(mut error) = startup_result {
+            if let Err(cleanup_error) = group_kill(&mut child) {
+                error.push_str(&format!(
+                    "; failed to terminate Bubblewrap startup: {cleanup_error}"
                 ));
             }
+            if let Err(cleanup_error) = child.wait() {
+                error.push_str(&format!(
+                    "; failed to reap Bubblewrap startup: {cleanup_error}"
+                ));
+            }
+            drop(watchdog);
+            drop(startup);
+            let error = match proxy_network::startup_output(&mut child, pty.as_ref()) {
+                Ok(detail) if !detail.is_empty() => format!("{error}: {detail}"),
+                Ok(_) => error,
+                Err(detail) => format!("{error}; {detail}"),
+            };
+            stop_proxy_network(&mut proxy_network, logger);
+            return Err(ScriptResponse::failed(
+                FailurePhase::PostLaunchFailed,
+                &error,
+            ));
         }
 
         let (stdin, stdout, stderr) = match stdio {
             StdioMode::Pipes => (child.stdin.take(), child.stdout.take(), child.stderr.take()),
             StdioMode::Inherit => (None, None, None),
             StdioMode::Pty(_) => (None, None, None),
+            StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
         };
         // Wrap the pipe reads so the caller can abandon a stream a backgrounded
         // descendant is holding open (see `SandboxProcess::stdout_closer`)
@@ -839,6 +923,7 @@ impl BubblewrapScriptRunner {
                 (out_result, err_result) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    drop(watchdog);
                     stop_proxy_network(&mut proxy_network, logger);
                     let error = out_result.err().or(err_result.err());
                     return Err(ScriptResponse::failed(
@@ -876,6 +961,7 @@ impl BubblewrapScriptRunner {
             group,
             proxy_network,
             monitor,
+            watchdog,
             timeout,
             started,
             timed_out: false,
@@ -905,6 +991,7 @@ struct BwrapChild {
     group: bool,
     proxy_network: Option<proxy_network::ProxyNetworkNamespace>,
     monitor: Option<ProviderMonitor>,
+    watchdog: Option<SandboxWatchdog>,
     timeout: Option<Duration>,
     started: Instant,
     timed_out: bool,
@@ -916,14 +1003,19 @@ impl BwrapChild {
         self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn cleanup(&mut self, logger: &mut Logger) {
+    fn cleanup(&mut self, logger: &mut Logger) -> Result<(), String> {
         // Stopping the supervisor closes the descriptor the monitor watches, so
         // disarming first is what keeps a normal teardown from reading as a
         // provider that died.
         self.monitor.take();
+
+        // Slirp is the sandbox's only route out, so stopping it still cuts off a sandbox the
+        // watchdog failed to stop.
+        let stopped = self.watchdog.take().map_or(Ok(()), SandboxWatchdog::stop);
         if let Some(mut network) = self.proxy_network.take() {
             network.stop(logger);
         }
+        stopped
     }
 }
 
@@ -943,13 +1035,13 @@ impl BubblewrapSandboxProcess {
         }
     }
 
-    fn run_teardown(&mut self) {
+    fn run_teardown(&mut self) -> Result<(), String> {
         if self.teardown_done {
-            return;
+            return Ok(());
         }
         self.teardown_done = true;
         let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
-        self.inner.cleanup(&mut logger);
+        self.inner.cleanup(&mut logger)
     }
 
     fn provider_lost(&self) -> bool {
@@ -1244,8 +1336,6 @@ impl SandboxProcess for BubblewrapSandboxProcess {
                 BwrapOutcome::Timeout => {
                     // Tree-kill so descendants die too and release any stdout/stderr
                     // pipe write-ends (else the drain threads below could block).
-                    // `kill()` group-kills in Pipes mode; in Inherit mode it kills
-                    // bwrap, which `--die-with-parent` turns into a full teardown.
                     if let Err(error) = self.kill_for_timeout() {
                         let error =
                             format!("Bubblewrap: script timed out, and teardown failed: {error}");
@@ -1278,7 +1368,15 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             pty.finish_native_bridge();
         }
         cancel_and_join_discard(pty_thread, &pty_canceller);
-        self.run_teardown();
+        if let Err(error) = self.run_teardown() {
+            self.inner.termination_error = Some(error.clone());
+            return Err(match result {
+                Ok(_) => std::io::Error::other(error),
+                Err(previous) => {
+                    std::io::Error::new(previous.kind(), format!("{previous}; {error}"))
+                }
+            });
+        }
         result
     }
 }
@@ -1291,11 +1389,10 @@ impl Drop for BubblewrapSandboxProcess {
         // Kill and reap the child *before* removing network enforcement —
         // otherwise an abandoned-but-running sandbox would keep egressing after
         // its iptables/proxy rules were torn down, and the child would leak as
-        // a zombie. `kill()` group-kills in `Pipes` mode and relies on
-        // `--die-with-parent` otherwise, then we reap.
+        // a zombie.
         let _ = self.kill();
         let _ = self.inner.lock_child().wait();
-        self.run_teardown();
+        let _ = self.run_teardown();
     }
 }
 
@@ -1311,6 +1408,25 @@ fn stop_proxy_network(
     if let Some(mut network) = network.take() {
         network.stop(logger);
     }
+}
+
+// When the host has descriptor 0, 1 or 2 closed, `Stdio::piped()` can hand the
+// child that number with close-on-exec still set.
+fn attach_stdio_pipes(
+    command: &mut Command,
+) -> Result<(ChildStdin, ChildStdout, ChildStderr), String> {
+    let (stdin_reader, stdin_writer) = proxy_network::pipe_above_stdio()?;
+    let (stdout_reader, stdout_writer) = proxy_network::pipe_above_stdio()?;
+    let (stderr_reader, stderr_writer) = proxy_network::pipe_above_stdio()?;
+    command
+        .stdin(stdin_reader)
+        .stdout(stdout_writer)
+        .stderr(stderr_writer);
+    Ok((
+        stdin_writer.into(),
+        stdout_reader.into(),
+        stderr_reader.into(),
+    ))
 }
 
 /// Outcome of resolving and classifying `deniedPaths` in a single pass.
@@ -1650,6 +1766,7 @@ mod tests {
                     bwrap_version: bwrap_version::BwrapVersion::new(0, 11, 0),
                     bwrap_is_setuid: false,
                     network_tools: None,
+                    root_identity: None,
                 },
                 &mut Logger::new(Mode::Buffer),
                 StdioMode::Pipes,
@@ -2561,6 +2678,35 @@ mod tests {
             .validate_prepared_with_probe(&req, || Err(unavailable))
             .unwrap_err();
         assert_eq!(err.error_message, expected);
+    }
+
+    #[test]
+    fn filesystem_parent_components_are_rejected_before_environment_probe() {
+        for field in ["readwritePaths", "readonlyPaths", "deniedPaths"] {
+            for path in [
+                "/work/secret/..",
+                "/work/a/../b/../",
+                "/work/./secret/../public",
+            ] {
+                let mut request = base_request();
+                match field {
+                    "readwritePaths" => request.policy.readwrite_paths.push(path.into()),
+                    "readonlyPaths" => request.policy.readonly_paths.push(path.into()),
+                    _ => request.policy.denied_paths.push(path.into()),
+                }
+                let error = BubblewrapScriptRunner::new()
+                    .validate_prepared_with_probe(&request, || {
+                        panic!("invalid policy must be rejected before probing bwrap")
+                    })
+                    .expect_err("parent component");
+                assert!(error.error_message.contains(field), "{error:?}");
+                assert!(error.error_message.contains("'..'"), "{error:?}");
+                assert_eq!(
+                    error.failure_phase,
+                    crate::mxc_common::models::FailurePhase::Rejected
+                );
+            }
+        }
     }
 
     #[test]

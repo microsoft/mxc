@@ -42,6 +42,12 @@ var result = await MxcContainer.RunJsonAsync(
 Console.WriteLine(result.Stdout);
 ```
 
+For MicroVM execution in an existing container, the .NET `V1.Dev.MxcLifecycle`
+captured-execution methods buffer output in the calling process without enforcing
+the 64 MiB combined output limit. Large output can exhaust process memory. See
+the [V1.Dev reference](https://github.com/microsoft/mxc/blob/main/docs/api-reference/dotnet/v1/dev.md)
+for an alternative using live streams.
+
 ## Run to completion
 
 ```csharp
@@ -164,6 +170,31 @@ using var process = MxcContainer.SpawnWithExtendedOptions(
 WaitResult result = process.Wait();
 ```
 
+## Spawn with merged output
+
+On Windows ProcessContainer, `SpawnStdio.MergedPipes` combines stdout and
+stderr into one pipe read through `StandardOutput`; `StandardError` is null.
+Output follows the order of writes to the pipe, not application calls that
+may buffer output. Stdin and process ownership are unchanged.
+`WaitForExitWithOutputAsync` returns the combined bytes as stdout and an empty
+stderr array. Other backends reject this mode before creating a container.
+
+```csharp
+using System.Text;
+using Microsoft.Mxc.Sdk.V1;
+
+using var process = MxcContainer.SpawnWithExtendedOptions(
+    new ContainerRequest("cmd.exe /d /c \"echo out& echo err 1>&2\"") { TimeoutMs = 30_000 },
+    new SpawnExtendedOptions { Stdio = SpawnStdio.MergedPipes });
+var (result, output, _) = await process.WaitForExitWithOutputAsync();
+Console.Write(Encoding.UTF8.GetString(output));
+Console.WriteLine($"Exit code: {result.ExitCode}");
+```
+
+`Microsoft.Mxc.Sdk.V1.Dev.MxcContainer.SpawnWithExtendedOptionsJson` accepts
+the same mode through `SpawnExtendedJsonOptions.Stdio`. Undefined stdio enum
+values throw `MxcException` with `ErrorCode.MalformedRequest`.
+
 ## Lifecycle API
 
 `ProvisionResult.Metadata` is an optional `ProvisionMetadata` value. For
@@ -283,8 +314,16 @@ for complete signatures and types.
 ## Errors, warnings, and discovery
 
 Native failures are surfaced as `MxcException`; inspect `Code`, `Operation`,
-`NativeCode`, and `Remediation` when available. Security and operational
-warnings are available on `ExecutionResult.Warnings` and `MxcProcess.Warnings`.
+`NativeCode`, `Remediation`, and optional `Details` when available. `Details`
+is a `JsonElement` that remains valid after native cleanup. Security and
+operational warnings are available on `ExecutionResult.Warnings` and
+`MxcProcess.Warnings`.
+Failures that occur after a process starts but before MXC can confirm its
+terminal result retain those fields from `MxcContainer.Run`,
+`MxcLifecycle.RunInContainer`, `MxcProcess.TryGetExitCode`, `Wait`, and
+`WaitAsync`; they are not converted into an exit code. Repeated waits report
+the same failure, while disposal still performs process cleanup.
+`MxcPtyProcess` does not preserve these fields.
 Provision returns identity, optional typed metadata, and `ProvisionResult.Warnings`.
 Start, stop, and deprovision return `LifecycleResult.Warnings`. Omitted native
 warnings become an empty array; malformed warnings fail explicitly. When

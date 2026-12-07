@@ -118,15 +118,20 @@ fn bubblewrap_streams_stdout() {
 /// Bubblewrap runs with `--clearenv`, so the sandboxed child does *not* inherit
 /// the launcher's environment even when `process.env` is empty. The refactor
 /// should preserve this; if it ever turns RED the env model has drifted.
+///
+/// `bwrap` itself is the sandbox's PID 1 and the child can read its environment
+/// from `/proc/1/environ`, so the launcher must start it with an empty
+/// environment too.
 #[test]
 fn bubblewrap_clears_host_env_by_default() {
     if !ready() {
         return;
     }
     let marker = "CHAR_BWRAP_SHOULD_NOT_APPEAR_8a02f";
+    let command = r#"printf 'MARKER=[%s]\n' "$MXC_CHAR_MARKER"; if d=$(tr '\0' '\n' < /proc/1/environ); then printf 'PID1_LEAK=[%s]\n' "$(printf '%s\n' "$d" | grep -c '^MXC_CHAR_MARKER=')"; else echo 'PID1_LEAK=[unreadable]'; fi"#;
     let result = run_platform_config_value(
         "bwrap env clear",
-        &config("env-clear", "printf 'MARKER=[%s]\\n' \"$MXC_CHAR_MARKER\""),
+        &config("env-clear", command),
         &[("MXC_CHAR_MARKER", marker)],
         None,
     );
@@ -135,6 +140,10 @@ fn bubblewrap_clears_host_env_by_default() {
     assert!(
         out.contains("MARKER=[]"),
         "expected cleared env (MARKER=[]); current Bubblewrap --clearenv behavior. Output:\n{out}"
+    );
+    assert!(
+        out.contains("PID1_LEAK=[0]"),
+        "expected the sandbox's /proc/1/environ to be readable without the host marker. Output:\n{out}"
     );
     assert!(
         !out.contains(marker),
@@ -570,5 +579,41 @@ print("IO_URING_ERRNOS=" + json.dumps(errors))"#,
             host_errors[name]
         );
         println!("{name}: host errno {}, sandbox ENOSYS", host_errors[name]);
+    }
+}
+
+/// Locks in that SIGHUP, SIGINT and SIGTERM reach the workload.
+///
+/// `lxc-exec` blocks all three for its cleanup watchdog, and a blocked signal
+/// survives `fork` and `execve`. Unless the spawn undoes that, the workload
+/// never receives them, so Ctrl-C, `kill` and `timeout(1)` cannot stop it and
+/// its `trap`s for them never run.
+#[test]
+fn bubblewrap_workload_receives_termination_signals() {
+    if !ready() {
+        return;
+    }
+    // The shell signals itself, so delivery happens before `kill` returns and
+    // nothing races. A trap rather than the default action, because the shell
+    // may be PID 1 in its namespace, where unhandled signals are discarded.
+    let result = run_platform_config_value(
+        "bwrap signals",
+        &config(
+            "signals",
+            "for sig in HUP INT TERM; do \
+                 trap \"echo CAUGHT_$sig\" \"$sig\"; \
+                 kill -s \"$sig\" $$; \
+             done",
+        ),
+        &[],
+        None,
+    );
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+    let out = result.combined_output();
+    for sig in ["HUP", "INT", "TERM"] {
+        assert!(
+            out.lines().any(|line| line == format!("CAUGHT_{sig}")),
+            "SIG{sig} sent to the workload never reached its trap. Output:\n{out}"
+        );
     }
 }

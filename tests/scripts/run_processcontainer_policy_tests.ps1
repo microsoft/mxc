@@ -162,7 +162,9 @@ function Invoke-PolicyCase {
             throw "$Name did not report native ProcessContainer execution."
         }
         if ($Reject) {
-            if ($result.ExitCode -eq 0 -or -not $result.Stderr.Contains($RejectionMessage) -or
+            $encodedMessage = ConvertTo-Json -InputObject $RejectionMessage -Compress
+            $escapedMessage = $encodedMessage.Substring(1, $encodedMessage.Length - 2)
+            if ($result.ExitCode -eq 0 -or -not $result.Stderr.Contains($escapedMessage) -or
                 $result.Log -match '"event":"mxc.ProcessExited"' -or
                 (Test-Path -LiteralPath $sentinel)) {
                 throw "$Name was not rejected before execution: $($result.Stderr)"
@@ -258,6 +260,41 @@ function New-FilesystemPolicyRequest {
 }
 $filesystem = New-FilesystemPolicyRequest
 Invoke-PolicyCase -Name 'filesystem-grants-denials-and-aliases' -Request $filesystem -ObserveSecurity
+$secret = Join-Path $ScratchRoot 'rw\secret.txt'
+Set-Content -LiteralPath $secret -Value 'DENIED_FILE_CONTROL' -NoNewline
+if ((Get-Content -LiteralPath $secret -Raw) -cne 'DENIED_FILE_CONTROL') {
+    throw 'Host denied-file read control failed.'
+}
+$fileControl = New-PolicyRequest -Mode 'denied-file' -ProbeArguments @('0')
+Invoke-PolicyCase -Name 'broad-grant-allows-file-read' -Request $fileControl
+if ($facts.baseContainerSupportsDenyPaths) {
+    $fileDeny = New-PolicyRequest -Mode 'denied-file' -ProbeArguments @('1')
+    $fileDeny.filesystem.deniedPaths = @($secret)
+    Invoke-PolicyCase -Name 'absolute-child-file-deny-blocks-read' -Request $fileDeny
+}
+foreach ($field in @('readwritePaths', 'readonlyPaths', 'deniedPaths', 'enumeratePaths')) {
+    foreach ($explicitCwd in @($true, $false)) {
+        $relative = New-PolicyRequest -Mode 'denied-file'
+        if (-not $explicitCwd) { $relative.process.Remove('cwd') }
+        $fieldPath = "filesystem.$field"
+        if ($field -eq 'enumeratePaths') {
+            $relative.processContainer.filesystem = @{ enumeratePaths = @('secret.txt') }
+            $fieldPath = 'processContainer.filesystem.enumeratePaths'
+        } else {
+            if (-not $relative.filesystem.ContainsKey($field)) { $relative.filesystem[$field] = @() }
+            $relative.filesystem[$field] += @('secret.txt')
+        }
+        Invoke-PolicyCase -Name "relative-$field-cwd-$explicitCwd-rejected" -Request $relative -Reject `
+            -RejectionMessage "$fieldPath contains an invalid path `"secret.txt`": expected a fully qualified Windows filesystem path" `
+            -WorkingDirectory (Join-Path $ScratchRoot 'launcher')
+    }
+}
+$overlapping = New-PolicyRequest -Mode 'denied-file'
+$overlapping.filesystem.readonlyPaths = @($ScratchRoot, 'secret.txt')
+$overlapping.filesystem.deniedPaths = @($ScratchRoot)
+Invoke-PolicyCase -Name 'overlapping-lists-report-invalid-path' -Request $overlapping -Reject `
+    -RejectionMessage 'filesystem.readonlyPaths contains an invalid path "secret.txt": expected a fully qualified Windows filesystem path' `
+    -WorkingDirectory (Join-Path $ScratchRoot 'launcher')
 if ((Get-Content -LiteralPath (Join-Path $ScratchRoot 'ro\seed.txt') -Raw) -cne 'seed') {
     throw 'The read-only host seed changed.'
 }
@@ -757,6 +794,8 @@ foreach ($atomCase in @(
     }
 }
 
+$realLocalAppData = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path $ScratchRoot 'localappdata') -Force).FullName
 if ($facts.nativeCaptureAvailable) {
     $capture = New-PolicyRequest -Mode 'denial'
     $capture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'capture.json') }
@@ -790,6 +829,54 @@ if ($facts.nativeCaptureAvailable) {
     if ("$($allowResult.Stderr)`n$($allowResult.Log)" -notmatch 'SECURITY WARNING.*permissiveLearningMode') {
         throw 'Permissive capture did not emit the security warning end to end.'
     }
+    $retainedRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\MXC\capture-denials\retained'
+    $expiredEtl, $report, $lockedEtl, $sentinel, $unprotectedEtl = 'expired\capture.etl', 'expired\denials.json',
+        'locked\capture.etl', 'no-etl\sentinel.txt', 'unprotected\capture.etl' | ForEach-Object { Join-Path $retainedRoot $_ }
+    foreach ($path in $expiredEtl, $report, $lockedEtl, $sentinel, $unprotectedEtl) {
+        (New-Item -ItemType File -Path $path -Value 'keep' -Force).LastWriteTime = (Get-Date).AddDays(-8)
+    }
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach ($run in 'expired', 'locked') {
+        $aclOutput = & icacls.exe (Join-Path $retainedRoot $run) /inheritance:r /grant:r "*${user}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "Could not protect retained run fixture: $aclOutput" }
+    }
+    (Get-Item -LiteralPath (Split-Path $sentinel -Parent)).LastWriteTime = (Get-Date).AddDays(-8)
+    $emptyRun = Join-Path $retainedRoot 'empty'
+    (New-Item -ItemType Directory -Path $emptyRun -Force).LastWriteTime = (Get-Date).AddDays(-8)
+    $lock = [IO.File]::Open($lockedEtl, 'Open', 'Read', 'Read')
+    try {
+        $expiry = New-PolicyRequest -Mode 'denial'
+        $expiry.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'expiry-capture.json') }
+        $expiryResult = Invoke-PolicyCase -Name 'retained-capture-expires-week-old-etl' -Request $expiry -PassThru
+    } finally { $lock.Dispose() }
+    $expiryPointer = @($expiryResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
+        ForEach-Object { $_ | ConvertFrom-Json })
+    if ((Test-Path -LiteralPath $expiredEtl) -or -not (Test-Path -LiteralPath $emptyRun -PathType Container) -or $expiryPointer.Count -ne 1 -or $expiryPointer[0].etlPath -or
+        @($report, $lockedEtl, $sentinel, $unprotectedEtl | Where-Object { (Get-Content -LiteralPath $_ -Raw -ErrorAction SilentlyContinue) -cne 'keep' }).Count -or
+        $expiryResult.Stderr -notmatch 'could not expire retained ETLs at .*locked\\capture\.etl' -or
+        -not (Test-Path -LiteralPath $expiryPointer[0].outputPath -PathType Leaf)) {
+        throw 'Capture did not expire only the unlocked week-old ETL.'
+    }
+    $retainCapture = New-PolicyRequest -Mode 'denial'
+    $retainCapture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'retain-capture.json'); retainEtl = $true }
+    $retainResult = Invoke-PolicyCase -Name 'retained-capture-keeps-new-etl' -Request $retainCapture -PassThru
+    $retainPointer = @($retainResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
+        ForEach-Object { $_ | ConvertFrom-Json })
+    if ($retainPointer.Count -ne 1 -or -not $retainPointer[0].etlPath.StartsWith("$retainedRoot\") -or
+        -not (Test-Path -LiteralPath $retainPointer[0].etlPath -PathType Leaf)) {
+        throw 'Retained capture did not keep its new ETL in the retained store.'
+    }
+    $outputRun = Join-Path $retainedRoot 'output-run'
+    (New-Item -ItemType Directory -Path $outputRun -Force).LastWriteTime = (Get-Date).AddDays(-8)
+    $outputCapture = New-PolicyRequest -Mode 'denial'
+    $outputCapture.processContainer.captureDenials = @{ outputPath = (Join-Path $outputRun 'report.json') }
+    $outputResult = Invoke-PolicyCase -Name 'capture-output-in-expired-empty-run' -Request $outputCapture -PassThru
+    $outputPointer = @($outputResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
+        ForEach-Object { $_ | ConvertFrom-Json })
+    if ($outputPointer.Count -ne 1 -or (Split-Path $outputPointer[0].outputPath -Parent) -cne $outputRun -or
+        @(Get-ChildItem -LiteralPath $outputRun -Filter 'report.*.json' -ErrorAction SilentlyContinue).Count -ne 2) {
+        throw 'Capture did not write its JSON deliverables into an expired empty run folder.'
+    }
 } else {
     $capture = New-PolicyRequest -Mode 'denial'
     $capture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'capture.json') }
@@ -799,6 +886,7 @@ if ($facts.nativeCaptureAvailable) {
 $global:LASTEXITCODE = 0
 & (Join-Path $PSScriptRoot 'run_processcontainer_contract_tests.ps1') -BinDir $BinDir
 if ($LASTEXITCODE -ne 0) { throw "Native CLI contract suite exited $LASTEXITCODE." }
+$env:LOCALAPPDATA = $realLocalAppData
 $regression = Join-Path (Split-Path -Parent $PSScriptRoot) 'regression_tests\test_cases\Invoke-Issue694-GetFinalPathNameByHandle.ps1'
 $global:LASTEXITCODE = 0
 & $regression -WxcExec $WxcExec -WorkDirectory (Join-Path $ScratchRoot 'issue-694') -ProbeExe $FinalPathProbe

@@ -29,26 +29,14 @@ jobs:
 
     variables:
 
-      # Triplet
-      ${{ if and(eq(item.os, 'windows'), eq(item.arch, 'x64')) }}:
-        triplet: x86_64-pc-windows-msvc
-      ${{ if and(eq(item.os, 'windows'), eq(item.arch, 'arm64')) }}:
-        triplet: aarch64-pc-windows-msvc
-      ${{ if and(eq(item.os, 'linux'), eq(item.arch, 'x64')) }}:
-        triplet: x86_64-unknown-linux-gnu
-      ${{ if and(eq(item.os, 'linux'), eq(item.arch, 'arm64')) }}:
-        triplet: aarch64-unknown-linux-gnu
+      triplet: ${{ item.triplet }}
+      workingDirectory: $(Build.SourcesDirectory)/${{ item.directory }}
+      cargoFeatures: ${{ item.features }}
 
       # Windows specific variables
       ${{ if eq(item.os, 'windows') }}:
         CARGO_TARGET_DIR: c:/t/target
         artifactPrefix: wxc-binaries
-        workingDirectory: $(Build.SourcesDirectory)/src
-        ${{ if eq(item.arch, 'x64') }}:
-          cargoFeatures: hyperlight isolation_session microvm wslc dotnetsdk
-          dotnetTestSupportTargetDir: c:/t/dotnet-test-support
-        ${{ else }}:
-          cargoFeatures: hyperlight isolation_session microvm wslc
         signPattern: |
             wxc-exec.exe
             wxc-windows-sandbox-daemon.exe
@@ -62,8 +50,6 @@ jobs:
       ${{ if eq(item.os, 'linux') }}:
         CARGO_TARGET_DIR: /tmp/target
         artifactPrefix: lxc-binaries
-        workingDirectory: $(Build.SourcesDirectory)/src/tools/lxc
-        cargoFeatures: hyperlight
         ${{ if eq(item.arch, 'arm64') }}:
           AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR: /usr/lib/aarch64-linux-gnu
           AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR: /usr/include
@@ -82,8 +68,12 @@ jobs:
     # 1ES Rust virtual tasks read these settings (toolchain feed, registry
     # auth) from the job's templateContext. Official-only
     # because Mxc-Azure-Feed needs System.AccessToken.
-    ${{ if eq(parameters.isOfficialBuild, true) }}:
-      templateContext:
+    templateContext:
+      outputs:
+      - output: pipelineArtifact
+        targetPath: $(outputDirectory)/$(targetTriple)
+        artifactName: $(artifactBaseName)
+      ${{ if eq(parameters.isOfficialBuild, true) }}:
         rust:
           rustToolchain:
             toolchainFeed: https://microsoft.pkgs.visualstudio.com/Dart/_packaging/Mxc-Azure-Feed/nuget/v3/index.json
@@ -100,15 +90,6 @@ jobs:
 
     steps:
       - checkout: self
-
-      - pwsh: |
-          $openssl = Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'
-          if (-not (Test-Path $openssl)) {
-            throw 'Windows TLS fixtures require OpenSSL from Git for Windows'
-          }
-          Write-Host "##vso[task.setvariable variable=MXC_W365_TEST_OPENSSL]$openssl"
-        displayName: Expose OpenSSL for Windows TLS fixtures
-        condition: and(succeeded(), eq('${{ item.os }}', 'windows'), eq('${{ item.arch }}', 'x64'))
 
       - script: |
           set -euo pipefail
@@ -141,10 +122,7 @@ jobs:
             targetTriple: $(triplet)
             workingDirectory: $(workingDirectory)
             cargoFeatures: $(cargoFeatures)
-            ${{ if eq(item.arch, 'x64') }}:
-              enableTest: 'true'
-            ${{ else }}:
-              enableTest: 'false'
+            enableTest: 'false'
 
       - ${{ else }}:
         # Fork-PR / Unofficial: rustup and the public dependency mirror.
@@ -153,10 +131,7 @@ jobs:
             targetTriple: $(triplet)
             workingDirectory: $(workingDirectory)
             cargoArgs: --no-default-features --features "$(cargoFeatures)"
-            ${{ if eq(item.arch, 'x64') }}:
-              enableTest: 'true'
-            ${{ else }}:
-              enableTest: 'false'
+            enableTest: 'false'
 
       - script: |
           set -euo pipefail
@@ -177,72 +152,6 @@ jobs:
         displayName: Build Node runtime dependencies
         workingDirectory: $(Build.SourcesDirectory)/src
         condition: and(succeeded(), eq('${{ item.os }}', 'linux'))
-
-      # The managed telemetry tests need debug-only test seams that must never
-      # be present in the production DLL. Build that isolated DLL here
-      # so the .NET test job only consumes Rust artifacts.
-      - script: |
-          cargo build --locked -p mxc_ffi --features "test-support isolation_session wslc" --target $(triplet) --target-dir $(dotnetTestSupportTargetDir)
-        displayName: Build .NET test-support native library
-        workingDirectory: $(Build.SourcesDirectory)/src
-        condition: and(succeeded(), eq('${{ item.os }}', 'windows'), eq('${{ item.arch }}', 'x64'))
-
-      - script: |
-          set -euo pipefail
-          cargo test --locked --release --target $(triplet) -p mxc-sdk --lib mxc_common::
-          cargo test --locked --release --target $(triplet) -p mxc-sdk --doc
-          cargo test --locked --release --target $(triplet) -p mxc-sdk --features schema-gen --test mxc_contract_v0_9_0_alpha --test mxc_contract_v1_0_0 --test mxc_contract_v1_1_0_alpha --test mxc_contract_version_boundaries
-          cargo test --locked --release --target $(triplet) -p mxc-sdk -p mxc_ffi --lib state_aware
-          cargo test --locked --release --target $(triplet) -p mxc-sdk --test state_aware
-        displayName: Test common contracts and state-aware SDK boundaries
-        workingDirectory: $(Build.SourcesDirectory)/src
-        condition: and(succeeded(), eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'x64'))
-
-      - script: |
-          set -euo pipefail
-          fixture_target="$(Agent.TempDirectory)/w365-fixture"
-          cargo build --locked --release --target $(triplet) -p mxc-sdk --example w365_execution --example w365_lifecycle_fixture --features test-support --target-dir "$fixture_target"
-          tests="$(cargo test --locked --release --target $(triplet) -p mxc-sdk --test w365_lifecycle --features test-support --target-dir "$fixture_target" -- --list)"
-          for name in lifecycle_contract_and_recovery_fixture transport_deadlines_fixture \
-            lifecycle_fresh_sdk_process_fixture routing::selection_deadline_fixture routing::routing_retirement_fixture routing::service_url_fixture \
-            readiness_contract_fixture execution::native_execution_streams_fixture \
-            execution::native_execution_backpressure_fixture \
-            execution::native_execution_failure_and_disposal_fixture \
-            execution::execution_upgrade_validation_fixture execution::execution_host_output_fixture; do
-            grep -Fxq "$name: test" <<< "$tests"
-          done
-          cargo test --locked --release --target $(triplet) -p mxc-sdk --test w365_lifecycle --features test-support --target-dir "$fixture_target" -- --include-ignored
-        displayName: Test W365 lifecycle and execution fixtures
-        workingDirectory: $(Build.SourcesDirectory)/src
-        condition: and(succeeded(), eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'x64'))
-
-      - pwsh: |
-          $ErrorActionPreference = 'Stop'
-          $fixtureTarget = Join-Path '$(Agent.TempDirectory)' 'w365-fixture'
-          cargo build --locked --release --target $(triplet) -p wxc --features test-support --target-dir $fixtureTarget
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --locked --release --target $(triplet) -p mxc-sdk --example w365_execution --example w365_lifecycle_fixture --features test-support --target-dir $fixtureTarget
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:MXC_W365_TEST_EXECUTOR = (Resolve-Path (Join-Path $fixtureTarget '$(triplet)\release\wxc-exec.exe')).Path
-          $tests = cargo test --locked --release --target $(triplet) -p mxc-sdk --test w365_lifecycle --features test-support --target-dir $fixtureTarget -- --list
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($name in @(
-            'lifecycle_contract_and_recovery_fixture', 'transport_deadlines_fixture', 'lifecycle_fresh_executor_fixture',
-            'lifecycle_fresh_sdk_process_fixture', 'routing::selection_deadline_fixture',
-            'routing::routing_retirement_fixture', 'routing::service_url_fixture',
-            'readiness_contract_fixture', 'execution::native_execution_streams_fixture',
-            'execution::native_execution_backpressure_fixture',
-            'execution::native_execution_failure_and_disposal_fixture',
-            'execution::execution_upgrade_validation_fixture',
-            'execution::execution_fresh_executor_fixture'
-          )) {
-            if (-not ($tests -match "^${name}: test")) { throw "Missing W365 fixture: $name" }
-          }
-          cargo test --locked --release --target $(triplet) -p mxc-sdk --test w365_lifecycle --features test-support --target-dir $fixtureTarget -- --include-ignored
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        displayName: Test W365 lifecycle and execution fixtures
-        workingDirectory: $(Build.SourcesDirectory)/src
-        condition: and(succeeded(), eq('${{ item.os }}', 'windows'), eq('${{ item.arch }}', 'x64'))
 
       - task: EsrpCodeSigning@6
         displayName: Code Sign
@@ -335,24 +244,3 @@ jobs:
           sourceFolder: $(Build.SourcesDirectory)/sdk/dotnet/Microsoft.Mxc.Sdk/Native
           contents: NativeMethods.g.cs
           targetFolder: $(outputDirectory)/$(targetTriple)/dotnet
-
-      - task: CopyFiles@2
-        displayName: Copy .NET test-support native library
-        condition: and(succeeded(), eq('${{ item.os }}', 'windows'), eq('${{ item.arch }}', 'x64'))
-        inputs:
-          sourceFolder: $(dotnetTestSupportTargetDir)/$(triplet)/debug
-          contents: mxc_ffi.dll
-          targetFolder: $(outputDirectory)/dotnet-test-support-$(targetTriple)
-
-      - task: 1ES.PublishPipelineArtifact@1
-        displayName: Publish .NET test-support native library
-        condition: and(succeeded(), eq('${{ item.os }}', 'windows'), eq('${{ item.arch }}', 'x64'))
-        inputs:
-          path: '$(outputDirectory)/dotnet-test-support-$(targetTriple)'
-          artifactName: mxc-dotnet-test-support-$(targetTriple)
-
-      - task: 1ES.PublishPipelineArtifact@1
-        displayName: Publish
-        inputs:
-          path: '$(outputDirectory)/$(targetTriple)'
-          artifactName: $(artifactBaseName)

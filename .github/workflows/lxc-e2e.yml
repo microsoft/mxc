@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      reproduce_dhcp:
+        description: Repeat parallel and serial DHCP diagnostics even if initial tests pass
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,7 +44,43 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            lxc lxc-templates iptables debootstrap uidmap bridge-utils
+            lxc lxc-templates busybox-static iptables debootstrap uidmap bridge-utils tcpdump
+
+      - name: Configure unprivileged LXC
+        run: |
+          set -euo pipefail
+          backup_dir="$RUNNER_TEMP/mxc-lxc-${{ github.run_id }}-${{ github.run_attempt }}"
+          mkdir -m 700 "$backup_dir"
+          for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+            if sudo test -e "$file" || sudo test -L "$file"; then
+              sudo cp -a "$file" "$backup_dir/$(basename "$file")"
+            fi
+          done
+          touch "$backup_dir/complete"
+
+          for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+            if sudo test -L "$file"; then
+              sudo cp -aL "$file" "$backup_dir/config"
+              sudo mv -fT "$backup_dir/config" "$file"
+            fi
+          done
+
+          for file in /etc/subuid /etc/subgid; do
+            sudo touch "$file"
+            if ! sudo grep -Fxq 'root:100000:65536' "$file"; then
+              printf '%s\n' 'root:100000:65536' | sudo tee -a "$file" >/dev/null
+            fi
+          done
+
+          sudo touch /etc/lxc/default.conf
+
+          # Remove active mappings before adding the test-only UID/GID range.
+          sudo sed -i '/^[[:space:]]*lxc\.idmap[[:space:]]*=/d' /etc/lxc/default.conf
+          printf '%s\n' \
+            'lxc.idmap = u 0 100000 65536' \
+            'lxc.idmap = g 0 100000 65536' | sudo tee -a /etc/lxc/default.conf >/dev/null
+
+
 
       # GitHub-hosted runners ship Docker, and Docker sets the IPv4 FORWARD
       # policy to DROP. That breaks these tests twice over.
@@ -94,6 +135,7 @@ jobs:
           cat /proc/net/if_inet6 || echo "no /proc/net/if_inet6 (IPv6 disabled)"
 
       - name: Build lxc-exec
+        id: build-lxc
         working-directory: src
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -113,11 +155,52 @@ jobs:
       # The shell suite above does not cover the capability confinement, and the
       # Linux build lane runs this crate without LXC installed, so these tests
       # skip everywhere else.
-      - name: Run LXC Rust E2E tests
+      - name: Run LXC Rust capability E2E tests
+        id: lxc-capabilities
         working-directory: src
         env:
           MXC_LXC_TESTS_REQUIRE_EXECUTION: "1"
-        run: sudo --preserve-env=MXC_LXC_TESTS_REQUIRE_EXECUTION,PATH,HOME "$(command -v cargo)" test -p mxc-sdk --test wxc_e2e_tests_e2e_lxc_network_capability
+        run: |
+          mkdir -p ../logs
+          sudo --preserve-env=MXC_LXC_TESTS_REQUIRE_EXECUTION,PATH,HOME \
+            bash ../scripts/ci/run_lxc_dhcp_diagnostics.sh ../logs/capabilities \
+            "$(command -v cargo)" test -p mxc-sdk \
+            --test wxc_e2e_tests_e2e_lxc_network_capability -- --nocapture
+
+      - name: Run LXC Rust address E2E tests
+        if: ${{ !cancelled() && steps.build-lxc.outcome == 'success' }}
+        working-directory: src
+        env:
+          MXC_LXC_TESTS_REQUIRE_EXECUTION: "1"
+        run: |
+          mkdir -p ../logs
+          sudo --preserve-env=MXC_LXC_TESTS_REQUIRE_EXECUTION,PATH,HOME \
+            bash ../scripts/ci/run_lxc_dhcp_diagnostics.sh ../logs/addresses \
+            "$(command -v cargo)" test -p mxc-sdk \
+            --test wxc_e2e_tests_e2e_lxc_static_network -- --nocapture
+
+      - name: Reproduce DHCP failures with parallel and serial tests
+        if: ${{ !cancelled() && steps.build-lxc.outcome == 'success' && (steps.lxc-capabilities.outcome == 'failure' || inputs.reproduce_dhcp == true) }}
+        working-directory: src
+        env:
+          MXC_LXC_TESTS_REQUIRE_EXECUTION: "1"
+        run: |
+          status=0
+          for mode in parallel serial; do
+            for attempt in 1 2; do
+              arguments=(--nocapture)
+              if [ "$mode" = serial ]; then
+                arguments+=(--test-threads=1)
+              fi
+              sudo --preserve-env=MXC_LXC_TESTS_REQUIRE_EXECUTION,PATH,HOME \
+                bash ../scripts/ci/run_lxc_dhcp_diagnostics.sh \
+                "../logs/reproduce-$mode-$attempt" \
+                "$(command -v cargo)" test -p mxc-sdk \
+                --test wxc_e2e_tests_e2e_lxc_network_capability \
+                -- "${arguments[@]}" || status=1
+            done
+          done
+          exit "$status"
 
       # These create and start a container, so they need this lane's root and
       # its LXC install. `sdk_helpers` rides along because this is the only lane
@@ -127,6 +210,25 @@ jobs:
         env:
           MXC_LXC_TESTS_REQUIRE_EXECUTION: "1"
         run: sudo --preserve-env=MXC_LXC_TESTS_REQUIRE_EXECUTION,PATH,HOME "$(command -v cargo)" test -p mxc-sdk --test streaming_lxc --test sdk_helpers
+
+      - name: Restore LXC configuration
+        if: always()
+        run: |
+          set -euo pipefail
+          backup_dir="$RUNNER_TEMP/mxc-lxc-${{ github.run_id }}-${{ github.run_attempt }}"
+          if [ -f "$backup_dir/complete" ]; then
+            status=0
+            for file in /etc/lxc/default.conf /etc/subuid /etc/subgid; do
+              backup="$backup_dir/$(basename "$file")"
+              if sudo test -e "$backup" || sudo test -L "$backup"; then
+                sudo cp -a --remove-destination "$backup" "$file" || status=1
+              else
+                sudo rm -f "$file" || status=1
+              fi
+            done
+            exit "$status"
+          fi
+
 
       - name: Show leftover firewall state on failure
         if: failure()
@@ -140,9 +242,16 @@ jobs:
           echo "--- leftover containers ---"
           sudo lxc-ls -f || echo "none"
 
-      - name: Upload logs on failure
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: Collect LXC DHCP diagnostics on failure
+        if: failure() || cancelled() || inputs.reproduce_dhcp == true
+        run: |
+          mkdir -p logs
+          sudo journalctl -b -u lxc-net --no-pager > logs/lxc-net.log
+          sudo journalctl -b -t dnsmasq -t dnsmasq-dhcp --no-pager > logs/dnsmasq.log
+
+      - name: Upload failure logs and requested DHCP diagnostics
+        if: failure() || cancelled() || inputs.reproduce_dhcp == true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lxc-e2e-logs-${{ matrix.runner }}-${{ github.event.pull_request.number || github.run_number }}
           retention-days: 7

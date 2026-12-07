@@ -78,21 +78,18 @@ Maintainers handle triage when automation is unavailable.
 
 ## Contributions and pull request reviews
 
-### Before a PR
+### Planning and merge readiness
 
-We start proposed changes with an issue and get a maintainer's go-ahead before
-opening a PR or writing a feature spec. Initial triage is not approval to
-start work. Maintainers help agree on the approach and explain their decisions.
+We start proposed changes with an issue and work with maintainers to agree on
+the approach. Maintainers explain their decisions.
 
-New-feature PRs opened without prior maintainer agreement in an issue may be
-closed without review.
-
-For features, maintainers record the agreed scope in the issue.
+For features, maintainers record the agreed scope in the issue before merging
+implementation.
 We first decide whether the feature belongs in MXC before asking contributors
 to invest in a spec. Maintainers explain the next step when a PR arrives
 before that discussion.
-When a design or API spec is required, it must be approved and merged before
-implementation begins, including draft implementation PRs.
+When a design or API spec is required, obtain maintainer approval before merging
+implementation.
 
 ### Review requirements
 

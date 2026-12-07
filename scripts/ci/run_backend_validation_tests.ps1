@@ -5,6 +5,11 @@ Runs a Windows backend test from a downloaded CI artifact.
 .DESCRIPTION
 Takes the matrix backend id straight from the catalog, so there is no
 id-to-command mapping to keep in sync. 
+
+.PARAMETER AllowMachineMutation
+Allows suites that change host state outside MXC. WSLC needs it to run the Node
+and C# suites, whose cleanup stops every wslcsession.exe on the host, including
+WSLC sessions MXC did not start. Without it, those suites are skipped.
 #>
 [CmdletBinding()]
 param(
@@ -25,7 +30,9 @@ param(
     [ValidateSet('x64', 'arm64')]
     [string]$Architecture,
 
-    [string]$TempDirectory
+    [string]$TempDirectory,
+
+    [switch]$AllowMachineMutation
 )
 
 $ErrorActionPreference = 'Stop'
@@ -123,10 +130,11 @@ function Invoke-ProcessContainerTests {
 # stderr is read apart from stdout: wxc-exec can report host cleanup there
 # before the probe's JSON.
 function Get-IsolationSessionProbe {
+    param([string[]]$IsoSessionArgs)
     $errFile = [System.IO.Path]::GetTempFileName()
     $ErrorActionPreference = 'Continue'
     try {
-        $stdout = (& $wxc --probe 2>$errFile) | Out-String
+        $stdout = (& $wxc @IsoSessionArgs --probe 2>$errFile) | Out-String
         $exitCode = $LASTEXITCODE
         $stderr = Get-Content -LiteralPath $errFile -Raw
     }
@@ -163,11 +171,11 @@ function Invoke-LoggedNative {
 }
 
 function Invoke-ScriptSuite {
-    param([Parameter(Mandatory)][string]$Name)
+    param([Parameter(Mandatory)][string]$Name, [hashtable]$Arguments = @{})
 
     $skipped = $null
     $global:LASTEXITCODE = 0
-    & (Join-Path $testScriptRoot $Name) -WxcExePath $wxc 6>&1 | ForEach-Object {
+    & (Join-Path $testScriptRoot $Name) -WxcExePath $wxc @Arguments 6>&1 | ForEach-Object {
         if ($_.MessageData -is [System.Management.Automation.HostInformationMessage]) {
             if ($_.MessageData.Message -match '^SKIPPED:') { $skipped = $_.MessageData.Message }
             Write-Host $_.MessageData.Message -NoNewline:$_.MessageData.NoNewLine
@@ -191,10 +199,21 @@ function Invoke-ProcessContainerStreamingTests {
     }
 
     foreach ($rustCase in 'streaming_processcontainer_bidirectional_stdio', 'dev_json_processcontainer_capture_and_pipes',
-        'inherited_stdio_processcontainer_uses_caller_stdio') {
+        'dev_json_processcontainer_policy_feedback_restricts_current_request',
+        'inherited_stdio_processcontainer_uses_caller_stdio',
+        'merged_pipes_processcontainer_preserves_order_and_stdin_eof',
+        'merged_pipes_processcontainer_keeps_other_output_handle_open',
+        'merged_pipes_rejects_unsupported_backends_before_launch') {
+        $arguments = @('--include-ignored', '--exact', $rustCase, '--test-threads=1')
+        $requiredOutput = @()
+        if ($rustCase -eq 'dev_json_processcontainer_policy_feedback_restricts_current_request') {
+            $arguments += '--show-output'
+            $requiredOutput = @('0.9.0-alpha', '1.0.0', '1.1.0-alpha') |
+                ForEach-Object { "MXC_POLICY_PREPARATION_STRICT_CREATE_OK:$_" }
+        }
         $run = Invoke-LoggedNative -FilePath $rustTests -LogName "process-container-rust-$rustCase.log" `
-            -ArgumentList @('--ignored', '--exact', $rustCase, '--test-threads=1')
-        $failure = Get-LibtestFailure -Run $run -RequiredTests $rustCase
+            -ArgumentList $arguments
+        $failure = Get-LibtestFailure -Run $run -RequiredTests $rustCase -RequiredOutputLines $requiredOutput
         if ($failure) { throw "Rust ProcessContainer streaming: $failure" }
     }
 
@@ -206,15 +225,28 @@ function Invoke-ProcessContainerStreamingTests {
         $resultXml = Join-Path $env:TEMP 'process-container-dotnet-streaming.xml'
         if (Test-Path -LiteralPath $resultXml) { Remove-Item -LiteralPath $resultXml }
         $run = Invoke-LoggedNative -FilePath $dotnetTests -LogName 'process-container-dotnet-streaming.log' `
-            -ArgumentList @('-class', '*.MxcProcessTests', '-result-xml', $resultXml)
+            -ArgumentList @('-class', '*.MxcProcessTests', '-class', '*.DevEntryPointTests', '-result-xml', $resultXml)
         if ($run.ExitCode -ne 0) { throw ".NET ProcessContainer streaming exited $($run.ExitCode)." }
         $failure = Get-XunitSuiteFailure -ResultXml $resultXml -Classes 'MxcProcessTests' -RejectSkipped `
             -RequiredMethods @('Streaming_WritesStdin_AndReadsEchoedStdout', 'OutputHeavyChild_DoesNotDeadlock',
                 'Kill_DuringWaitAsync_Unblocks', 'Wait_EnforcesPolicyTimeout',
                 'WaitForExitWithOutputAsync_Cancellation_DoesNotDeadlock',
                 'DevJson_CapturesOutputAndStreamsInput',
-                'SpawnWithExtendedOptions_ConnectsPipesAndCallerStdio')
+                'SpawnWithExtendedOptions_ConnectsPipesAndCallerStdio',
+                'SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof',
+                'NativeMergedPipes_PreservesOrderAndStdinEof') `
+            -RequiredOutputText @('MXC_PREPARED_FILESYSTEM_BASELINE_RW_OK',
+                'MXC_PREPARED_FILESYSTEM_ACCEPTED:',
+                'MXC_PREPARED_FILESYSTEM_STRICT_RUN_SPAWN_OK:1.1.0-alpha:seed=unchanged:permitted=written')
         if ($failure) { throw ".NET ProcessContainer streaming: $failure" }
+        $failure = Get-XunitSuiteFailure -ResultXml $resultXml -Classes 'DevEntryPointTests' `
+            -RequiredMethods @('PolicyPreparationReturnsOwnedNativeRequestsWithoutLaunching',
+                'PolicyPreparationStoragePreservesLargeTextWithoutHtmlExpansion',
+                'PolicyPreparationStoragePreservesDuplicateCommentMembers') `
+            -RequiredTestNames @(
+                'Microsoft.Mxc.Sdk.Tests.DevEntryPointTests.PolicyPreparationStoragePreservesLargeTextWithoutHtmlExpansion(nativePreparation: True)',
+                'Microsoft.Mxc.Sdk.Tests.DevEntryPointTests.PolicyPreparationStoragePreservesDuplicateCommentMembers(nativePreparation: True)')
+        if ($failure) { throw ".NET ProcessContainer policy preparation: $failure" }
 
         $junit = Join-Path $env:TEMP 'process-container-node-streaming.junit.xml'
         if (Test-Path -LiteralPath $junit) { Remove-Item -LiteralPath $junit }
@@ -225,6 +257,7 @@ function Invoke-ProcessContainerStreamingTests {
             'V1.Dev runJson captures output and exit status',
             'V1.Dev spawnJson supports bidirectional pipes',
             'V1.Dev spawnWithPtyJson supports an interactive terminal',
+            'V1.Dev prepares filesystem ceilings for caller-accepted strict creation',
             'spawnWithExtendedOptions with inherited stdio uses the calling process stdio',
             'V1.Dev spawnWithExtendedOptionsJson with inherited stdio uses the calling process stdio'
         )
@@ -323,6 +356,37 @@ function Invoke-NamedSuites {
     }
 }
 
+# Daemon discovery reuses any running daemon, including one another suite started.
+# A session that a killed daemon left behind, or an idle one failed to terminate,
+# keeps wslcsession.exe running and holding its store; wsl --shutdown does not
+# end it. This stops every wslcsession.exe, including sessions MXC did not start.
+function Stop-WslcDaemons {
+    $idleExitSecs = [int]$env:MXC_WSLC_DAEMON_IDLE_TIMEOUT_SECS + 3 * [int]$env:MXC_WSLC_DAEMON_IDLE_POLL_SECS + 15
+    foreach ($daemon in @(Get-Process -Name 'wxc-wslc-daemon' -ErrorAction SilentlyContinue)) {
+        Write-Host "Waiting up to $idleExitSecs s for wxc-wslc-daemon $($daemon.Id) from an earlier suite to idle out."
+        if ($daemon.WaitForExit($idleExitSecs * 1000)) { continue }
+
+        Write-Host "Stopping wxc-wslc-daemon $($daemon.Id); it did not idle out."
+        Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
+        if (-not $daemon.WaitForExit(30000)) {
+            throw "wxc-wslc-daemon $($daemon.Id) did not exit within 30 s."
+        }
+    }
+    foreach ($session in @(Get-Process -Name 'wslcsession' -ErrorAction SilentlyContinue)) {
+        Write-Host "Stopping wslcsession $($session.Id) left by an earlier suite."
+        Stop-Process -Id $session.Id -Force -ErrorAction SilentlyContinue
+        if (-not $session.WaitForExit(30000)) {
+            throw "wslcsession $($session.Id) did not exit within 30 s."
+        }
+    }
+    # The store stays attached until the session's VM exits, shortly after wslcsession.
+    $deadline = (Get-Date).AddSeconds(30)
+    while ($vm = Get-Process -Name 'vmmemmxc-wslc-daemon-*' -ErrorAction SilentlyContinue) {
+        if ((Get-Date) -gt $deadline) { throw "WSLc VM $($vm[0].Name) did not exit within 30 s." }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
 function Invoke-WslcSuites {
     $bundle = Join-Path $binaryDirectoryPath 'windows-sdk-bundle'
     $rustTests = Join-Path $bundle 'inproc\mxc-sdk-wslc-streaming-tests.exe'
@@ -331,13 +395,17 @@ function Invoke-WslcSuites {
     }
     $nodeLifecycleTests = @(
         'V1.Dev preserves WSLC lifecycle responses, captured exec, pipes, and caller ownership',
-        'preserves lifecycle, streaming, stdin, timeout, and stale-id behavior')
+        'preserves lifecycle, streaming, stdin, timeout, and stale-id behavior',
+        'captured exec preserves structured post-admission wait failures',
+        'process wait preserves structured post-admission wait failures')
     $nodeCreateAndRunTests = @(
         'should forward every stdin byte to a spawned command',
         'should give a spawned command end-of-file when wait ends an untaken stdin',
         'should let output be read to the end before waiting once stdin is ended',
         'should give a command run to completion end-of-file on stdin',
-        'should reject an unsupported targetOs before starting a container')
+        'should reject an unsupported targetOs before starting a container',
+        'captured run preserves structured post-admission wait failures',
+        'spawned process wait preserves structured post-admission wait failures')
     $dotnetMethods = @(
         'DevJson_WslcLifecyclePreservesResponsesExecutionAndCallerOwnership',
         'SpawnInContainer_ForwardsEveryByteAndClosingStdinEndsInput',
@@ -345,16 +413,25 @@ function Invoke-WslcSuites {
         'SpawnInContainer_WaitGivesEndOfFileToStdinNobodyTook',
         'SpawnInContainer_WaitAsyncGivesEndOfFileToStdinNobodyTook',
         'RunInContainer_GivesACommandThatReadsStdinEndOfFile',
+        'RunInContainer_PreservesStructuredPostAdmissionWaitFailure',
+        'SpawnInContainer_WaitPreservesStructuredPostAdmissionWaitFailure',
         'Spawn_ForwardsEveryByteAndClosingStdinEndsInput',
         'Spawn_WaitClosesAnUntakenStdin',
         'Spawn_ClosingStdinLetsOutputBeReadToTheEndBeforeWaiting',
-        'Run_GivesACommandThatReadsStdinEndOfFile')
+        'Run_GivesACommandThatReadsStdinEndOfFile',
+        'Run_PreservesStructuredPostAdmissionWaitFailure',
+        'Spawn_WaitPreservesStructuredPostAdmissionWaitFailure')
 
     # The SDK suites skip unless asked to run, and a skip is reported as a
     # failure below.
     $env:MXC_ENABLE_WSLC_TESTS = '1'
 
-    Invoke-NamedSuites -Backend 'wslc' -Suites ([ordered]@{
+    # Daemons the suites spawn inherit these, so Stop-WslcDaemons can wait for
+    # one to idle out rather than kill it.
+    $env:MXC_WSLC_DAEMON_IDLE_TIMEOUT_SECS = '20'
+    $env:MXC_WSLC_DAEMON_IDLE_POLL_SECS = '5'
+
+    $suites = [ordered]@{
         'filesystem probe deadlines' = {
             $tests = Join-Path $binaryDirectoryPath 'mxc-filesystem-probe-tests.exe'
             Assert-File -Path $tests
@@ -373,9 +450,15 @@ function Invoke-WslcSuites {
             & (Join-Path $testScriptRoot 'run_wslc_all_tests.ps1') -WxcExecPath $wxc | Out-Host
             if ($LASTEXITCODE -ne 0) { "exited $LASTEXITCODE" }
         }
-        'Node' = { Invoke-NodeIntegrationSuite -Bundle $bundle -Name 'wslc' -TestFile 'wslc-state-aware.test.js' -RequiredTests $nodeLifecycleTests }
+        'Node' = {
+            Stop-WslcDaemons
+            Invoke-NodeIntegrationSuite -Bundle $bundle -Name 'wslc' -TestFile 'wslc-state-aware.test.js' -RequiredTests $nodeLifecycleTests
+        }
         'Node create-and-run' = { Invoke-NodeIntegrationSuite -Bundle $bundle -Name 'wslc-create-and-run' -TestFile 'wslc-e2e.test.js' -RequiredTests $nodeCreateAndRunTests }
-        'C#' = { Invoke-XunitClasses -Bundle $bundle -Name 'wslc' -Classes 'MxcLifecycleWslcE2ETests', 'MxcContainerWslcE2ETests' -RequiredMethods $dotnetMethods }
+        'C#' = {
+            Stop-WslcDaemons
+            Invoke-XunitClasses -Bundle $bundle -Name 'wslc' -Classes 'MxcLifecycleWslcE2ETests', 'MxcContainerWslcE2ETests' -RequiredMethods $dotnetMethods
+        }
         'Rust' = {
             foreach ($case in 'streaming_wslc_spawn_forwards_stdin', 'streaming_wslc_run_reads_end_of_file', 'streaming_wslc_lifecycle_stdin') {
                 $run = Invoke-LoggedNative -FilePath $rustTests -LogName "wslc-rust-$case.log" `
@@ -384,10 +467,22 @@ function Invoke-WslcSuites {
                 if ($failure) { throw "${case}: $failure" }
             }
         }
-    })
+    }
+    if ($AllowMachineMutation) {
+        Write-Warning 'The WSLC Node and C# suites stop every wslcsession.exe on this host, including WSLC sessions MXC did not start.'
+    }
+    else {
+        Write-Warning 'Skipping the WSLC Node and C# suites: their cleanup stops every wslcsession.exe on this host. Pass -AllowMachineMutation to run them.'
+        $suites.Remove('Node')
+        $suites.Remove('C#')
+    }
+    Invoke-NamedSuites -Backend 'wslc' -Suites $suites
 }
 
 function Invoke-IsolationSessionSuites {
+    param([Parameter(Mandatory)][ValidateSet('legacy', 'new')][string]$Implementation)
+
+    $useNew = $Implementation -eq 'new'
     $bundle = Join-Path $binaryDirectoryPath 'windows-sdk-bundle'
     $inProcTests = Join-Path $bundle 'inproc\mxc-sdk-isolation-session-tests.exe'
     $helperTests = Join-Path $bundle 'inproc\mxc-sdk-helpers-tests.exe'
@@ -396,7 +491,8 @@ function Invoke-IsolationSessionSuites {
         Assert-File -Path $file
     }
 
-    $probe = Get-IsolationSessionProbe
+    $isoSessionArgs = @(if ($useNew) { '--experimental', '--use-new-isosession' })
+    $probe = Get-IsolationSessionProbe -IsoSessionArgs $isoSessionArgs
     if ($probe.Status -eq 'unavailable') {
         throw 'wxc-exec --probe reports isolationSessionAvailable=false.'
     }
@@ -404,28 +500,34 @@ function Invoke-IsolationSessionSuites {
         throw "Could not determine whether isolation sessions are available: $($probe.Detail)"
     }
 
-    $env:MXC_ISO_TESTS_REQUIRED = '1'
-    Remove-Item Env:MXC_SKIP_OS_BUILD_DEPENDENT_TESTS -ErrorAction SilentlyContinue
-
     $suites = [ordered]@{
-        'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' }
-        'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' }
+        'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
+        'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
+        'create-and-run implementation selection' = {
+            $testExecutor = Join-Path $binaryDirectoryPath 'telemetry-test\wxc-exec.exe'
+            & $testExecutor @isoSessionArgs (Join-Path $repoRoot 'tests\configs\isolation_session_exit42.json') | Out-Host
+            if ($LASTEXITCODE -ne 42) { throw "Expected workload exit 42, got $LASTEXITCODE." }
+        }
         'lifecycle telemetry' = {
             $telemetryBin = Join-Path $binaryDirectoryPath 'telemetry-test'
             Assert-File -Path (Join-Path $telemetryBin 'wxc-exec.exe')
             Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_telemetry_etw_smoke_test.ps1') `
-                -Arguments @{ BinDir = $telemetryBin; IsolationSessionLifecycle = $true; CheckKeywords = $true; SkipClean = $true } |
+                -Arguments @{ BinDir = $telemetryBin; IsolationSessionLifecycle = $true; CheckKeywords = $true; SkipClean = $true; UseNewIsoSession = $useNew } |
                 Out-Host
         }
+    }
+    $sdkSuites = [ordered]@{
         'Node' = {
             Invoke-NodeIntegrationSuite -Bundle $bundle -Name 'isolation-session' -TestFile 'isolation-session-state-aware.test.js' `
                 -RequiredTests @('V1.Dev preserves lifecycle responses, captured exec, pipes, PTY, and caller ownership',
                     'V1.Dev captured timeout returns partial output despite descendant-held pipes')
         }
         'Rust' = {
-            Get-LibtestFailure -Run (Invoke-LoggedNative -FilePath $inProcTests -ArgumentList '--test-threads=1' -LogName 'isolation-session-rust.log') `
+            Get-LibtestFailure -Run (Invoke-LoggedNative -FilePath $inProcTests -ArgumentList @('--test-threads=1', '--show-output') -LogName 'isolation-session-rust.log') `
                 -RequiredTests @('dev_json_one_shot_pty_supports_interactive_input',
-                    'dev_json_lifecycle_preserves_execution_and_caller_ownership')
+                    'dev_json_lifecycle_preserves_execution_and_caller_ownership',
+                    'relayed_pipe_and_file_stdin_reach_eof_with_redirected_stdout',
+                    'a_workload_reading_stdin_to_eof_terminates_when_the_writer_drops')
         }
         'Rust SDK helpers' = {
             Get-LibtestFailure (Invoke-LoggedNative -FilePath $helperTests -ArgumentList '--test-threads=1' -LogName 'isolation-session-rust-helpers.log')
@@ -454,9 +556,20 @@ function Invoke-IsolationSessionSuites {
         }
     }
 
+    $suites['in-process tests'] = {
+        $executorSelector = $env:MXC_TEST_USE_NEW_ISOSESSION
+        try {
+            $env:MXC_TEST_USE_NEW_ISOSESSION = if ($useNew) { '1' } else { $null }
+            Invoke-NamedSuites -Backend "isolation-session/$Implementation SDK" -Suites $sdkSuites
+        }
+        finally {
+            $env:MXC_TEST_USE_NEW_ISOSESSION = $executorSelector
+        }
+    }
+
     # Account names stay in memory; they must not reach the log.
     $accountsBefore = @((Get-LocalUser).Name)
-    Invoke-NamedSuites -Backend 'isolation-session' -Suites $suites -Finally {
+    Invoke-NamedSuites -Backend "isolation-session/$Implementation" -Suites $suites -Finally {
         param($results)
         $accountsAfter = @((Get-LocalUser).Name)
         $added = @($accountsAfter | Where-Object { $accountsBefore -notcontains $_ }).Count
@@ -467,6 +580,48 @@ function Invoke-IsolationSessionSuites {
             $results['local accounts'] = ''
         }
     }
+}
+
+function Invoke-IsolationSessionTests {
+    $saved = @{}
+    foreach ($key in 'TEMP', 'TMP', 'MXC_FFI_DIR', 'MXC_ISO_TESTS_REQUIRED', 'MXC_SKIP_OS_BUILD_DEPENDENT_TESTS',
+                     'MXC_TEST_USE_NEW_ISOSESSION', 'MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL') {
+        $saved[$key] = [Environment]::GetEnvironmentVariable($key)
+    }
+    $root = if ($TempDirectory) { $TempDirectory } else { Join-Path $env:TEMP "mxc-isolation-session-$PID" }
+    $failures = @()
+    try {
+        $env:MXC_ISO_TESTS_REQUIRED = '1'
+        Remove-Item Env:MXC_SKIP_OS_BUILD_DEPENDENT_TESTS, Env:MXC_FFI_DIR,
+            Env:MXC_TEST_USE_NEW_ISOSESSION, Env:MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL -ErrorAction SilentlyContinue
+        foreach ($implementation in 'legacy', 'new') {
+            $env:MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL = $implementation
+            # The executor must honor the command line even when the library default disagrees.
+            $env:MXC_TEST_USE_NEW_ISOSESSION = if ($implementation -eq 'legacy') { '1' } else { $null }
+            $directory = (New-Item -ItemType Directory -Force -Path (Join-Path $root $implementation)).FullName
+            $env:TEMP = $env:TMP = $directory
+            $log = Join-Path $directory 'validation.log'
+            try {
+                Write-Host "Running IsolationSession $implementation validation; results: $directory"
+                Invoke-IsolationSessionSuites -Implementation $implementation *>&1 | Tee-Object -FilePath $log | Out-Host
+            }
+            catch {
+                $failure = "${implementation}: $($_.Exception.Message)"
+                $failure | Tee-Object -FilePath $log -Append | Out-Host
+                $failures += $failure
+            }
+        }
+    }
+    finally {
+        foreach ($key in $saved.Keys) {
+            if ($null -eq $saved[$key]) {
+                Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($key, $saved[$key])
+            }
+        }
+    }
+    if ($failures) { throw ($failures -join [Environment]::NewLine) }
 }
 
 function Invoke-MicroVmTests {
@@ -554,12 +709,12 @@ function Invoke-MicroVmTests {
     }
 }
 
-Redirect-Temp
+if ($Backend -ne 'isolation-session') { Redirect-Temp }
 
 switch ($Backend) {
     'process' { Invoke-ProcessContainerTests }
     'isolation-session' {
-        Invoke-IsolationSessionSuites
+        Invoke-IsolationSessionTests
     }
     'windows-sandbox' {
         Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_windows_sandbox_one_shot_tests.ps1') -Arguments @{

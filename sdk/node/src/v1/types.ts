@@ -179,7 +179,11 @@ export interface ProcessContainerConfig {
     mode?: 'block' | 'allow';
     /** Optional destination for the generated denial report. */
     outputPath?: string;
-    /** Preserve the captured ETL trace after analysis. */
+    /**
+     * Preserve the captured ETL trace after analysis. A retained trace 7 or more days old may be
+     * deleted when any later ProcessContainer capture starts, including one without `retainEtl`;
+     * move it elsewhere to keep it longer.
+     */
     retainEtl?: boolean;
   };
   /** BaseProcess-specific UI settings (Windows only) */
@@ -551,7 +555,11 @@ export interface SeatbeltConfig {
    * Optional override of the generated TinyScheme sandbox profile.
    */
   profileOverride?: string;
-  /** Allow GUI applications to access the macOS WindowServer and related services. */
+  /**
+   * Allow all Mach lookups and registrations, IOKit user clients, and POSIX
+   * shared memory, plus writes to the system temp folders. This includes
+   * system services that can make network requests for the sandbox.
+   */
   guiAccess?: boolean;
   /**
    * Allow the inner process to allocate its own pseudo-terminals via
@@ -698,7 +706,10 @@ export interface ProbeFacts {
   baseContainerSupportsIngressHostLoopbackAllow: boolean;
   /** Identity-less proxy support on loopback; requires explicit host-loopback allow. */
   baseContainerSupportsIdentitylessLoopbackProxy: boolean;
-  /** True when this executor includes IsolationSession and the host can activate it. */
+  /**
+   * True when this executor includes IsolationSession and Windows reports
+   * isolation sessions enabled for the calling process.
+   */
   isolationSessionAvailable: boolean;
   /** True when this executor includes Hyperlight and its host runtime is available. */
   hyperlightAvailable: boolean;

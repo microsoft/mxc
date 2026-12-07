@@ -45,6 +45,7 @@ default = []
 wslc = ["link-wslcsdk", "dep:libloading", "dep:tar"]
 link-wslcsdk = ["dep:zip"]
 isolation_session = ["dep:windows-collections", "dep:windows-future"]
+isosession-test-support = ["isolation_session"]
 test-support = []
 microvm = ["dep:aci_edge_sandboxes", "dep:libloading"]
 hyperlight = [
@@ -139,6 +140,10 @@ windows = { workspace = true, features = [
     "Win32_System_LibraryLoader",
 ] }
 winresource = { version = "0.1.31", default-features = false }
+
+[[example]]
+name = "policy_feedback"
+test = true
 
 [[example]]
 name = "isolation_session_console"

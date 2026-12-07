@@ -6,7 +6,7 @@
 pub mod audit;
 pub mod cmdline;
 mod common_request_ir;
-mod config_deserialize;
+pub(crate) mod config_deserialize;
 pub mod config_parser;
 pub mod default_env;
 pub mod encoding;
@@ -28,7 +28,9 @@ pub(crate) mod module_lifetime;
 pub mod mxc_error;
 pub mod network_blocks;
 pub(crate) mod network_parser;
+pub(crate) mod policy_failures;
 pub mod policy_identity;
+pub(crate) mod policy_preparation;
 pub use network_parser::host_is_canonical_loopback;
 pub mod proxy_env;
 pub mod sandbox_process;
@@ -58,6 +60,8 @@ pub(crate) mod config_contract_adapters;
 #[cfg(target_os = "windows")]
 pub mod api_set;
 #[cfg(target_os = "windows")]
+pub(crate) mod com_apartment;
+#[cfg(target_os = "windows")]
 pub mod diagnostic;
 #[cfg(target_os = "windows")]
 pub mod filesystem_security;
@@ -71,6 +75,11 @@ pub mod system_dir;
 // Unix-specific modules (shared by the Seatbelt and Bubblewrap backends).
 #[cfg(unix)]
 pub mod interruptible_reader;
+
+// Signal-mask handling for child processes, shared by the LXC and Bubblewrap
+// backends.
+#[cfg(target_os = "linux")]
+pub mod termination_signals;
 
 // Host-path resolution shared by Linux backends and Seatbelt.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

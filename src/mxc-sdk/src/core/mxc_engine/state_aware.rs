@@ -195,12 +195,16 @@ impl EngineStateAwareResult {
     }
 
     #[cfg(target_os = "windows")]
-    fn provision(sandbox_id: String, metadata: Option<EngineProvisionMetadata>) -> Self {
+    fn provision(
+        sandbox_id: String,
+        metadata: Option<EngineProvisionMetadata>,
+        warnings: Vec<String>,
+    ) -> Self {
         Self {
             sandbox_id: Some(sandbox_id),
             session_id: None,
             metadata,
-            warnings: Vec::new(),
+            warnings,
         }
     }
 
@@ -243,6 +247,7 @@ fn typed_dispatch_result<
                 .metadata
                 .map(&mut map_provision_metadata)
                 .transpose()?,
+            result.warnings,
         )),
         TypedDispatchOutcome::Start(result) => {
             if result.metadata.is_some() {
@@ -360,19 +365,19 @@ pub fn exec_state_aware(
     parsed: ParsedStateAwareRequest,
     wslc_stdin: bool,
 ) -> Result<Box<dyn SandboxProcess>, MxcError> {
-    exec_state_aware_with_capture_mode(parsed, wslc_stdin, false)
+    exec_state_aware_with_buffered_mode(parsed, wslc_stdin, false)
 }
 
-fn exec_state_aware_capture(
+fn exec_state_aware_buffered(
     parsed: ParsedStateAwareRequest,
 ) -> Result<Box<dyn SandboxProcess>, MxcError> {
-    exec_state_aware_with_capture_mode(parsed, false, true)
+    exec_state_aware_with_buffered_mode(parsed, false, true)
 }
 
-fn exec_state_aware_with_capture_mode(
+fn exec_state_aware_with_buffered_mode(
     parsed: ParsedStateAwareRequest,
     _wslc_stdin: bool,
-    _capture_output: bool,
+    _buffered_output: bool,
 ) -> Result<Box<dyn SandboxProcess>, MxcError> {
     let backend = resolve_backend(&parsed)?;
     crate::mxc_engine::experimental::require_experimental_optin(
@@ -434,7 +439,7 @@ fn exec_state_aware_with_capture_mode(
         #[cfg(all(target_os = "windows", target_arch = "x86_64", feature = "microvm"))]
         crate::mxc_common::models::ContainmentBackend::MicroVm => {
             let bound = crate::mxc_common::state_aware_binding::bind_microvm(parsed)?;
-            crate::backend_modules::nvx::state_aware::dispatch_exec(bound, _capture_output)
+            crate::backend_modules::nvx::state_aware::dispatch_exec(bound, _buffered_output)
         }
         #[cfg(not(all(target_os = "windows", feature = "wslc")))]
         crate::mxc_common::models::ContainmentBackend::Wslc => Err(wslc_unavailable()),
@@ -830,11 +835,11 @@ fn exec_state_aware_parsed(
     })
 }
 
-fn exec_state_aware_capture_parsed(
+fn exec_state_aware_buffered_parsed(
     parsed: ParsedStateAwareRequest,
     logger: &mut Logger,
 ) -> Result<Box<dyn SandboxProcess>, Error> {
-    exec_state_aware_process_parsed(parsed, logger, exec_state_aware_capture)
+    exec_state_aware_process_parsed(parsed, logger, exec_state_aware_buffered)
 }
 
 fn exec_state_aware_pty_parsed(
@@ -1106,13 +1111,13 @@ pub fn exec_state_aware_json(
     exec_state_aware_parsed(parsed, &mut logger, wslc_stdin)
 }
 
-pub fn exec_state_aware_capture_json(
+pub fn exec_state_aware_buffered_json(
     request_json: &str,
     experimental: bool,
 ) -> Result<Box<dyn SandboxProcess>, Error> {
     let mut logger = Logger::new(Mode::Buffer);
     let parsed = parse_state_aware(request_json, experimental, &mut logger)?;
-    exec_state_aware_capture_parsed(parsed, &mut logger)
+    exec_state_aware_buffered_parsed(parsed, &mut logger)
 }
 
 /// Run a raw state-aware exec request with a caller-controlled PTY.
@@ -1995,6 +2000,23 @@ mod tests {
         .unwrap();
         assert_eq!(released.session_id, None);
         assert_eq!(released.sandbox_id, None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn provision_warnings_reach_the_typed_result() {
+        let provisioned = typed_dispatch_result(
+            TypedDispatchOutcome::<(), (), (), ()>::Provision(
+                crate::mxc_common::state_aware_backend::ProvisionResult {
+                    sandbox_id: "wslc:0123456789abcdef0123456789abcdef".to_string(),
+                    metadata: None,
+                    warnings: vec!["ingress has no effect".to_string()],
+                },
+            ),
+            no_provision_metadata,
+        )
+        .unwrap();
+        assert_eq!(provisioned.warnings, ["ingress has no effect"]);
     }
 
     #[cfg(target_os = "windows")]

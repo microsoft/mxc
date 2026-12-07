@@ -76,6 +76,23 @@ function Invoke-CargoBuild {
     } | Where-Object { $_.reason -eq 'compiler-artifact' }
 }
 
+function Invoke-CargoDebugBuild {
+    param([Parameter(Mandatory)][string[]]$Arguments)
+
+    Push-Location $srcRoot
+    try {
+        $messages = Invoke-Checked "cargo $($Arguments -join ' ')" {
+            cargo @Arguments --locked --target $triple --message-format=json
+        }
+    }
+    finally {
+        Pop-Location
+    }
+    $messages | ForEach-Object {
+        try { $_ | ConvertFrom-Json -ErrorAction Stop } catch { }
+    } | Where-Object { $_.reason -eq 'compiler-artifact' }
+}
+
 function Get-CargoExecutable {
     param([object[]]$Artifacts, [string]$TargetName)
 
@@ -99,7 +116,7 @@ if (Test-Path -LiteralPath $OutputDirectory) {
 }
 $OutputDirectory = New-Directory $OutputDirectory
 
-$sdkPackage = @('-p', 'mxc-sdk', '--features', 'isolation_session')
+$sdkPackage = @('-p', 'mxc-sdk', '--features', 'isosession-test-support')
 if (-not $WxcExecPath) {
     $WxcExecPath = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'wxc', '--features', 'isolation_session')) 'wxc-exec'
 }
@@ -117,7 +134,18 @@ $nativeLibrary = Invoke-CargoBuild @('build', '-p', 'mxc_ffi', '--features', $na
 if (-not $nativeLibrary) {
     throw 'cargo reported no mxc_ffi.dll.'
 }
+$testNativeLibrary = Invoke-CargoDebugBuild @(
+    'build', '-p', 'mxc_ffi', '--features', "$nativeFeatures,test-support,isosession-test-support") |
+    Where-Object { $_.target.name -eq 'mxc_ffi' } |
+    ForEach-Object { $_.filenames } |
+    Where-Object { [IO.Path]::GetExtension($_) -eq '.dll' } |
+    Select-Object -Last 1
+if (-not $testNativeLibrary) {
+    throw 'cargo reported no test-support mxc_ffi.dll.'
+}
 $wslcDaemon = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'mxc-sdk', '--features', 'wslc', '--bin', 'wxc-wslc-daemon')) 'wxc-wslc-daemon'
+$testWslcDaemon = Get-CargoExecutable (Invoke-CargoDebugBuild @(
+    'build', '-p', 'mxc-sdk', '--features', 'wslc,test-support', '--bin', 'wxc-wslc-daemon')) 'wxc-wslc-daemon'
 $wslcTestArtifacts = Invoke-CargoBuild @('test', '-p', 'mxc-sdk', '--features', 'wslc', '--test', 'streaming_wslc', '--no-run')
 
 # The wslc build feature stages the WSLC SDK library and gateway image beside mxc_ffi.
@@ -131,7 +159,18 @@ Copy-Item -LiteralPath $WxcExecPath, $nativeLibrary, $wslcDaemon, $wslcSdk, $wsl
 foreach ($project in $nodeSdkRoot, $integrationRoot) {
     Push-Location $project
     try {
-        Invoke-Checked "npm ci in $project" { npm ci }
+        # Registry timeouts are transient.
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                Invoke-Checked "npm ci in $project" { npm ci }
+                break
+            }
+            catch {
+                if ($attempt -ge 3) { throw }
+                Write-Warning "$($_.Exception.Message) Retrying in $(15 * $attempt) seconds."
+                Start-Sleep -Seconds (15 * $attempt)
+            }
+        }
         Invoke-Checked "npm run build in $project" { npm run build }
     }
     finally {
@@ -150,10 +189,12 @@ if ($NuGetSource) {
     $publish += @('--source', $NuGetSource)
 }
 Invoke-Checked 'dotnet publish' { dotnet @publish }
-if ($Architecture -eq 'x64') {
-    $testNative = Join-Path $srcRoot "target\dotnet-test-support\$triple\debug\mxc_ffi.dll"
-    if (-not (Test-Path -LiteralPath $testNative -PathType Leaf)) { throw 'MicroVM test-support DLL is missing.' }
-    Copy-Item -LiteralPath $testNative -Destination (Join-Path $dotnetOut 'mxc_ffi.dll') -Force
+foreach ($source in $testNativeLibrary, $testWslcDaemon) {
+    $destination = Join-Path $dotnetOut (Split-Path -Leaf $source)
+    Copy-Item -LiteralPath $source -Destination $destination -Force
+    if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) {
+        throw "The published .NET test bundle did not stage $(Split-Path -Leaf $source)."
+    }
 }
 
 Copy-Item -LiteralPath $WxcExecPath -Destination (New-Directory (Join-Path $OutputDirectory "bin\$Architecture"))
@@ -183,7 +224,7 @@ Copy-Item -LiteralPath $nodeExe, (Join-Path (Split-Path -Parent $nodeExe) 'LICEN
 
 Copy-Item -Path (Join-Path $repoRoot 'tests\configs\isolation_session_*.json') -Destination (New-Directory (Join-Path $OutputDirectory 'test_configs'))
 $scriptsOut = New-Directory (Join-Path $OutputDirectory 'test_scripts')
-foreach ($name in 'run_isolation_session_tests.ps1', 'run_isolation_session_state_aware_tests.ps1', 'run_isolation_session_resize_smoke.ps1') {
+foreach ($name in 'run_isolation_session_tests.ps1', 'run_isolation_session_state_aware_tests.ps1', 'run_isolation_session_resize_smoke.ps1', 'run_isolation_session_network_test.ps1') {
     Copy-Item -LiteralPath (Join-Path $repoRoot "tests\scripts\$name") -Destination $scriptsOut
 }
 $helperPaths = @(& (Join-Path $PSScriptRoot 'stage-isolation-session-test-helpers.ps1') `
@@ -202,6 +243,14 @@ foreach ($name in 'bin', 'dist', 'node_modules', 'package.json', 'LICENSE.md') {
     $source = Join-Path $nodeSdkRoot $name
     if (Test-Path -LiteralPath $source) {
         Copy-Item -LiteralPath $source -Destination $sdkOut -Recurse -Force
+    }
+}
+$nodeSdkBin = Join-Path $sdkOut "bin\$Architecture"
+foreach ($source in $testNativeLibrary, $testWslcDaemon) {
+    $destination = Join-Path $nodeSdkBin (Split-Path -Leaf $source)
+    Copy-Item -LiteralPath $source -Destination $destination -Force
+    if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) {
+        throw "The Node integration bundle did not stage $(Split-Path -Leaf $source)."
     }
 }
 
@@ -228,7 +277,7 @@ $manifest = [ordered]@{
     build_id       = $BuildId
     pipeline       = $Pipeline
     triplet        = $triple
-    features       = @('isolation_session', 'wslc', 'dotnetsdk', 'node-sdk-integration')
+    features       = @('isolation_session', 'isosession-test-support', 'test-support', 'wslc', 'dotnetsdk', 'node-sdk-integration')
 }
 if ($Architecture -eq 'x64') { $manifest['features'] += 'microvm' }
 if ($Package) {
@@ -263,12 +312,14 @@ $required = @(
     'sdk-integration\dist\wslc-e2e.test.js',
     'sdk-integration\dist\nvx-json.test.js',
     'sdk-integration\dist\packaged-runtime-test.js',
+    "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\mxc_ffi.dll",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\wxc-wslc-daemon.exe",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\wslcsdk.dll",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\mxc-wslc-gateway.tar",
     'test_scripts\run_isolation_session_tests.ps1',
     'test_scripts\run_isolation_session_state_aware_tests.ps1',
-    'test_scripts\run_isolation_session_resize_smoke.ps1'
+    'test_scripts\run_isolation_session_resize_smoke.ps1',
+    'test_scripts\run_isolation_session_network_test.ps1'
 )
 if ($Architecture -eq 'x64') {
     $required += @(
@@ -314,11 +365,22 @@ foreach ($test in 'dev_json_one_shot_pty_supports_interactive_input', 'dev_json_
 Assert-Discovery 'SDK helper tests' '(?m)^[1-9][0-9]* tests, 0 benchmarks\r?$' {
     & (Join-Path $inproc 'mxc-sdk-helpers-tests.exe') --list
 }
-foreach ($test in 'streaming_processcontainer_bidirectional_stdio', 'dev_json_processcontainer_capture_and_pipes',
-    'inherited_stdio_processcontainer_uses_caller_stdio') {
+& (Join-Path $PSScriptRoot 'test-policy-preparation-test-results.ps1')
+$requiredProcessContainerTests = @(
+    'streaming_processcontainer_bidirectional_stdio'
+    'dev_json_processcontainer_capture_and_pipes'
+    'dev_json_processcontainer_policy_feedback_restricts_current_request'
+    'inherited_stdio_processcontainer_uses_caller_stdio'
+    'merged_pipes_processcontainer_preserves_order_and_stdin_eof'
+    'merged_pipes_processcontainer_keeps_other_output_handle_open'
+)
+foreach ($test in $requiredProcessContainerTests) {
     Assert-Discovery "ProcessContainer $test" "(?m)^${test}: test\r?$" {
         & (Join-Path $inproc 'mxc-sdk-process-container-streaming-tests.exe') --list --ignored --exact $test
     }
+}
+Assert-Discovery 'ProcessContainer merged-pipes rejection' '(?m)^merged_pipes_rejects_unsupported_backends_before_launch: test\r?$' {
+    & (Join-Path $inproc 'mxc-sdk-process-container-streaming-tests.exe') --list --exact merged_pipes_rejects_unsupported_backends_before_launch
 }
 foreach ($test in 'streaming_wslc_spawn_forwards_stdin', 'streaming_wslc_run_reads_end_of_file', 'streaming_wslc_lifecycle_stdin') {
     Assert-Discovery "WSLC $test" "(?m)^${test}: test\r?$" {
@@ -331,8 +393,26 @@ Assert-Discovery '.NET tests' 'Microsoft\.Mxc\.Sdk\.Tests' {
 Assert-Discovery '.NET streaming tests' 'MxcProcessTests\.Streaming_WritesStdin_AndReadsEchoedStdout' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
 }
+Assert-Discovery '.NET native merged-pipes test' 'MxcProcessTests\.NativeMergedPipes_PreservesOrderAndStdinEof' {
+    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
+}
+Assert-Discovery '.NET public merged-pipes test' 'MxcProcessTests\.SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof' {
+    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
+}
 Assert-Discovery '.NET exact-JSON creation tests' 'MxcProcessTests\.DevJson_CapturesOutputAndStreamsInput' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
+}
+Assert-Discovery '.NET prepared exact-JSON creation test' 'MxcProcessTests\.DevJson_CapturesOutputAndStreamsInput\(version: \\"1\.1\.0-alpha\\", preparePolicy: True\)' {
+    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -preEnumerateTheories -class '*.MxcProcessTests'
+}
+Assert-Discovery '.NET non-executing preparation test' 'DevEntryPointTests\.PolicyPreparationReturnsOwnedNativeRequestsWithoutLaunching' {
+    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.DevEntryPointTests'
+}
+foreach ($test in 'PolicyPreparationStoragePreservesLargeTextWithoutHtmlExpansion',
+    'PolicyPreparationStoragePreservesDuplicateCommentMembers') {
+    Assert-Discovery ".NET native preparation storage $test" "DevEntryPointTests\.$test\(nativePreparation: True\)" {
+        & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -preEnumerateTheories -class '*.DevEntryPointTests'
+    }
 }
 Assert-Discovery '.NET exact-JSON PTY tests' 'MxcContainerIsolationSessionE2ETests\.DevJson_PtySupportsInteractiveInputAndExitStatus' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcContainerIsolationSessionE2ETests'
@@ -358,10 +438,14 @@ foreach ($test in @(
         'MxcLifecycleWslcE2ETests.SpawnInContainer_WaitGivesEndOfFileToStdinNobodyTook',
         'MxcLifecycleWslcE2ETests.SpawnInContainer_WaitAsyncGivesEndOfFileToStdinNobodyTook',
         'MxcLifecycleWslcE2ETests.RunInContainer_GivesACommandThatReadsStdinEndOfFile',
+        'MxcLifecycleWslcE2ETests.RunInContainer_PreservesStructuredPostAdmissionWaitFailure',
+        'MxcLifecycleWslcE2ETests.SpawnInContainer_WaitPreservesStructuredPostAdmissionWaitFailure',
         'MxcContainerWslcE2ETests.Spawn_ForwardsEveryByteAndClosingStdinEndsInput',
         'MxcContainerWslcE2ETests.Spawn_WaitClosesAnUntakenStdin',
         'MxcContainerWslcE2ETests.Spawn_ClosingStdinLetsOutputBeReadToTheEndBeforeWaiting',
-        'MxcContainerWslcE2ETests.Run_GivesACommandThatReadsStdinEndOfFile')) {
+        'MxcContainerWslcE2ETests.Run_GivesACommandThatReadsStdinEndOfFile',
+        'MxcContainerWslcE2ETests.Run_PreservesStructuredPostAdmissionWaitFailure',
+        'MxcContainerWslcE2ETests.Spawn_WaitPreservesStructuredPostAdmissionWaitFailure')) {
     $class = $test.Split('.')[0]
     Assert-Discovery ".NET $test" ([regex]::Escape($test)) {
         & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class "*.$class"
@@ -381,6 +465,9 @@ try {
     Assert-Discovery 'Node exact-JSON creation suite' '(?s)(?=.*V1.Dev spawnWithPtyJson supports an interactive terminal)(?=.*V1.Dev installs both npm packages and discovers NVX without overrides)' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/dev.test.js
     }
+    Assert-Discovery 'Node prepared exact-JSON creation test' 'V1.Dev prepares filesystem ceilings for caller-accepted strict creation' {
+        & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/dev.test.js
+    }
     Assert-Discovery 'Node NVX JSON lifecycle suite' 'V1.Dev NVX JSON lifecycle capture, live streams and overflow recovery' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/nvx-json.test.js
     }
@@ -392,17 +479,22 @@ try {
     }
 
     # A skipped Node suite lists no test names, so check that the bundled files
-    # still define the stdin tests.
-    $wslcNodeStdinTests = [ordered]@{
-        'wslc-state-aware.test.js' = @('preserves lifecycle, streaming, stdin, timeout, and stale-id behavior')
+    # still define these tests.
+    $wslcNodeTests = [ordered]@{
+        'wslc-state-aware.test.js' = @(
+            'preserves lifecycle, streaming, stdin, timeout, and stale-id behavior',
+            'captured exec preserves structured post-admission wait failures',
+            'process wait preserves structured post-admission wait failures')
         'wslc-e2e.test.js'         = @(
             'should forward every stdin byte to a spawned command',
             'should give a spawned command end-of-file when wait ends an untaken stdin',
             'should let output be read to the end before waiting once stdin is ended',
-            'should give a command run to completion end-of-file on stdin')
+            'should give a command run to completion end-of-file on stdin',
+            'captured run preserves structured post-admission wait failures',
+            'spawned process wait preserves structured post-admission wait failures')
     }
-    foreach ($file in $wslcNodeStdinTests.Keys) {
-        foreach ($name in $wslcNodeStdinTests[$file]) {
+    foreach ($file in $wslcNodeTests.Keys) {
+        foreach ($name in $wslcNodeTests[$file]) {
             if (-not (Select-String -LiteralPath (Join-Path 'dist' $file) -SimpleMatch -Pattern $name -Quiet)) {
                 throw "The Node WSLC suite $file no longer defines '$name'."
             }

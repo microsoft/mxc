@@ -46,6 +46,7 @@ use crate::mxc_common::sandbox_process::{
 use crate::mxc_common::validator::{
     validate_common, validate_network_policy_support, NetworkPolicySupport,
 };
+use crate::mxc_contract::ContractVersion;
 use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 
 #[cfg(test)]
@@ -56,8 +57,8 @@ use crate::seatbelt_common::denial_capture::{CollectedEvents, DenialCollector, M
 use crate::seatbelt_common::profile_builder::build_profile_with_proxy;
 use crate::seatbelt_common::profile_builder::{build_profile_with_terminals, ProfileError};
 use crate::seatbelt_common::profile_preparation::{
-    classify_io_error, expand_tilde, prepare_capture_output_path, prepare_profile,
-    resolve_policy_path,
+    classify_io_error, expand_tilde, normalize_same_file_paths, prepare_capture_output_path,
+    prepare_profile, resolve_policy_path,
 };
 use crate::seatbelt_common::run_marker::RunMarker;
 
@@ -173,6 +174,8 @@ impl SandboxBackend for SeatbeltScriptRunner {
             .map_err(rejected_response)?;
         crate::seatbelt_common::seatbelt_policy::validate_seatbelt_reserved_names(request)
             .map_err(rejected_response)?;
+        crate::seatbelt_common::seatbelt_policy::validate_seatbelt_custom_rules(request)
+            .map_err(rejected_response)?;
         // Dry runs never reach spawn, so reject unresolvable paths here too.
         prepare_profile(request).map_err(profile_error_response)?;
         prepare_capture_output_path(request).map_err(profile_error_response)?;
@@ -187,9 +190,22 @@ impl SandboxBackend for SeatbeltScriptRunner {
         logger: &mut Logger,
         stdio: StdioMode,
     ) -> Result<Box<dyn SandboxProcess>, ScriptResponse> {
+        if stdio == StdioMode::MergedPipes {
+            return Err(ScriptResponse::rejected(
+                "Seatbelt does not support merged-stdio spawning",
+            ));
+        }
         let caller_stdio = crate::mxc_common::sandbox_process::open_caller_stdio();
         validate_common(request)?;
         self.validate(request)?;
+
+        if request
+            .seatbelt
+            .as_ref()
+            .is_some_and(|config| config.gui_access)
+        {
+            logger.warning_line(&gui_access_warning(request.source_contract));
+        }
 
         // The caller manages the proxy. Scope the profile's reachability rule
         // to its address and inject HTTP_PROXY / HTTPS_PROXY. macOS has no
@@ -315,6 +331,7 @@ fn spawn_exec(
             );
         }
         StdioMode::Pty(_) => {}
+        StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
     }
 
     let mut child = match command.spawn() {
@@ -331,6 +348,7 @@ fn spawn_exec(
         StdioMode::Pipes => (child.stdin.take(), child.stdout.take(), child.stderr.take()),
         StdioMode::Inherit => (None, None, None),
         StdioMode::Pty(_) => (None, None, None),
+        StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
     };
 
     // Wrap the pipe reads so the caller can abandon a stream a backgrounded
@@ -512,7 +530,26 @@ fn plan_denial_capture(
 const TRACE_SUFFIX: &str = "seatbelt.log";
 
 const ALLOW_MODE_WARNING: &str = "Seatbelt captureDenials mode 'allow' ran the workload without \
-     enforcing default-denied operations; denials.json lists what would have been blocked";
+     enforcing default-denied operations, including blocks from settings the config leaves out \
+     (such as keychainAccess or ui.clipboard); denials.json lists what would have been blocked";
+
+const GUI_ACCESS_WARNING: &str = "Seatbelt guiAccess is deprecated: it allows all Mach lookups \
+     and registrations, IOKit user clients, and POSIX shared memory, plus write access to \
+     /private/tmp and /private/var/folders. This includes system services that can make \
+     network requests for the sandbox.";
+
+const GUI_ACCESS_REPLACEMENT: &str = "Replace it with customMachLookups, customMachRegisters, \
+     customIoKits, and customPosixShm; see \"Custom Mach, IOKit, and shared memory lists\" in \
+     docs/backends/seatbelt/seatbelt-backend.md";
+
+/// Suggests the custom lists only to requests whose contract has them.
+fn gui_access_warning(contract: Option<ContractVersion>) -> String {
+    if contract >= Some(ContractVersion::V1_1_0Alpha) {
+        format!("{GUI_ACCESS_WARNING} {GUI_ACCESS_REPLACEMENT}")
+    } else {
+        GUI_ACCESS_WARNING.to_string()
+    }
+}
 
 /// A running Seatbelt-sandboxed process: the child plus, for the pipes path,
 /// its parent-side pipe ends. See [`SandboxProcess`] for the contract.
@@ -1010,6 +1047,7 @@ fn build_sandbox_command(
         None => Vec::new(),
     };
     let mut inputs = prepare_profile(request).map_err(profile_error_response)?;
+    normalize_same_file_paths(&mut inputs, logger).map_err(profile_error_response)?;
     inputs.capture_tag = capture_tag.map(str::to_string);
     let mut profile =
         build_profile_with_terminals(request, proxy_address, &inputs, &terminal_paths)
@@ -1383,11 +1421,7 @@ else:
 "#,
             &[
                 path.to_str().expect("UTF-8 terminal path"),
-                if nested_pty || gui_access {
-                    "allow"
-                } else {
-                    "deny"
-                },
+                if nested_pty { "allow" } else { "deny" },
             ],
             with_pty,
         );
@@ -1408,9 +1442,11 @@ else:
         assert_unrelated_terminal_denied(false, false, false);
     }
 
+    /// `nestedPty` alone controls PTY allocation; `guiAccess` does not grant it.
     #[test]
     fn gui_access_cannot_open_unrelated_host_terminals() {
         assert_unrelated_terminal_denied(false, true, false);
+        assert_unrelated_terminal_denied(true, true, false);
     }
 
     #[test]
@@ -1927,6 +1963,76 @@ os.close(fd)
         };
         let err = absolute_working_directory_with("work", gone).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// `profileOverride` ignores filesystem policy, so its paths are never examined.
+    #[test]
+    fn profile_override_launches_with_unresolvable_ignored_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = directory.path().join("loop");
+        std::os::unix::fs::symlink("loop", &link).unwrap();
+        let mut request = base_request();
+        request.script_code = "echo ran".into();
+        request.seatbelt.as_mut().unwrap().profile_override =
+            Some("(version 1)(allow default)".into());
+        request.policy.readonly_paths = vec!["/".into()];
+        request.policy.denied_paths = vec![link.display().to_string()];
+        let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
+
+        let mut process = SeatbeltScriptRunner::new()
+            .spawn(&request, &mut logger, StdioMode::Pipes)
+            .expect("spawn");
+        let mut stdout = String::new();
+        std::io::Read::read_to_string(&mut process.take_stdout().unwrap(), &mut stdout).unwrap();
+        assert_eq!(process.wait().unwrap(), 0);
+        assert_eq!(stdout, "ran\n");
+    }
+
+    #[test]
+    fn gui_access_warns_and_suggests_custom_lists_only_where_they_exist() {
+        let with_replacement = format!("{GUI_ACCESS_WARNING} {GUI_ACCESS_REPLACEMENT}");
+        let cases = [
+            (false, Some(ContractVersion::V1_1_0Alpha), None),
+            (true, None, Some(GUI_ACCESS_WARNING.to_string())),
+            (
+                true,
+                Some(ContractVersion::V1_0_0),
+                Some(GUI_ACCESS_WARNING.to_string()),
+            ),
+            (
+                true,
+                Some(ContractVersion::V1_1_0Alpha),
+                Some(with_replacement),
+            ),
+        ];
+        for (gui_access, contract, expected) in cases {
+            let mut request = base_request();
+            request.script_code = "true".to_string();
+            request.policy.ui.disable = !gui_access;
+            request.seatbelt.as_mut().unwrap().gui_access = gui_access;
+            request.source_contract = contract;
+            let stdio = if gui_access {
+                StdioMode::Inherit
+            } else {
+                StdioMode::Pipes
+            };
+            let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
+            let mut process = SeatbeltScriptRunner::new()
+                .spawn(&request, &mut logger, stdio)
+                .expect("spawn");
+            assert_eq!(process.wait().unwrap(), 0);
+            let gui_warnings: Vec<_> = logger
+                .warnings()
+                .iter()
+                .filter(|warning| warning.starts_with(GUI_ACCESS_WARNING))
+                .cloned()
+                .collect();
+            assert_eq!(
+                gui_warnings,
+                Vec::from_iter(expected),
+                "{gui_access} {contract:?}"
+            );
+        }
     }
 
     /// Allow mode lets the read through, still lists it, and reports the

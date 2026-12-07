@@ -444,6 +444,7 @@ impl Client {
                     session_id: id.session_id.clone(),
                     computer_id: id.session_id.clone(),
                 }),
+                warnings: Vec::new(),
             });
         }
     }

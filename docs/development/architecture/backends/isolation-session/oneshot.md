@@ -111,7 +111,7 @@ invocations, without changing the manager's interface. See
 | `src/mxc-sdk/src/tools/mxc_common/models.rs` | Add `IsolationSession` to `ContainmentBackend` |
 | `src/mxc-sdk/src/tools/mxc_common/config_parser.rs` | Parse the `"isolation_session"` containment value |
 | `src/tools/wxc/Cargo.toml` | Add `isolation_session` Cargo feature |
-| `src/tools/wxc/src/main.rs` | Dispatch `IsolationSession`; call `CoInitializeEx(COINIT_MULTITHREADED)` at top of `main` (required for any WinRT activation, benign for other backends) |
+| `src/tools/wxc/src/main.rs` | Route `IsolationSession` requests through the engine; the backend establishes its COM apartment when needed |
 
 ## Configuration
 
@@ -163,13 +163,22 @@ exit-wait and exit code, console resize, and the graceful-shutdown ladder
 (close stdin → send-ctrl-close → terminate). It sets the interactive-console
 flag when `wxc-exec`'s stdout is a TTY.
 
+When stdin is a pipe or file and stdout is not a console, MXC closes the
+workload's stdin when the input ends, so programs such as `sort.exe` can
+finish instead of timing out. Console input and ConPTY behavior are unchanged.
+An empty pipe message does not end input; the relay waits for further data or
+for the writer to close.
+Errors reported by this close operation go to configured diagnostic logs.
+EOF delivery requires `IsoSessionOps::BehaviorVersion()` to return 2 or higher.
+
 On timeout, MXC stops its input-copying thread and waits up to one second for
 it to release its pipe handle before calling `CloseStandardInput`. If the thread
 is still running, MXC skips that step and continues with console-close and
 termination, still reporting a timeout once the workload is confirmed stopped.
+The one-second limit applies to the relay wait; final cleanup can still wait
+for an in-progress stdin-close call.
 
 A failed Windows thread wait is an error, unlike a wait whose time limit expires.
-The OS client must also close its input handle for the workload to receive EOF.
 
 After the workload exits, create-and-run execution uses the same
 [output draining rules as lifecycle `Relayed` execution](state-aware-rust.md#output-draining-after-relayed-execution):
@@ -222,7 +231,7 @@ versions and stating that the bindings must be regenerated.
 
 - Single-shot `provision → start → run → stop → deprovision` lifecycle,
   selected directly by the exact v0.9 contract.
-- `process.commandLine` (passed as `cmd.exe /c <commandLine>`; see 
+- `process.commandLine` (passed as `cmd.exe /c <commandLine>`; see
   [command-line quoting](../../../../schema.md#isolationsession-command-line-quoting)).
 - `process.cwd` (working directory inside the session).
 - `process.env` with `process.inheritDefaultEnv: true` (the entries are layered

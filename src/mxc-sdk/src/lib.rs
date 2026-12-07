@@ -354,11 +354,8 @@ pub mod v1 {
         options: SpawnExtendedOptions,
     ) -> Result<MxcProcess, Error> {
         let prepared = crate::policy::prepare_creation_request(&request, options.telemetry)?;
-        match options.stdio {
-            SpawnStdio::Pipes => crate::mxc_engine::spawn_execution_request(&prepared.inner, true),
-            SpawnStdio::Inherit => crate::mxc_engine::spawn_with_inherited_stdio(&prepared.inner),
-        }
-        .map(MxcProcess::new)
+        crate::mxc_engine::spawn_with_stdio(&prepared.inner, options.stdio.into())
+            .map(MxcProcess::new)
     }
 
     /// Run a [`ContainerRequest`] to completion and capture its output.
@@ -552,6 +549,11 @@ mod lifecycle_thread_context {
 pub mod __ffi {
     use super::*;
     use crate::sandbox::WaitResult;
+    /// Decode bounded preparation input, rather than a terminal stored report.
+    pub fn decode_policy_failures_json(json: &str) -> Result<v1::dev::PolicyFailures, Error> {
+        v1::dev::PolicyFailures::parse(json)
+            .map_err(|message| Error::new(ErrorCode::MalformedRequest, message))
+    }
 
     /// Whether this build contains the Windows x64 MicroVM runtime adapter.
     #[doc(hidden)]
@@ -615,15 +617,8 @@ pub mod __ffi {
         experimental: bool,
         stdio: v1::SpawnStdio,
     ) -> Result<MxcProcess, Error> {
-        match stdio {
-            v1::SpawnStdio::Pipes => {
-                crate::mxc_engine::spawn_one_shot_json(request_json, experimental)
-            }
-            v1::SpawnStdio::Inherit => {
-                crate::mxc_engine::spawn_one_shot_inherited_stdio_json(request_json, experimental)
-            }
-        }
-        .map(MxcProcess::new)
+        crate::mxc_engine::spawn_one_shot_with_stdio_json(request_json, experimental, stdio.into())
+            .map(MxcProcess::new)
     }
 
     /// Run a raw exact-version JSON container request to completion and capture
@@ -687,14 +682,19 @@ pub mod __ffi {
             .map(MxcProcess::new)
     }
 
-    /// Execute with the backend's captured-output limits.
-    pub fn execute_lifecycle_capture_json(
+    /// Execute with the backend's bounded output collection settings.
+    ///
+    /// Returns a cancellable process handle with pipes; the caller collects the
+    /// output and waits for completion.
+    pub fn execute_lifecycle_buffered_json(
         request_json: &str,
         experimental: bool,
     ) -> Result<MxcProcess, Error> {
-        crate::mxc_engine::exec_state_aware_capture_json(request_json, experimental)
+        crate::mxc_engine::exec_state_aware_buffered_json(request_json, experimental)
             .map(MxcProcess::new)
     }
+
+    pub use execute_lifecycle_buffered_json as execute_lifecycle_capture_json;
 
     /// Spawn a lifecycle execution request with a caller-controlled PTY.
     #[doc(hidden)]
@@ -746,10 +746,5 @@ fn captured_execution_result(
 }
 
 fn wait_with_output(sandbox: MxcProcess) -> Result<ExecutionResult, Error> {
-    sandbox.wait_with_output().map_err(|e| {
-        Error::new(
-            ErrorCode::BackendError,
-            format!("waiting for the sandbox to complete failed: {e}"),
-        )
-    })
+    sandbox.wait_with_output_detailed()
 }

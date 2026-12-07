@@ -42,6 +42,14 @@
     Explicitly disables request opt-in to prove Required collection ignores it.
     Records each request's contract for descriptor-keyword assertions.
 
+.PARAMETER TelemetryExecutors
+    Used with -TelemetryResultsPath. Receives every wxc-exec process the
+    telemetry lifecycles start, with its handle open, so that no later executor
+    gets the same process ID. The caller disposes them.
+
+.PARAMETER UseNewIsoSession
+    Run every executor command with --experimental --use-new-isosession.
+
 .EXAMPLE
     .\run_isolation_session_state_aware_tests.ps1
     .\run_isolation_session_state_aware_tests.ps1 -WxcExePath C:\test\wxc-exec.exe -ConfigDir C:\test\tests\configs
@@ -51,15 +59,19 @@ param(
     [string]$WxcExePath,
     [string]$ConfigDir,
     [string]$TelemetryResultsPath,
-    [switch]$TelemetryKeywords
+    [switch]$TelemetryKeywords,
+    [Collections.Generic.List[Diagnostics.Process]]$TelemetryExecutors,
+    [switch]$UseNewIsoSession
 )
 
+$isoSessionArgs = @(if ($UseNewIsoSession) { '--experimental', '--use-new-isosession' })
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if ($TelemetryResultsPath -and
     ($env:MXC_TEST_LOCALAPPDATA_OVERRIDE_OWNER_PID -ne "$PID" -or
      $env:MXC_TEST_POLICY_KEY_OVERRIDE_OWNER_PID -ne "$PID" -or
-     -not $env:MXC_TEST_LOCALAPPDATA_OVERRIDE -or -not $env:MXC_TEST_POLICY_KEY_OVERRIDE)) {
+     -not $env:MXC_TEST_LOCALAPPDATA_OVERRIDE -or -not $env:MXC_TEST_POLICY_KEY_OVERRIDE -or
+     $null -eq $TelemetryExecutors)) {
     throw 'Run lifecycle telemetry through run_telemetry_etw_smoke_test.ps1 -IsolationSessionLifecycle for isolated consent and policy.'
 }
 
@@ -129,7 +141,7 @@ function Get-IsolationSessionProbe {
         # relax it for the duration of the call — the same idiom used around
         # the wxc-exec invocation in Run-IsolationSessionTest below.
         $ErrorActionPreference = "Continue"
-        $stdout = (& $Exe --probe 2>$errFile) | Out-String
+        $stdout = (& $Exe @isoSessionArgs --probe 2>$errFile) | Out-String
         $exitCode = $LASTEXITCODE
         $stderr = (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
     } catch {
@@ -293,7 +305,7 @@ function Invoke-StateAware {
     $invocation = ConvertTo-StateAwareInvocation `
         -Request $Request -ConfigFile $ConfigFile -SandboxId $SandboxId
 
-    $argList = @('--operation', $invocation.Operation)
+    $argList = $isoSessionArgs + @('--operation', $invocation.Operation)
     if ($invocation.Operation -ne 'provision') {
         $argList += @('--container-id', $invocation.SandboxId)
     }
@@ -309,6 +321,7 @@ function Invoke-StateAware {
             -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile `
             -NoNewWindow -PassThru
         $null = $proc.Handle
+        if ($null -ne $TelemetryExecutors) { $TelemetryExecutors.Add($proc) }
         if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
             Stop-Process -Id $proc.Id -Force
             $proc.WaitForExit()
@@ -369,7 +382,7 @@ function Start-StateAwareAsync {
     $invocation = ConvertTo-StateAwareInvocation `
         -Request $Request -ConfigFile $ConfigFile -SandboxId $SandboxId
 
-    $argList = @('--operation', $invocation.Operation)
+    $argList = $isoSessionArgs + @('--operation', $invocation.Operation)
     if ($invocation.Operation -ne 'provision') {
         $argList += @('--container-id', $invocation.SandboxId)
     }
@@ -1212,8 +1225,33 @@ try {
             Assert-True ($w.ExitCode -eq 0) "exec #1 (write) exit code = 0"
             $rd = Invoke-StateAware -ConfigFile 'isolation_session_state_aware_exec_read_marker.json' -SandboxId $script:sandboxId
             Assert-True ($rd.ExitCode -eq 0) "exec #2 (read) exit code = 0"
-            Assert-True ($rd.Stdout -match 'multi-exec-marker-content') `
+            $markerRead = $rd.Stdout -match 'multi-exec-marker-content'
+            Assert-True $markerRead `
                 "exec #2 stdout contains the marker exec #1 wrote (state preserved across wxc-exec processes)"
+            if ($w.ExitCode -ne 0 -or $rd.ExitCode -ne 0 -or -not $markerRead) {
+                # The configs print each exec's %TEMP% on a TEMP= line of stderr. The
+                # path can contain the agent account's name: compare the two paths and
+                # print neither, and mask the name wherever else it appears.
+                $agent = (Decode-SandboxId $script:sandboxId).agentUserName
+                $execs = [ordered]@{ 'exec #1' = $w; 'exec #2' = $rd }
+                $temp = foreach ($r in $execs.Values) {
+                    if ($r.Stderr -match '(?m)^TEMP=(.*?)\r?$') { $Matches[1] } else { '' }
+                }
+                $sameTemp = if ($temp[0] -and $temp[1]) { $temp[0] -eq $temp[1] } else { 'unknown' }
+                Write-Host "  Both execs resolved the same %TEMP%: $sameTemp" -ForegroundColor Gray
+                foreach ($name in $execs.Keys) {
+                    $r = $execs[$name]
+                    $stdout = $r.Stdout.TrimEnd()
+                    $stderr = ($r.Stderr -replace '(?m)^TEMP=.*(\r?\n)?', '').TrimEnd()
+                    if ($agent) {
+                        $stdout = $stdout -replace [regex]::Escape($agent), '<agent>'
+                        $stderr = $stderr -replace [regex]::Escape($agent), '<agent>'
+                    }
+                    Write-Host "  $name exit code: $($r.ExitCode)" -ForegroundColor Gray
+                    Write-Host "  $name stdout: $stdout" -ForegroundColor Gray
+                    Write-Host "  $name stderr: $stderr" -ForegroundColor Gray
+                }
+            }
         } | Out-Null
     }
 

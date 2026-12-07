@@ -97,7 +97,10 @@ public sealed class CaptureDenialsResult
 
 ## `Microsoft.Mxc.Sdk.V1.CaptureDenialsPolicy`
 
-Windows ProcessContainer denial-capture settings.
+Windows ProcessContainer denial-capture settings. A retained ETL (`RetainEtl`) 7
+or more days old may be deleted when any later ProcessContainer capture starts,
+including one with `RetainEtl` set to `false`. Move a trace elsewhere to keep it
+longer.
 
 ```csharp
 public sealed class CaptureDenialsPolicy
@@ -322,8 +325,9 @@ public enum ContainmentBackend
 }
 ```
 
-`MicroVm` identifies NVX in host discovery. MicroVM streaming and container
-lifecycle operations remain restricted to Rust development JSON APIs.
+`MicroVm` identifies NVX in host discovery. Typed V1 request APIs do not expose
+MicroVM selection; the `V1.Dev` JSON APIs support MicroVM streaming and container
+lifecycle operations with experimental authorization.
 
 
 ## `Microsoft.Mxc.Sdk.V1.DeprovisionOptions`
@@ -584,6 +588,7 @@ public sealed class MxcException : Exception
     public string? Operation { get; }
     public string? NativeCode { get; }
     public string? Remediation { get; }
+    public System.Text.Json.JsonElement? Details { get; }
 
     public MxcException(ErrorCode code, string message)
     : this(code, message, null, null, null);
@@ -591,6 +596,12 @@ public sealed class MxcException : Exception
     public override string ToString();
 }
 ```
+
+`Details` preserves optional backend data independently of native memory and
+the original JSON document. Backend details remain available through the
+`JsonElement`; the exception message does not include them.
+`Details` may contain sensitive backend values, including resource paths.
+Filter or omit it before logging or serializing an exception.
 
 
 ## `Microsoft.Mxc.Sdk.V1.MxcLifecycle`
@@ -709,6 +720,13 @@ public class MxcProcess : IMxcProcess
     public void Dispose();
 }
 ```
+
+
+`TryGetExitCode`, `Wait`, `WaitAsync`, and `WaitForExitWithOutputAsync` throw
+`MxcException` when MXC cannot obtain a terminal process result after
+admission. The exception preserves `Code`, `Message`, `Operation`,
+`NativeCode`, and `Remediation`; the failure is not converted into an exit
+code. `MxcPtyProcess` does not preserve these fields.
 
 
 ## `Microsoft.Mxc.Sdk.V1.MxcPtyProcess`
@@ -1307,9 +1325,17 @@ public enum SpawnStdio
 {
     Pipes = 0,
     Inherit = 1,
+    MergedPipes = 2,
 }
 ```
 
+`MergedPipes` is ProcessContainer-only and combines stdout and stderr into
+`MxcProcess.StandardOutput`; `StandardError` is null. Output follows pipe-write
+order, not application calls that may buffer output. Stdin and process ownership
+are unchanged. `WaitForExitWithOutputAsync` returns combined stdout bytes and an
+empty stderr array. Unsupported backends are rejected before container creation;
+JSON calls check experimental authorization first.
+Undefined enum values throw `MxcException` with `ErrorCode.MalformedRequest`.
 
 ## `Microsoft.Mxc.Sdk.V1.SpawnExtendedOptions`
 

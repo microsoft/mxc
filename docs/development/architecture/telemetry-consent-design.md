@@ -124,6 +124,10 @@ MXC stores consent per user at:
 %LOCALAPPDATA%\mxc\telemetry-consent.json
 ```
 
+The directory is resolved with the Windows known-folder API and the process
+token, not the environment variable. The lookup initializes COM on its calling
+thread and preserves any existing apartment.
+
 The persisted consent record is a versioned JSON document. The current schema
 version is 2 and records:
 
