@@ -189,11 +189,11 @@ full drain budget.
 `src/mxc-sdk/src/backends/isolation_session/bindings/bindings.rs` is committed
 and generated from the `Windows.AI.IsolationSession.Preview` members selected
 in `src/tools/mxc_windows_bindgen/isolation-session.txt`, using the public
-`windows-default` package. The generator and metadata versions are pinned
-in `src/Cargo.toml` and `src/Cargo.lock`; no private WinMD is needed.
+`windows-default` package through `windows-bindgen`. The generator and metadata
+versions are locked in `src/Cargo.lock`; no private WinMD is needed.
 
 See the [Windows bindings workflow](../../../build-and-test/pull-requests.md#windows-bindings)
-for regeneration. Repository consistency regenerates the bindings and checks
+for regeneration. Windows workspace tests regenerate the bindings and check
 for drift. Runtime availability still depends on the host's OS-side API;
 published metadata does not make an unsupported Windows build capable of
 running IsolationSession.

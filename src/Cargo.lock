@@ -1686,7 +1686,6 @@ name = "mxc_windows_bindgen"
 version = "1.2.0"
 dependencies = [
  "windows-bindgen",
- "windows-default",
 ]
 
 [[package]]
@@ -2963,9 +2962,9 @@ dependencies = [
 
 [[package]]
 name = "windows-bindgen"
-version = "0.102.0"
+version = "0.103.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62020d65abf39a9c87e8e25274c7f3f178f53e7fa3ea8944e7966e7b54ecfe33"
+checksum = "04f5b005a1aa93210f470cc139b7ab4dbf83af14d628a2d80e6ecfc02dc72fdb"
 dependencies = [
  "proc-macro2",
  "quote",

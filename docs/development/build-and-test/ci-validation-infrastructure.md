@@ -85,6 +85,9 @@ production results fail the workspace aggregate even with retained artifacts.
 The x64 producer regenerates `hyperlight-host` assets after restoring dependencies
 so warm caches do not leave missing surrogate files.
 
+The workspace suites also check
+[generated Windows bindings](pull-requests.md#windows-bindings) for drift.
+
 Workspace and artifact consumers keep separate target-scoped caches of compiled
 external dependencies, not workspace crates or test executables. They restore
 these before the production snapshot to retain test-only and minimal-feature

@@ -50,8 +50,9 @@ being independently merge-blocking.
 ### Windows bindings
 
 MXC commits focused `windows-bindgen` output for the SDK runtime, SDK build
-script, IsolationSession, and test proxy. The generator and bundled
-`windows-default` metadata are pinned in `src/Cargo.toml` and `src/Cargo.lock`.
+script, IsolationSession, and test proxy. The generator is pinned in
+`src/Cargo.toml`; `src/Cargo.lock` fixes the version of its `windows-default`
+metadata dependency.
 Generation works on Windows, Linux, and macOS; no local
 Windows SDK or private metadata file is required.
 
@@ -66,8 +67,10 @@ Add native API selections to the matching `runtime.txt`, `build.txt`,
 `src/tools/mxc_windows_bindgen`, then regenerate. Select only the members you call,
 such as `Type::{Method, OtherMethod}` or `ENUM::Variant`.
 Review and commit all changed generated files with their callers.
+The test updates stale bindings and fails when it changes any output. Rerun it
+after reviewing the changes. CRLF/LF-only differences do not count as changes.
 
-Repository consistency reruns generation and fails if any of the four outputs
+Windows workspace tests rerun generation and fail if any of the four outputs
 differs. Updating `windows-core`, `windows-collections`, or `windows-future`
 also requires checking generated-code compatibility with the pinned generator.
 

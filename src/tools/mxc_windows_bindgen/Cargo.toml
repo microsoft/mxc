@@ -6,4 +6,3 @@ publish = false
 
 [dev-dependencies]
 windows-bindgen.workspace = true
-windows-default.workspace = true
