@@ -97,9 +97,9 @@ def _seed_crate(crate: Crate, download_template: str, token: str) -> None:
     _authenticated_get(download_url, token)
 
 
-def _describe(value: object) -> str:
+def _escape_logging_commands(text: str) -> str:
     # Azure Pipelines runs a "##vso[" logging command found anywhere in an output line.
-    return repr(value).replace("##", r"#\x23")
+    return text.replace("##", r"#\x23")
 
 
 def _read_locked_crates() -> list[Crate]:
@@ -120,7 +120,7 @@ def _read_locked_crates() -> list[Crate]:
         ):
             crates.append(Crate(name, version))
         else:
-            invalid.append(f"name={_describe(name)} version={_describe(version)}")
+            invalid.append(f"name={name!r} version={version!r}")
     if invalid:
         raise ValueError(f"{CARGO_LOCK} has invalid crates.io entries: {'; '.join(invalid)}")
     return crates
@@ -135,7 +135,7 @@ def main() -> int:
     try:
         crates = _read_locked_crates()
     except ValueError as error:
-        print(error)
+        print(_escape_logging_commands(str(error)))
         return 1
 
     try:

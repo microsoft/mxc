@@ -83,14 +83,21 @@ class SeedFeedTests(unittest.TestCase):
                 self.get.assert_not_called()
                 self.urlopen.assert_not_called()
 
-    def test_invalid_entries_cannot_emit_logging_commands(self):
+    def test_lockfile_errors_cannot_emit_logging_commands(self):
         marker = "##vso[task.setvariable variable=Injected;]x"
-        self.write_lock({"name": marker, "version": marker, "source": CRATES_IO})
-        result, output = self.run_main()
-        self.assertEqual(result, 1)
-        self.assertNotIn("##vso[", output)
-        self.get.assert_not_called()
-        self.urlopen.assert_not_called()
+        lockfiles = {
+            "invalid entry": lockfile({"name": marker, "version": marker, "source": CRATES_IO}),
+            "malformed TOML": f"[{json.dumps(marker)}]\n[{json.dumps(marker)}]\n",
+        }
+        for label, text in lockfiles.items():
+            with self.subTest(label):
+                self.lock_path.write_text(text, encoding="utf-8")
+                result, output = self.run_main()
+                self.assertEqual(result, 1)
+                self.assertIn("Injected", output)
+                self.assertNotIn("##vso[", output)
+                self.get.assert_not_called()
+                self.urlopen.assert_not_called()
 
     def test_download_template_failure_fails_before_any_crate_request(self):
         responses = [
