@@ -143,21 +143,23 @@ run() {
     MARKERS=()
 }
 
+# refused PATH EXPECTED [FIELD]: a policy naming PATH in FIELD (readwritePaths by
+# default) must be rejected before the workload runs, with EXPECTED in the error.
 refused() {
-    local grant=$1 expected=$2 config output
-    config=$(printf '{"version":"1.0.0","containment":"bubblewrap","process":{"commandLine":"echo GRANT_WORKLOAD_RAN"},"filesystem":{"readwritePaths":[%s]}}' \
-        "$(json "$grant")")
-    echo "Running Bubblewrap grant-alias test: unresolvable grant $grant..."
+    local grant=$1 expected=$2 field=${3:-readwritePaths} config output
+    config=$(printf '{"version":"1.0.0","containment":"bubblewrap","process":{"commandLine":"echo GRANT_WORKLOAD_RAN"},"filesystem":{"%s":[%s]}}' \
+        "$field" "$(json "$grant")")
+    echo "Running Bubblewrap grant-alias test: refused $field entry $grant..."
     if output=$("$LXC_EXEC" --experimental --config-base64 "$(printf '%s' "$config" | base64 -w0)" 2>&1); then
         echo "$output"
-        fail "the sandbox started with the unresolvable grant $grant."
+        fail "the sandbox started with the $field entry $grant."
     fi
     echo "$output"
     if grep -qF GRANT_WORKLOAD_RAN <<<"$output"; then
-        fail "the workload ran with the unresolvable grant $grant."
+        fail "the workload ran with the $field entry $grant."
     fi
     grep -qF "$expected" <<<"$output" || fail "the refusal of $grant does not say: $expected"
-    echo "PASS: unresolvable grant $grant"
+    echo "PASS: refused $field entry $grant"
 }
 
 host_holds() {
@@ -274,38 +276,13 @@ for parent in /tmp "$(cd "$HOME" && pwd -P)"; do
         "{\"readwritePaths\":[$(json "$R/home"),$(json "$R/home/climbing"),$(json "$R/home/relative")],\"deniedPaths\":[$(json "$R/real/secret.txt")]}" \
         "$R/home/climbing"
 
-    mkdir "$R/shared-dir"
-    echo SHARED_CONTENT >"$R/shared-dir/file"
-    probe SHARED_READ "$(holds "$R/alias/../shared-dir/file" SHARED_CONTENT)" OPEN
-    probe ALIAS_EMPTY "$(holds "$R/alias/secret.txt" SECRET_CONTENT)" BLOCKED
-    probe CWD_IS_SHARED "[ \"\$(pwd -P)\" = '$R/shared-dir' ]" OPEN
-    run "grant spelled through a link and then .." \
-        "{\"readwritePaths\":[$(json "$R/alias/../shared-dir")]}" \
-        "$R/alias/../shared-dir"
-
-    probe PROTECTED_READ "$(holds "$R/real/sub/../protected/hook" HOOK_CONTENT)" OPEN
-    probe SUB_EMPTY "$(holds "$R/real/sub/secret.txt" SECRET_CONTENT)" BLOCKED
-    probe CWD_IS_PROTECTED "[ \"\$(pwd -P)\" = '$R/real/protected' ]" OPEN
-    run "grant spelled with .. and no link" \
-        "{\"readonlyPaths\":[$(json "$R/real/sub/../protected")]}" \
-        "$R/real/sub/../protected"
-
-    mkdir -p "$R/work/sub/shared" "$R/work/shared"
-    echo DECOY_CONTENT >"$R/work/sub/shared/m"
-    echo SECRET_CONTENT >"$R/work/shared/m"
-    echo VISIBLE_CONTENT >"$R/work/shared/ok"
-    probe RELATIVE_GRANT "$(holds "$R/work/shared/ok" VISIBLE_CONTENT)" OPEN
-    probe RELATIVE_DENIAL "$(holds "$R/work/shared/m" SECRET_CONTENT)" BLOCKED
-    probe DECOY "$(holds "$R/work/sub/shared/m" DECOY_CONTENT)" BLOCKED
-    run "relative paths from the directory lxc-exec starts in" \
-        '{"readonlyPaths":["../shared"],"deniedPaths":["../shared/m"]}' \
-        "" env -C "$R/work/sub"
-
-    probe RELATIVE_DENIAL "$(holds "$R/work/shared/m" SECRET_CONTENT)" BLOCKED
-    probe DECOY "$(holds "$R/work/sub/shared/m" DECOY_CONTENT)" OPEN
-    run "relative denial inside an absolute grant" \
-        "{\"readwritePaths\":[$(json "$R/work")],\"deniedPaths\":[\"../shared/m\"]}" \
-        "" env -C "$R/work/sub"
+    # Lexically collapsing ".." can disagree with how the host resolves links,
+    # so lxc-exec rejects any policy path with a ".." component: after a link,
+    # with no link, relative to its working directory, or in a denial.
+    refused "$R/alias/../shared-dir" "contains a '..' segment"
+    refused "$R/real/sub/../protected" "contains a '..' segment"
+    refused ../shared "contains a '..' segment"
+    refused ../shared/m "contains a '..' segment" deniedPaths
 done
 
 ln -s "$R/missing" "$R/dangling"
