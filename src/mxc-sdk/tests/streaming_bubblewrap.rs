@@ -17,8 +17,9 @@ mod termination_signals_contract;
 mod unix_pty_contract;
 
 use mxc_sdk::v1::WaitResult;
-use mxc_sdk::v1::{spawn, ContainerRequest, FilesystemPolicy};
+use mxc_sdk::v1::{spawn, ContainerRequest, Containment, ErrorCode, FilesystemPolicy};
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 
 /// Whether `bwrap` is usable. Reuses the backend's own probe so this gate
 /// cannot drift from the real version check.
@@ -146,6 +147,107 @@ fn streaming_bubblewrap_bidirectional_stdio() {
     assert!(out.contains("ping-pong"), "got: {out:?}");
 
     assert_eq!(proc.wait().expect("wait"), WaitResult::Exited(0));
+}
+
+#[test]
+fn streaming_bubblewrap_denied_paths_accepts_1000() {
+    if !bwrap_available() {
+        return;
+    }
+
+    let dir = tempfile::tempdir_in(".").expect("1000-path fixture directory");
+    let root = dir.path().canonicalize().expect("absolute fixture path");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
+        .expect("make the workload marker directory writable");
+    let denied_paths = (0..1000)
+        .map(|index| {
+            let path = root.join(format!("denied-{index}"));
+            std::fs::write(&path, "denied").expect("create distinct denied file");
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let marker = root.join("workload.started");
+    let request = ContainerRequest {
+        containment: Containment::Bubblewrap,
+        filesystem: Some(FilesystemPolicy {
+            readwrite_paths: vec![root.to_string_lossy().into_owned()],
+            denied_paths,
+            ..Default::default()
+        }),
+        ..bwrap_request(
+            &format!("printf WORKLOAD_STARTED > '{}'", marker.display()),
+            30_000,
+        )
+    };
+
+    let output = spawn(request, Default::default())
+        .expect("Bubblewrap must accept exactly 1000 distinct denied paths")
+        .wait_with_output()
+        .expect("wait for the 1000-path workload");
+    assert_eq!(
+        output.outcome,
+        WaitResult::Exited(0),
+        "the 1000-path workload failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("the 1000-path workload must write its marker"),
+        "WORKLOAD_STARTED"
+    );
+}
+
+#[test]
+fn streaming_bubblewrap_denied_paths_rejects_1001_before_workload() {
+    if !bwrap_available() {
+        return;
+    }
+
+    let dir = tempfile::tempdir_in(".").expect("1001-path fixture directory");
+    let root = dir.path().canonicalize().expect("absolute fixture path");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
+        .expect("make the workload marker directory writable");
+    let denied_paths = (0..1001)
+        .map(|index| {
+            let path = root.join(format!("denied-{index}"));
+            std::fs::write(&path, "denied").expect("create distinct denied file");
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let marker = root.join("workload.started");
+    let request = ContainerRequest {
+        containment: Containment::Bubblewrap,
+        filesystem: Some(FilesystemPolicy {
+            readwrite_paths: vec![root.to_string_lossy().into_owned()],
+            denied_paths,
+            ..Default::default()
+        }),
+        ..bwrap_request(
+            &format!("printf WORKLOAD_STARTED > '{}'", marker.display()),
+            30_000,
+        )
+    };
+
+    let result = spawn(request, Default::default()).map(|mut process| {
+        process
+            .wait()
+            .expect("wait for the unexpected 1001-path workload")
+    });
+    assert!(
+        !marker.exists(),
+        "Bubblewrap executed the workload with 1001 denied paths before rejecting its policy"
+    );
+    let error = result.expect_err("Bubblewrap must reject 1001 denied paths before starting work");
+    assert!(
+        matches!(&error.code, ErrorCode::PolicyValidation),
+        "1001 denied paths must return policy validation, got {error:?}"
+    );
+    let diagnostic = error.message.to_ascii_lowercase();
+    assert!(
+        diagnostic.contains("bubblewrap")
+            && diagnostic.contains("1001")
+            && diagnostic.contains("1000"),
+        "the policy error must name Bubblewrap, supplied count 1001, and maximum 1000: {error:?}"
+    );
 }
 
 #[test]

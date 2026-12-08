@@ -466,6 +466,10 @@ Policy validation and the resolution of denied and granted paths use the shared
 [filesystem probe deadlines](../../schema.md#filesystem-probe-timeouts).
 A stalled probe rejects startup rather than leaving a policy check unenforced.
 
+Bubblewrap accepts at most **1,000 denied paths** per request, counted after any
+caller-side wildcard expansion.  Larger lists are rejected before sandbox
+startup; reduce `filesystem.deniedPaths` to continue.
+
 | Field | bwrap Mapping | Description |
 |-------|---------------|-------------|
 | `readwritePaths` | `--bind <real path> <real path>` | Read-write bind mount (overrides base RO) |

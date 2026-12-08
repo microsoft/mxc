@@ -50,6 +50,7 @@ use crate::bwrap_common::{
 };
 
 const DNS_PORT: u16 = 53;
+const MAX_DENIED_PATHS: usize = 1_000;
 
 // SDK v2: Rejected -> rejected (policy_validation), Lookup -> failed(LaunchFailed).
 // See docs/development/plans/sdk-v2-error-codes.md.
@@ -261,6 +262,14 @@ impl BubblewrapScriptRunner {
     where
         F: FnOnce() -> Result<bwrap_version::ProbedBwrap, bwrap_version::BwrapUnavailable>,
     {
+        let denied_path_count = request.policy.denied_paths.len();
+        if denied_path_count > MAX_DENIED_PATHS {
+            return Err(ScriptResponse::rejected(&format!(
+                "Bubblewrap: denied path count {denied_path_count} exceeds the maximum of \
+                 {MAX_DENIED_PATHS}. Reduce filesystem.deniedPaths."
+            )));
+        }
+
         crate::mxc_common::filesystem_resolve::validate_mount_paths(&request.policy)
             .map_err(|message| ScriptResponse::rejected(&message))?;
         validate_network_policy_support(request, self.network_policy_support())?;

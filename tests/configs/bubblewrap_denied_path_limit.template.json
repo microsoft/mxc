@@ -1,0 +1,11 @@
+{
+  "$schema": "../../schemas/stable/mxc-config.schema.1.0.0.json",
+  "version": "1.0.0",
+  "containment": "bubblewrap",
+  "process": {
+    "commandLine": "echo WORKLOAD_STARTED"
+  },
+  "filesystem": {
+    "deniedPaths": ["$AddFilesHere$"]
+  }
+}
