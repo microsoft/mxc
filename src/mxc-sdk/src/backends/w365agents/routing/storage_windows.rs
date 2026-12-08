@@ -150,18 +150,12 @@ impl Directory {
             .ok_or_else(|| failure("temporary file parent is missing"))
     }
 
-    pub(crate) fn lock(&self, name: &str, exclusive: bool) -> Result<File, MxcError> {
+    pub(crate) fn lock(&self, name: &str, exclusive: bool, wait: bool) -> Result<File, MxcError> {
         let file = match self.file(name, false, true)? {
             Some(file) => file,
             None => self.create(name)?,
         };
-        if exclusive {
-            file.try_lock()
-        } else {
-            file.try_lock_shared()
-        }
-        .map_err(|e| error("routing_state_lock", e))?;
-        Ok(file)
+        super::lock_file(file, exclusive, wait)
     }
 
     pub(crate) fn reclaim(
@@ -183,7 +177,13 @@ impl Directory {
         drop(pool);
         match std::fs::remove_dir(pool_path) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                    || e.raw_os_error()
+                        == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32) =>
+            {
+                Ok(())
+            }
             Err(e) => Err(failure(e)),
         }
     }

@@ -33,7 +33,7 @@ impl Session {
             )
         };
         let root = Directory::root(create)?.ok_or_else(missing)?;
-        let namespace = root.lock("namespace.lock", false)?;
+        let namespace = root.lock("namespace.lock", false, create)?;
         let directory = root.session(identity, create)?.ok_or_else(missing)?;
         if !create && directory.read(super::RECORD_NAME)?.is_none() {
             return Err(missing());
@@ -57,7 +57,7 @@ impl Session {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
-        let lock = directory.lock("connection.lock", exclusive)?;
+        let lock = directory.lock("connection.lock", exclusive, false)?;
         drop(namespace);
         Ok(Self {
             root,
@@ -69,9 +69,48 @@ impl Session {
     pub(super) fn retire(self, identity: &Identity) -> Result<(), MxcError> {
         // Opening a session and acquiring its record lock is indivisible with retirement.
         // Keep this stable lock out of network operations and never unlink it.
-        let _namespace = self.root.lock("namespace.lock", true)?;
+        let _namespace = self.root.lock("namespace.lock", true, false)?;
+        #[cfg(feature = "test-support")]
+        if let Some(gate) = std::env::var_os("MXC_W365_TEST_STATE_RETIRE_GATE") {
+            let gate = std::path::PathBuf::from(gate);
+            std::fs::write(gate.with_extension("ready"), [])
+                .map_err(|e| error("routing_state_io", e))?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while gate
+                .try_exists()
+                .map_err(|e| error("routing_state_io", e))?
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(error(
+                        "routing_state_io",
+                        "fixture retirement gate timed out",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         self.directory.remove(super::RECORD_NAME)?;
         self.directory.reclaim(&self.root, identity, self.lock)
+    }
+}
+
+fn lock_file(file: std::fs::File, exclusive: bool, wait: bool) -> Result<std::fs::File, MxcError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let result = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match result {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock)
+                if wait && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(error("routing_state_lock", e)),
+        }
     }
 }
 

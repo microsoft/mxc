@@ -96,11 +96,6 @@ impl Directory {
         for (index, component) in components.iter().enumerate() {
             let component = name(component)?;
             let private = index >= private_from;
-            if index >= retain_from {
-                directory
-                    .parents
-                    .push(directory.handle.try_clone().map_err(io_error)?);
-            }
             // All operations stay relative to held directory descriptors.
             let created = create
                 && unsafe {
@@ -127,7 +122,7 @@ impl Directory {
                     return Err(io_error(std::io::Error::last_os_error()));
                 }
                 #[cfg(feature = "test-support")]
-                if private_from != 0 && private {
+                if private_from != 0 {
                     if let Some(gate) = std::env::var_os("MXC_W365_TEST_STATE_ROOT_CREATE_GATE") {
                         let gate = std::path::PathBuf::from(gate);
                         std::fs::write(gate.with_extension("ready"), []).map_err(io_error)?;
@@ -166,8 +161,18 @@ impl Directory {
                     Err(io_error(e))
                 };
             }
-            directory.handle = unsafe { File::from_raw_fd(fd) };
-            let metadata = directory.handle.metadata().map_err(io_error)?;
+            let handle = unsafe { File::from_raw_fd(fd) };
+            let metadata = handle.metadata().map_err(io_error)?;
+            // Missing trusted-base components are also created owner-only. Retain their
+            // parents on retries, without requiring read access to unrelated ancestors.
+            if index >= retain_from
+                || (metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0)
+            {
+                directory
+                    .parents
+                    .push(directory.handle.try_clone().map_err(io_error)?);
+            }
+            directory.handle = handle;
             if private
                 && (metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0)
             {
@@ -182,13 +187,26 @@ impl Directory {
 
     fn sync(handle: &File, phase: &str) -> Result<(), MxcError> {
         #[cfg(feature = "test-support")]
-        if std::env::var("MXC_W365_TEST_STATE_SYNC_FAIL")
-            .is_ok_and(|value| value == "1" || value == phase)
-        {
-            return Err(error(
-                "routing_state_io",
-                format!("fixture {phase} directory sync failure"),
-            ));
+        if let Ok(value) = std::env::var("MXC_W365_TEST_STATE_SYNC_FAIL") {
+            let target = value.strip_prefix("parent:");
+            let matches_parent = if phase == "parent" {
+                target
+                    .map(|path| {
+                        let target = std::fs::metadata(path).map_err(io_error)?;
+                        let held = handle.metadata().map_err(io_error)?;
+                        Ok::<_, MxcError>(target.dev() == held.dev() && target.ino() == held.ino())
+                    })
+                    .transpose()?
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if value == "1" || value == phase || matches_parent {
+                return Err(error(
+                    "routing_state_io",
+                    format!("fixture {phase} directory sync failure"),
+                ));
+            }
         }
         // Search-only descriptors cannot be synced; reopen the held directory, not its path.
         let fd = unsafe {
@@ -267,20 +285,14 @@ impl Directory {
             .ok_or_else(|| error("routing_state_write", "temporary file parent is missing"))
     }
 
-    pub(crate) fn lock(&self, name: &str, exclusive: bool) -> Result<File, MxcError> {
+    pub(crate) fn lock(&self, name: &str, exclusive: bool, wait: bool) -> Result<File, MxcError> {
         let file = match self.file(name, libc::O_RDWR)? {
             Some(file) => file,
             None => self
                 .open_file(name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, true)?
                 .ok_or_else(|| error("routing_state_lock", "lock parent is missing"))?,
         };
-        if exclusive {
-            file.try_lock()
-        } else {
-            file.try_lock_shared()
-        }
-        .map_err(|e| error("routing_state_lock", e))?;
-        Ok(file)
+        super::lock_file(file, exclusive, wait)
     }
 
     pub(crate) fn reclaim(

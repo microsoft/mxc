@@ -109,6 +109,8 @@ fn service_url(value: &str) -> Result<Url, MxcError> {
         matches!(
             name.as_str(),
             "accesstoken"
+                | "authtoken"
+                | "sessiontoken"
                 | "refreshtoken"
                 | "idtoken"
                 | "token"

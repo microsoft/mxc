@@ -16,6 +16,10 @@ const AUTH_QUERIES: &[&str] = &[
     "CLIENT%2DPASSWORD=synthetic-secret",
     "secret=synthetic-secret",
     "SE%43RET=synthetic-secret",
+    "auth_token=synthetic-secret",
+    "AUTH%2DTOKEN=synthetic-secret",
+    "session_token=synthetic-secret",
+    "SESSION%5FTOKEN=synthetic-secret",
 ];
 
 pub(super) fn fresh_sdk_process() {
@@ -107,8 +111,83 @@ pub(super) fn fresh_sdk_process() {
     }
     user_data_directories(&helper, &fixture);
     namespace_open_race(&env, &helper, &fixture);
+    namespace_checkout_race(&env, &helper, &fixture);
     #[cfg(unix)]
     restrictive_umask(&helper, &fixture);
+}
+
+fn namespace_checkout_race(env: &Environment, helper: &std::path::Path, fixture: &Fixture) {
+    for recovery in [false, true] {
+        env.seed(B);
+        let mut request_file = tempfile::NamedTempFile::new().unwrap();
+        write!(request_file, "{}", request("deprovision", B)).unwrap();
+        let gate = env.1.path().join("retirement.gate");
+        std::fs::write(&gate, []).unwrap();
+        fixture.reply(204, "");
+        let child = std::process::Command::new(helper)
+            .arg("deprovision")
+            .arg(request_file.path())
+            .env("MXC_W365_TEST_STATE_RETIRE_GATE", &gate)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gate.with_extension("ready").try_exists().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ready = gate.with_extension("ready").is_file();
+        let result = if ready {
+            let before = fixture.count();
+            let body = if recovery {
+                json!({"sessionId":A,"status":"Created"})
+            } else {
+                json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)})
+            };
+            fixture.reply(200, &body.to_string());
+            Some(std::thread::scope(|scope| {
+                let provision = scope.spawn(|| invoke(&provision(), true));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while fixture.count() == before && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let checked_out = fixture.count() == before + 1;
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::remove_file(&gate).unwrap();
+                let result = provision.join().unwrap();
+                assert!(
+                    checked_out,
+                    "checkout must finish while retirement holds the namespace"
+                );
+                result
+            }))
+        } else {
+            std::fs::remove_file(&gate).unwrap();
+            None
+        };
+        let output = child.wait_with_output().unwrap();
+        assert!(ready, "retirement must hold the namespace before checkout");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let result = result.unwrap();
+        if recovery {
+            assert_eq!(
+                result.unwrap_err().details.unwrap()["code"],
+                "provision_failed"
+            );
+        } else {
+            result.unwrap();
+        }
+        let record: Value = serde_json::from_slice(&std::fs::read(env.record(A)).unwrap()).unwrap();
+        assert_eq!(record["computerUrl"].is_null(), recovery);
+        fixture.reply(204, "");
+        invoke(&request("deprovision", A), true).unwrap();
+        assert!(!env.record(A).exists());
+        std::fs::remove_file(gate.with_extension("ready")).unwrap();
+    }
 }
 
 fn namespace_open_race(env: &Environment, helper: &std::path::Path, fixture: &Fixture) {
@@ -813,6 +892,17 @@ fn routing_retirement_fixture() {
     );
     for status in [200, 202, 204, 404] {
         env.seed(A);
+        #[cfg(windows)]
+        let sibling_pool = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // A sibling release retains the same non-delete-sharing pool guard.
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(root.join(POOL))
+                .unwrap()
+        };
         fixture.reply(status, "");
         invoke(&request("stop", A), true).unwrap();
         assert!(env.record(A).exists());
@@ -825,6 +915,8 @@ fn routing_retirement_fixture() {
         assert!(invoke(&request("start", A), true).is_err());
         assert!(invoke(&request("deprovision", A), true).is_err());
         assert_eq!(fixture.count(), before);
+        #[cfg(windows)]
+        drop(sibling_pool);
     }
     fixture.reply(204, "");
     invoke(&request("deprovision", B), true).unwrap();
@@ -913,16 +1005,28 @@ fn store_entries(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 fn directory_publication(env: &Environment, fixture: &Fixture) {
     use std::os::unix::fs::DirBuilderExt;
 
-    for concurrent in [false, true] {
+    for (concurrent, missing_base) in [(false, false), (true, false), (false, true), (true, true)] {
         let fresh = tempfile::tempdir().unwrap();
-        let parent = fresh.path().join("Microsoft/MXC");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&parent)
-            .unwrap();
-        env.set("MXC_W365_TEST_STATE_ROOT", fresh.path().to_str().unwrap());
-        env.set("MXC_W365_TEST_STATE_SYNC_FAIL", "parent");
+        let base = if missing_base {
+            fresh.path().join("missing/data")
+        } else {
+            fresh.path().to_path_buf()
+        };
+        let parent = base.join("Microsoft/MXC");
+        if !missing_base {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&parent)
+                .unwrap();
+        }
+        env.set("MXC_W365_TEST_STATE_ROOT", base.to_str().unwrap());
+        let sync_failure = if missing_base {
+            format!("parent:{}", fresh.path().display())
+        } else {
+            "parent".to_owned()
+        };
+        env.set("MXC_W365_TEST_STATE_SYNC_FAIL", &sync_failure);
         let before = fixture.count();
         let graphs = fixture.graph_requests.lock().unwrap().len();
         let results = if concurrent {
@@ -952,7 +1056,11 @@ fn directory_publication(env: &Environment, fixture: &Fixture) {
             })
         } else {
             let creator = invoke(&provision(), true);
-            assert!(parent.join("w365").is_dir());
+            assert!(if missing_base {
+                base.parent().unwrap().is_dir()
+            } else {
+                parent.join("w365").is_dir()
+            });
             [creator, invoke(&provision(), true)]
         };
         for result in results {

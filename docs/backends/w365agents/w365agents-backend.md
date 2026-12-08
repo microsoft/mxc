@@ -171,11 +171,10 @@ Unknown-ID lookups do not create pool or session entries. Deprovision removes
 the record, its session directory and an empty pool directory; stop retains them.
 One stable `namespace.lock` file coordinates record opening and directory
 reclamation, without holding a store-wide lock during service requests.
+Routing publication waits up to two seconds for namespace contention; per-record
+locks remain non-blocking.
 If remote release succeeds but local reclamation fails, the error includes
 `remoteReleaseSucceeded: true`; reconcile local storage before retrying cleanup.
-Existing version-2 records remain supported without migration. Do not mix caller
-versions that reclaim directories with older callers that do not coordinate
-through `namespace.lock`.
 New Unix directories and files retain usable owner-only modes (`0700` and
 `0600`) even when the caller uses a restrictive umask. Trusted data-directory
 links and missing trailing base directories are supported; links inside the
