@@ -108,6 +108,10 @@ impl Directory {
                 return Err(io_error(std::io::Error::last_os_error()));
             }
             if created {
+                #[cfg(feature = "test-support")]
+                if private_from == 0 {
+                    super::initialization_gate("MXC_W365_TEST_STATE_DIRECTORY_CREATE_GATE")?;
+                }
                 // Restore owner bits masked by umask without changing the process-wide mask.
                 // The relative, no-follow chmod cannot follow a substituted symbolic link.
                 if unsafe {

@@ -58,7 +58,8 @@ impl Session {
             )
         };
         let root = Directory::root(create)?.ok_or_else(missing)?;
-        let namespace = root.lock("namespace.lock", false, create)?;
+        // Publishers must not observe another creator's unfinished directory permissions.
+        let namespace = root.lock("namespace.lock", create, create)?;
         let directory = root.session(identity, create)?.ok_or_else(missing)?;
         if !create && directory.read(super::RECORD_NAME)?.is_none() {
             return Err(missing());
@@ -148,8 +149,19 @@ fn namespace_initialization_gate(name: &str) -> Result<(), MxcError> {
     if name != "namespace.lock" {
         return Ok(());
     }
-    if let Some(gate) = std::env::var_os("MXC_W365_TEST_STATE_NAMESPACE_CREATE_GATE") {
+    initialization_gate("MXC_W365_TEST_STATE_NAMESPACE_CREATE_GATE")
+}
+
+#[cfg(feature = "test-support")]
+fn initialization_gate(variable: &str) -> Result<(), MxcError> {
+    if let Some(gate) = std::env::var_os(variable) {
         let gate = std::path::PathBuf::from(gate);
+        if !gate
+            .try_exists()
+            .map_err(|e| error("routing_state_io", e))?
+        {
+            return Ok(());
+        }
         std::fs::write(gate.with_extension("ready"), [])
             .map_err(|e| error("routing_state_io", e))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -160,7 +172,7 @@ fn namespace_initialization_gate(name: &str) -> Result<(), MxcError> {
             if std::time::Instant::now() >= deadline {
                 return Err(error(
                     "routing_state_io",
-                    "fixture namespace initialization gate timed out",
+                    "fixture state initialization gate timed out",
                 ));
             }
             std::thread::sleep(std::time::Duration::from_millis(10));

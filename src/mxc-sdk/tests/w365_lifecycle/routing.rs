@@ -114,7 +114,10 @@ pub(super) fn fresh_sdk_process() {
     namespace_open_race(&env, &helper, &fixture);
     namespace_checkout_race(&env, &helper, &fixture);
     #[cfg(unix)]
-    restrictive_umask(&helper, &fixture);
+    {
+        restrictive_umask(&helper, &fixture);
+        concurrent_publication(&env, &helper, &fixture);
+    }
 }
 
 fn namespace_initialization(env: &Environment, helper: &std::path::Path, fixture: &Fixture) {
@@ -333,6 +336,125 @@ fn namespace_open_race(env: &Environment, helper: &std::path::Path, fixture: &Fi
         env.record(B).exists(),
         "other sessions retain independent routing"
     );
+}
+
+#[cfg(unix)]
+fn concurrent_publication(env: &Environment, helper: &std::path::Path, fixture: &Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let other = Fixture::new();
+    let mut request_file = tempfile::NamedTempFile::new().unwrap();
+    write!(request_file, "{}", provision()).unwrap();
+    for cp_only in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let root = state.path().join("Microsoft/MXC/w365");
+        let gate = state.path().join("directory-create.gate");
+        let first = fixture.hold_reply(&format!(
+            "HTTP/1.1 200 Fixture\r\nConnection: close\r\n\r\n{}",
+            json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)})
+        ));
+        let second = other.hold_reply(&format!(
+            "HTTP/1.1 {} Fixture\r\nConnection: close\r\n\r\n{}",
+            if cp_only { 500 } else { 200 },
+            if cp_only {
+                json!({"sessionId":B})
+            } else {
+                json!({"sessionId":B,"status":"Succeeded","computerUrl":computer_url(B)})
+            }
+        ));
+        let spawn = |server: &Fixture| {
+            let mut command = std::process::Command::new(helper);
+            command
+                .arg("provision")
+                .arg(request_file.path())
+                .env("MXC_W365_TEST_STATE_ROOT", state.path())
+                .env("MXC_W365_TEST_UMASK", "0400")
+                .env("MXC_W365_TEST_PORT", server.port.to_string())
+                .env("MXC_W365_TEST_CA", server.ca.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped());
+            command
+        };
+        let first_child = spawn(fixture)
+            .env("MXC_W365_TEST_STATE_DIRECTORY_CREATE_GATE", &gate)
+            .spawn()
+            .unwrap();
+        first
+            .ready
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first checkout must finish preflight");
+        let second_child = spawn(&other).spawn().unwrap();
+        second
+            .ready
+            .recv_timeout(Duration::from_secs(10))
+            .expect("second checkout must finish preflight before publication begins");
+        std::fs::write(&gate, []).unwrap();
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gate.with_extension("ready").try_exists().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ready = gate.with_extension("ready").is_file();
+        let mode = root
+            .join(POOL)
+            .metadata()
+            .map(|metadata| metadata.permissions().mode() & 0o777);
+        drop(second);
+        let (completed_early, first_output, second_output) = std::thread::scope(|scope| {
+            let (completed, result) = mpsc::channel();
+            scope.spawn(move || {
+                completed
+                    .send(second_child.wait_with_output().unwrap())
+                    .unwrap()
+            });
+            let early = result.recv_timeout(Duration::from_millis(500));
+            let completed_early = early.is_ok();
+            std::fs::remove_file(&gate).unwrap();
+            let first_output = first_child.wait_with_output().unwrap();
+            let second_output = early.unwrap_or_else(|_| {
+                result
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("second publication must resume after initialization")
+            });
+            (completed_early, first_output, second_output)
+        });
+        assert!(
+            ready,
+            "first publisher must pause before restoring owner read access"
+        );
+        assert_eq!(mode.unwrap(), 0o300);
+        assert!(
+            !completed_early,
+            "a concurrent publisher must wait for initialization: {}",
+            String::from_utf8_lossy(&second_output.stdout)
+        );
+        assert!(
+            first_output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first_output.stdout)
+        );
+        assert_eq!(
+            second_output.status.success(),
+            !cp_only,
+            "{}",
+            String::from_utf8_lossy(&second_output.stdout)
+        );
+        for id in [A, B] {
+            let record: Value = serde_json::from_slice(
+                &std::fs::read(root.join(POOL).join(id).join("connection.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(record["sessionId"], id);
+            assert_eq!(record["computerUrl"].is_null(), cp_only && id == B);
+        }
+        env.set("MXC_W365_TEST_STATE_ROOT", state.path().to_str().unwrap());
+        for id in [A, B] {
+            fixture.reply(204, "");
+            invoke(&request("deprovision", id), true).unwrap();
+        }
+        assert!(!root.join(POOL).exists());
+        env.set("MXC_W365_TEST_STATE_ROOT", env.1.path().to_str().unwrap());
+    }
 }
 
 #[cfg(unix)]

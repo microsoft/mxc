@@ -174,8 +174,8 @@ reclamation, without holding a store-wide lock during service requests.
 Preflight initializes and validates this lock before discovery or checkout.
 It also tests session creation and record storage in the selected pool before
 checkout, removing the probe without allocating a reservation.
-Routing publication waits up to two seconds for namespace contention; per-record
-locks remain non-blocking.
+Routing publication initializes directories under an exclusive namespace lock,
+waiting up to two seconds for contention; per-record locks remain non-blocking.
 If remote release succeeds but local reclamation fails, the error includes
 `remoteReleaseSucceeded: true`; reconcile local storage before retrying cleanup.
 New Unix directories and files retain usable owner-only modes (`0700` and
