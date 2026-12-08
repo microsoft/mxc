@@ -214,11 +214,26 @@ pub(super) fn preflight() -> Result<(), MxcError> {
         .sync_all()
         .map_err(|e| error("routing_state_write", e))?;
     let name = format!("preflight.{}.tmp", uuid::Uuid::new_v4());
-    let result = (|| {
-        let file = directory.create(&name)?;
-        file.sync_all().map_err(|e| error("routing_state_write", e))
-    })();
+    let result = write_preflight(&directory, &name, &[]);
     let cleanup = directory.remove(&name);
+    finish_preflight(result, cleanup)
+}
+
+fn write_preflight(
+    directory: &storage::Directory,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), MxcError> {
+    let mut file = directory.create(name)?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| error("routing_state_write", e))
+}
+
+fn finish_preflight(
+    result: Result<(), MxcError>,
+    cleanup: Result<(), MxcError>,
+) -> Result<(), MxcError> {
     match (result, cleanup) {
         (Err(mut primary), Err(cleanup)) => {
             primary
@@ -292,11 +307,12 @@ pub(super) fn preflight_record(
     let identity = Identity {
         pool_id: pool_id.to_owned(),
         // The service returns a GUID, so its value cannot change the serialized size.
-        session_id: uuid::Uuid::from_u128(1).to_string(),
+        session_id: uuid::Uuid::new_v4().to_string(),
     };
     let record = Record::new(&identity, control_plane_url, source, None);
     validate_record(&record, &identity)?;
-    record.serialize().map(|_| ())
+    let bytes = record.serialize()?;
+    storage::Session::preflight(&identity, &bytes)
 }
 
 pub(super) fn client(identity: &Identity, data_plane: bool) -> Result<Client, MxcError> {

@@ -21,6 +21,31 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn preflight(identity: &Identity, bytes: &[u8]) -> Result<(), MxcError> {
+        let root = Directory::root(true)?
+            .ok_or_else(|| error("routing_state_io", "state root is missing"))?;
+        // Keep the entire local probe and reclamation indivisible with other openers.
+        let _namespace = root.lock("namespace.lock", true, true)?;
+        let directory = root
+            .session(identity, true)?
+            .ok_or_else(|| error("routing_state_io", "preflight session directory is missing"))?;
+        let lock = directory.lock("connection.lock", true, false)?;
+        if directory.read(super::RECORD_NAME)?.is_some() {
+            return Err(error(
+                "routing_state_conflict",
+                "preflight session ID already has a connection record",
+            ));
+        }
+        let session = Self {
+            root,
+            directory,
+            lock,
+        };
+        let result = super::write_preflight(&session.directory, super::RECORD_NAME, bytes);
+        let cleanup = session.reclaim(identity);
+        super::finish_preflight(result, cleanup)
+    }
+
     pub(super) fn open(
         identity: &Identity,
         create: bool,
@@ -89,6 +114,10 @@ impl Session {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+        self.reclaim(identity)
+    }
+
+    fn reclaim(self, identity: &Identity) -> Result<(), MxcError> {
         self.directory.remove(super::RECORD_NAME)?;
         self.directory.reclaim(&self.root, identity, self.lock)
     }

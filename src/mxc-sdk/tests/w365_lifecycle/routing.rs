@@ -953,6 +953,8 @@ fn routing_retirement_fixture() {
         );
         assert_eq!(fixture.count(), 0, "read locks must still exclude release");
     }
+    #[cfg(unix)]
+    pool_preflight(&env, &fixture);
     let root = env
         .record(A)
         .parent()
@@ -1079,6 +1081,65 @@ fn routing_retirement_fixture() {
         std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
         directory_publication(&env, &fixture);
     }
+}
+
+#[cfg(unix)]
+fn pool_preflight(env: &Environment, fixture: &Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+
+    mxc_sdk::v1::dev::validate_start_json(
+        &request("start", A).to_string(),
+        mxc_sdk::v1::dev::JsonOptions { experimental: true },
+    )
+    .unwrap();
+    let pool = env.record(A).ancestors().nth(2).unwrap().to_path_buf();
+    let root = pool.parent().unwrap();
+    let entries = store_entries(root);
+    for mode in [0o500, 0o750] {
+        for automatic in [false, true] {
+            let mut value = provision();
+            if automatic {
+                value["w365Agents"]["provision"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("poolId");
+                fixture.graph_reply(200, json!({"value":[graph_pool(POOL, 1)]}));
+            }
+            std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(mode)).unwrap();
+            let before = fixture.count();
+            let result = invoke(&value, true);
+            std::fs::set_permissions(&pool, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(
+                fixture.count(),
+                before,
+                "an unwritable or insecure selected pool must prevent checkout"
+            );
+            assert_eq!(
+                error.details.unwrap()["code"],
+                if mode == 0o500 {
+                    "routing_state_io"
+                } else {
+                    "routing_state_permissions"
+                }
+            );
+            assert_eq!(
+                store_entries(root),
+                entries,
+                "existing routing must remain intact"
+            );
+        }
+    }
+    fixture.reply(
+        200,
+        &json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)}).to_string(),
+    );
+    invoke(&provision(), true).unwrap();
+    assert_eq!(
+        store_entries(root),
+        entries,
+        "successful selected-pool probes must not leave session entries"
+    );
 }
 
 fn namespace_preflight(env: &Environment, fixture: &Fixture) {
