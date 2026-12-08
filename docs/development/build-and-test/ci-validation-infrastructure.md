@@ -747,7 +747,10 @@ path forms, absent grant targets, junctions and symbolic links to unlisted
 targets, moves and deletes across grants, volume-root metadata, and a read-only
 working directory. Every case runs before the suite reports its failures. CI
 passes `-RequireSymlink`, so the host must be able to create symbolic links
-(elevated or Developer Mode); local runs skip that check otherwise.
+(elevated or Developer Mode); local runs skip that check otherwise. CI also
+passes `-RequireDeniedPaths` and `-RequireEnumeratePaths`, so a host whose PSEC
+lacks denied-path or enumeration-only support fails those cases; local runs
+skip them and list them in the summary.
 
 The native network, policy, and filesystem matrix suites use Windows PowerShell 5.1 from
 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` for their contained

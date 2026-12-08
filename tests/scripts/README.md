@@ -42,7 +42,7 @@ Linux / macOS (`.sh`):
 | `run_base_container_network_tests.ps1` | Native ProcessContainer egress defaults, host-loopback policy, and IPv4/IPv6 proxy endpoint isolation | Native PSEC support for host loopback and identity-less loopback proxy; IPv6 loopback; Windows PowerShell 5.1; `curl.exe`; outbound access to the egress fixture |
 | `run_processcontainer_network_loopback_test.ps1` | Focused default-deny, explicit-deny, and explicit-allow host-loopback checks under both ingress defaults | Native PSEC; `curl.exe`; host loopback; no internet fixture |
 | `run_processcontainer_filesystem_enumerate_test.ps1` | Focused request-probe agreement, enumeration-only enforcement, unsupported-host refusal, and unchanged fixture ACLs | Native PSEC; Windows PowerShell 5.1; no UI probe or internet fixture |
-| `run_processcontainer_filesystem_matrix_test.ps1` | Filesystem grant combinations: single-file, nested, duplicate, denied, and enumerate grants; path forms including paths longer than `MAX_PATH`; absent targets; junctions and symbolic links; moves and deletes; volume roots; and a read-only working directory. Leaves its fixture in `TEMP` | Native PSEC; Windows PowerShell 5.1; symbolic-link creation (elevated or Developer Mode) with `-RequireSymlink`, which CI passes |
+| `run_processcontainer_filesystem_matrix_test.ps1` | Filesystem grant combinations: single-file, nested, duplicate, denied, and enumerate grants; path forms including paths longer than `MAX_PATH`; absent targets; junctions and symbolic links; moves and deletes; volume roots; and a read-only working directory. Leaves its fixture in `TEMP` | Native PSEC; Windows PowerShell 5.1; symbolic-link creation (elevated or Developer Mode) with `-RequireSymlink`, and PSEC denied-path and enumeration-only support with `-RequireDeniedPaths` and `-RequireEnumeratePaths`; CI passes all three |
 | `run_processcontainer_policy_tests.ps1` | Native filesystem policy, CLI contract boundaries, final-path regression #694, functional UI policy matrix, atom isolation, and host-controlled privilege removal | Native PSEC; Windows PowerShell 5.1; `wxc-ui-probe.exe`; no PLM |
 | `run_processcontainer_contract_tests.ps1` | Focused minimum/stable/development contract launches, capabilities and registry access, lifecycle/telemetry options, malformed network policies, embedded NUL `containerId` rejection, capture-output path rejection before execution, and unsupported versions | Native PSEC; Windows PowerShell 5.1 |
 | `run_processcontainer_workload_tests.ps1` | **Manual only, not wired into CI:** 19 native runtime scenarios covering PowerShell 7, Git, Node, Python, file I/O, child processes, and runtime directory changes | Native PSEC; missing optional interpreters are reported as skips |
@@ -183,7 +183,7 @@ Pass the backend id exactly as it appears in the catalog — there is no separat
 handler name. The `process` case requires `wxc-exec --probe` to report an
 enabled native PSEC contract, then runs a filesystem smoke test and
 `run_base_container_network_tests.ps1`, `run_processcontainer_policy_tests.ps1`,
-and finally `run_processcontainer_filesystem_matrix_test.ps1 -RequireSymlink`.
+and finally `run_processcontainer_filesystem_matrix_test.ps1 -RequireSymlink -RequireDeniedPaths -RequireEnumeratePaths`.
 The filesystem smoke checks a real write/read and its expected stdout marker.
 Network coverage includes explicit egress allow-list and deny precedence.
 Denied-path, enumerate-only, and Learning Mode cases verify enforcement when

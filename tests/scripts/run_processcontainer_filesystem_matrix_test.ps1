@@ -10,7 +10,10 @@
 param(
     [Parameter(Mandatory)][string]$BinDir,
     # Fail instead of skipping the file-symlink check when the host cannot create symbolic links.
-    [switch]$RequireSymlink
+    [switch]$RequireSymlink,
+    # Fail instead of skipping cases the host PSEC cannot run.
+    [switch]$RequireDeniedPaths,
+    [switch]$RequireEnumeratePaths
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,8 +26,7 @@ foreach ($file in $wxc, $powershell, $probeScript) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Required filesystem matrix prerequisite not found: $file" }
 }
 $S = Join-Path $env:TEMP ("mxc-native-fs-matrix-" + [guid]::NewGuid().ToString('N'))
-$baselineReadOnly = @($env:SystemRoot, (Split-Path $probeScript -Parent))
-foreach ($root in $baselineReadOnly) {
+foreach ($root in Get-NativeProbeReadOnlyPaths -ProbeScript $probeScript) {
     # A baseline grant on an ancestor would make every unlisted fixture readable.
     if ($S.StartsWith($root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
         throw "Filesystem matrix scratch $S is under baseline read-only path $root; set TEMP elsewhere."
@@ -49,7 +51,8 @@ $seeds = @(
 )
 foreach ($directory in $seeds) { Set-Content -LiteralPath (Join-Path (P $directory) 'seed.txt') -Value 'seed' -NoNewline }
 foreach ($file in 'files\ro.txt', 'files\rw.txt', 'files\other.txt', 'ro-deny\secret.txt',
-    'moves\rw\rename.txt', 'moves\rw\to-ro.txt', 'moves\rw\to-denied.txt', 'moves\rw\delete.txt') {
+    'moves\rw\rename.txt', 'moves\rw\to-ro.txt', 'moves\rw\to-denied.txt', 'moves\rw\control.txt',
+    'moves\rw\delete.txt') {
     Set-Content -LiteralPath (P $file) -Value 'seed' -NoNewline
 }
 New-Item -ItemType Junction -Path (P 'links\rw\junction') -Target (P 'unlisted') | Out-Null
@@ -66,8 +69,8 @@ if ([IO.File]::ReadAllText((P 'unlisted\seed.txt')) -cne 'seed' -or
     [IO.File]::ReadAllText("\\?\$(P $long)\seed.txt") -cne 'seed') {
     throw 'The host fixture controls are not usable.'
 }
-# The moves case renames or deletes these files.
-$removed = (P 'moves\rw\rename.txt'), (P 'moves\rw\delete.txt')
+# The moves cases rename, move, or delete these files.
+$removed = (P 'moves\rw\rename.txt'), (P 'moves\rw\delete.txt'), (P 'moves\rw\control.txt')
 $securityPaths = @($S) + @(Get-ChildItem -LiteralPath $S -Recurse -Force |
     Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.FullName -notin $removed } |
     ForEach-Object FullName)
@@ -99,47 +102,36 @@ function Invoke-MatrixCase {
         [string[]]$Enumerate = @(),
         [string]$Cwd = (P 'work')
     )
-    if ($Denied.Count -and -not $facts.baseContainerSupportsDenyPaths) {
-        Write-Host "SKIPPED: $Name (host PSEC lacks denied-path support)"; return
+    $missing = if ($Denied.Count -and -not $facts.baseContainerSupportsDenyPaths) {
+        'denied-path', $RequireDeniedPaths
+    } elseif ($Enumerate.Count -and -not $facts.baseContainerSupportsEnumeratePaths) {
+        'enumeration-only', $RequireEnumeratePaths
     }
-    if ($Enumerate.Count -and -not $facts.baseContainerSupportsEnumeratePaths) {
-        Write-Host "SKIPPED: $Name (host PSEC lacks enumeration-only support)"; return
+    if ($missing) {
+        $feature, $required = $missing
+        $state = if ($required) { 'Failed' } else { 'Skipped' }
+        Write-Host "$($state.ToUpperInvariant()): $Name (host PSEC lacks $feature support)"
+        $results.Add([pscustomobject]@{ Name = $Name; State = $state })
+        return
     }
-    $spec = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{ checks = $Checks } | ConvertTo-Json -Depth 5 -Compress)))
-    $command = @($powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', $probeScript, 'matrix', $S, $spec)
-    $filesystem = @{
-        readwritePaths = @((P 'work')) + $ReadWrite
-        readonlyPaths = $baselineReadOnly + $ReadOnly
-    }
-    if ($Denied.Count) { $filesystem.deniedPaths = $Denied }
-    $request = @{
-        version = '1.0.0'
-        containment = 'processcontainer'
-        process = @{
-            commandLine = (($command | ForEach-Object { '"' + $_ + '"' }) -join ' ')
-            cwd = $Cwd
-            timeout = 30000
-        }
-        filesystem = $filesystem
-        ui = @{ disable = $false }
-        processContainer = @{ ui = @{ isolation = 'container' } }
-    }
+    $request = New-NativeProbeRequest -PowerShell $powershell -ProbeScript $probeScript -Mode 'matrix' `
+        -ScratchRoot $S -Cwd $Cwd -ProbeArguments (ConvertTo-NativeProbeArgument @{ checks = $Checks }) `
+        -ReadWrite (@((P 'work')) + $ReadWrite) -ReadOnly $ReadOnly
+    if ($Denied.Count) { $request.filesystem.deniedPaths = $Denied }
     if ($Enumerate.Count) { $request.processContainer.filesystem = @{ enumeratePaths = $Enumerate } }
     $path = P "$Name.json"
     $request | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path -Encoding utf8NoBOM
     $failure = $null
     try {
         $result = Invoke-NativeProcessContainer -WxcExec $wxc -ScratchRoot $S -Name $Name -Arguments @($path)
-        if ($result.ExitCode -ne 0 -or $result.Stdout.Trim() -cne 'NATIVE_POLICY_OK' -or
-            $result.Log -notmatch '"tier":"base-container"') {
+        if (-not (Test-NativeProcessContainerSuccess -Result $result)) {
             $failure = "exit=$($result.ExitCode)`n$($result.Stderr.Trim())"
         }
     } catch {
         $failure = $_.Exception.Message
     }
     if ($failure) { Write-Host "FAILED: $Name`n$failure" } else { Write-Host "PASSED: $Name" }
-    $results.Add([pscustomobject]@{ Name = $Name; Failed = [bool]$failure })
+    $results.Add([pscustomobject]@{ Name = $Name; State = if ($failure) { 'Failed' } else { 'Passed' } })
 }
 
 try {
@@ -235,9 +227,13 @@ try {
         (Allow mkdir (P 'moves\rw\newdir'))
         (Deny mkdir (P 'moves\ro\newdir'))
     )
-    Invoke-MatrixCase -Name 'move-into-denied-directory' -ReadWrite (P 'moves\rw') -Denied (P 'moves\denied') -Checks @(
+    Invoke-MatrixCase -Name 'move-into-directory-without-deny' -ReadWrite (P 'moves') -Checks @(
+        (Allow move (P 'moves\rw\control.txt') (P 'moves\denied\control.txt'))
+    )
+    Invoke-MatrixCase -Name 'move-into-denied-directory' -ReadWrite (P 'moves') -Denied (P 'moves\denied') -Checks @(
         (Deny move (P 'moves\rw\to-denied.txt') (P 'moves\denied\to-denied.txt'))
         (Allow read (P 'moves\rw\to-denied.txt'))
+        (Deny read (P 'moves\denied\seed.txt'))
     )
     $volumeRoot = [IO.Path]::GetPathRoot($S)
     Invoke-MatrixCase -Name 'volume-root-metadata-of-granted-path' -Checks @(
@@ -260,12 +256,15 @@ try {
     try { Assert-NativeFixtureSecurity -Name 'filesystem matrix' -Snapshot $security }
     catch {
         Write-Host "FAILED: fixture-security`n$($_.Exception.Message)"
-        $results.Add([pscustomobject]@{ Name = 'fixture-security'; Failed = $true })
+        $results.Add([pscustomobject]@{ Name = 'fixture-security'; State = 'Failed' })
     }
 }
 
-$failed = @($results | Where-Object Failed)
-Write-Host "Filesystem matrix: $($results.Count - $failed.Count) passed, $($failed.Count) failed."
+$failed = @($results | Where-Object State -eq 'Failed')
+$skipped = @($results | Where-Object State -eq 'Skipped')
+Write-Host ("Filesystem matrix: $(@($results | Where-Object State -eq 'Passed').Count) passed, " +
+    "$($failed.Count) failed, $($skipped.Count) skipped.")
+$skipped | ForEach-Object { Write-Host "  SKIPPED: $($_.Name)" }
 if ($failed.Count) {
     $failed | ForEach-Object { Write-Host "  FAILED: $($_.Name)" }
     exit 1

@@ -57,6 +57,57 @@ function Assert-NativeFixtureSecurity {
     if ($problems.Count) { throw ($problems -join "`n") }
 }
 
+function Get-NativeProbeReadOnlyPaths {
+    param([Parameter(Mandatory)][string]$ProbeScript)
+    @($env:SystemRoot, (Split-Path $ProbeScript -Parent))
+}
+
+function ConvertTo-NativeProbeArgument {
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Value)
+    [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Depth 8 -Compress)))
+}
+
+# Runs processcontainer_policy_probe.ps1 under Windows PowerShell 5.1 in native PSEC.
+function New-NativeProbeRequest {
+    param(
+        [Parameter(Mandatory)][string]$PowerShell,
+        [Parameter(Mandatory)][string]$ProbeScript,
+        [Parameter(Mandatory)][string]$Mode,
+        [Parameter(Mandatory)][string]$ScratchRoot,
+        [Parameter(Mandatory)][string]$Cwd,
+        [string[]]$ProbeArguments = @(),
+        [string[]]$ReadWrite = @(),
+        [string[]]$ReadOnly = @()
+    )
+    $command = @($PowerShell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', $ProbeScript, $Mode, $ScratchRoot) + $ProbeArguments
+    @{
+        version = '1.0.0'
+        containment = 'processcontainer'
+        process = @{
+            commandLine = (($command | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+            cwd = $Cwd
+            timeout = 30000
+        }
+        filesystem = @{
+            readwritePaths = @() + $ReadWrite
+            readonlyPaths = (Get-NativeProbeReadOnlyPaths -ProbeScript $ProbeScript) + $ReadOnly
+        }
+        # Without container UI isolation, Windows PowerShell fails DLL initialization in PSEC.
+        ui = @{ disable = $false }
+        processContainer = @{ ui = @{ isolation = 'container' } }
+    }
+}
+
+function Test-NativeProcessContainerSuccess {
+    param(
+        [Parameter(Mandatory)][object]$Result,
+        [string]$ExpectedOutput = 'NATIVE_POLICY_OK'
+    )
+    $Result.ExitCode -eq 0 -and $Result.Stdout.Trim() -ceq $ExpectedOutput -and
+        $Result.Log -match '"tier":"base-container"'
+}
+
 function Invoke-NativeProcessContainer {
     param(
         [Parameter(Mandatory)][string]$WxcExec,

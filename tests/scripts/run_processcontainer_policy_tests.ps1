@@ -80,23 +80,9 @@ if (-not $accessOnlyFallback) {
 
 function New-PolicyRequest {
     param([string]$Mode, [string[]]$ProbeArguments = @())
-    $command = @($WindowsPowerShell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', $ProbeScript, $Mode, $ScratchRoot) + $ProbeArguments
-    @{
-        version = '1.0.0'
-        containment = 'processcontainer'
-        process = @{
-            commandLine = (($command | ForEach-Object { '"' + $_ + '"' }) -join ' ')
-            cwd = (Join-Path $ScratchRoot 'rw')
-            timeout = 30000
-        }
-        filesystem = @{
-            readwritePaths = @((Join-Path $ScratchRoot 'rw'))
-            readonlyPaths = @($env:SystemRoot, (Split-Path $ProbeScript -Parent))
-        }
-        ui = @{ disable = $false }
-        processContainer = @{ ui = @{ isolation = 'container' } }
-    }
+    $rw = Join-Path $ScratchRoot 'rw'
+    New-NativeProbeRequest -PowerShell $WindowsPowerShell -ProbeScript $ProbeScript -Mode $Mode `
+        -ScratchRoot $ScratchRoot -Cwd $rw -ProbeArguments $ProbeArguments -ReadWrite $rw
 }
 
 function Invoke-PolicyCase {
@@ -332,10 +318,6 @@ Invoke-PolicyCase -Name 'pwsh-nonzero-exit-keeps-workload-error' -Request $pwshE
         return $true
     }
 
-function ConvertTo-ProbeArgument {
-    param([hashtable]$Value)
-    [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Depth 8 -Compress)))
-}
 $launcherVariable = "MXC_LAUNCHER_ONLY_$([guid]::NewGuid().ToString('N'))"
 $customValues = @{ MXC_SPACES = 'one two'; MXC_EQUALS = 'one=two'; MXC_EMPTY = '' }
 $environmentSpec = @{
@@ -344,7 +326,7 @@ $environmentSpec = @{
     absent = @($launcherVariable, 'PATH')
     cwd = (Join-Path $ScratchRoot 'rw')
 }
-$explicit = New-PolicyRequest -Mode 'plumbing' -ProbeArguments @((ConvertTo-ProbeArgument $environmentSpec))
+$explicit = New-PolicyRequest -Mode 'plumbing' -ProbeArguments @((ConvertTo-NativeProbeArgument $environmentSpec))
 $explicit.process.env = @("SYSTEMROOT=$env:SystemRoot", "LOCALAPPDATA=$env:LOCALAPPDATA") +
     @($customValues.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
 Invoke-PolicyCase -Name 'explicit-environment-values-and-native-profile' -Request $explicit `
@@ -354,14 +336,14 @@ $inheritedSpec = @{
     present = @('SYSTEMROOT', 'LOCALAPPDATA')
     cwd = (Join-Path $ScratchRoot 'rw')
 }
-$inherited = New-PolicyRequest -Mode 'plumbing' -ProbeArguments @((ConvertTo-ProbeArgument $inheritedSpec))
+$inherited = New-PolicyRequest -Mode 'plumbing' -ProbeArguments @((ConvertTo-NativeProbeArgument $inheritedSpec))
 $inherited.process.env = @('MXC_SPACES=one two', 'PATH=native-policy-custom-path')
 $inherited.process.inheritDefaultEnv = $true
 Invoke-PolicyCase -Name 'inherited-environment-layers-defaults' -Request $inherited
 foreach ($explicitCwd in @($true, $false)) {
     $expectedCwd = Join-Path $ScratchRoot $(if ($explicitCwd) { 'rw\child' } else { 'rw' })
     $cwdSpec = @{ cwd = $expectedCwd }
-    $cwdRequest = New-PolicyRequest -Mode 'plumbing' -ProbeArguments @((ConvertTo-ProbeArgument $cwdSpec))
+    $cwdRequest = New-PolicyRequest -Mode 'plumbing' -ProbeArguments @((ConvertTo-NativeProbeArgument $cwdSpec))
     if ($explicitCwd) { $cwdRequest.process.cwd = $expectedCwd } else { $cwdRequest.process.Remove('cwd') }
     Invoke-PolicyCase -Name "cwd-explicit-$explicitCwd-not-launcher" -Request $cwdRequest `
         -WorkingDirectory (Join-Path $ScratchRoot 'launcher')
@@ -375,7 +357,7 @@ Copy-Item -LiteralPath $WindowsPowerShell -Destination $childImage
 Copy-Item -LiteralPath "$WindowsPowerShell.config" -Destination "$childImage.config"
 $readyFile = Join-Path $ScratchRoot 'rw\grandchild-ready'
 $timeoutSpec = @{ powershell = $childImage; ready = $readyFile }
-$timeoutRequest = New-PolicyRequest -Mode 'timeout-parent' -ProbeArguments @((ConvertTo-ProbeArgument $timeoutSpec))
+$timeoutRequest = New-PolicyRequest -Mode 'timeout-parent' -ProbeArguments @((ConvertTo-NativeProbeArgument $timeoutSpec))
 # Two Windows PowerShell cold starts take over 5 seconds on some arm64 hosts.
 # The grandchild must be ready before the timeout fires.
 $timeoutRequest.process.timeout = 20000
