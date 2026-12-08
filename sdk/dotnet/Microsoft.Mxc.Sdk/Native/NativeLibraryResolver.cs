@@ -6,7 +6,8 @@ using System.Runtime.InteropServices;
 
 using Microsoft.Mxc.Sdk.V1;
 
-// The default-loader fallback must not search PATH or the working directory.
+// The Windows default-loader fallback must not search PATH or the working
+// directory. Other platforms ignore this attribute.
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.SafeDirectories)]
 
 namespace Microsoft.Mxc.Sdk.Native;
@@ -16,8 +17,7 @@ namespace Microsoft.Mxc.Sdk.Native;
 /// base directory or its <c>runtimes/{rid}/native</c> asset, then falls back to
 /// the default loader. Debug builds of the SDK also search an absolute
 /// <c>MXC_FFI_DIR</c> override and the Cargo build output
-/// (<c>src/target/{debug,release}</c>) of an enclosing checkout; Release builds
-/// never search outside the application.
+/// (<c>src/target/{debug,release}</c>) of an enclosing checkout.
 /// </summary>
 internal static class NativeLibraryResolver
 {

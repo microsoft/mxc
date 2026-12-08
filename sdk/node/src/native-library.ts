@@ -55,9 +55,12 @@ function targetTriple(platform: NodeJS.Platform, arch: string): string {
  * resolve against the current drive or directory, so they are not accepted.
  */
 export function isFullyQualifiedPath(value: string, platform: NodeJS.Platform = process.platform): boolean {
-  return platform === 'win32'
-    ? /^(?:[a-zA-Z]:[\\/]|[\\/]{2})/.test(value)
-    : path.posix.isAbsolute(value);
+  if (platform !== 'win32') {
+    return path.posix.isAbsolute(value);
+  }
+  // Normalizing first catches `///dir` and `//`, which collapse to a root-relative path.
+  const { root } = path.win32.parse(path.win32.normalize(value));
+  return /^[a-zA-Z]:\\$/.test(root) || /^\\\\[^\\]+\\[^\\]+\\?$/.test(root);
 }
 
 /** @internal Candidate paths are exported for deterministic unit tests. */

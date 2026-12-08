@@ -152,7 +152,10 @@ that its managed SDK assembly matches the package asset for its target
 framework. An unsupported-host result is valid; native loading, interop, and
 deserialization exceptions still fail the check. These package checks do not
 require an available containment backend. Each consumer also checks that
-execution fails when its packaged native library is removed.
+execution fails when its packaged native library is removed. In Release, it
+must still fail when a copy is available only through `MXC_FFI_DIR` or an
+enclosing checkout's `src/target/release`, or on Windows only on `PATH` or in
+the working directory.
 
 From `sdk/dotnet`, run:
 

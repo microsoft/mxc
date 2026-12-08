@@ -1050,7 +1050,14 @@ function getLinuxRustTargetTriple(): string {
 /** MXC_BIN_DIR is honored only as an absolute path, so lookups never depend on the working directory. */
 function binDirOverride(): string | undefined {
   const binDir = process.env.MXC_BIN_DIR;
-  return binDir && isFullyQualifiedPath(binDir) ? binDir : undefined;
+  if (!binDir) {
+    return undefined;
+  }
+  if (!isFullyQualifiedPath(binDir)) {
+    diagLog(`MXC_BIN_DIR ignored: '${binDir}' is not an absolute path`);
+    return undefined;
+  }
+  return binDir;
 }
 
 /**

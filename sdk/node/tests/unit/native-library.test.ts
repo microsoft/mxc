@@ -54,10 +54,10 @@ describe('mxc_ffi library resolution', () => {
   });
 
   it('accepts only fully qualified override paths', () => {
-    for (const value of ['C:\\ffi', 'c:/ffi', '\\\\server\\share\\ffi', '//server/share/ffi']) {
+    for (const value of ['C:\\ffi', 'c:/ffi', '\\\\server\\share\\ffi', '//server/share/ffi', '\\\\?\\C:\\ffi']) {
       assert.ok(isFullyQualifiedPath(value, 'win32'), value);
     }
-    for (const value of ['\\ffi', '/ffi', 'C:ffi', 'ffi']) {
+    for (const value of ['\\ffi', '/ffi', 'C:ffi', 'ffi', '///ffi', '//', '\\\\server']) {
       assert.ok(!isFullyQualifiedPath(value, 'win32'), value);
     }
     assert.ok(isFullyQualifiedPath('/opt/ffi', 'linux'));
