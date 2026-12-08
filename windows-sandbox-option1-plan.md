@@ -2,7 +2,9 @@
 
 > **Audience:** MXC developers
 
-**Status:** Proposed implementation plan; no production implementation yet.
+**Status:** Security-servicing treatment accepted by the maintainer; combined
+native-launch prerequisite validated on one host. No production implementation
+yet.
 **Handling:** Confidential, local-only investigation material. Do not publish,
 commit, push, or attach to a public issue or PR without explicit authorization.
 **Baseline:** `5c331f2f6c3b09fee8cb9f2e5c68df4596455957`.
@@ -40,14 +42,78 @@ also exercised in the harness.
 
 That evidence does not establish that the Rust product launcher, public
 execution paths, supported Windows builds, or packaged binaries work correctly.
-In particular, the prototype's standard-user launch and native suspended/job
-launch were separate implementations. Combining those properties in the
-production launcher is an explicit prerequisite, not an already-proven result.
+The original prototype's standard-user launch and native suspended/job launch
+were separate implementations. The combined standalone check below establishes
+a viable native API path, not its integration into the production launcher.
 
 Local prototype and evidence:
 `C:\Users\mgudgin\.copilot\session-state\310fb226-b195-45e4-b10a-67d68e63db62\files\wsb-lab`.
 Start with `results.json`, `Guest-Bootstrap.ps1`, `LabAgent.cs`,
 `NativeWorkload.cs`, and the `option1-final-*` results.
+
+### Combined native-launch prerequisite: passed on 2026-12-08
+
+The maintainer accepted the security-servicing correction in this session.
+The check ran in disposable stock Windows Sandbox guests on Windows build
+`26732.1001`, x64, with networking enabled and the normal elevated
+`WDAGUtilityAccount` logon-command identity. No additional privileges, host
+accounts, host firewall rules, services, or dependencies were installed.
+
+The viable path is `CreateProcessWithLogonW` with `LOGON_WITH_PROFILE`,
+`CREATE_SUSPENDED`, `CREATE_UNICODE_ENVIRONMENT`, redirected anonymous pipes,
+and retained original process/thread handles. The controller creates a local
+standard account, uses `LogonUserW`, `LoadUserProfileW` and
+`CreateEnvironmentBlock(..., false)` for its profile/environment, creates the
+child suspended, assigns it to a mandatory kill-on-close job, verifies job
+membership, then calls `ResumeThread`. Account credentials stay in guest
+controller memory, not command lines, environment blocks, or mapped files.
+
+Two independent fresh-guest runs of the final probe passed:
+
+- Standard account SID, medium integrity, no Administrators membership, no
+  linked token, and absence of the checked administrative privileges.
+- Explicit suspension before execution and mandatory job assignment before
+  resume; separate stdin/stdout/stderr, stdin EOF, Unicode input/output,
+  expected nonzero status, and 640 KiB on each output stream.
+- `cmd.exe`, PowerShell, repeated execution, the requested work directory,
+  a standard-user profile, writable user temp, and no controller-only
+  environment value.
+- Denied controller-private file access and separate denied requests for
+  controller process thread-creation, VM-operation/read/write, and
+  handle-duplication rights. An intentionally inheritable non-stdio event
+  was not inherited; child-side stdio handles remained functional.
+- Explicit job termination, job close, early parent exit with a surviving
+  descendant, abrupt termination of the last job-handle-owning controller,
+  and subsequent descendant termination and pipe EOF.
+- Invalid executable, failed job assignment while suspended, and invalid
+  credentials without executing the workload or falling back to administrator.
+  Valid execution still worked after the credential failure.
+- Environment destruction, profile unload, token close, guest account deletion,
+  guest shutdown, and an empty Sandbox environment inventory after completion.
+
+`CreateProcessAsUserW` with a stdio handle allowlist failed with Win32 `1314`
+(required privilege not held); the controller token lacks
+`SeAssignPrimaryTokenPrivilege`. The tested `CreateProcessWithTokenW` variant
+created a process that exited during startup with `0x8007045A` (DLL
+initialization failure). These comparison outcomes do not establish that every
+possible variant of those APIs is unusable.
+
+Evidence and reproducible probe sources are local-only:
+`C:\Users\mgudgin\.copilot\session-state\bbdaf6fc-7295-4ed2-81ad-44e468404480\files\native-launch`.
+The final runs are `runs\20261208-121059` and `runs\20261208-121126`.
+Each includes `out\results.json`, `out\CreateProcessWithLogonW.json`,
+`out\controller-token.txt`, `out\guest-build.json`, and shell output.
+The exact command, run twice from the repository root, was:
+
+```powershell
+& 'C:\Users\mgudgin\.copilot\session-state\bbdaf6fc-7295-4ed2-81ad-44e468404480\files\native-launch\Run-Probe.ps1'
+```
+
+Both invocations passed with exit code zero. This completes the combined
+standalone native-launch feasibility check, not production Rust/Tokio,
+firewall/management-exception, real-backend, packaging, or supported-host-matrix
+validation. The probe's explicit job-termination and close checks exercise
+cleanup primitives, not the product's timeout/cancellation protocol.
 
 ## Current integration points
 
@@ -202,9 +268,9 @@ Ordinary mapped-folder read/write behavior must remain intact.
 Mappings that overlap trusted controller/bootstrap paths must fail explicitly,
 rather than weakening controller protection; document that compatibility limit.
 
-Propose treating this as a documented security-servicing correction to the
-backend's existing network-isolation promise. Obtain maintainer agreement on
-that compatibility/release treatment before implementation; do not assume that
+The maintainer accepted treating this as a documented security-servicing
+correction to the backend's existing network-isolation promise on 2026-12-08.
+This is an intentional compatibility correction, not an assertion that
 unchanged JSON makes the behavior change automatically backward-compatible.
 Follow the repository's design approval process for changed enforcement.
 Keep this planning/review confidential until publication is authorized.
