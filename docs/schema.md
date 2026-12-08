@@ -28,14 +28,10 @@ production configs and the dev schema when working on experimental features:
 "$schema": "./schemas/dev/mxc-config.schema.1.1.0-alpha.json"
 ```
 
-The development contract accepts experimental W365 provision settings
-`w365Agents.provision.poolId`, optional `userType` (`"Local"`, `"HumanUser"`, or `"Agentic"`) and
-optional `userObjectId`. Service configuration is environment-only; later
-lifecycle phases reject `w365Agents`. The
-[W365 backend guide](backends/w365agents/w365agents-backend.md) describes
-native checkout/readiness/execution/release, unavailable execution modes, cleanup identities
-and experimental Dev SDK JSON access. Acceptance by the development
-schema alone does not authorize execution or establish live-service compatibility.
+The development contract makes `w365Agents.provision.poolId` optional; omit it
+to discover assigned W365 pools. See the
+[W365 backend guide](backends/w365agents/w365agents-backend.md) for runtime
+requirements and lifecycle behavior.
 
 ### "MXC request JSON"
 

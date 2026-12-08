@@ -3,8 +3,8 @@
 
 use super::{error, root_path, Identity, MxcError};
 use crate::mxc_common::filesystem_security::{
-    lock_owner_only_directory_path, owner_is_current_user, set_current_user_owner,
-    set_owner_only_dacl, LockedDirectoryPath,
+    lock_owner_only_directory_path, open_owner_only_directory_path, owner_is_current_user,
+    set_current_user_owner, set_owner_only_dacl, LockedDirectoryPath,
 };
 use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
@@ -22,32 +22,79 @@ fn failure(value: impl std::fmt::Display) -> MxcError {
 }
 
 impl Directory {
-    pub(crate) fn root() -> Result<Self, MxcError> {
+    fn check_owner(directory: &LockedDirectoryPath, create: bool) -> Result<(), MxcError> {
+        if create {
+            set_current_user_owner(directory.path()).map_err(failure)
+        } else if owner_is_current_user(directory.path()).map_err(failure)? {
+            Ok(())
+        } else {
+            Err(error(
+                "routing_state_permissions",
+                "directory is not owned by the current user",
+            ))
+        }
+    }
+
+    pub(crate) fn root(create: bool) -> Result<Option<Self>, MxcError> {
         let root = root_path()?;
+        if !create && !root.try_exists().map_err(failure)? {
+            return Ok(None);
+        }
         let base = root
             .ancestors()
             .nth(3)
             .ok_or_else(|| failure("invalid state root"))?;
-        let directory = lock_owner_only_directory_path(
-            base,
-            &["Microsoft".as_ref(), "MXC".as_ref(), "w365".as_ref()],
-            2,
-        )
-        .map_err(failure)?;
-        set_current_user_owner(directory.path()).map_err(failure)?;
-        Ok(Self(directory))
+        // root_path canonicalized the trusted existing prefix. Create only its absent
+        // tail with relative, no-reparse opens, just like the protected hierarchy.
+        let existing = base
+            .ancestors()
+            .find_map(|ancestor| match ancestor.try_exists() {
+                Ok(true) => Some(Ok(ancestor)),
+                Ok(false) => None,
+                Err(e) => Some(Err(failure(e))),
+            })
+            .transpose()?
+            .ok_or_else(|| failure("state base has no existing ancestor"))?;
+        let mut components: Vec<_> = base
+            .strip_prefix(existing)
+            .map_err(failure)?
+            .iter()
+            .collect();
+        let private_from = components.len() + 2;
+        components.extend(["Microsoft", "MXC", "w365"].map(std::ffi::OsStr::new));
+        let open = if create {
+            lock_owner_only_directory_path
+        } else {
+            open_owner_only_directory_path
+        };
+        let directory = open(existing, &components, private_from).map_err(failure)?;
+        Self::check_owner(&directory, create)?;
+        Ok(Some(Self(directory)))
     }
 
-    pub(crate) fn session(identity: &Identity) -> Result<Self, MxcError> {
-        let root = Self::root()?;
-        let pool = lock_owner_only_directory_path(root.0.path(), &[identity.pool_id.as_ref()], 0)
-            .map_err(failure)?;
-        set_current_user_owner(pool.path()).map_err(failure)?;
-        let session =
-            lock_owner_only_directory_path(pool.path(), &[identity.session_id.as_ref()], 0)
-                .map_err(failure)?;
-        set_current_user_owner(session.path()).map_err(failure)?;
-        Ok(Self(session))
+    pub(crate) fn session(
+        &self,
+        identity: &Identity,
+        create: bool,
+    ) -> Result<Option<Self>, MxcError> {
+        let path = self
+            .0
+            .path()
+            .join(&identity.pool_id)
+            .join(&identity.session_id);
+        if !create && !path.try_exists().map_err(failure)? {
+            return Ok(None);
+        }
+        let open = if create {
+            lock_owner_only_directory_path
+        } else {
+            open_owner_only_directory_path
+        };
+        let pool = open(self.0.path(), &[identity.pool_id.as_ref()], 0).map_err(failure)?;
+        Self::check_owner(&pool, create)?;
+        let directory = open(pool.path(), &[identity.session_id.as_ref()], 0).map_err(failure)?;
+        Self::check_owner(&directory, create)?;
+        Ok(Some(Self(directory)))
     }
 
     fn file(&self, name: &str, create: bool, write: bool) -> Result<Option<File>, MxcError> {
@@ -59,7 +106,7 @@ impl Directory {
             .create_new(create)
             .share_mode(
                 FILE_SHARE_READ.0
-                    | if name == "connection.lock" {
+                    | if name.ends_with(".lock") {
                         FILE_SHARE_WRITE.0
                     } else {
                         0
@@ -69,9 +116,18 @@ impl Directory {
         let file = match options.open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e)
+                if create
+                    && name.ends_with(".lock")
+                    && e.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                return self.file(name, false, true);
+            }
             Err(e) => return Err(failure(e)),
         };
         if create {
+            #[cfg(feature = "test-support")]
+            super::namespace_initialization_gate(name)?;
             set_owner_only_dacl(&path, false).map_err(failure)?;
             set_current_user_owner(&path).map_err(failure)?;
         }
@@ -96,16 +152,43 @@ impl Directory {
             .ok_or_else(|| failure("temporary file parent is missing"))
     }
 
-    pub(crate) fn lock(&self) -> Result<File, MxcError> {
-        let file = match self.file("connection.lock", false, true)? {
+    pub(crate) fn lock(&self, name: &str, exclusive: bool, wait: bool) -> Result<File, MxcError> {
+        let file = match self.file(name, false, true)? {
             Some(file) => file,
-            None => self.create("connection.lock")?,
+            None => self.create(name)?,
         };
-        file.try_lock()
-            .map_err(|e| error("routing_state_lock", e))?;
-        Ok(file)
+        super::lock_file(file, exclusive, wait)
     }
 
+    pub(crate) fn reclaim(
+        self,
+        root: &Self,
+        identity: &Identity,
+        lock: File,
+    ) -> Result<(), MxcError> {
+        let pool = open_owner_only_directory_path(root.0.path(), &[identity.pool_id.as_ref()], 0)
+            .map_err(failure)?;
+        let session_path = self.0.path().to_path_buf();
+        drop(lock);
+        self.remove("connection.lock")?;
+        // Directory handles deliberately disallow delete sharing. Retain the parent
+        // while closing every session handle, then close the pool before removing it.
+        drop(self);
+        std::fs::remove_dir(session_path).map_err(failure)?;
+        let pool_path = pool.path().to_path_buf();
+        drop(pool);
+        match std::fs::remove_dir(pool_path) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                    || e.raw_os_error()
+                        == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(failure(e)),
+        }
+    }
     pub(crate) fn publish(&self, source: &str, destination: &str) -> Result<(), MxcError> {
         let wide = |name: &str| {
             self.0

@@ -23,6 +23,35 @@ struct Record {
     computer_url: Option<String>,
 }
 
+impl Record {
+    fn new(
+        identity: &Identity,
+        control_plane_url: &Url,
+        source: &str,
+        computer_url: Option<Url>,
+    ) -> Self {
+        Self {
+            version: 2,
+            pool_id: identity.pool_id.clone(),
+            session_id: identity.session_id.clone(),
+            control_plane_url: control_plane_url.as_str().to_owned(),
+            control_plane_source: source.to_owned(),
+            computer_url: computer_url.map(String::from),
+        }
+    }
+
+    fn serialize(&self) -> Result<Vec<u8>, MxcError> {
+        let bytes = serde_json::to_vec(self).map_err(|e| error("routing_state_write", e))?;
+        if bytes.len() as u64 > MAX_RECORD {
+            return Err(error(
+                "routing_state_write",
+                "record exceeds the size limit",
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
 pub(super) fn error(code: &str, message: impl std::fmt::Display) -> MxcError {
     MxcError::backend_error(format!("W365 routing: {message}"))
         .with_details(serde_json::json!({"code": code}))
@@ -32,7 +61,16 @@ pub(super) fn validate_url(value: &str) -> Result<Url, MxcError> {
     let url = Url::parse(value).map_err(|_| error("invalid_routing_url", "invalid service URL"))?;
     let raw_path = value
         .strip_prefix("https://")
-        .and_then(|authority| authority.find('/').map(|index| &authority[index..]))
+        .map(|authority| {
+            let suffix = authority
+                .find(['/', '?', '#'])
+                .map_or("/", |index| &authority[index..]);
+            if suffix.starts_with('/') {
+                suffix
+            } else {
+                "/"
+            }
+        })
         .and_then(|path| path.split(['?', '#']).next());
     if !value.starts_with("https://")
         || !value.is_ascii()
@@ -63,16 +101,28 @@ pub(super) fn validate_url(value: &str) -> Result<Url, MxcError> {
 fn service_url(value: &str) -> Result<Url, MxcError> {
     let url = validate_url(value)?;
     if url.query_pairs().any(|(name, _)| {
+        let name: String = name
+            .chars()
+            .filter(|character| !matches!(character, '_' | '-'))
+            .map(|character| character.to_ascii_lowercase())
+            .collect();
         matches!(
-            name.to_ascii_lowercase().as_str(),
-            "access_token"
-                | "refresh_token"
-                | "id_token"
+            name.as_str(),
+            "accesstoken"
+                | "authtoken"
+                | "sessiontoken"
+                | "refreshtoken"
+                | "idtoken"
                 | "token"
                 | "ticket"
                 | "authorization"
-                | "client_secret"
-                | "client_assertion"
+                | "clientsecret"
+                | "password"
+                | "clientpassword"
+                | "secret"
+                | "clientassertion"
+                | "apikey"
+                | "xapikey"
                 | "sig"
                 | "signature"
         )
@@ -106,10 +156,9 @@ pub(super) fn control_plane_url(value: &str) -> Result<Url, MxcError> {
 
 pub(super) fn computer_url(value: &str, identity: &Identity) -> Result<Url, MxcError> {
     let url = service_url(value)?;
-    if !url
-        .path()
-        .ends_with(&format!("/computers/{}", identity.session_id))
-    {
+    if !url.path().rsplit_once('/').is_some_and(|(prefix, id)| {
+        prefix.ends_with("/computers") && id.eq_ignore_ascii_case(&identity.session_id)
+    }) {
         return Err(error(
             "invalid_computer_url",
             "computerUrl must identify this session's computer resource",
@@ -158,13 +207,33 @@ fn read(directory: &storage::Directory, identity: &Identity) -> Result<Option<Re
 }
 
 pub(super) fn preflight() -> Result<(), MxcError> {
-    let directory = storage::Directory::root()?;
+    let directory = storage::Directory::root(true)?
+        .ok_or_else(|| error("routing_state_io", "state root is missing"))?;
+    let namespace = directory.lock("namespace.lock", false, true)?;
+    namespace
+        .sync_all()
+        .map_err(|e| error("routing_state_write", e))?;
     let name = format!("preflight.{}.tmp", uuid::Uuid::new_v4());
-    let result = (|| {
-        let file = directory.create(&name)?;
-        file.sync_all().map_err(|e| error("routing_state_write", e))
-    })();
+    let result = write_preflight(&directory, &name, &[]);
     let cleanup = directory.remove(&name);
+    finish_preflight(result, cleanup)
+}
+
+fn write_preflight(
+    directory: &storage::Directory,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), MxcError> {
+    let mut file = directory.create(name)?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| error("routing_state_write", e))
+}
+
+fn finish_preflight(
+    result: Result<(), MxcError>,
+    cleanup: Result<(), MxcError>,
+) -> Result<(), MxcError> {
     match (result, cleanup) {
         (Err(mut primary), Err(cleanup)) => {
             primary
@@ -183,18 +252,11 @@ pub(super) fn save(
     source: &str,
     computer_url: Option<Url>,
 ) -> Result<(), MxcError> {
-    let record = Record {
-        version: 2,
-        pool_id: identity.pool_id.clone(),
-        session_id: identity.session_id.clone(),
-        control_plane_url: control_plane_url.as_str().to_owned(),
-        control_plane_source: source.to_owned(),
-        computer_url: computer_url.map(String::from),
-    };
+    let record = Record::new(identity, control_plane_url, source, computer_url);
     validate_record(&record, identity)?;
-    let directory = storage::Directory::session(identity)?;
-    let _lock = directory.lock()?;
-    if let Some(previous) = read(&directory, identity)? {
+    let session = storage::Session::open(identity, true, true)?;
+    let directory = &session.directory;
+    if let Some(previous) = read(directory, identity)? {
         if previous.control_plane_url != record.control_plane_url
             || (previous.computer_url.is_some()
                 && record.computer_url.is_some()
@@ -209,13 +271,7 @@ pub(super) fn save(
             return Ok(());
         }
     }
-    let bytes = serde_json::to_vec(&record).map_err(|e| error("routing_state_write", e))?;
-    if bytes.len() as u64 > MAX_RECORD {
-        return Err(error(
-            "routing_state_write",
-            "record exceeds the size limit",
-        ));
-    }
+    let bytes = record.serialize()?;
     let name = format!("connection.{}.tmp", uuid::Uuid::new_v4());
     let result = (|| {
         let mut file = directory.create(&name)?;
@@ -243,10 +299,25 @@ pub(super) fn save(
     })
 }
 
+pub(super) fn preflight_record(
+    pool_id: &str,
+    control_plane_url: &Url,
+    source: &str,
+) -> Result<(), MxcError> {
+    let identity = Identity {
+        pool_id: pool_id.to_owned(),
+        // The service returns a GUID, so its value cannot change the serialized size.
+        session_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let record = Record::new(&identity, control_plane_url, source, None);
+    validate_record(&record, &identity)?;
+    let bytes = record.serialize()?;
+    storage::Session::preflight(&identity, &bytes)
+}
+
 pub(super) fn client(identity: &Identity, data_plane: bool) -> Result<Client, MxcError> {
-    let directory = storage::Directory::session(identity)?;
-    let _lock = directory.lock()?;
-    let record = read(&directory, identity)?.ok_or_else(|| {
+    let session = storage::Session::open(identity, false, false)?;
+    let record = read(&session.directory, identity)?.ok_or_else(|| {
         error(
             "routing_state_missing",
             "no local connection record for this ID; legacy/cross-machine recovery requires service-operator assistance",
@@ -277,9 +348,8 @@ fn record_client(record: Record, data_plane: bool) -> Result<Client, MxcError> {
 }
 
 pub(super) fn release(identity: &Identity, retire: bool) -> Result<(), MxcError> {
-    let directory = storage::Directory::session(identity)?;
-    let _lock = directory.lock()?;
-    let record = read(&directory, identity)?.ok_or_else(|| {
+    let session = storage::Session::open(identity, false, true)?;
+    let record = read(&session.directory, identity)?.ok_or_else(|| {
         error(
             "routing_state_missing",
             "no local connection record for this ID",
@@ -295,7 +365,7 @@ pub(super) fn release(identity: &Identity, retire: bool) -> Result<(), MxcError>
                     "fixture record deletion failure",
                 ));
             }
-            directory.remove(RECORD_NAME)
+            session.retire(identity)
         };
         remove().map_err(|cleanup| {
             error(

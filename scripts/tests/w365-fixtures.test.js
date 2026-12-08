@@ -22,6 +22,7 @@ const commonCases = [
   "routing::service_url_fixture",
   "readiness_contract_fixture",
   "execution::native_execution_streams_fixture",
+  "execution::data_plane_credentials_fixture",
   "execution::native_execution_backpressure_fixture",
   "execution::native_execution_failure_and_disposal_fixture",
   "execution::execution_upgrade_validation_fixture",

@@ -1965,6 +1965,11 @@ Recovery uses the persisted `sandboxId`: on consumer restart, an attempt to
 already gone). Either outcome leaves the caller in a known state. This pattern relies
 on the consumer having persisted the `sandboxId` before the in-flight call began.
 
+W365 is an exception after deprovision removes its local routing record: retries
+return `routing_state_missing`, not `stale_id`, and cannot establish the remote
+reservation's state. See the [W365 cleanup guidance](../../backends/w365agents/w365agents-backend.md#reservation-ownership-and-error-recovery)
+for the routing-retirement limitation and operator reconciliation.
+
 If `provision` itself dies mid-call, the `sandboxId` never reached the caller. Any
 resource that was created is orphaned from the caller's perspective. Some backends
 offer auto-reap policies tied to caller-process lifetime that can clean up such orphans

@@ -483,6 +483,23 @@ pub fn lock_owner_only_directory_path(
     components: &[&std::ffi::OsStr],
     private_from: usize,
 ) -> Result<LockedDirectoryPath, FilesystemSecurityError> {
+    directory_path(base, components, private_from, true)
+}
+
+pub(crate) fn open_owner_only_directory_path(
+    base: &Path,
+    components: &[&std::ffi::OsStr],
+    private_from: usize,
+) -> Result<LockedDirectoryPath, FilesystemSecurityError> {
+    directory_path(base, components, private_from, false)
+}
+
+fn directory_path(
+    base: &Path,
+    components: &[&std::ffi::OsStr],
+    private_from: usize,
+    create: bool,
+) -> Result<LockedDirectoryPath, FilesystemSecurityError> {
     let mut base_components = base.components();
     let Some(Component::Prefix(prefix)) = base_components.next() else {
         return Err(message_error(base, "expected an absolute drive path"));
@@ -547,7 +564,7 @@ pub fn lock_owner_only_directory_path(
             handles.last().expect("base directory handle"),
             name,
             &current,
-            true,
+            create,
             Some(&descriptor),
         )?;
         validate_directory_handle(&handle, &current)?;
