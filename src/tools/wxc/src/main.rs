@@ -52,7 +52,7 @@ struct Cli {
     experimental: bool,
 
     /// Use the new IsolationSession implementation for this invocation (default: legacy).
-    /// Requires --experimental; has no effect on other backends or on --probe.
+    /// Requires --experimental. With --probe, checks availability of the new implementation.
     #[arg(long, requires = "experimental")]
     use_new_isosession: bool,
 
@@ -980,7 +980,7 @@ fn main() {
     // The IsolationSession probe can activate WinRT and manages its own COM
     // apartment. Run before console-handler installation.
     if cli.probe {
-        let request = if let Some(decoded) = decoded_config.as_ref() {
+        let mut request = if let Some(decoded) = decoded_config.as_ref() {
             // Parse using the existing pipeline but route logger output to
             // an in-memory buffer that we discard — the probe must not
             // emit anything other than its JSON line on stdout.
@@ -1008,6 +1008,7 @@ fn main() {
         } else {
             mxc_sdk::mxc_common::models::ExecutionRequest::default()
         };
+        request.use_new_isosession = Some(cli.use_new_isosession);
         let output = match mxc_sdk::mxc_engine::probe_execution_request(Some(&request)) {
             Ok(output) => output,
             Err(error) => emit_mxc_error_exit(&error.into_mxc_error()),
@@ -1665,20 +1666,17 @@ mod tests {
 
     #[test]
     fn cli_requires_experimental_to_select_new_isosession() {
-        let err = Cli::try_parse_from(["wxc-exec", "policy.json", "--use-new-isosession"])
-            .err()
-            .expect("selection without experimental opt-in must fail");
-        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
-        assert!(!parse_cli(&["wxc-exec", "policy.json", "--experimental"]).use_new_isosession);
-        assert!(
-            parse_cli(&[
-                "wxc-exec",
-                "policy.json",
-                "--experimental",
-                "--use-new-isosession"
-            ])
-            .use_new_isosession
-        );
+        for mode in ["policy.json", "--probe"] {
+            let err = Cli::try_parse_from(["wxc-exec", mode, "--use-new-isosession"])
+                .err()
+                .expect("selection without experimental opt-in must fail");
+            assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+            assert!(!parse_cli(&["wxc-exec", mode, "--experimental"]).use_new_isosession);
+            assert!(
+                parse_cli(&["wxc-exec", mode, "--experimental", "--use-new-isosession"])
+                    .use_new_isosession
+            );
+        }
     }
 
     #[test]

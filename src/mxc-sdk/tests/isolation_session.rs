@@ -1205,6 +1205,51 @@ fn state_aware_exec_can_be_killed() {
     let _ = outcome;
 }
 
+#[test]
+#[serial_test::serial(isolation_session)]
+fn state_aware_exec_killed_for_a_caller_timeout_reports_a_timeout() {
+    use mxc_sdk::mxc_common::config_parser::load_mxc_request_from_json;
+    use mxc_sdk::mxc_common::exec_stream::ExecSandboxProcess;
+    use mxc_sdk::mxc_common::logger::{Logger, Mode};
+    use mxc_sdk::mxc_common::sandbox_process::SandboxProcess;
+    use mxc_sdk::mxc_common::state_aware_request::MxcRequest;
+
+    skip_unless_supported!();
+    let started = provision_and_start();
+
+    // The backend's own timeout is far off, so only the caller's kill ends this.
+    let exec = format!(
+        r#"{{"version":"0.9.0-alpha","phase":"exec","sandboxId":"{}",
+            "process":{{"commandLine":"cmd.exe /c ping -n 300 127.0.0.1","timeout":600000}}}}"#,
+        started.sandbox_id
+    );
+    let mut logger = Logger::new(Mode::Buffer);
+    let request = load_mxc_request_from_json(&exec, &mut logger).expect("parse the exec request");
+    let MxcRequest::StateAware(parsed) = request else {
+        panic!("an exec request is a lifecycle request");
+    };
+    // Built as the engine builds it, minus the engine's telemetry wrapper, which
+    // reports the timeout itself whenever telemetry is active.
+    let bound = mxc_sdk::mxc_common::state_aware_binding::bind_isolation_session(parsed)
+        .expect("bind the exec request");
+    let mut runner = mxc_sdk::isolation_session_common::IsolationSessionRunner::new();
+    let handle =
+        mxc_sdk::mxc_common::state_aware_dispatch::dispatch_state_aware_exec(&mut runner, bound)
+            .expect("exec must return a handle");
+    let mut sandbox = ExecSandboxProcess::from_exec_handle(handle).expect("wrap the exec handle");
+
+    // The caller's deadline elapses while the workload runs.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    sandbox
+        .kill_for_timeout()
+        .expect("the timeout kill must be accepted by the backend");
+
+    let error = sandbox
+        .wait()
+        .expect_err("an exit after the timeout kill must be reported as a timeout");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+}
+
 fn run_relayed_stdin_eof_child(json: &str) {
     use mxc_sdk::mxc_common::config_parser::load_mxc_request_from_json;
     use mxc_sdk::mxc_common::logger::{Logger, Mode};

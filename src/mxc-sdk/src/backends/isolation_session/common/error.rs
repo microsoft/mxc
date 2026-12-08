@@ -13,8 +13,6 @@
 use crate::mxc_common::models::ScriptResponse;
 use crate::mxc_common::mxc_error::{ApiFailure, MxcError, MxcErrorCode};
 
-use crate::isolation_session_bindings::bindings::{IsoSessionError, IsoSessionResult};
-
 /// Interface-qualified names of the API operations this backend invokes.
 ///
 /// These are the values that reach the wire as `error.operation`. They are
@@ -106,7 +104,7 @@ impl IsoApiFailure {
     ///
     /// Normalising here rather than at each call site is what keeps the
     /// guarantee from having to be re-stated (and re-remembered) per branch.
-    fn new(
+    pub(super) fn new(
         operation: &str,
         code: Option<u32>,
         message: Option<String>,
@@ -349,7 +347,7 @@ pub(super) enum StalePromotion {
 
 /// Classifies an API failure whose components have already been extracted.
 ///
-/// Pure, and deliberately separate from [`format_iso_error`]: `IsoSessionError`
+/// Pure, and deliberately separate from `format_iso_error`: `IsoSessionError`
 /// is a WinRT interface obtained by activation and cannot be constructed in a
 /// unit test, so the classification rules would otherwise be untestable.
 ///
@@ -371,45 +369,9 @@ pub(super) fn classify_api_failure(
     }
 }
 
-/// Reads an `IsoSessionError`'s components and classifies them.
-///
-/// Thin by design — the rules live in [`classify_api_failure`] and
-/// [`unreadable_code_failure`]; this only crosses the WinRT boundary.
-pub(super) fn format_iso_error(
-    operation: &str,
-    err: &IsoSessionError,
-    promotion: StalePromotion,
-) -> IsolationSessionError {
-    // Both getters are best-effort and may also answer with an empty string,
-    // so both collapse to `None` here and `IsoApiFailure::new` decides what an
-    // absent value means for each field.
-    let message = err
-        .Message()
-        .map(|h| h.to_string())
-        .ok()
-        .filter(|m| !m.is_empty());
-    let remediation = err.Remediation().map(|h| h.to_string()).ok();
-
-    // `Code()` is the classification-critical field: it drives the `Stale`
-    // promotion, so fabricating 0 when the getter fails would silently
-    // downgrade a stale sandbox to a generic lifecycle error. Report the
-    // read failure instead and leave the code unknown, which also keeps
-    // `nativeCode` off the wire rather than carrying the getter's own
-    // HRESULT — that would describe reading the field, not the operation.
-    match err.Code() {
-        Ok(code) => classify_api_failure(
-            IsoApiFailure::new(operation, Some(code.0 as u32), message, remediation),
-            promotion,
-        ),
-        Err(read_err) => {
-            unreadable_code_failure(operation, message, remediation, &read_err.to_string())
-        }
-    }
-}
-
 /// Builds the failure for the case where the status getter itself failed.
 ///
-/// Pure, and split out of [`format_iso_error`] for the same reason
+/// Pure, and split out of `format_iso_error` for the same reason
 /// [`classify_api_failure`] is: that function takes an `IsoSessionError`, a
 /// WinRT interface obtained by activation, so nothing inside it can be reached
 /// from a unit test.
@@ -417,7 +379,7 @@ pub(super) fn format_iso_error(
 /// With no usable status there is nothing to classify on, so this never
 /// promotes to `Stale` — the note is the only signal that classification is
 /// degraded, which is why it is folded into the message rather than dropped.
-fn unreadable_code_failure(
+pub(super) fn unreadable_code_failure(
     operation: &str,
     message: Option<String>,
     remediation: Option<String>,
@@ -434,26 +396,6 @@ fn unreadable_code_failure(
         message,
         remediation,
     )))
-}
-
-/// Checks the `Error` property of an `IsoSessionResult`. `Ok(())` on no
-/// error; lifecycle (or stale) error with structured details otherwise.
-pub(super) fn check_result(
-    result: &IsoSessionResult,
-    operation: &str,
-    promotion: StalePromotion,
-) -> Result<(), IsolationSessionError> {
-    let err = result
-        .Error()
-        .map_err(|e| transport_err(operation, "get Error failed", &e))?;
-    let is_error = err
-        .IsError()
-        .map_err(|e| transport_err(operation, "get IsError failed", &e))?;
-    if is_error {
-        Err(format_iso_error(operation, &err, promotion))
-    } else {
-        Ok(())
-    }
 }
 
 pub(super) fn map_lifecycle_error(err: IsolationSessionError) -> MxcError {

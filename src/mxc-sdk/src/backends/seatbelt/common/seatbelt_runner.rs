@@ -57,8 +57,8 @@ use crate::seatbelt_common::denial_capture::{CollectedEvents, DenialCollector, M
 use crate::seatbelt_common::profile_builder::build_profile_with_proxy;
 use crate::seatbelt_common::profile_builder::{build_profile_with_terminals, ProfileError};
 use crate::seatbelt_common::profile_preparation::{
-    classify_io_error, expand_tilde, prepare_capture_output_path, prepare_profile,
-    resolve_policy_path,
+    classify_io_error, expand_tilde, normalize_same_file_paths, prepare_capture_output_path,
+    prepare_profile, resolve_policy_path,
 };
 use crate::seatbelt_common::run_marker::RunMarker;
 
@@ -1047,6 +1047,7 @@ fn build_sandbox_command(
         None => Vec::new(),
     };
     let mut inputs = prepare_profile(request).map_err(profile_error_response)?;
+    normalize_same_file_paths(&mut inputs, logger).map_err(profile_error_response)?;
     inputs.capture_tag = capture_tag.map(str::to_string);
     let mut profile =
         build_profile_with_terminals(request, proxy_address, &inputs, &terminal_paths)
@@ -1962,6 +1963,29 @@ os.close(fd)
         };
         let err = absolute_working_directory_with("work", gone).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// `profileOverride` ignores filesystem policy, so its paths are never examined.
+    #[test]
+    fn profile_override_launches_with_unresolvable_ignored_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = directory.path().join("loop");
+        std::os::unix::fs::symlink("loop", &link).unwrap();
+        let mut request = base_request();
+        request.script_code = "echo ran".into();
+        request.seatbelt.as_mut().unwrap().profile_override =
+            Some("(version 1)(allow default)".into());
+        request.policy.readonly_paths = vec!["/".into()];
+        request.policy.denied_paths = vec![link.display().to_string()];
+        let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
+
+        let mut process = SeatbeltScriptRunner::new()
+            .spawn(&request, &mut logger, StdioMode::Pipes)
+            .expect("spawn");
+        let mut stdout = String::new();
+        std::io::Read::read_to_string(&mut process.take_stdout().unwrap(), &mut stdout).unwrap();
+        assert_eq!(process.wait().unwrap(), 0);
+        assert_eq!(stdout, "ran\n");
     }
 
     #[test]
