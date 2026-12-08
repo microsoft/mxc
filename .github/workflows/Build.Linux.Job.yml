@@ -342,7 +342,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            lxc lxc-templates iptables debootstrap uidmap bridge-utils busybox-static apparmor
+            lxc lxc-templates iptables debootstrap uidmap bridge-utils busybox-static apparmor dbus-user-session
 
           # Load the LXC AppArmor profiles before starting containers.
           sudo apparmor_parser -rT /etc/apparmor.d/lxc-containers
@@ -395,9 +395,18 @@ jobs:
       - name: Test Rust SDKs
         working-directory: src
         shell: bash
+        env:
+          LXC_EXEC: ${{ github.workspace }}/src/target/${{ matrix.target }}/release/lxc-exec
         run: |
-          cargo test --locked --release --target "${{ matrix.target }}" \
-            -p mxc-sdk -p mxc_ffi
+          set -euo pipefail
+          caller_uid="$(id -u)"
+          sudo -n systemctl start "user@$caller_uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$caller_uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemd-run --user --scope --quiet -p Delegate=yes \
+            bash ../scripts/ci/run-lxc-user-tests.sh \
+            cargo test --locked --release --target "${{ matrix.target }}" \
+              -p mxc-sdk -p mxc_ffi
 
       - name: Test Linux platform support
         working-directory: src

@@ -157,7 +157,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            lxc lxc-templates iptables debootstrap uidmap bridge-utils busybox-static apparmor
+            lxc lxc-templates iptables debootstrap uidmap bridge-utils busybox-static apparmor dbus-user-session
 
           # Load the LXC AppArmor profiles before starting containers.
           sudo apparmor_parser -rT /etc/apparmor.d/lxc-containers
@@ -177,11 +177,20 @@ jobs:
         condition: and(succeeded(), eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'x64'))
 
       - script: |
-          cargo test --locked --release --target "$(triplet)" \
-            -p mxc-sdk -p mxc_ffi
+          set -euo pipefail
+          caller_uid="$(id -u)"
+          sudo -n systemctl start "user@$caller_uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$caller_uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemd-run --user --scope --quiet -p Delegate=yes \
+            bash ../scripts/ci/run-lxc-user-tests.sh \
+            cargo test --locked --release --target "$(triplet)" \
+              -p mxc-sdk -p mxc_ffi
         displayName: Test Rust SDKs
         workingDirectory: $(Build.SourcesDirectory)/src
         condition: and(succeeded(), eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'x64'))
+        env:
+          LXC_EXEC: $(targetTripleDir)/lxc-exec
 
       - script: |
           sudo --preserve-env=MXC_PLATFORM_SUPPORT_HOST_TESTS,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
