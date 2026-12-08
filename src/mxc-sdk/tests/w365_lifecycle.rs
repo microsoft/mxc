@@ -409,6 +409,7 @@ impl Environment {
                 "MXC_W365_TEST_STATE_SYNC_FAIL",
                 "MXC_W365_TEST_STATE_ROOT_CREATE_GATE",
                 "MXC_W365_TEST_SELECTION_BUDGET_MS",
+                "MXC_W365_TEST_CHECKOUT_EXPIRED",
                 "MXC_W365_TEST_CA",
                 "MXC_W365_TEST_PORT",
                 "MXC_W365_TEST_TIMEOUT_MS",
@@ -446,6 +447,7 @@ impl Environment {
         std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
         std::env::remove_var("MXC_W365_TEST_STATE_ROOT_CREATE_GATE");
         std::env::remove_var("MXC_W365_TEST_SELECTION_BUDGET_MS");
+        std::env::remove_var("MXC_W365_TEST_CHECKOUT_EXPIRED");
         environment
     }
     fn set(&self, key: &str, value: &str) {
@@ -1405,7 +1407,28 @@ fn lifecycle_contract_and_recovery_fixture() {
             }
         }
     }
-    for status in [401, 403, 404, 408, 429, 500, 502, 201, 302, 418] {
+    for (status, uncertain) in [
+        (401, false),
+        (403, false),
+        (404, false),
+        (408, true),
+        (429, false),
+        (500, true),
+        (502, true),
+        (201, true),
+        (302, true),
+        (418, false),
+    ] {
+        for body in ["", "{}"] {
+            let before = fixture.count();
+            fixture.reply(status, body);
+            let error = invoke(&provision(), true).unwrap_err();
+            let details = error.details.unwrap();
+            assert_eq!(details["httpStatus"], status);
+            assert_eq!(details["possiblySucceeded"], uncertain, "{status}/{body}");
+            assert!(details.get("sandboxId").is_none());
+            assert_eq!(fixture.count(), before + 1);
+        }
         let n = fixture.count();
         fixture.reply(status, "ticket-secret-must-not-surface");
         let error = invoke(&provision(), true).unwrap_err();
@@ -1875,6 +1898,43 @@ fn lifecycle_contract_and_recovery_fixture() {
             .starts_with(&format!("POST /api/pools/{pool}/sessions?api-version=3.0 ")));
     }
     assert_eq!(fixture.graph_requests.lock().unwrap().len(), graphs + 3);
+
+    env.set("MXC_W365_TEST_CHECKOUT_EXPIRED", "1");
+    for automatic_selection in [false, true] {
+        let graphs = fixture.graph_requests.lock().unwrap().len();
+        let before = fixture.count();
+        if automatic_selection {
+            fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
+        }
+        fixture.graph_reply(200, graph_pool(POOL, 1));
+        let details = invoke(
+            &if automatic_selection {
+                automatic.clone()
+            } else {
+                provision()
+            },
+            true,
+        )
+        .unwrap_err()
+        .details
+        .unwrap();
+        assert_eq!(details["code"], "checkout_timeout");
+        assert_eq!(details["operation"], "checkout");
+        assert_eq!(details["possiblySucceeded"], false);
+        assert!(details.get("httpStatus").is_none());
+        assert!(details.get("sandboxId").is_none());
+        assert_eq!(
+            fixture.count(),
+            before,
+            "expiry before send must not allocate"
+        );
+        assert_eq!(
+            fixture.graph_requests.lock().unwrap().len(),
+            graphs + if automatic_selection { 2 } else { 1 },
+            "expiry must not fetch another candidate"
+        );
+    }
+    std::env::remove_var("MXC_W365_TEST_CHECKOUT_EXPIRED");
 
     let before_throttle = fixture.count();
     fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));

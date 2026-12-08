@@ -241,6 +241,12 @@ impl Client {
         let request_id = uuid::Uuid::new_v4().to_string();
         let deadline = selection_deadline
             .min(Instant::now() + CHECKOUT_TIMEOUT.min(transport_budget(CHECKOUT_TIMEOUT)?));
+        #[cfg(feature = "test-support")]
+        let deadline = if std::env::var("MXC_W365_TEST_CHECKOUT_EXPIRED").as_deref() == Ok("1") {
+            Instant::now()
+        } else {
+            deadline
+        };
         let mut body = json!({"userObjectId":config.user_object_id});
         if let Some(kind) = config.user_type.as_deref() {
             body["sessionKind"] = json!(match kind {
@@ -260,7 +266,7 @@ impl Client {
                 None,
                 &request_id,
                 None,
-                true,
+                false,
                 None,
             ));
         }
@@ -306,7 +312,7 @@ impl Client {
             });
         let response_error = if received.is_err() {
             Some("checkout_response")
-        } else if value.is_err() && !response_body.trim().is_empty() {
+        } else if value.is_err() && !response_body.is_empty() {
             Some("unparsable_response")
         } else if value.as_ref().is_ok_and(|value| !value.is_object()) {
             Some("invalid_response_shape")
