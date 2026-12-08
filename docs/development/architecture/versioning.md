@@ -472,7 +472,7 @@ behind the built-in proxy reaches Windows loopback only with
 This approved behavior change applies within V1 and does not require a new
 versioned API surface.
 
-### Approved behavior change: ProcessContainer retained ETL next to `outputPath`
+### Behavior change: ProcessContainer retained ETL next to `outputPath`
 
 When a ProcessContainer `captureDenials` request sets both `retainEtl` and
 `outputPath`, MXC moves the sealed trace next to the JSON report, named after
@@ -486,8 +486,8 @@ leaves the trace in the retained-trace folder, where `etlPath` points, so a
 request that succeeded before still succeeds. Requests without `outputPath` are
 unchanged. See [Learning-mode capabilities](../../learning-mode.md).
 
-This approved behavior change applies within V1, including the V1 SDKs, and
-does not require a new versioned API surface.
+This behavior change applies within V1, including the V1 SDKs, and does not
+require a new versioned API surface.
 
 ### Shipped vs Experimental
 
