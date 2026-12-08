@@ -765,7 +765,7 @@
           "type": "string"
         },
         "name": {
-          "description": "Volume name: an ASCII letter or digit, then letters, digits, `_`, `.`, or `-`.",
+          "description": "Volume name: at least two characters, a lowercase ASCII letter or digit first, then lowercase letters, digits, `_`, `.`, or `-`.",
           "type": "string"
         },
         "owner": {

@@ -636,13 +636,11 @@ fn validate_named_volumes(config: &WslcConfig) -> Result<(), String> {
     }
     let mut paths = std::collections::HashSet::new();
     for volume in volumes {
-        let mut chars = volume.name.chars();
-        let valid_name = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
-        if !valid_name {
+        if !is_valid_named_volume_name(&volume.name) {
             return Err(format!(
-                "WSLc: named volume {:?} is not a valid name. Use an ASCII letter or digit, \
-                 then letters, digits, '_', '.' or '-'.",
+                "WSLc: named volume {:?} is not a valid name. Use at least two characters: a \
+                 lowercase ASCII letter or digit, then lowercase letters, digits, '_', '.' or \
+                 '-'. Windows device names such as \"con\" and \"nul\" are not allowed.",
                 volume.name
             ));
         }
@@ -660,6 +658,24 @@ fn validate_named_volumes(config: &WslcConfig) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Docker requires at least two characters. WSLc stores each volume as
+/// `<storagePath>\volumes\<name>.vhdx` but matches names case-sensitively,
+/// so `Cache` would collide with an existing `cache` disk on the
+/// case-insensitive file system; only lowercase names are accepted. The name
+/// must also not be a Windows device name.
+fn is_valid_named_volume_name(name: &str) -> bool {
+    const WINDOWS_DEVICE_NAMES: &[&str] = &[
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let mut chars = name.chars();
+    chars.next().is_some_and(allowed)
+        && name.len() >= 2
+        && chars.all(|c| allowed(c) || matches!(c, '_' | '.' | '-'))
+        && !WINDOWS_DEVICE_NAMES.contains(&name.split('.').next().unwrap_or(name))
 }
 
 /// Create each named volume the session's store doesn't have yet.
@@ -3575,17 +3591,24 @@ mod tests {
         assert!(validate_named_volumes(&stored(vec![
             volume("node_modules", "/work/node_modules"),
             volume("9.cache-x", "/cache"),
+            volume("ab", "/ab"),
+            volume("console", "/console"),
         ]))
         .is_ok());
         for bad in [
             vec![volume("", "/a")],
+            vec![volume("a", "/a")],
+            vec![volume("Cache", "/a")],
+            vec![volume("cAche", "/a")],
+            vec![volume("nul", "/a")],
+            vec![volume("com1.cache", "/a")],
             vec![volume("-x", "/a")],
             vec![volume("a/b", "/a")],
             vec![volume("a b", "/a")],
-            vec![volume("a", "relative")],
-            vec![volume("a", "/")],
-            vec![volume("a", "/a\0b")],
-            vec![volume("a", "/a"), volume("b", "/a/")],
+            vec![volume("ab", "relative")],
+            vec![volume("ab", "/")],
+            vec![volume("ab", "/a\0b")],
+            vec![volume("ab", "/a"), volume("bc", "/a/")],
         ] {
             assert!(
                 validate_named_volumes(&stored(bad.clone())).is_err(),

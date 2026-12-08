@@ -87,6 +87,20 @@ fn wslc_named_volume_persists_across_runs() {
     );
     assert_eq!(first, "1000:1000\nSEED_READ_ONLY");
 
+    // With `data` now in the store, `Data` would name the same host disk on the
+    // case-insensitive file system; Docker refuses one-character names.
+    for name in ["Data", "d"] {
+        let mut request: serde_json::Value =
+            serde_json::from_str(&named_volume_request(Some(&store.0), "true")).unwrap();
+        request["wslc"]["namedVolumes"][0]["name"] = name.into();
+        let error = run_json(&request.to_string(), JsonOptions::default())
+            .expect_err("an invalid volume name must be rejected");
+        assert!(
+            error.to_string().contains("not a valid name"),
+            "{name}: unexpected rejection: {error}"
+        );
+    }
+
     // A new create-and-run session over the same store sees the earlier write.
     let second = run_named_volume_command(&store, "sh -c 'cat /data/value; stat -c %u:%g /data'");
     assert_eq!(second, "persisted\n1000:1000");

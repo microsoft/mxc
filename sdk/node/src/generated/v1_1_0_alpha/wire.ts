@@ -299,7 +299,7 @@ export interface NamedVolume {
    */
   containerPath: string;
   /**
-   * Volume name: an ASCII letter or digit, then letters, digits, `_`, `.`, or `-`.
+   * Volume name: at least two characters, a lowercase ASCII letter or digit first, then lowercase letters, digits, `_`, `.`, or `-`.
    */
   name: string;
   /**

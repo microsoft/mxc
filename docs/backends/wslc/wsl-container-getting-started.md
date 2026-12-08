@@ -517,7 +517,7 @@ expose it.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `name` | string | — | An ASCII letter or digit, then letters, digits, `_`, `.`, or `-`. Identifies the volume within the store |
+| `name` | string | — | At least two characters: a lowercase ASCII letter or digit, then lowercase letters, digits, `_`, `.`, or `-`. Windows device names such as `con` and `nul` are rejected. Identifies the volume within the store |
 | `containerPath` | string | — | Absolute mount path other than `/`. Two volumes cannot share a path |
 | `readOnly` | boolean | `false` | Mount the volume read-only |
 | `owner` | object | root | `uid` and `gid` of the volume's root directory, applied only when the volume is created |

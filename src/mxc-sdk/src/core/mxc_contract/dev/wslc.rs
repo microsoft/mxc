@@ -43,7 +43,8 @@ pub struct NamedVolumeOwner {
 #[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NamedVolume {
-    /// Volume name: an ASCII letter or digit, then letters, digits, `_`, `.`, or `-`.
+    /// Volume name: at least two characters, a lowercase ASCII letter or digit
+    /// first, then lowercase letters, digits, `_`, `.`, or `-`.
     pub name: String,
     /// Absolute mount path inside the container.
     pub container_path: String,
