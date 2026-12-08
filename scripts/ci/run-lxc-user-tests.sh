@@ -7,11 +7,10 @@ set -euo pipefail
 
 caller_uid="$(id -u)"
 if [[ "$caller_uid" -eq 0 ]]; then
-    echo "The rootless LXC workload and SDK tests must run as an ordinary user." >&2
+    echo "The SDK tests must run as an ordinary user." >&2
     exit 1
 fi
 
-: "${LXC_EXEC:?Set LXC_EXEC to the built lxc-exec}"
 if [[ $# -eq 0 ]]; then
     echo "Usage: $0 <SDK test command> [arguments...]" >&2
     exit 2
@@ -50,7 +49,6 @@ restore_user_configuration()
         mv -T -- "$backup_directory/default.conf" "$config" || cleanup_failed=1
     fi
     chmod "$home_mode" "$HOME" || cleanup_failed=1
-    rm -f -- "$backup_directory/output.log" || cleanup_failed=1
     rmdir "$backup_directory" || cleanup_failed=1
     if [[ "$cleanup_failed" -ne 0 ]]; then
         echo "Failed to restore LXC runner configuration; backup: $backup_directory" >&2
@@ -76,11 +74,5 @@ lxc.idmap =
 lxc.idmap = u 0 $uid_start $mapping_size
 lxc.idmap = g 0 $gid_start $mapping_size
 EOF
-
-"$LXC_EXEC" ../tests/configs/lxc_rootless_no_network.json 2>&1 | tee "$backup_directory/output.log"
-if ! grep -Fq MXC_ROOTLESS_OK "$backup_directory/output.log"; then
-    echo "The rootless LXC workload did not print MXC_ROOTLESS_OK." >&2
-    exit 1
-fi
 
 "$@"

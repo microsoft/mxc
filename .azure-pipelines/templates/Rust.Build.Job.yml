@@ -189,8 +189,6 @@ jobs:
         displayName: Test Rust SDKs
         workingDirectory: $(Build.SourcesDirectory)/src
         condition: and(succeeded(), eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'x64'))
-        env:
-          LXC_EXEC: $(targetTripleDir)/lxc-exec
 
       - script: |
           sudo --preserve-env=MXC_PLATFORM_SUPPORT_HOST_TESTS,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \

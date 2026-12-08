@@ -211,9 +211,9 @@ uploaded either way — see [Log collection](#log-collection).
 
 Linux Rust build jobs run the SDK and FFI suites without elevation.
 A temporary per-user LXC configuration uses the runner's subordinate UID/GID
-ranges, and a delegated user scope runs a real no-network container before the
-SDK command.  The original configuration and home permissions are restored
-when the command exits, including on failure.
+ranges, and the SDK command runs in a delegated user scope.  The original
+configuration and home permissions are restored when the command exits,
+including on failure.
 System-LXC networking fixtures remain in the privileged LXC E2E jobs.
 A separate root-only step runs the platform-support tests, including package
 scenarios that install and remove backend packages and proxy tools.

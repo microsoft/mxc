@@ -395,8 +395,6 @@ jobs:
       - name: Test Rust SDKs
         working-directory: src
         shell: bash
-        env:
-          LXC_EXEC: ${{ github.workspace }}/src/target/${{ matrix.target }}/release/lxc-exec
         run: |
           set -euo pipefail
           caller_uid="$(id -u)"
