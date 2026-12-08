@@ -192,9 +192,11 @@ are unchanged, but existing development callers need these changes:
 - Supply `W365A_GRAPH_TOKEN` for every provision, even with an explicit pool,
   and a non-nil `userObjectId` even for `Local`. Supply a non-nil explicit
   `poolId` or omit it for discovery.
+- Do not submit `Agentic`: its auxiliary authentication is unsupported.
+- Replace endpoint-override configuration with Graph discovery.
+  `W365A_CONTROLPLANE_URL` and `W365A_DP_SUFFIX` are ignored.
 
 Old and cross-machine IDs do not trigger environment fallback or rediscovery.
-These development-behavior changes require maintainer acceptance before merge.
 
 HTTP proxy configuration is not supported.
 
@@ -282,8 +284,12 @@ release response (200/202/204/404), without waiting for reset. Failed or
 uncertain release retains routing. If remote release succeeds but local
 deletion fails, the operation reports both outcomes and retains the ID for
 cleanup; it does not report complete deprovision success. After removal, later
-calls fail locally without service requests or rediscovery. Record presence
-never means the reservation is still usable.
+calls return `BackendError` with details code `routing_state_missing`, without
+service requests or rediscovery. Unlike the general lifecycle recovery pattern,
+retrying deprovision after losing its result cannot distinguish completed local
+retirement from missing routing for a live reservation. Service-operator
+reconciliation is required when the outcome is unknown. Record presence never
+means the reservation is still usable.
 
 ## Dev SDK lifecycle and execution
 
@@ -446,8 +452,12 @@ deletion failure, and fresh SDK-process provision/start/exec/stop/deprovision
 without endpoint variables. Fresh-process cleanup also covers CP-only 408/500
 recovery. Rejection-body scenarios cover truncation, size limits, malformed JSON
 and stalled responses without failover, retaining available cleanup IDs and
-throttle headers. Unix subprocess scenarios cover XDG fallback and trusted
-symlinked data-directory bases while rejecting links inside the protected store.
+throttle headers. Fixtures also cover malformed session IDs without failover,
+the routing-record size boundary before checkout, root checkout URLs and Graph
+HTTP status details. Unix scenarios cover directory-sync failures; subprocess
+scenarios cover XDG fallback, search-only ancestors and trusted symlinked bases.
+Windows subprocess scenarios cover a junction in the trusted data-directory
+base. Links inside the protected store remain rejected on both platforms.
 Each fixture uses an
 isolated private state root and synthetic credentials; it must never read a
 user's real routing store. It needs no live tenant. Separate .NET and Node

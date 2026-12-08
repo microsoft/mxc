@@ -10,11 +10,15 @@ use serde_json::{json, Value};
 fn run() -> Result<Value, MxcError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let root = std::env::var_os("MXC_W365_TEST_STATE_ROOT");
-    let user_data_fixture = cfg!(unix)
-        && args.len() == 3
+    let user_data_fixture = args.len() == 3
         && args[2] == "--user-data-fixture"
         && root.is_none()
-        && std::env::var_os("HOME").is_some_and(|home| std::path::Path::new(&home).is_absolute());
+        && std::env::var_os(if cfg!(windows) {
+            "LOCALAPPDATA"
+        } else {
+            "HOME"
+        })
+        .is_some_and(|base| std::path::Path::new(&base).is_absolute());
     if (args.len() != 2 && !user_data_fixture)
         || std::env::var_os("MXC_W365_TEST_PORT").is_none()
         || !(user_data_fixture

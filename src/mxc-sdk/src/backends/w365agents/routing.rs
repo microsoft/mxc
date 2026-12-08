@@ -23,6 +23,35 @@ struct Record {
     computer_url: Option<String>,
 }
 
+impl Record {
+    fn new(
+        identity: &Identity,
+        control_plane_url: &Url,
+        source: &str,
+        computer_url: Option<Url>,
+    ) -> Self {
+        Self {
+            version: 2,
+            pool_id: identity.pool_id.clone(),
+            session_id: identity.session_id.clone(),
+            control_plane_url: control_plane_url.as_str().to_owned(),
+            control_plane_source: source.to_owned(),
+            computer_url: computer_url.map(String::from),
+        }
+    }
+
+    fn serialize(&self) -> Result<Vec<u8>, MxcError> {
+        let bytes = serde_json::to_vec(self).map_err(|e| error("routing_state_write", e))?;
+        if bytes.len() as u64 > MAX_RECORD {
+            return Err(error(
+                "routing_state_write",
+                "record exceeds the size limit",
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
 pub(super) fn error(code: &str, message: impl std::fmt::Display) -> MxcError {
     MxcError::backend_error(format!("W365 routing: {message}"))
         .with_details(serde_json::json!({"code": code}))
@@ -32,7 +61,16 @@ pub(super) fn validate_url(value: &str) -> Result<Url, MxcError> {
     let url = Url::parse(value).map_err(|_| error("invalid_routing_url", "invalid service URL"))?;
     let raw_path = value
         .strip_prefix("https://")
-        .and_then(|authority| authority.find('/').map(|index| &authority[index..]))
+        .map(|authority| {
+            let suffix = authority
+                .find(['/', '?', '#'])
+                .map_or("/", |index| &authority[index..]);
+            if suffix.starts_with('/') {
+                suffix
+            } else {
+                "/"
+            }
+        })
         .and_then(|path| path.split(['?', '#']).next());
     if !value.starts_with("https://")
         || !value.is_ascii()
@@ -189,14 +227,7 @@ pub(super) fn save(
     source: &str,
     computer_url: Option<Url>,
 ) -> Result<(), MxcError> {
-    let record = Record {
-        version: 2,
-        pool_id: identity.pool_id.clone(),
-        session_id: identity.session_id.clone(),
-        control_plane_url: control_plane_url.as_str().to_owned(),
-        control_plane_source: source.to_owned(),
-        computer_url: computer_url.map(String::from),
-    };
+    let record = Record::new(identity, control_plane_url, source, computer_url);
     validate_record(&record, identity)?;
     let directory = storage::Directory::session(identity)?;
     let _lock = directory.lock(true)?;
@@ -215,13 +246,7 @@ pub(super) fn save(
             return Ok(());
         }
     }
-    let bytes = serde_json::to_vec(&record).map_err(|e| error("routing_state_write", e))?;
-    if bytes.len() as u64 > MAX_RECORD {
-        return Err(error(
-            "routing_state_write",
-            "record exceeds the size limit",
-        ));
-    }
+    let bytes = record.serialize()?;
     let name = format!("connection.{}.tmp", uuid::Uuid::new_v4());
     let result = (|| {
         let mut file = directory.create(&name)?;
@@ -247,6 +272,21 @@ pub(super) fn save(
         }
         primary
     })
+}
+
+pub(super) fn preflight_record(
+    pool_id: &str,
+    control_plane_url: &Url,
+    source: &str,
+) -> Result<(), MxcError> {
+    let identity = Identity {
+        pool_id: pool_id.to_owned(),
+        // The service returns a GUID, so its value cannot change the serialized size.
+        session_id: uuid::Uuid::from_u128(1).to_string(),
+    };
+    let record = Record::new(&identity, control_plane_url, source, None);
+    validate_record(&record, &identity)?;
+    record.serialize().map(|_| ())
 }
 
 pub(super) fn client(identity: &Identity, data_plane: bool) -> Result<Client, MxcError> {

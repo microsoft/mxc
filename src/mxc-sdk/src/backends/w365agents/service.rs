@@ -231,6 +231,7 @@ impl Client {
     ) -> Result<ProvisionResult<CheckoutMetadata>, MxcError> {
         let pool = pool_id.to_ascii_lowercase();
         let mut url = super::routing::control_plane_url(self.url.as_str())?;
+        super::routing::preflight_record(&pool, &self.url, source)?;
         if !url
             .query_pairs()
             .any(|(name, _)| name.eq_ignore_ascii_case("api-version"))
@@ -295,23 +296,23 @@ impl Client {
             .read_to_string(&mut response_body);
         // A complete JSON prefix may retain a cleanup ID even when framing fails.
         let value = serde_json::from_str::<Value>(&response_body);
-        let response_error = if received.is_err() {
-            Some("checkout_response")
-        } else if value.is_err() && !response_body.trim().is_empty() {
-            Some("unparsable_response")
-        } else {
-            None
-        };
-        let identity = value
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("sessionId"))
+        let session_id = value.as_ref().ok().and_then(|value| value.get("sessionId"));
+        let identity = session_id
             .and_then(Value::as_str)
             .filter(|id| guid(id))
             .map(|id| Identity {
                 pool_id: pool.clone(),
                 session_id: id.to_ascii_lowercase(),
             });
+        let response_error = if received.is_err() {
+            Some("checkout_response")
+        } else if value.is_err() && !response_body.trim().is_empty() {
+            Some("unparsable_response")
+        } else if session_id.is_some() && identity.is_none() {
+            Some("malformed_session_id")
+        } else {
+            None
+        };
         if !(200..300).contains(&status) {
             let code = match status {
                 401 | 403 => "auth_denied",

@@ -21,10 +21,7 @@ fn root_path() -> Result<PathBuf, MxcError> {
         if !path.is_absolute() {
             return Err(error("routing_state_root", "fixture root must be absolute"));
         }
-        #[cfg(unix)]
-        let path = path
-            .canonicalize()
-            .map_err(|e| error("routing_state_root", e))?;
+        let path = resolve_base(&path)?;
         return Ok(path.join("Microsoft").join("MXC").join("w365"));
     }
     #[cfg(windows)]
@@ -45,12 +42,10 @@ fn root_path() -> Result<PathBuf, MxcError> {
             "cannot resolve an absolute per-user data directory",
         )
     })?;
-    #[cfg(unix)]
     let base = resolve_base(&base)?;
     Ok(base.join("Microsoft").join("MXC").join("w365"))
 }
 
-#[cfg(unix)]
 fn resolve_base(base: &std::path::Path) -> Result<PathBuf, MxcError> {
     for ancestor in base.ancestors() {
         match ancestor.canonicalize() {

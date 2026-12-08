@@ -406,6 +406,7 @@ impl Environment {
                 "MXC_W365_TEST_STATE_ROOT",
                 "MXC_W365_TEST_STATE_WRITE_FAIL",
                 "MXC_W365_TEST_STATE_DELETE_FAIL",
+                "MXC_W365_TEST_STATE_SYNC_FAIL",
                 "MXC_W365_TEST_SELECTION_BUDGET_MS",
                 "MXC_W365_TEST_CA",
                 "MXC_W365_TEST_PORT",
@@ -441,6 +442,7 @@ impl Environment {
         std::env::remove_var("MXC_W365_TEST_EXEC_ELAPSED_MS");
         std::env::remove_var("MXC_W365_TEST_STATE_WRITE_FAIL");
         std::env::remove_var("MXC_W365_TEST_STATE_DELETE_FAIL");
+        std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
         std::env::remove_var("MXC_W365_TEST_SELECTION_BUDGET_MS");
         environment
     }
@@ -609,7 +611,7 @@ impl Fixture {
                         Err(_) => break,
                         Ok(n) => data.extend_from_slice(&buf[..n]),
                     }
-                    assert!(data.len() < 16384);
+                    assert!(data.len() < 32 * 1024);
                 }
                 if data.is_empty() {
                     continue;
@@ -1543,7 +1545,11 @@ fn lifecycle_contract_and_recovery_fixture() {
         ),
     ] {
         fixture.graph_reply(status, body);
-        assert!(invoke(&automatic, true).is_err());
+        let details = invoke(&automatic, true).unwrap_err().details.unwrap();
+        if status != 200 {
+            assert_eq!(details["code"], "graph_http");
+            assert_eq!(details["httpStatus"], status);
+        }
         assert_eq!(
             fixture.count(),
             before,
@@ -1583,7 +1589,11 @@ fn lifecycle_contract_and_recovery_fixture() {
     ] {
         let graphs = fixture.graph_requests.lock().unwrap().len();
         fixture.graph_reply(status, body);
-        assert!(invoke(&provision(), true).is_err());
+        let details = invoke(&provision(), true).unwrap_err().details.unwrap();
+        if status != 200 {
+            assert_eq!(details["code"], "graph_http");
+            assert_eq!(details["httpStatus"], status);
+        }
         assert_eq!(fixture.graph_requests.lock().unwrap().len(), graphs + 1);
         assert_eq!(
             fixture.count(),

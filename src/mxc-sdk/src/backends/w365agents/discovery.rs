@@ -108,10 +108,12 @@ fn get(client: &service::Client, url: &Url, deadline: Instant) -> Result<Value, 
         .call()
         .map_err(|_| routing::error("graph_transport", "Graph request failed"))?;
     if response.status().as_u16() != 200 {
-        return Err(routing::error(
-            "graph_http",
-            format!("Graph returned HTTP {}", response.status().as_u16()),
-        ));
+        let status = response.status().as_u16();
+        let mut error = routing::error("graph_http", format!("Graph returned HTTP {status}"));
+        if let Some(details) = error.details.as_mut() {
+            details["httpStatus"] = serde_json::json!(status);
+        }
+        return Err(error);
     }
     let body = response
         .body_mut()

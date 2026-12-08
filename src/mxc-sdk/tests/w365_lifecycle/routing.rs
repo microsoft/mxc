@@ -90,25 +90,48 @@ pub(super) fn fresh_sdk_process() {
             .success());
         assert!(!env.record(A).exists());
     }
-    #[cfg(unix)]
-    unix_data_directories(&helper, &fixture);
+    user_data_directories(&helper, &fixture);
 }
 
-#[cfg(unix)]
-fn unix_data_directories(helper: &std::path::Path, fixture: &Fixture) {
-    use std::os::unix::fs::symlink;
+fn directory_link(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
 
+fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
     let temporary = tempfile::tempdir().unwrap();
     let home = temporary.path().join("home");
     let home_link = temporary.path().join("home-link");
     std::fs::create_dir(&home).unwrap();
-    symlink(&home, &home_link).unwrap();
+    directory_link(&home, &home_link);
+    #[cfg(unix)]
+    let restricted = {
+        use std::os::unix::fs::PermissionsExt;
+        let ancestor = temporary.path().join("search-only");
+        std::fs::create_dir_all(ancestor.join("home")).unwrap();
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o300)).unwrap();
+        ancestor
+    };
     #[cfg(target_os = "linux")]
     let scenarios = {
         let data = temporary.path().join("data");
         let data_link = temporary.path().join("data-link");
         std::fs::create_dir(&data).unwrap();
-        symlink(&data, &data_link).unwrap();
+        directory_link(&data, &data_link);
         vec![
             (home.clone(), Some("".into()), home.join(".local/share")),
             (
@@ -122,14 +145,28 @@ fn unix_data_directories(helper: &std::path::Path, fixture: &Fixture) {
                 Some(data_link.join("missing/data")),
                 data.join("missing/data"),
             ),
+            (
+                restricted.join("home"),
+                None,
+                restricted.join("home/.local/share"),
+            ),
         ]
     };
     #[cfg(target_os = "macos")]
-    let scenarios = vec![(
-        home_link,
-        None::<std::path::PathBuf>,
-        home.join("Library/Application Support"),
-    )];
+    let scenarios = vec![
+        (
+            home_link,
+            None::<std::path::PathBuf>,
+            home.join("Library/Application Support"),
+        ),
+        (
+            restricted.join("home"),
+            None,
+            restricted.join("home/Library/Application Support"),
+        ),
+    ];
+    #[cfg(windows)]
+    let scenarios = vec![(home_link, None::<std::path::PathBuf>, home)];
     for (home, xdg, base) in scenarios {
         let run = |phase: &str| {
             let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -147,6 +184,8 @@ fn unix_data_directories(helper: &std::path::Path, fixture: &Fixture) {
                 .env_remove("MXC_W365_TEST_STATE_ROOT")
                 .env("HOME", &home)
                 .stdin(std::process::Stdio::null());
+            #[cfg(windows)]
+            command.env("LOCALAPPDATA", &home);
             match &xdg {
                 Some(path) => command.env("XDG_DATA_HOME", path),
                 None => command.env_remove("XDG_DATA_HOME"),
@@ -163,7 +202,7 @@ fn unix_data_directories(helper: &std::path::Path, fixture: &Fixture) {
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
-        let root = base.join("Microsoft/MXC/w365");
+        let root = base.join("Microsoft").join("MXC").join("w365");
         let record = root.join(POOL).join(A).join("connection.json");
         assert!(record.is_file(), "production data-directory selection");
         fixture.reply(200, r#"{"status":"Ready"}"#);
@@ -171,7 +210,7 @@ fn unix_data_directories(helper: &std::path::Path, fixture: &Fixture) {
 
         let saved = root.with_extension("saved");
         std::fs::rename(&root, &saved).unwrap();
-        symlink(&saved, &root).unwrap();
+        directory_link(&saved, &root);
         let before = fixture.count();
         assert!(!run("start").status.success());
         assert_eq!(
@@ -179,12 +218,20 @@ fn unix_data_directories(helper: &std::path::Path, fixture: &Fixture) {
             before,
             "private-store links must not route"
         );
+        #[cfg(unix)]
         std::fs::remove_file(&root).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&root).unwrap();
         std::fs::rename(&saved, &root).unwrap();
 
         fixture.reply(204, "");
         assert!(run("deprovision").status.success());
         assert!(!record.exists());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
 
@@ -202,6 +249,34 @@ fn delayed(status: u16, body: Value, milliseconds: u64) -> FixtureReply {
 #[test]
 fn selection_deadline_fixture() {
     let _lock = ENV.lock().unwrap();
+    for session in [
+        json!("invalid"),
+        json!(null),
+        json!(17),
+        json!(format!("{{{A}}}")),
+    ] {
+        let env = Environment::new();
+        let fixture = Fixture::new();
+        fixture.configure(&env);
+        let mut automatic = provision();
+        automatic["w365Agents"]["provision"]
+            .as_object_mut()
+            .unwrap()
+            .remove("poolId");
+        fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
+        fixture.reply(403, &json!({"sessionId":session}).to_string());
+        let details = invoke(&automatic, true).unwrap_err().details.unwrap();
+        assert_eq!(details["httpStatus"], 403);
+        assert_eq!(details["possiblySucceeded"], true);
+        assert_eq!(details["responseError"], "malformed_session_id");
+        assert!(details.get("sandboxId").is_none());
+        assert_eq!(
+            fixture.count(),
+            1,
+            "malformed identities must stop allocation"
+        );
+        assert_eq!(fixture.graph_requests.lock().unwrap().len(), 2);
+    }
     for (body, extra_length) in [
         (r#"{"sessionId":"#.to_owned(), 100),
         ("not-json".to_owned(), 0),
@@ -457,6 +532,38 @@ fn routing_retirement_fixture() {
     fixture.reply(404, "");
     invoke(&request("deprovision", A), true).unwrap();
     assert!(!env.record(A).exists());
+    #[cfg(unix)]
+    {
+        env.seed(A);
+        env.set("MXC_W365_TEST_STATE_SYNC_FAIL", "1");
+        fixture.reply(204, "");
+        let details = invoke(&request("deprovision", A), true)
+            .unwrap_err()
+            .details
+            .unwrap();
+        assert_eq!(details["code"], "routing_state_delete");
+        assert_eq!(details["remoteReleaseSucceeded"], true);
+        assert!(
+            !env.record(A).exists(),
+            "unlink completed before the sync failure"
+        );
+        let fresh = tempfile::tempdir().unwrap();
+        env.set("MXC_W365_TEST_STATE_ROOT", fresh.path().to_str().unwrap());
+        let before = fixture.count();
+        let details = invoke(&provision(), true).unwrap_err().details.unwrap();
+        assert_eq!(details["code"], "routing_state_io");
+        assert!(fresh.path().join("Microsoft").is_dir());
+        assert!(
+            !fresh.path().join("Microsoft/MXC").exists(),
+            "sync the parent before creating the next directory"
+        );
+        assert_eq!(
+            fixture.count(),
+            before,
+            "failed directory persistence must prevent checkout"
+        );
+        std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
+    }
 }
 
 #[test]
@@ -465,9 +572,14 @@ fn service_url_fixture() {
     let env = Environment::new();
     let fixture = Fixture::new();
     fixture.configure(&env);
-    for query in ["api-version=3.0", "route=blue%2Fgreen&api-version=3.0"] {
+    for (path, query) in [
+        ("/prefix/checkout", "api-version=3.0"),
+        ("/prefix/checkout", "route=blue%2Fgreen&api-version=3.0"),
+        ("", "api-version=3.0"),
+        ("", "route=blue/green&api-version=3.0"),
+    ] {
         std::fs::remove_file(env.record(A)).unwrap();
-        let cp = format!("https://localhost/prefix/checkout?{query}");
+        let cp = format!("https://localhost{path}?{query}");
         let dp =
             format!("https://localhost/prefix/computers/{A}?route=blue%2Fgreen&api-version=1.1");
         fixture.graph_reply(
@@ -479,17 +591,58 @@ fn service_url_fixture() {
             &json!({"sessionId":A,"status":"Succeeded","computerUrl":dp}).to_string(),
         );
         invoke(&provision(), true).unwrap();
-        assert!(fixture
-            .request(fixture.count() - 1)
-            .starts_with(&format!("POST /prefix/checkout?{query} ")));
+        assert!(fixture.request(fixture.count() - 1).starts_with(&format!(
+            "POST {}?{query} ",
+            if path.is_empty() { "/" } else { path }
+        )));
         let record: Value = serde_json::from_slice(&std::fs::read(env.record(A)).unwrap()).unwrap();
-        assert_eq!(record["controlPlaneUrl"], cp);
+        assert_eq!(
+            record["controlPlaneUrl"],
+            format!(
+                "https://localhost{}?{query}",
+                if path.is_empty() { "/" } else { path }
+            )
+        );
         assert_eq!(record["computerUrl"], dp);
         fixture.reply(200, r#"{"status":"Ready"}"#);
         invoke(&request("start", A), true).unwrap();
         assert!(fixture.request(fixture.count() - 1).starts_with(&format!(
             "GET /prefix/computers/{A}/status?route=blue%2Fgreen&api-version=1.1 "
         )));
+    }
+    let prefix = "https://localhost/checkout?route=";
+    let recovery = json!({
+        "version":2, "poolId":POOL, "sessionId":A, "controlPlaneUrl":prefix,
+        "controlPlaneSource":"graph", "computerUrl":null,
+    });
+    let padding = 16 * 1024 - serde_json::to_vec(&recovery).unwrap().len();
+    for excess in [0, 1] {
+        std::fs::remove_file(env.record(A)).unwrap();
+        let url = format!("{prefix}{}", "x".repeat(padding + excess));
+        fixture.graph_reply(
+            200,
+            json!({"id":POOL,"poolUrl":url,"sessionUsage":{"availableSessionsCount":1}}),
+        );
+        let before = fixture.count();
+        if excess == 0 {
+            fixture.reply(200, &json!({"sessionId":A,"status":"Created"}).to_string());
+        }
+        let details = invoke(&provision(), true).unwrap_err().details.unwrap();
+        if excess == 0 {
+            assert_eq!(details["code"], "provision_failed");
+            assert_eq!(details["sandboxId"], format!("w365:{POOL}:{A}"));
+            assert_eq!(std::fs::metadata(env.record(A)).unwrap().len(), 16 * 1024);
+            assert_eq!(fixture.count(), before + 1);
+        } else {
+            assert_eq!(details["code"], "routing_state_write");
+            assert!(!env.record(A).exists());
+            assert_eq!(
+                fixture.count(),
+                before,
+                "oversized recovery must fail before checkout"
+            );
+        }
+        env.seed(A);
     }
     let before = fixture.count();
     for query in [

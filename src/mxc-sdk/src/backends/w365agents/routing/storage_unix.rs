@@ -6,7 +6,7 @@ use std::ffi::CString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path};
 
 pub(crate) struct Directory(File);
@@ -35,7 +35,18 @@ impl Directory {
 
     fn open(path: &Path, trailing: usize) -> Result<Self, MxcError> {
         let components: Vec<_> = path.components().collect();
-        let mut directory = Self(File::open("/").map_err(io_error)?);
+        #[cfg(target_os = "linux")]
+        let search = libc::O_PATH;
+        #[cfg(not(target_os = "linux"))]
+        let search = libc::O_SEARCH;
+        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut directory = Self(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(search | flags)
+                .open("/")
+                .map_err(io_error)?,
+        );
         for (index, component) in components.iter().enumerate().skip(1) {
             let Component::Normal(component) = component else {
                 return Err(error(
@@ -52,11 +63,15 @@ impl Directory {
             {
                 return Err(io_error(std::io::Error::last_os_error()));
             }
+            if created == 0 {
+                directory.sync()?;
+            }
+            let private = index >= components.len() - trailing - 1;
             let fd = unsafe {
                 libc::openat(
                     directory.0.as_raw_fd(),
                     component.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    flags | if private { libc::O_RDONLY } else { search },
                 )
             };
             if fd < 0 {
@@ -64,7 +79,7 @@ impl Directory {
             }
             directory = Self(unsafe { File::from_raw_fd(fd) });
             let metadata = directory.0.metadata().map_err(io_error)?;
-            if index >= components.len() - trailing - 1
+            if private
                 && (metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0)
             {
                 return Err(error(
@@ -74,6 +89,27 @@ impl Directory {
             }
         }
         Ok(directory)
+    }
+
+    fn sync(&self) -> Result<(), MxcError> {
+        #[cfg(feature = "test-support")]
+        if std::env::var("MXC_W365_TEST_STATE_SYNC_FAIL").as_deref() == Ok("1") {
+            return Err(error("routing_state_io", "fixture directory sync failure"));
+        }
+        // Search-only descriptors cannot be synced; reopen the held directory, not its path.
+        let fd = unsafe {
+            libc::openat(
+                self.0.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
+        unsafe { File::from_raw_fd(fd) }
+            .sync_all()
+            .map_err(io_error)
     }
 
     fn file(&self, value: &str, flags: i32) -> Result<Option<File>, MxcError> {
@@ -145,7 +181,7 @@ impl Directory {
         if result != 0 {
             return Err(io_error(std::io::Error::last_os_error()));
         }
-        self.0.sync_all().map_err(io_error)
+        self.sync()
     }
 
     pub(crate) fn remove(&self, value: &str) -> Result<(), MxcError> {
@@ -156,6 +192,6 @@ impl Directory {
                 return Err(io_error(e));
             }
         }
-        Ok(())
+        self.sync()
     }
 }
