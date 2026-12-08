@@ -925,10 +925,11 @@ pub enum WaitResult {
 
 ## `mxc_sdk::v1::configs::CaptureDenials`
 
-ProcessContainer denial-capture settings. A retained ETL (`retain_etl`) 7 or
-more days old may be deleted when any later ProcessContainer capture starts,
-including one with `retain_etl` set to `false`. Move a trace elsewhere to keep
-it longer.
+ProcessContainer denial-capture settings. With `output_path` set, MXC moves a
+retained ETL (`retain_etl`) next to the report and doesn't delete it there. A
+retained ETL left in MXC's retained-trace folder 7 or more days old may be
+deleted when any later ProcessContainer capture starts, including one with
+`retain_etl` set to `false`. Move a trace elsewhere to keep it longer.
 
 ```rust
 pub struct CaptureDenials {

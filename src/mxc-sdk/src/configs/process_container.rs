@@ -33,9 +33,11 @@ pub struct CaptureDenials {
     /// directory must already exist.
     pub output_path: Option<String>,
     /// Preserve the sealed ETL trace and report its path in output metadata.
-    /// A retained trace 7 or more days old may be deleted when any later
-    /// ProcessContainer capture starts, including one with `retain_etl` set to
-    /// `false`; move it elsewhere to keep it longer.
+    /// With `output_path` set, MXC moves the trace next to the report and
+    /// doesn't delete it there. A trace left in MXC's retained-trace folder 7 or
+    /// more days old may be deleted when any later ProcessContainer capture
+    /// starts, including one with `retain_etl` set to `false`; move it elsewhere
+    /// to keep it longer.
     pub retain_etl: bool,
 }
 

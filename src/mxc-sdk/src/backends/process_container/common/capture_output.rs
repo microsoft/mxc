@@ -3,7 +3,8 @@
 
 //! Native `processContainer.captureDenials` output. Generic path and error
 //! helpers live in [`crate::learning_mode_core::capture_output`]; retained ETLs
-//! use the runner's protected managed-capture store.
+//! use the runner's protected managed-capture store until they move next to a
+//! caller-selected report.
 
 use std::path::Path;
 

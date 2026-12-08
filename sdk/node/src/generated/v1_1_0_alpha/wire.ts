@@ -25,7 +25,7 @@ export interface CaptureDenials {
    */
   outputPath?: string;
   /**
-   * Whether to retain the sealed ETL trace after analysis. Retained traces can contain sensitive resource paths and identifiers. When any later capture starts, MXC may delete retained traces that are 7 or more days old; move a trace elsewhere to keep it longer.
+   * Whether to retain the sealed ETL trace after analysis. Retained traces can contain sensitive resource paths and identifiers. With `outputPath` set, MXC moves the trace next to the report and doesn't delete it there. When any later capture starts, MXC may delete traces in its retained-trace folder that are 7 or more days old; move a trace elsewhere to keep it longer.
    */
   retainEtl?: boolean;
 }

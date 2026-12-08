@@ -643,10 +643,12 @@ export interface ProbeOutput {
 
 ## `@microsoft/mxc-sdk/v1::ProcessContainerConfig`
 
-ProcessContainer configuration for the Windows process-level backend. A
-retained ETL (`captureDenials.retainEtl`) 7 or more days old may be deleted when
-any later ProcessContainer capture starts, including one without `retainEtl`.
-Move a trace elsewhere to keep it longer.
+ProcessContainer configuration for the Windows process-level backend. With
+`captureDenials.outputPath` set, MXC moves a retained ETL
+(`captureDenials.retainEtl`) next to the report and doesn't delete it there. A
+retained ETL left in MXC's retained-trace folder 7 or more days old may be
+deleted when any later ProcessContainer capture starts, including one without
+`retainEtl`. Move a trace elsewhere to keep it longer.
 
 ```typescript
 export interface ProcessContainerConfig {

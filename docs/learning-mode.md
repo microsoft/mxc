@@ -591,17 +591,25 @@ for diagnostics after a terminal wait. Native retention begins under
 per-run directory under `capture-denials\retained` only after sealing
 succeeds.
 
+When `outputPath` is also set, MXC then moves the trace next to the report,
+named after it: `denials.<run-id>.json` gets `denials.<run-id>.trace.etl`. Only
+you and SYSTEM can open it, and deleting it is up to you. If MXC can't move the
+trace, for example because the report's volume doesn't support Windows
+permissions, it reports a warning and leaves the trace under
+`capture-denials\retained`, where `etlPath` points.
+
 Abandoning or disposing a process without a terminal wait deletes or discards
 the internal trace because no caller can observe its structured path. When
 retention succeeds, the structured pointer and in-process metadata include its
 absolute `etlPath`:
 
 ```json
-{"type":"captureDenials","outputPath":"C:\\logs\\denials.4321_0123456789abcdef0123456789abcdef.json","exitCode":0,"totalDenials":2,"deniedResourcesTruncated":false,"etlPath":"C:\\Users\\runneradmin\\AppData\\Local\\Microsoft\\MXC\\capture-denials\\retained\\4321_0123456789abcdef0123456789abcdef\\capture.etl"}
+{"type":"captureDenials","outputPath":"C:\\logs\\denials.4321_0123456789abcdef0123456789abcdef.json","exitCode":0,"totalDenials":2,"deniedResourcesTruncated":false,"etlPath":"C:\\logs\\denials.4321_0123456789abcdef0123456789abcdef.trace.etl"}
 ```
 
-If native post-seal analysis fails while retention is enabled, MXC preserves
-the ETL and exposes its path through `captureDenialsError`.
+If native post-seal analysis fails while retention is enabled, MXC keeps the
+ETL under `capture-denials\retained` and exposes its path through
+`captureDenialsError`.
 ETL traces can contain sensitive resource paths and identifiers, and they use
 disk space. When any ProcessContainer capture starts, including one without
 `retainEtl`, MXC tries to delete each `capture.etl` that is 7 or more days old
@@ -609,7 +617,8 @@ from the run folders it created for the current user under
 `capture-denials\retained`. Run folders and any other
 files in them are left in place. To keep a trace longer, move it to a
 different location. Cleanup is best effort: if MXC can't delete a trace, it
-prints a warning and the capture continues. A trace reported through
-`captureDenialsError` that wasn't moved into `retained` isn't deleted
-automatically. You can also delete a trace and its per-run directory sooner when
-you no longer need it.
+prints a warning and the capture continues. A trace next to the report, or one
+reported through `captureDenialsError` that wasn't moved into `retained`, isn't
+deleted automatically. You can delete a trace sooner when you no longer need it,
+along with its per-run directory under `retained`, but not the folder that holds
+your report.

@@ -386,8 +386,14 @@ fn processcontainer_capture_denials_timeout_retention() {
         .and_then(|value| value.as_str())
         .expect("timeout pointer must carry the retained etlPath");
 
+    let emitted = std::path::Path::new(emitted_path);
+    assert_eq!(
+        std::path::Path::new(etl_path),
+        emitted.with_extension("trace.etl"),
+        "the retained timeout ETL should sit next to the report"
+    );
     assert!(
-        std::path::Path::new(emitted_path).is_file(),
+        emitted.is_file(),
         "timeout denial output should exist: {emitted_path}"
     );
     assert!(
@@ -397,9 +403,6 @@ fn processcontainer_capture_denials_timeout_retention() {
 
     let _ = std::fs::remove_file(emitted_path);
     let _ = std::fs::remove_file(etl_path);
-    if let Some(directory) = std::path::Path::new(etl_path).parent() {
-        let _ = std::fs::remove_dir(directory);
-    }
 }
 
 // ---------------------------------------------------------------------------

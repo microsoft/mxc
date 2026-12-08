@@ -198,8 +198,10 @@ pub struct CaptureDenials {
     /// deletes the internal trace. If post-seal analysis fails, the failure and
     /// retained path are exposed through `captureDenialsError` output metadata.
     /// Retained traces can contain sensitive resource paths and identifiers.
-    /// When any later capture starts, MXC tries to delete retained traces that
-    /// are 7 or more days old; move a trace elsewhere to keep it longer.
+    /// With `outputPath` set, MXC moves the trace next to the report and
+    /// doesn't delete it there. When any later capture starts, MXC tries to
+    /// delete traces in its retained-trace folder that are 7 or more days old;
+    /// move a trace elsewhere to keep it longer.
     pub retain_etl: Option<bool>,
 }
 

@@ -102,6 +102,15 @@ pub enum ExistingOutputPolicy {
     Replace,
 }
 
+/// Who can open a new output file.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum OutputAccess {
+    /// Inherited from the destination folder on Windows; owner-only elsewhere.
+    Default,
+    /// Only the current user and Local SYSTEM, from the moment the file exists.
+    OwnerOnly,
+}
+
 /// Result of a successfully committed output relocation.
 ///
 /// Source cleanup happens after the destination is committed. Cleanup failures
@@ -159,12 +168,18 @@ pub fn write_paired_output_files(
         }
     }
 
-    let actionable_temp =
-        stage_output_file(operation, actionable_path, "actionable", write_actionable)?;
+    let actionable_temp = stage_output_file(
+        operation,
+        actionable_path,
+        "actionable",
+        OutputAccess::Default,
+        write_actionable,
+    )?;
     let verbose_logging_temp = stage_output_file(
         operation,
         verbose_logging_path,
         "verbose logging",
+        OutputAccess::Default,
         write_verbose_logging,
     )?;
 
@@ -312,14 +327,34 @@ pub fn relocate_paired_output_files(
 ///
 /// # Errors
 ///
-/// Returns an error when the source cannot be read or the destination cannot be
-/// committed without clobbering. Source-cleanup failures are returned as
-/// warnings in [`RelocationOutcome`] after destination commit.
+/// Returns an error when the source cannot be read, the destination cannot be
+/// committed without clobbering, or the committed destination is not the copy
+/// staged here; the source is kept in each case. Source-cleanup failures are
+/// returned as warnings in [`RelocationOutcome`] after destination commit.
 pub fn relocate_output_file(
     operation: &str,
     kind: &str,
     source_path: &Path,
     destination_path: &Path,
+    access: OutputAccess,
+) -> std::io::Result<RelocationOutcome> {
+    relocate_output_file_with(
+        operation,
+        kind,
+        source_path,
+        destination_path,
+        access,
+        promote_output_file,
+    )
+}
+
+fn relocate_output_file_with(
+    operation: &str,
+    kind: &str,
+    source_path: &Path,
+    destination_path: &Path,
+    access: OutputAccess,
+    promote: impl FnOnce(&str, tempfile::NamedTempFile, &Path, &str) -> std::io::Result<PromotedOutput>,
 ) -> std::io::Result<RelocationOutcome> {
     if source_path == destination_path {
         return Ok(RelocationOutcome::default());
@@ -328,12 +363,22 @@ pub fn relocate_output_file(
     let mut source = std::fs::File::open(source_path)?;
     let source_identity = PromotedOutput::from_file(source.try_clone()?)?;
     ensure_output_absent(operation, destination_path, kind)?;
-    let temp = stage_output_file(operation, destination_path, kind, |writer| {
+    let temp = stage_output_file(operation, destination_path, kind, access, |writer| {
         source.rewind()?;
         std::io::copy(&mut source, writer).map(|_| ())
     })?;
-    let promoted = promote_output_file(operation, temp, destination_path, kind)?;
-    drop((source, promoted));
+    let promoted = promote(operation, temp, destination_path, kind)?;
+    drop(source);
+    // The staged file is committed by path, so someone who can replace files in
+    // the destination folder could swap it first.
+    let committed = promoted.matches_path(destination_path).unwrap_or(false);
+    drop(promoted);
+    if !committed {
+        return Err(std::io::Error::other(format!(
+            "{operation} {kind} output file {} was replaced before it was committed",
+            destination_path.display()
+        )));
+    }
     let mut outcome = RelocationOutcome::default();
     if let Err(error) =
         remove_promoted_output_if_owned(source_path, source_identity, None).and_then(cleanup_result)
@@ -379,14 +424,32 @@ fn ensure_output_replaceable(operation: &str, path: &Path, kind: &str) -> std::i
     }
 }
 
+#[cfg(target_os = "windows")]
+fn new_temp_file(parent: &Path, access: OutputAccess) -> std::io::Result<tempfile::NamedTempFile> {
+    match access {
+        OutputAccess::Default => tempfile::NamedTempFile::new_in(parent),
+        OutputAccess::OwnerOnly => tempfile::Builder::new().make_in(
+            parent,
+            crate::mxc_common::filesystem_security::create_owner_only_file,
+        ),
+    }
+}
+
+/// tempfile already creates owner-only files outside Windows.
+#[cfg(not(target_os = "windows"))]
+fn new_temp_file(parent: &Path, _access: OutputAccess) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(parent)
+}
+
 fn stage_output_file(
     operation: &str,
     final_path: &Path,
     kind: &str,
+    access: OutputAccess,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
 ) -> std::io::Result<tempfile::NamedTempFile> {
     let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
-    let temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+    let temp = new_temp_file(parent, access).map_err(|error| {
         std::io::Error::other(format!(
             "{operation} failed to create temporary {kind} output file in {}: {error}",
             parent.display()
@@ -1064,5 +1127,59 @@ mod tests {
         assert!(error.to_string().contains("injected cleanup failure"));
         assert_eq!(std::fs::read(final_path).unwrap(), b"source");
         assert!(!quarantine_path.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owner_only_relocation_copies_a_protected_file_and_removes_the_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("capture.etl");
+        let destination = directory.path().join("denials.trace.etl");
+        std::fs::write(&source, b"trace").unwrap();
+
+        let outcome = relocate_output_file(
+            "test",
+            "trace",
+            &source,
+            &destination,
+            OutputAccess::OwnerOnly,
+        )
+        .unwrap();
+
+        assert!(outcome.cleanup_warnings().is_empty());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"trace");
+        assert!(crate::mxc_common::filesystem_security::has_owner_only_dacl(
+            &destination
+        ));
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn relocation_keeps_the_source_when_the_destination_is_replaced_after_promotion() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("capture.etl");
+        let destination = directory.path().join("denials.trace.etl");
+        let displaced = directory.path().join("displaced.etl");
+        std::fs::write(&source, b"trace").unwrap();
+
+        let error = relocate_output_file_with(
+            "test",
+            "trace",
+            &source,
+            &destination,
+            OutputAccess::OwnerOnly,
+            |operation, temp, path, kind| {
+                let promoted = promote_output_file(operation, temp, path, kind)?;
+                std::fs::rename(path, &displaced)?;
+                std::fs::write(path, b"trace")?;
+                Ok(promoted)
+            },
+        )
+        .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("was replaced before it was committed"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"trace");
     }
 }

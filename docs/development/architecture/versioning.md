@@ -472,6 +472,23 @@ behind the built-in proxy reaches Windows loopback only with
 This approved behavior change applies within V1 and does not require a new
 versioned API surface.
 
+### Behavior change: ProcessContainer retained ETL next to `outputPath`
+
+When a ProcessContainer `captureDenials` request sets both `retainEtl` and
+`outputPath`, MXC moves the sealed trace next to the JSON report, named after
+it (`denials.<run-id>.json` gets `denials.<run-id>.trace.etl`). Before, it
+stayed under `%LOCALAPPDATA%\Microsoft\MXC\capture-denials\retained`. `etlPath`
+reports the new location, only the current user and SYSTEM can open the file,
+and MXC doesn't delete it. The parent of `etlPath` is now the caller's report
+folder, so callers that deleted the trace's per-run parent folder must delete
+only the file. If MXC can't move the trace, it reports a warning and
+leaves the trace in the retained-trace folder, where `etlPath` points, so a
+request that succeeded before still succeeds. Requests without `outputPath` are
+unchanged. See [Learning-mode capabilities](../../learning-mode.md).
+
+This behavior change applies within V1, including the V1 SDKs, and does not
+require a new versioned API surface.
+
 ### Shipped vs Experimental
 
 Development features use their intended permanent top-level locations in the

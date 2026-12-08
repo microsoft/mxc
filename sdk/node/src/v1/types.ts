@@ -180,9 +180,10 @@ export interface ProcessContainerConfig {
     /** Optional destination for the generated denial report. */
     outputPath?: string;
     /**
-     * Preserve the captured ETL trace after analysis. A retained trace 7 or more days old may be
-     * deleted when any later ProcessContainer capture starts, including one without `retainEtl`;
-     * move it elsewhere to keep it longer.
+     * Preserve the captured ETL trace after analysis. With `outputPath` set, MXC moves the trace
+     * next to the report and doesn't delete it there. A trace left in MXC's retained-trace folder
+     * 7 or more days old may be deleted when any later ProcessContainer capture starts, including
+     * one without `retainEtl`; move it elsewhere to keep it longer.
      */
     retainEtl?: boolean;
   };

@@ -12,7 +12,8 @@ use std::ptr::{self, NonNull};
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    LocalFree, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -25,15 +26,15 @@ use windows::Win32::Security::{
     GetTokenInformation, IsValidSid, TokenOwner, TokenUser, ACCESS_ALLOWED_ACE, ACE_FLAGS,
     ACE_HEADER, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
     OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-    TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SE_DACL_PROTECTED, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, CREATE_NEW,
+    FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
-    SYNCHRONIZE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    READ_CONTROL, SYNCHRONIZE,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -232,21 +233,24 @@ impl Drop for OwnedSecurityDescriptor {
 
 fn owner_only_security_descriptor(
     path: &Path,
+    inheritable: bool,
 ) -> Result<OwnedSecurityDescriptor, FilesystemSecurityError> {
     let user = current_user_sid()?;
-    owner_only_security_descriptor_for_user(user.as_psid(), path)
+    owner_only_security_descriptor_for_user(user.as_psid(), path, inheritable)
 }
 
 fn owner_only_security_descriptor_for_user(
     user: PSID,
     path: &Path,
+    inheritable: bool,
 ) -> Result<OwnedSecurityDescriptor, FilesystemSecurityError> {
     let system = OwnedSid::parse("S-1-5-18")?;
+    let flags = if inheritable { "OICI" } else { "" };
     let sddl = if unsafe { EqualSid(user, system.as_psid()).is_ok() } {
-        "D:P(A;OICI;FA;;;SY)".to_owned()
+        format!("D:P(A;{flags};FA;;;SY)")
     } else {
         let user = sid_string(user, path)?;
-        format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})")
+        format!("D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;{user})")
     };
     let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
@@ -316,10 +320,7 @@ const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
 
 fn owned_handle(handle: HANDLE, path: &Path) -> Result<OwnedHandle, FilesystemSecurityError> {
     if handle.is_invalid() {
-        return Err(message_error(
-            path,
-            "Windows returned an invalid directory handle",
-        ));
+        return Err(message_error(path, "Windows returned an invalid handle"));
     }
     Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
 }
@@ -420,9 +421,10 @@ fn validate_directory_handle(
     Ok(())
 }
 
-fn owner_only_directory_handle(
+fn owner_only_handle(
     handle: &OwnedHandle,
     path: &Path,
+    inheritable: bool,
 ) -> Result<bool, FilesystemSecurityError> {
     let mut owner = PSID(ptr::null_mut());
     let mut dacl: *mut ACL = ptr::null_mut();
@@ -442,7 +444,7 @@ fn owner_only_directory_handle(
     if result != ERROR_SUCCESS {
         return Err(win32_error(path, "GetSecurityInfo", result));
     }
-    let validation = validate_owner_only_acl(owner, dacl, descriptor, path);
+    let validation = validate_owner_only_acl(owner, dacl, descriptor, path, inheritable);
     unsafe {
         let _ = LocalFree(Some(HLOCAL(descriptor.0)));
     }
@@ -515,7 +517,7 @@ pub fn lock_owner_only_directory_path(
         handles.push(handle);
     }
 
-    let descriptor = owner_only_security_descriptor(base)?;
+    let descriptor = owner_only_security_descriptor(base, true)?;
     for (index, name) in components.iter().enumerate() {
         current.push(name);
         let handle = open_relative_directory(
@@ -526,7 +528,7 @@ pub fn lock_owner_only_directory_path(
             Some(&descriptor),
         )?;
         validate_directory_handle(&handle, &current)?;
-        if index >= private_from && !owner_only_directory_handle(&handle, &current)? {
+        if index >= private_from && !owner_only_handle(&handle, &current, true)? {
             return Err(message_error(
                 &current,
                 "owner or ACL is not the protected current-user and Local SYSTEM DACL",
@@ -544,6 +546,43 @@ fn current_token_owner_sid() -> Result<OwnedSid, FilesystemSecurityError> {
     token_sid(TokenOwner, "TokenOwner", |buffer| unsafe {
         (*(buffer.as_ptr() as *const TOKEN_OWNER)).Owner
     })
+}
+
+/// Creates a new file with the protected current-user and Local SYSTEM DACL
+/// applied at creation, so no other principal can open it before it holds
+/// data. Fails if `path` exists or its volume doesn't keep that DACL.
+pub fn create_owner_only_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let descriptor = owner_only_security_descriptor(path, false).map_err(std::io::Error::other)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0 .0,
+        bInheritHandle: false.into(),
+    };
+    let path_wide = wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            Some(&attributes),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|_| std::io::Error::last_os_error())?;
+    let handle = owned_handle(handle, path).map_err(std::io::Error::other)?;
+    let error = match owner_only_handle(&handle, path, false) {
+        Ok(true) => return Ok(std::fs::File::from(handle)),
+        Ok(false) => message_error(
+            path,
+            "owner or ACL is not the protected current-user and Local SYSTEM DACL",
+        ),
+        Err(error) => error,
+    };
+    drop(handle);
+    let _ = std::fs::remove_file(path);
+    Err(std::io::Error::other(error))
 }
 
 /// Whether `path` is owned by the current process's user or token owner.
@@ -683,6 +722,7 @@ fn validate_owner_only_acl(
     dacl: *mut ACL,
     descriptor: PSECURITY_DESCRIPTOR,
     path: &Path,
+    inheritable: bool,
 ) -> Result<bool, FilesystemSecurityError> {
     let user = current_user_sid()?;
     let token_owner = current_token_owner_sid().ok();
@@ -693,6 +733,7 @@ fn validate_owner_only_acl(
         path,
         user.as_psid(),
         token_owner.as_ref().map(OwnedSid::as_psid),
+        inheritable,
     )
 }
 
@@ -703,6 +744,7 @@ fn validate_owner_only_acl_for_user(
     path: &Path,
     user: PSID,
     token_owner: Option<PSID>,
+    inheritable: bool,
 ) -> Result<bool, FilesystemSecurityError> {
     let system = OwnedSid::parse("S-1-5-18")?;
     let same_identity = unsafe { EqualSid(user, system.as_psid()).is_ok() };
@@ -742,7 +784,11 @@ fn validate_owner_only_acl_for_user(
             return Ok(false);
         }
 
-        let expected_flags = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8;
+        let expected_flags = if inheritable {
+            (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8
+        } else {
+            0
+        };
         let mut user_grant = false;
         let mut system_grant = false;
         for index in 0..information.AceCount {
@@ -783,6 +829,13 @@ fn validate_owner_only_acl_for_user(
         }
         Ok(user_grant && system_grant)
     })()
+}
+
+/// Whether `path` has the protected current-user and Local SYSTEM DACL.
+#[cfg(test)]
+pub(crate) fn has_owner_only_dacl(path: &Path) -> bool {
+    let file = std::fs::File::open(path).expect("open for DACL check");
+    owner_only_handle(&OwnedHandle::from(file), path, false).expect("read DACL")
 }
 
 #[cfg(test)]
@@ -831,6 +884,18 @@ mod tests {
         assert!(owner_is_current_user(directory.path()).expect("read owner"));
         set_current_user_owner(directory.path()).expect("keep the user as owner");
         assert!(owner_is_current_user(directory.path()).expect("read owner"));
+    }
+
+    #[test]
+    fn create_owner_only_file_is_protected_and_never_overwrites() {
+        let directory = tempfile::tempdir().expect("create directory");
+        let path = directory.path().join("trace.etl");
+        drop(create_owner_only_file(&path).expect("create file"));
+
+        assert!(has_owner_only_dacl(&path));
+        assert_owner_acl(&path, false);
+        let error = create_owner_only_file(&path).expect_err("existing file");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     }
 
     fn assert_owner_acl(path: &Path, inherited: bool) {
