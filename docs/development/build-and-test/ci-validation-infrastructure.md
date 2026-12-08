@@ -868,7 +868,8 @@ SDDL can also be checked while they are alive. It covers
 learning-mode enforcement, explicit capture paths and warnings, expiry of
 week-old retained ETLs, retained ETLs moved next to the report with owner-only
 access, including after a timeout, the retained ETL left in MXC's store without
-`outputPath`, the `wxc-exec --audit` trace in its log folder, multiple
+`outputPath` or when a file already holds its name next to the report, the
+`wxc-exec --audit` trace in its log folder, multiple
 capabilities, environment/cwd/exit propagation, and timeout cleanup of a
 ready-signalled grandchild. It independently queries Learning Mode NETWORK
 source support. When the option-aware start export is present but NETWORK

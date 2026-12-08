@@ -907,6 +907,20 @@ if ($facts.nativeCaptureAvailable) {
         -not (Test-Path -LiteralPath $timeoutPointer[0].outputPath -PathType Leaf)) {
         throw 'Timed out capture did not keep its ETL next to the report.'
     }
+    $fallbackOutput = Join-Path $ScratchRoot 'retain-fallback'
+    $fallbackBlocker = New-Item -ItemType File -Path "$fallbackOutput.trace.etl" -Value 'keep' -Force
+    $fallbackCapture = New-PolicyRequest -Mode 'denial'
+    $fallbackCapture.processContainer.captureDenials = @{ outputPath = $fallbackOutput; retainEtl = $true }
+    $fallbackResult = Invoke-PolicyCase -Name 'retained-capture-keeps-etl-in-store-when-it-cannot-move' -Request $fallbackCapture -PassThru
+    $fallbackPointer = @($fallbackResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
+        ForEach-Object { $_ | ConvertFrom-Json })
+    if ($fallbackPointer.Count -ne 1 -or -not $fallbackPointer[0].etlPath -or -not $fallbackPointer[0].etlPath.StartsWith("$retainedRoot\") -or
+        -not (Test-Path -LiteralPath $fallbackPointer[0].etlPath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $fallbackPointer[0].outputPath -PathType Leaf) -or
+        (Get-Content -LiteralPath $fallbackBlocker.FullName -Raw) -cne 'keep' -or
+        $fallbackResult.Stderr -notmatch 'captureDenials left the ETL at') {
+        throw 'Retained capture did not keep its ETL in the store with a warning when the ETL could not move.'
+    }
     $runsBefore = @(Get-ChildItem -LiteralPath $retainedRoot -Directory -Name)
     $auditResult = Invoke-PolicyCase -Name 'audit-keeps-trace-in-log-folder' -Request (New-PolicyRequest -Mode 'allowed') `
         -ExtraArguments '--audit' -PassThru
