@@ -3,6 +3,21 @@
 
 use super::*;
 
+const AUTH_QUERIES: &[&str] = &[
+    "ticket=synthetic-secret",
+    "api_key=synthetic-secret",
+    "accessToken=synthetic-secret",
+    "ACCESS%5FTOKEN=synthetic-secret",
+    "clientSecret=synthetic-secret",
+    "x-api-key=synthetic-secret",
+    "password=synthetic-secret",
+    "PASS%57ORD=synthetic-secret",
+    "client_password=synthetic-secret",
+    "CLIENT%2DPASSWORD=synthetic-secret",
+    "secret=synthetic-secret",
+    "SE%43RET=synthetic-secret",
+];
+
 pub(super) fn fresh_sdk_process() {
     let _lock = ENV.lock().unwrap();
     let env = Environment::new();
@@ -249,6 +264,74 @@ fn delayed(status: u16, body: Value, milliseconds: u64) -> FixtureReply {
 #[test]
 fn selection_deadline_fixture() {
     let _lock = ENV.lock().unwrap();
+    for body in [
+        json!([{"sessionId": A}]),
+        json!([]),
+        json!("rejected"),
+        json!(17),
+        json!(false),
+        json!(null),
+    ] {
+        let env = Environment::new();
+        let fixture = Fixture::new();
+        fixture.configure(&env);
+        std::fs::remove_file(env.record(A)).unwrap();
+        let mut automatic = provision();
+        automatic["w365Agents"]["provision"]
+            .as_object_mut()
+            .unwrap()
+            .remove("poolId");
+        fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
+        fixture.reply(403, &body.to_string());
+        let details = invoke(&automatic, true).unwrap_err().details.unwrap();
+        assert_eq!(details["httpStatus"], 403);
+        assert_eq!(details["possiblySucceeded"], true, "{body}");
+        assert_eq!(details["responseError"], "invalid_response_shape");
+        assert!(details.get("sandboxId").is_none());
+        assert!(!env.record(A).exists());
+        assert_eq!(
+            fixture.count(),
+            1,
+            "non-object responses must stop allocation"
+        );
+        assert_eq!(fixture.graph_requests.lock().unwrap().len(), 2);
+    }
+    for status in [403, 429] {
+        let env = Environment::new();
+        let fixture = Fixture::new();
+        fixture.configure(&env);
+        std::fs::remove_file(env.record(A)).unwrap();
+        let mut automatic = provision();
+        automatic["w365Agents"]["provision"]
+            .as_object_mut()
+            .unwrap()
+            .remove("poolId");
+        fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
+        let body = json!({"sessionId":A}).to_string();
+        fixture.replies.lock().unwrap().push_back(FixtureReply::Complete(format!(
+            "HTTP/1.1 {status} Fixture\r\nRetry-After: 17\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )));
+        let details = invoke(&automatic, true).unwrap_err().details.unwrap();
+        assert_eq!(details["httpStatus"], status);
+        assert_eq!(details["possiblySucceeded"], true);
+        assert_eq!(details["sandboxId"], format!("w365:{POOL}:{A}"));
+        assert!(details.get("responseError").is_none());
+        if status == 429 {
+            assert_eq!(details["retryAfter"], "17");
+        }
+        assert_eq!(
+            fixture.count(),
+            1,
+            "returned identities must stop allocation"
+        );
+        assert_eq!(fixture.graph_requests.lock().unwrap().len(), 2);
+        let record: Value = serde_json::from_slice(&std::fs::read(env.record(A)).unwrap()).unwrap();
+        assert!(record["computerUrl"].is_null());
+        fixture.reply(204, "");
+        invoke(&request("deprovision", A), true).unwrap();
+        assert!(!env.record(A).exists());
+    }
     for session in [
         json!("invalid"),
         json!(null),
@@ -563,6 +646,87 @@ fn routing_retirement_fixture() {
             "failed directory persistence must prevent checkout"
         );
         std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
+        directory_publication(&env, &fixture);
+    }
+}
+
+#[cfg(unix)]
+fn directory_publication(env: &Environment, fixture: &Fixture) {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for concurrent in [false, true] {
+        let fresh = tempfile::tempdir().unwrap();
+        let parent = fresh.path().join("Microsoft/MXC");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        env.set("MXC_W365_TEST_STATE_ROOT", fresh.path().to_str().unwrap());
+        env.set("MXC_W365_TEST_STATE_SYNC_FAIL", "parent");
+        let before = fixture.count();
+        let graphs = fixture.graph_requests.lock().unwrap().len();
+        let results = if concurrent {
+            let gate = fresh.path().join("root-sync.gate");
+            std::fs::write(&gate, []).unwrap();
+            env.set(
+                "MXC_W365_TEST_STATE_ROOT_CREATE_GATE",
+                gate.to_str().unwrap(),
+            );
+            std::thread::scope(|scope| {
+                let creator = scope.spawn(|| invoke(&provision(), true));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !gate.with_extension("ready").try_exists().unwrap()
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let ready = gate.with_extension("ready").try_exists().unwrap();
+                let opener = ready.then(|| invoke(&provision(), true));
+                std::fs::remove_file(&gate).unwrap();
+                let creator = creator.join().unwrap();
+                assert!(
+                    ready,
+                    "creator must pause before syncing the new root's parent"
+                );
+                [creator, opener.unwrap()]
+            })
+        } else {
+            let creator = invoke(&provision(), true);
+            assert!(parent.join("w365").is_dir());
+            [creator, invoke(&provision(), true)]
+        };
+        for result in results {
+            assert_eq!(
+                result.unwrap_err().details.unwrap()["code"],
+                "routing_state_io"
+            );
+        }
+        assert_eq!(
+            fixture.count(),
+            before,
+            "neither retries nor concurrent openers may bypass parent persistence"
+        );
+        assert_eq!(fixture.graph_requests.lock().unwrap().len(), graphs);
+        std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
+        std::env::remove_var("MXC_W365_TEST_STATE_ROOT_CREATE_GATE");
+        fixture.reply(
+            200,
+            &json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)}).to_string(),
+        );
+        invoke(&provision(), true).unwrap();
+        let record = parent
+            .join("w365")
+            .join(POOL)
+            .join(A)
+            .join("connection.json");
+        assert!(
+            record.is_file(),
+            "a retry succeeds after parent sync recovers"
+        );
+        fixture.reply(204, "");
+        invoke(&request("deprovision", A), true).unwrap();
+        assert!(!record.exists());
     }
 }
 
@@ -649,15 +813,24 @@ fn service_url_fixture() {
         "api-version=2.0",
         "api-version=3.0&api-version=3.0",
         "API-version=3.0&api-version=3.0",
-        "api_key=synthetic-secret",
-        "accessToken=synthetic-secret",
-        "ACCESS%5FTOKEN=synthetic-secret",
-        "clientSecret=synthetic-secret",
-        "x-api-key=synthetic-secret",
-    ] {
+    ]
+    .into_iter()
+    .chain(AUTH_QUERIES.iter().copied())
+    {
         fixture.graph_reply(200, json!({"id":POOL,"poolUrl":format!("https://localhost/checkout?{query}"),"sessionUsage":{"availableSessionsCount":1}}));
         assert!(invoke(&provision(), true).is_err());
         assert_eq!(fixture.count(), before);
+        let mut record: Value =
+            serde_json::from_slice(&std::fs::read(env.record(A)).unwrap()).unwrap();
+        record["controlPlaneUrl"] = json!(format!("https://localhost/checkout?{query}"));
+        std::fs::write(env.record(A), record.to_string()).unwrap();
+        assert!(invoke(&request("deprovision", A), true).is_err());
+        assert_eq!(
+            fixture.count(),
+            before,
+            "invalid saved CP URLs must not route"
+        );
+        env.seed(A);
     }
     let mixed = "aAbBcCdD-1234-5678-90aB-aBcDeF123456";
     let computer = format!("https://localhost/prefix/computers/{mixed}?route=blue");
@@ -716,13 +889,13 @@ fn service_url_fixture() {
         format!("https://user:password@localhost/computers/{A}"),
         format!("https://localhost:444/computers/{A}"),
         format!("https://localhost/computers/{A}#fragment"),
-        format!("https://localhost/computers/{A}?ticket=secret"),
-        format!("https://localhost/computers/{A}?api_key=secret"),
-        format!("https://localhost/computers/{A}?accessToken=secret"),
-        format!("https://localhost/computers/{A}?ACCESS%5FTOKEN=secret"),
-        format!("https://localhost/computers/{A}?clientSecret=secret"),
-        format!("https://localhost/computers/{A}?x-api-key=secret"),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        AUTH_QUERIES
+            .iter()
+            .map(|query| format!("https://localhost/computers/{A}?{query}")),
+    ) {
         std::fs::remove_file(env.record(A)).unwrap();
         let before = fixture.count();
         fixture.reply(

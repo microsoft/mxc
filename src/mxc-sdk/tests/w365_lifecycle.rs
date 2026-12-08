@@ -407,6 +407,7 @@ impl Environment {
                 "MXC_W365_TEST_STATE_WRITE_FAIL",
                 "MXC_W365_TEST_STATE_DELETE_FAIL",
                 "MXC_W365_TEST_STATE_SYNC_FAIL",
+                "MXC_W365_TEST_STATE_ROOT_CREATE_GATE",
                 "MXC_W365_TEST_SELECTION_BUDGET_MS",
                 "MXC_W365_TEST_CA",
                 "MXC_W365_TEST_PORT",
@@ -443,6 +444,7 @@ impl Environment {
         std::env::remove_var("MXC_W365_TEST_STATE_WRITE_FAIL");
         std::env::remove_var("MXC_W365_TEST_STATE_DELETE_FAIL");
         std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
+        std::env::remove_var("MXC_W365_TEST_STATE_ROOT_CREATE_GATE");
         std::env::remove_var("MXC_W365_TEST_SELECTION_BUDGET_MS");
         environment
     }

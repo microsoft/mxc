@@ -133,9 +133,10 @@ details. With an explicit ID, any checkout failure is returned immediately.
 
 Transport errors, timeouts, redirects, server errors, any returned session ID,
 invalid successful responses and routing-publication failures stop provisioning;
-they never trigger another pool allocation. Retain the reported cleanup ID and
-CP destination. Graph resource/authentication/validation errors also stop the
-operation rather than skipping a pool. No automatic release is performed.
+they never trigger another pool allocation. A returned session ID sets
+`possiblySucceeded=true`, including on HTTP 4xx responses. Retain the reported
+cleanup ID and CP destination. Graph resource/authentication/validation errors
+also stop the operation rather than skipping a pool. No automatic release is performed.
 
 Successful checkout must supply a `computerUrl` identifying
 `/.../computers/{sessionId}`. This is a computer-resource URL, not a bare
@@ -452,10 +453,12 @@ deletion failure, and fresh SDK-process provision/start/exec/stop/deprovision
 without endpoint variables. Fresh-process cleanup also covers CP-only 408/500
 recovery. Rejection-body scenarios cover truncation, size limits, malformed JSON
 and stalled responses without failover, retaining available cleanup IDs and
-throttle headers. Fixtures also cover malformed session IDs without failover,
-the routing-record size boundary before checkout, root checkout URLs and Graph
-HTTP status details. Unix scenarios cover directory-sync failures; subprocess
-scenarios cover XDG fallback, search-only ancestors and trusted symlinked bases.
+throttle headers. Fixtures also cover non-object responses and malformed session
+IDs without failover, complete error responses with cleanup IDs, the
+routing-record size boundary before checkout, root checkout URLs and Graph
+HTTP status details. Unix scenarios cover directory-sync failures, including
+retries and concurrent directory creation; subprocess scenarios cover XDG
+fallback, search-only ancestors and trusted symlinked bases.
 Windows subprocess scenarios cover a junction in the trusted data-directory
 base. Links inside the protected store remain rejected on both platforms.
 Each fixture uses an

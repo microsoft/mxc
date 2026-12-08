@@ -308,6 +308,8 @@ impl Client {
             Some("checkout_response")
         } else if value.is_err() && !response_body.trim().is_empty() {
             Some("unparsable_response")
+        } else if value.as_ref().is_ok_and(|value| !value.is_object()) {
+            Some("invalid_response_shape")
         } else if session_id.is_some() && identity.is_none() {
             Some("malformed_session_id")
         } else {
@@ -328,6 +330,7 @@ impl Client {
                 &request_id,
                 server_id.as_deref(),
                 response_error.is_some()
+                    || identity.is_some()
                     || status >= 500
                     || status == 408
                     || (200..400).contains(&status),
