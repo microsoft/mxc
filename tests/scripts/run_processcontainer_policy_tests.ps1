@@ -888,6 +888,25 @@ if ($facts.nativeCaptureAvailable) {
         -not (Test-Path -LiteralPath $storePointer[0].etlPath -PathType Leaf)) {
         throw 'Retained capture without outputPath did not keep its ETL in the retained store.'
     }
+    $retainTimeout = New-PolicyRequest -Mode 'timeout-parent' -ProbeArguments @((ConvertTo-ProbeArgument $timeoutSpec))
+    $retainTimeout.process.timeout = 20000
+    $retainTimeout.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'retain-timeout.json'); retainEtl = $true }
+    try {
+        $timeoutResult = Invoke-PolicyCase -Name 'retained-capture-keeps-etl-beside-report-after-timeout' -Request $retainTimeout -Timeout -PassThru
+    } finally {
+        foreach ($survivor in @(Get-Process -Name $childName -ErrorAction SilentlyContinue)) {
+            Stop-Process -Id $survivor.Id -Force
+            $survivor.Dispose()
+        }
+    }
+    $timeoutPointer = @($timeoutResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
+        ForEach-Object { $_ | ConvertFrom-Json })
+    if ($timeoutPointer.Count -ne 1 -or -not $timeoutPointer[0].etlPath -or
+        $timeoutPointer[0].etlPath -cne ($timeoutPointer[0].outputPath -replace '\.json$', '.trace.etl') -or
+        -not (Test-Path -LiteralPath $timeoutPointer[0].etlPath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $timeoutPointer[0].outputPath -PathType Leaf)) {
+        throw 'Timed out capture did not keep its ETL next to the report.'
+    }
     $runsBefore = @(Get-ChildItem -LiteralPath $retainedRoot -Directory -Name)
     $auditResult = Invoke-PolicyCase -Name 'audit-keeps-trace-in-log-folder' -Request (New-PolicyRequest -Mode 'allowed') `
         -ExtraArguments '--audit' -PassThru

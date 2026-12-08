@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::learning_mode_core::{
-    capture_diagnostics::CaptureAnalysis, relocate_output_file, AnalyzeError, OutputAccess,
+    capture_diagnostics::CaptureAnalysis, capture_sibling_path, relocate_output_file, AnalyzeError,
+    OutputAccess,
 };
 use crate::learning_mode_windows::{
     EtlDenialAnalyzer, LearningModeApi, LearningModeError, LearningModeTraceSources,
@@ -67,9 +68,7 @@ use crate::mxc_common::validator::{validate_network_policy_support, NetworkPolic
 use crate::process_container_common::base_container_helpers::{
     build_psec_v1_security_environment_spec, has_conflicting_proxy_identity,
 };
-use crate::process_container_common::capture_output::{
-    retained_etl_path_beside_report, write_capture_denials_document,
-};
+use crate::process_container_common::capture_output::write_capture_denials_document;
 use crate::process_container_common::job_object::UiJobObject;
 use crate::process_container_common::launch_diagnostics::{
     diagnose_create_process_failure, diagnose_missing_required_env, diagnose_process_exit,
@@ -722,12 +721,11 @@ impl BaseContainerRunner {
             .map_err(|error| ScriptResponse::error(&error))?;
         let retained_etl_destination = capture_denials
             .as_ref()
-            .filter(|config| config.retain_etl)
-            .and_then(|config| config.output_path.as_deref())
-            .zip(capture_output_path.as_deref())
-            .map(|(configured, report)| {
-                retained_etl_path_beside_report(Path::new(configured), report)
-            });
+            .filter(|config| config.retain_etl && config.output_path.is_some())
+            .and(capture_output_path.as_deref())
+            .map(|report| capture_sibling_path(report, "trace.etl"))
+            .transpose()
+            .map_err(|error| ScriptResponse::error(&format!("captureDenials {error}")))?;
 
         let _ = writeln!(logger, "{EMOJI_SECTION} SECTION: Load API");
 
@@ -1853,27 +1851,37 @@ fn move_retained_etl_beside_report(
     let Some(source) = output.etl_path.as_deref().map(PathBuf::from) else {
         return Vec::new();
     };
-    let outcome = match relocate_output_file(
-        "captureDenials",
-        "ETL",
-        &source,
-        destination,
-        OutputAccess::OwnerOnly,
-    ) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            return vec![format!(
-                "captureDenials left the ETL at {} instead of next to the report: {error}",
+    let mut warnings = Vec::new();
+    if link_owner_only_file(&source, destination).is_ok() {
+        if let Err(error) = std::fs::remove_file(&source) {
+            warnings.push(format!(
+                "captureDenials could not remove the retained ETL {} after linking it next to the report: {error}",
                 source.display()
-            )]
+            ));
         }
-    };
+    } else {
+        match relocate_output_file(
+            "captureDenials",
+            "ETL",
+            &source,
+            destination,
+            OutputAccess::OwnerOnly,
+        ) {
+            Ok(outcome) => warnings.extend(
+                outcome
+                    .into_cleanup_warnings()
+                    .into_iter()
+                    .map(|warning| format!("captureDenials {warning}")),
+            ),
+            Err(error) => {
+                return vec![format!(
+                    "captureDenials left the ETL at {} instead of next to the report: {error}",
+                    source.display()
+                )]
+            }
+        }
+    }
     output.etl_path = Some(destination.to_string_lossy().into_owned());
-    let mut warnings: Vec<String> = outcome
-        .into_cleanup_warnings()
-        .into_iter()
-        .map(|warning| format!("captureDenials {warning}"))
-        .collect();
     if let Some(directory) = retained_directory {
         match std::fs::remove_dir(directory) {
             Err(error)
@@ -1891,6 +1899,15 @@ fn move_retained_etl_beside_report(
         }
     }
     warnings
+}
+
+/// Same-volume destinations get a hard link to the trace after it is made
+/// owner-only, so nothing is copied and no partial file appears next to the
+/// report. A hard link never replaces an existing file.
+fn link_owner_only_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    crate::mxc_common::filesystem_security::set_owner_only_dacl(source, false)
+        .map_err(std::io::Error::other)?;
+    std::fs::hard_link(source, destination)
 }
 
 fn combine_capture_output_and_cleanup_results(
@@ -2754,6 +2771,7 @@ mod tests {
         let run = parent.path().join("retained").join("1234_abcd");
         let etl = run.join("capture.etl");
         seed_aged_etl(&etl, 0);
+        let original = file_id(&etl);
         let destination = parent.path().join("denials.1234_abcd.trace.etl");
         let mut output = capture_output_with_etl(&etl);
 
@@ -2764,11 +2782,35 @@ mod tests {
             output.etl_path.as_deref().map(Path::new),
             Some(destination.as_path())
         );
+        assert_eq!(
+            file_id(&destination),
+            original,
+            "same volume moves link, not copy"
+        );
         assert_eq!(std::fs::read(&destination).expect("read ETL"), b"fake etl");
         assert!(crate::mxc_common::filesystem_security::has_owner_only_dacl(
             &destination
         ));
         assert!(!run.exists());
+    }
+
+    fn file_id(path: &Path) -> (u32, u32, u32) {
+        use std::os::windows::io::AsRawHandle;
+        let file = std::fs::File::open(path).expect("open for file id");
+        let mut information =
+            windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            windows::Win32::Storage::FileSystem::GetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                &mut information,
+            )
+        }
+        .expect("read file id");
+        (
+            information.dwVolumeSerialNumber,
+            information.nFileIndexHigh,
+            information.nFileIndexLow,
+        )
     }
 
     #[test]

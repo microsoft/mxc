@@ -327,9 +327,10 @@ pub fn relocate_paired_output_files(
 ///
 /// # Errors
 ///
-/// Returns an error when the source cannot be read or the destination cannot be
-/// committed without clobbering. Source-cleanup failures are returned as
-/// warnings in [`RelocationOutcome`] after destination commit.
+/// Returns an error when the source cannot be read, the destination cannot be
+/// committed without clobbering, or the committed destination is not the copy
+/// staged here; the source is kept in each case. Source-cleanup failures are
+/// returned as warnings in [`RelocationOutcome`] after destination commit.
 pub fn relocate_output_file(
     operation: &str,
     kind: &str,
@@ -349,7 +350,17 @@ pub fn relocate_output_file(
         std::io::copy(&mut source, writer).map(|_| ())
     })?;
     let promoted = promote_output_file(operation, temp, destination_path, kind)?;
-    drop((source, promoted));
+    drop(source);
+    // The staged file is committed by path, so someone who can replace files in
+    // the destination folder could swap it first.
+    let committed = promoted.matches_path(destination_path).unwrap_or(false);
+    drop(promoted);
+    if !committed {
+        return Err(std::io::Error::other(format!(
+            "{operation} {kind} output file {} was replaced before it was committed",
+            destination_path.display()
+        )));
+    }
     let mut outcome = RelocationOutcome::default();
     if let Err(error) =
         remove_promoted_output_if_owned(source_path, source_identity, None).and_then(cleanup_result)
