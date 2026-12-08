@@ -167,6 +167,19 @@ Read-only record lookups use shared locks; publication and release use exclusive
 locks. Incompatible lock contention fails explicitly with `routing_state_lock`;
 retry an existing-ID operation only after contention clears. A provisioning error is
 never permission to repeat allocation.
+Unknown-ID lookups do not create pool or session entries. Deprovision removes
+the record, its session directory and an empty pool directory; stop retains them.
+One stable `namespace.lock` file coordinates record opening and directory
+reclamation, without holding a store-wide lock during service requests.
+If remote release succeeds but local reclamation fails, the error includes
+`remoteReleaseSucceeded: true`; reconcile local storage before retrying cleanup.
+Existing version-2 records remain supported without migration. Do not mix caller
+versions that reclaim directories with older callers that do not coordinate
+through `namespace.lock`.
+New Unix directories and files retain usable owner-only modes (`0700` and
+`0600`) even when the caller uses a restrictive umask. Trusted data-directory
+links and missing trailing base directories are supported; links inside the
+protected store are not.
 
 Later operations require the matching local record and ignore ambient endpoint
 variables, including `W365A_DP_SUFFIX`. They do not call Graph. Credentials
@@ -458,9 +471,13 @@ IDs without failover, complete error responses with cleanup IDs, the
 routing-record size boundary before checkout, root checkout URLs and Graph
 HTTP status details. Unix scenarios cover directory-sync failures, including
 retries and concurrent directory creation; subprocess scenarios cover XDG
-fallback, search-only ancestors and trusted symlinked bases.
+fallback, search-only ancestors, trusted symlinked bases, restrictive umasks
+for successful and CP-only routing, and a paused cross-process opener racing
+with retirement. Unknown-ID checks verify the store does not grow, and
+retirement checks include session and empty-pool directory reclamation.
 Windows subprocess scenarios cover a junction in the trusted data-directory
-base. Links inside the protected store remain rejected on both platforms.
+base, including a missing tail, and an entirely new base path.
+Links inside the protected store remain rejected on both platforms.
 Each fixture uses an
 isolated private state root and synthetic credentials; it must never read a
 user's real routing store. It needs no live tenant. Separate .NET and Node

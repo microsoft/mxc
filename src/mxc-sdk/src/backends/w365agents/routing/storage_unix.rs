@@ -7,7 +7,7 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path};
+use std::path::Component;
 
 pub(crate) struct Directory {
     handle: File,
@@ -23,59 +23,111 @@ fn name(value: &std::ffi::OsStr) -> Result<CString, MxcError> {
 }
 
 impl Directory {
-    pub(crate) fn root() -> Result<Self, MxcError> {
-        Self::open(&root_path()?, 0)
-    }
-
-    pub(crate) fn session(identity: &Identity) -> Result<Self, MxcError> {
-        Self::open(
-            &root_path()?
-                .join(&identity.pool_id)
-                .join(&identity.session_id),
-            2,
-        )
-    }
-
-    fn open(path: &Path, trailing: usize) -> Result<Self, MxcError> {
-        let components: Vec<_> = path.components().collect();
-        #[cfg(target_os = "linux")]
-        let search = libc::O_PATH;
-        #[cfg(not(target_os = "linux"))]
-        let search = libc::O_SEARCH;
-        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let mut directory = Self {
+    pub(crate) fn root(create: bool) -> Result<Option<Self>, MxcError> {
+        let path = root_path()?;
+        let components = path
+            .components()
+            .skip(1)
+            .map(|component| match component {
+                Component::Normal(value) => Ok(value),
+                _ => Err(error(
+                    "routing_state_path",
+                    "unsupported directory component",
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let length = components.len();
+        let directory = Self {
             handle: std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(search | flags)
+                .custom_flags(Self::directory_flags() | Self::search_flag())
                 .open("/")
                 .map_err(io_error)?,
             parents: Vec::new(),
         };
-        for (index, component) in components.iter().enumerate().skip(1) {
-            let Component::Normal(component) = component else {
-                return Err(error(
-                    "routing_state_path",
-                    "unsupported directory component",
-                ));
-            };
+        Self::walk(directory, &components, length - 1, length - 3, create)
+    }
+
+    pub(crate) fn session(
+        &self,
+        identity: &Identity,
+        create: bool,
+    ) -> Result<Option<Self>, MxcError> {
+        let directory = Self {
+            handle: self.handle.try_clone().map_err(io_error)?,
+            parents: self
+                .parents
+                .iter()
+                .map(File::try_clone)
+                .collect::<Result<_, _>>()
+                .map_err(io_error)?,
+        };
+        Self::walk(
+            directory,
+            &[identity.pool_id.as_ref(), identity.session_id.as_ref()],
+            0,
+            0,
+            create,
+        )
+    }
+
+    fn search_flag() -> i32 {
+        #[cfg(target_os = "linux")]
+        {
+            libc::O_PATH
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            libc::O_SEARCH
+        }
+    }
+
+    fn directory_flags() -> i32 {
+        libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+    }
+
+    fn walk(
+        mut directory: Self,
+        components: &[&std::ffi::OsStr],
+        private_from: usize,
+        retain_from: usize,
+        create: bool,
+    ) -> Result<Option<Self>, MxcError> {
+        for (index, component) in components.iter().enumerate() {
             let component = name(component)?;
-            let private = index >= components.len() - trailing - 1;
-            if index >= components.len() - trailing - 3 {
+            let private = index >= private_from;
+            if index >= retain_from {
                 directory
                     .parents
                     .push(directory.handle.try_clone().map_err(io_error)?);
             }
             // All operations stay relative to held directory descriptors.
-            let created =
-                unsafe { libc::mkdirat(directory.handle.as_raw_fd(), component.as_ptr(), 0o700) };
-            if created != 0
+            let created = create
+                && unsafe {
+                    libc::mkdirat(directory.handle.as_raw_fd(), component.as_ptr(), 0o700)
+                } == 0;
+            if create
+                && !created
                 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
             {
                 return Err(io_error(std::io::Error::last_os_error()));
             }
-            if created == 0 {
+            if created {
+                // Restore owner bits masked by umask without changing the process-wide mask.
+                // The relative, no-follow chmod cannot follow a substituted symbolic link.
+                if unsafe {
+                    libc::fchmodat(
+                        directory.handle.as_raw_fd(),
+                        component.as_ptr(),
+                        0o700,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    return Err(io_error(std::io::Error::last_os_error()));
+                }
                 #[cfg(feature = "test-support")]
-                if trailing == 0 && private {
+                if private_from != 0 && private {
                     if let Some(gate) = std::env::var_os("MXC_W365_TEST_STATE_ROOT_CREATE_GATE") {
                         let gate = std::path::PathBuf::from(gate);
                         std::fs::write(gate.with_extension("ready"), []).map_err(io_error)?;
@@ -98,11 +150,21 @@ impl Directory {
                 libc::openat(
                     directory.handle.as_raw_fd(),
                     component.as_ptr(),
-                    flags | if private { libc::O_RDONLY } else { search },
+                    Self::directory_flags()
+                        | if private {
+                            libc::O_RDONLY
+                        } else {
+                            Self::search_flag()
+                        },
                 )
             };
             if fd < 0 {
-                return Err(io_error(std::io::Error::last_os_error()));
+                let e = std::io::Error::last_os_error();
+                return if !create && e.kind() == std::io::ErrorKind::NotFound {
+                    Ok(None)
+                } else {
+                    Err(io_error(e))
+                };
             }
             directory.handle = unsafe { File::from_raw_fd(fd) };
             let metadata = directory.handle.metadata().map_err(io_error)?;
@@ -115,7 +177,7 @@ impl Directory {
                 ));
             }
         }
-        Ok(directory)
+        Ok(Some(directory))
     }
 
     fn sync(handle: &File, phase: &str) -> Result<(), MxcError> {
@@ -145,17 +207,29 @@ impl Directory {
     }
 
     fn file(&self, value: &str, flags: i32) -> Result<Option<File>, MxcError> {
-        let value = name(value.as_ref())?;
+        self.open_file(value, flags, false)
+    }
+
+    fn open_file(
+        &self,
+        value: &str,
+        flags: i32,
+        existing_lock: bool,
+    ) -> Result<Option<File>, MxcError> {
+        let component = name(value.as_ref())?;
         let fd = unsafe {
             libc::openat(
                 self.handle.as_raw_fd(),
-                value.as_ptr(),
+                component.as_ptr(),
                 flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
                 0o600,
             )
         };
         if fd < 0 {
             let error_value = std::io::Error::last_os_error();
+            if existing_lock && error_value.kind() == std::io::ErrorKind::AlreadyExists {
+                return self.file(value, libc::O_RDWR);
+            }
             return if error_value.kind() == std::io::ErrorKind::NotFound {
                 Ok(None)
             } else {
@@ -163,6 +237,9 @@ impl Directory {
             };
         }
         let file = unsafe { File::from_raw_fd(fd) };
+        if flags & libc::O_EXCL != 0 && unsafe { libc::fchmod(fd, 0o600) } != 0 {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
         let metadata = file.metadata().map_err(io_error)?;
         if !metadata.is_file()
             || metadata.uid() != unsafe { libc::geteuid() }
@@ -190,10 +267,13 @@ impl Directory {
             .ok_or_else(|| error("routing_state_write", "temporary file parent is missing"))
     }
 
-    pub(crate) fn lock(&self, exclusive: bool) -> Result<File, MxcError> {
-        let file = self
-            .file("connection.lock", libc::O_RDWR | libc::O_CREAT)?
-            .ok_or_else(|| error("routing_state_lock", "lock parent is missing"))?;
+    pub(crate) fn lock(&self, name: &str, exclusive: bool) -> Result<File, MxcError> {
+        let file = match self.file(name, libc::O_RDWR)? {
+            Some(file) => file,
+            None => self
+                .open_file(name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, true)?
+                .ok_or_else(|| error("routing_state_lock", "lock parent is missing"))?,
+        };
         if exclusive {
             file.try_lock()
         } else {
@@ -201,6 +281,50 @@ impl Directory {
         }
         .map_err(|e| error("routing_state_lock", e))?;
         Ok(file)
+    }
+
+    pub(crate) fn reclaim(
+        self,
+        root: &Self,
+        identity: &Identity,
+        lock: File,
+    ) -> Result<(), MxcError> {
+        let pool_name = name(identity.pool_id.as_ref())?;
+        let session_name = name(identity.session_id.as_ref())?;
+        let fd = unsafe {
+            libc::openat(
+                root.handle.as_raw_fd(),
+                pool_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
+        let pool = unsafe { File::from_raw_fd(fd) };
+        // The caller holds the namespace exclusively; no opener can retain the old lock.
+        drop(lock);
+        self.remove("connection.lock")?;
+        if unsafe { libc::unlinkat(pool.as_raw_fd(), session_name.as_ptr(), libc::AT_REMOVEDIR) }
+            != 0
+        {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
+        Self::sync(&pool, "removal")?;
+        let result = unsafe {
+            libc::unlinkat(
+                root.handle.as_raw_fd(),
+                pool_name.as_ptr(),
+                libc::AT_REMOVEDIR,
+            )
+        };
+        if result != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::ENOTEMPTY) {
+                return Err(io_error(e));
+            }
+        }
+        Self::sync(&root.handle, "removal")
     }
 
     pub(crate) fn publish(&self, source: &str, destination: &str) -> Result<(), MxcError> {

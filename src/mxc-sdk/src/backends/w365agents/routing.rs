@@ -205,7 +205,8 @@ fn read(directory: &storage::Directory, identity: &Identity) -> Result<Option<Re
 }
 
 pub(super) fn preflight() -> Result<(), MxcError> {
-    let directory = storage::Directory::root()?;
+    let directory = storage::Directory::root(true)?
+        .ok_or_else(|| error("routing_state_io", "state root is missing"))?;
     let name = format!("preflight.{}.tmp", uuid::Uuid::new_v4());
     let result = (|| {
         let file = directory.create(&name)?;
@@ -232,9 +233,9 @@ pub(super) fn save(
 ) -> Result<(), MxcError> {
     let record = Record::new(identity, control_plane_url, source, computer_url);
     validate_record(&record, identity)?;
-    let directory = storage::Directory::session(identity)?;
-    let _lock = directory.lock(true)?;
-    if let Some(previous) = read(&directory, identity)? {
+    let session = storage::Session::open(identity, true, true)?;
+    let directory = &session.directory;
+    if let Some(previous) = read(directory, identity)? {
         if previous.control_plane_url != record.control_plane_url
             || (previous.computer_url.is_some()
                 && record.computer_url.is_some()
@@ -293,9 +294,8 @@ pub(super) fn preflight_record(
 }
 
 pub(super) fn client(identity: &Identity, data_plane: bool) -> Result<Client, MxcError> {
-    let directory = storage::Directory::session(identity)?;
-    let _lock = directory.lock(false)?;
-    let record = read(&directory, identity)?.ok_or_else(|| {
+    let session = storage::Session::open(identity, false, false)?;
+    let record = read(&session.directory, identity)?.ok_or_else(|| {
         error(
             "routing_state_missing",
             "no local connection record for this ID; legacy/cross-machine recovery requires service-operator assistance",
@@ -326,9 +326,8 @@ fn record_client(record: Record, data_plane: bool) -> Result<Client, MxcError> {
 }
 
 pub(super) fn release(identity: &Identity, retire: bool) -> Result<(), MxcError> {
-    let directory = storage::Directory::session(identity)?;
-    let _lock = directory.lock(true)?;
-    let record = read(&directory, identity)?.ok_or_else(|| {
+    let session = storage::Session::open(identity, false, true)?;
+    let record = read(&session.directory, identity)?.ok_or_else(|| {
         error(
             "routing_state_missing",
             "no local connection record for this ID",
@@ -344,7 +343,7 @@ pub(super) fn release(identity: &Identity, retire: bool) -> Result<(), MxcError>
                     "fixture record deletion failure",
                 ));
             }
-            directory.remove(RECORD_NAME)
+            session.retire(identity)
         };
         remove().map_err(|cleanup| {
             error(

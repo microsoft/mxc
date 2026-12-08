@@ -106,6 +106,167 @@ pub(super) fn fresh_sdk_process() {
         assert!(!env.record(A).exists());
     }
     user_data_directories(&helper, &fixture);
+    namespace_open_race(&env, &helper, &fixture);
+    #[cfg(unix)]
+    restrictive_umask(&helper, &fixture);
+}
+
+fn namespace_open_race(env: &Environment, helper: &std::path::Path, fixture: &Fixture) {
+    env.seed(A);
+    let source = request("start", A).to_string();
+    mxc_sdk::v1::dev::validate_start_json(
+        &source,
+        mxc_sdk::v1::dev::JsonOptions { experimental: true },
+    )
+    .unwrap();
+    let mut request_file = tempfile::NamedTempFile::new().unwrap();
+    write!(request_file, "{source}").unwrap();
+    let gate = env.1.path().join("session-open.gate");
+    std::fs::write(&gate, []).unwrap();
+    let child = std::process::Command::new(helper)
+        .arg("start")
+        .arg(request_file.path())
+        .env("MXC_W365_TEST_STATE_OPEN_GATE", &gate)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !gate.with_extension("ready").try_exists().unwrap() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ready = gate.with_extension("ready").is_file();
+    let retired = if ready {
+        fixture.reply(204, "");
+        Some(invoke(&request("deprovision", A), true))
+    } else {
+        None
+    };
+    // Let the paused opener acquire the original record lock before retrying retirement.
+    fixture.reply(200, r#"{"status":"Ready"}"#);
+    std::fs::remove_file(&gate).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        ready,
+        "child must pause between opening its directory and locking"
+    );
+    let details = retired.unwrap().unwrap_err().details.unwrap();
+    assert_eq!(details["remoteReleaseSucceeded"], true);
+    assert_eq!(details["code"], "routing_state_delete");
+    assert!(
+        env.record(A).exists(),
+        "retirement cannot replace a lock while an opener holds the namespace"
+    );
+    assert!(env.record(A).with_file_name("connection.lock").is_file());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    fixture.reply(404, "");
+    invoke(&request("deprovision", A), true).unwrap();
+    assert!(!env.record(A).parent().unwrap().exists());
+    assert!(
+        env.record(B).exists(),
+        "other sessions retain independent routing"
+    );
+}
+
+#[cfg(unix)]
+fn restrictive_umask(helper: &std::path::Path, fixture: &Fixture) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().join("Microsoft/MXC/w365");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let run = |phase: &str| {
+        let value = if phase == "provision" {
+            provision()
+        } else {
+            request(phase, A)
+        };
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(file, "{value}").unwrap();
+        std::process::Command::new(helper)
+            .arg(phase)
+            .arg(file.path())
+            .env("MXC_W365_TEST_STATE_ROOT", state.path())
+            .env("MXC_W365_TEST_UMASK", "0400")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    for cp_only in [false, true] {
+        fixture.reply(
+            if cp_only { 500 } else { 200 },
+            &if cp_only {
+                json!({"sessionId":A})
+            } else {
+                json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)})
+            }
+            .to_string(),
+        );
+        let output = run("provision");
+        assert_eq!(
+            output.status.success(),
+            !cp_only,
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let session = root.join(POOL).join(A);
+        for directory in [root.join(POOL), session.clone()] {
+            assert_eq!(
+                directory.metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        for file in [
+            session.join("connection.json"),
+            session.join("connection.lock"),
+            root.join("namespace.lock"),
+        ] {
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(session.join("connection.json")).unwrap())
+                .unwrap();
+        assert_eq!(record["computerUrl"].is_null(), cp_only);
+        if cp_only {
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                value["error"]["details"]["sandboxId"],
+                format!("w365:{POOL}:{A}")
+            );
+            let before = fixture.count();
+            assert!(!run("start").status.success());
+            assert_eq!(fixture.count(), before);
+        } else {
+            fixture.reply(200, r#"{"status":"Ready"}"#);
+            assert!(
+                run("start").status.success(),
+                "future reads must retain owner access"
+            );
+            fixture.reply(202, "");
+            assert!(run("stop").status.success());
+            assert!(session.join("connection.json").is_file());
+        }
+        fixture.reply(204, "");
+        let released = run("deprovision");
+        assert!(
+            released.status.success(),
+            "{}",
+            String::from_utf8_lossy(&released.stdout)
+        );
+        assert!(
+            !root.join(POOL).exists(),
+            "release reclaims session and empty pool"
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
 }
 
 fn directory_link(target: &std::path::Path, link: &std::path::Path) {
@@ -121,8 +282,10 @@ fn directory_link(target: &std::path::Path, link: &std::path::Path) {
             .unwrap();
         assert!(
             output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
+            "junction creation failed ({}): stdout={}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
@@ -181,7 +344,19 @@ fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
         ),
     ];
     #[cfg(windows)]
-    let scenarios = vec![(home_link, None::<std::path::PathBuf>, home)];
+    let scenarios = vec![
+        (home_link.clone(), None::<std::path::PathBuf>, home.clone()),
+        (
+            home_link.join("missing").join("data"),
+            None,
+            home.join("missing").join("data"),
+        ),
+        (
+            temporary.path().join("new-local-app-data"),
+            None,
+            temporary.path().join("new-local-app-data"),
+        ),
+    ];
     for (home, xdg, base) in scenarios {
         let run = |phase: &str| {
             let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -207,6 +382,18 @@ fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
             };
             command.output().unwrap()
         };
+        let root = base.join("Microsoft").join("MXC").join("w365");
+        let entries = root.exists().then(|| store_entries(&root));
+        let before = fixture.count();
+        for phase in ["start", "deprovision"] {
+            assert!(!run(phase).status.success());
+        }
+        assert_eq!(fixture.count(), before);
+        assert_eq!(
+            root.exists().then(|| store_entries(&root)),
+            entries,
+            "unknown IDs must not create even a missing store"
+        );
         fixture.reply(
             200,
             &json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)}).to_string(),
@@ -217,7 +404,6 @@ fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
-        let root = base.join("Microsoft").join("MXC").join("w365");
         let record = root.join(POOL).join(A).join("connection.json");
         assert!(record.is_file(), "production data-directory selection");
         fixture.reply(200, r#"{"status":"Ready"}"#);
@@ -363,6 +549,8 @@ fn selection_deadline_fixture() {
     for (body, extra_length) in [
         (r#"{"sessionId":"#.to_owned(), 100),
         ("not-json".to_owned(), 0),
+        ("   ".to_owned(), 0),
+        ("\r\n\t".to_owned(), 0),
         ("x".repeat(1024 * 1024 + 1), 0),
     ] {
         let env = Environment::new();
@@ -585,6 +773,44 @@ fn routing_retirement_fixture() {
         );
         assert_eq!(fixture.count(), 0, "read locks must still exclude release");
     }
+    let root = env
+        .record(A)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let entries = store_entries(&root);
+    let before = fixture.count();
+    for _ in 0..8 {
+        let id = uuid::Uuid::new_v4().to_string();
+        for pool in [POOL, id.as_str()] {
+            let mut value = request("start", &id);
+            value["sandboxId"] = json!(format!("w365:{pool}:{id}"));
+            let error = mxc_sdk::v1::dev::validate_start_json(
+                &value.to_string(),
+                mxc_sdk::v1::dev::JsonOptions { experimental: true },
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.into_mxc_error().details.unwrap()["code"],
+                "routing_state_missing"
+            );
+            value["phase"] = json!("deprovision");
+            assert_eq!(
+                invoke(&value, true).unwrap_err().details.unwrap()["code"],
+                "routing_state_missing"
+            );
+        }
+    }
+    assert_eq!(fixture.count(), before);
+    assert_eq!(
+        store_entries(&root),
+        entries,
+        "unknown IDs must not create entries"
+    );
     for status in [200, 202, 204, 404] {
         env.seed(A);
         fixture.reply(status, "");
@@ -593,11 +819,23 @@ fn routing_retirement_fixture() {
         fixture.reply(status, "");
         invoke(&request("deprovision", A), true).unwrap();
         assert!(!env.record(A).exists());
+        assert!(!env.record(A).parent().unwrap().exists());
+        assert!(env.record(B).exists());
         let before = fixture.count();
         assert!(invoke(&request("start", A), true).is_err());
         assert!(invoke(&request("deprovision", A), true).is_err());
         assert_eq!(fixture.count(), before);
     }
+    fixture.reply(204, "");
+    invoke(&request("deprovision", B), true).unwrap();
+    assert!(
+        !root.join(POOL).exists(),
+        "last retired session reclaims its pool"
+    );
+    assert_eq!(
+        store_entries(&root),
+        vec![std::path::PathBuf::from("namespace.lock")]
+    );
     env.seed(A);
     env.set("MXC_W365_TEST_STATE_DELETE_FAIL", "1");
     fixture.reply(202, "");
@@ -648,6 +886,27 @@ fn routing_retirement_fixture() {
         std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
         directory_publication(&env, &fixture);
     }
+}
+
+fn store_entries(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fn visit(
+        root: &std::path::Path,
+        path: &std::path::Path,
+        entries: &mut Vec<std::path::PathBuf>,
+    ) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            entries.push(path.strip_prefix(root).unwrap().to_path_buf());
+            if entry.file_type().unwrap().is_dir() {
+                visit(root, &path, entries);
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    visit(root, root, &mut entries);
+    entries.sort();
+    entries
 }
 
 #[cfg(unix)]

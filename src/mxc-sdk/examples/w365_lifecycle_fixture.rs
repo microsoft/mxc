@@ -30,6 +30,11 @@ fn run() -> Result<Value, MxcError> {
     }
     let source = std::fs::read_to_string(&args[1])
         .map_err(|error| MxcError::backend_error(format!("fixture request: {error}")))?;
+    // This helper is single-threaded here; never change the test runner's umask.
+    #[cfg(unix)]
+    if std::env::var("MXC_W365_TEST_UMASK").as_deref() == Ok("0400") {
+        unsafe { libc::umask(0o400) };
+    }
     let options = dev::JsonOptions { experimental: true };
     let result = match args[0].as_str() {
         "provision" => dev::provision_container_json(&source, options),
