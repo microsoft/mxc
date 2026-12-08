@@ -177,11 +177,19 @@ jobs:
         condition: and(succeeded(), eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'x64'))
 
       - script: |
+          cargo test --locked --release --target "$(triplet)" \
+            -p mxc-sdk -p mxc_ffi
+        displayName: Test Rust SDKs
+        workingDirectory: $(Build.SourcesDirectory)/src
+        condition: and(succeeded(), eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'x64'))
+
+      - script: |
           sudo --preserve-env=MXC_PLATFORM_SUPPORT_HOST_TESTS,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
             env "PATH=$PATH" \
             cargo test --locked --release --target "$(triplet)" \
-              -p mxc-sdk -p mxc_ffi
-        displayName: Test Rust SDKs
+              -p mxc-sdk -p mxc_ffi \
+              --test platform_support --test platform_support_linux_host
+        displayName: Test Linux platform support
         workingDirectory: $(Build.SourcesDirectory)/src
         condition: and(succeeded(), eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'x64'))
         env:

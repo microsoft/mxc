@@ -3,10 +3,7 @@
 
 //! Tests for SDK helpers and V1 request authoring.
 
-#[cfg(target_os = "linux")]
-#[path = "support/linux_host_tests.rs"]
-mod linux_host_tests;
-
+#[cfg(target_os = "windows")]
 use mxc_sdk::v1::platform_support;
 use mxc_sdk::v1::policy::filesystem::{
     available_tools_policy, temporary_files_policy, user_profile_policy,
@@ -28,36 +25,6 @@ fn env_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
-}
-
-#[test]
-fn platform_support_reports_host() {
-    #[cfg(target_os = "linux")]
-    if !linux_host_tests::enabled() {
-        return;
-    }
-
-    let support = platform_support();
-    assert_eq!(support.is_supported, !support.available_methods.is_empty());
-    #[cfg(not(target_os = "linux"))]
-    assert_eq!(support.reason.is_some(), !support.is_supported);
-    #[cfg(target_os = "linux")]
-    if !support.is_supported {
-        assert!(
-            support
-                .reason
-                .as_deref()
-                .is_some_and(|reason| !reason.trim().is_empty()),
-            "an unsupported Linux host must explain why no backend can launch: {support:?}"
-        );
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn platform_support_macos_is_seatbelt() {
-    let support = platform_support();
-    assert_eq!(support.available_methods, vec!["seatbelt".to_string()]);
 }
 
 #[test]
@@ -347,25 +314,4 @@ fn available_tools_policy_filters_system_critical() {
         "system-critical dir must be filtered: {:?}",
         result.readonly_paths
     );
-}
-
-/// The nested bubblewrap-network types must be nameable from the SDK facade
-/// alone; a consumer should never need `mxc_engine` as a direct dependency.
-#[test]
-fn bubblewrap_network_types_are_reachable_from_the_facade() {
-    #[cfg(target_os = "linux")]
-    if !linux_host_tests::enabled() {
-        return;
-    }
-
-    use mxc_sdk::v1::{BubblewrapNetworkSupport, ProxyEnforcement};
-
-    let network: Option<BubblewrapNetworkSupport> = platform_support().bubblewrap_network;
-    if let Some(network) = network {
-        assert!(
-            network.proxy_enforcement == ProxyEnforcement::Supported
-                || !network.warnings.is_empty(),
-            "an unsupported result must carry the reason (fail-closed contract)"
-        );
-    }
 }

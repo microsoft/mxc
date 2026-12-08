@@ -395,13 +395,21 @@ jobs:
       - name: Test Rust SDKs
         working-directory: src
         shell: bash
+        run: |
+          cargo test --locked --release --target "${{ matrix.target }}" \
+            -p mxc-sdk -p mxc_ffi
+
+      - name: Test Linux platform support
+        working-directory: src
+        shell: bash
         env:
           MXC_PLATFORM_SUPPORT_HOST_TESTS: "1"
         run: |
           sudo --preserve-env=MXC_PLATFORM_SUPPORT_HOST_TESTS,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
             env "PATH=$PATH" \
             cargo test --locked --release --target "${{ matrix.target }}" \
-              -p mxc-sdk -p mxc_ffi
+              -p mxc-sdk -p mxc_ffi \
+              --test platform_support --test platform_support_linux_host
 
       - name: Restore root sandbox identity configuration
         if: always()

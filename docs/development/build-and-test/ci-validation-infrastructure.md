@@ -209,8 +209,10 @@ uploaded either way — see [Log collection](#log-collection).
 
 ## CI-only Linux platform-support tests
 
-The Linux build and SDK jobs enable the platform-support tests in their
-normal suites.  The tests install and remove backend packages and proxy tools.
+Linux Rust build jobs run the SDK and FFI suites without elevation.
+A separate root-only step runs the platform-support tests, including package
+scenarios that install and remove backend packages and proxy tools.
+The Linux SDK integration jobs also enable those package scenarios.
 
 Do not enable these tests on a development host.
 
