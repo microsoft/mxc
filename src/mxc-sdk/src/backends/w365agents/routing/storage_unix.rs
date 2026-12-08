@@ -146,7 +146,7 @@ impl Directory {
                     directory.handle.as_raw_fd(),
                     component.as_ptr(),
                     Self::directory_flags()
-                        | if private {
+                        | if private || created {
                             libc::O_RDONLY
                         } else {
                             Self::search_flag()
@@ -183,6 +183,15 @@ impl Directory {
                     "routing_state_permissions",
                     "directory is not owner-only",
                 ));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if created {
+                    acl::clear(&directory.handle)?;
+                }
+                if private {
+                    acl::validate(&directory.handle)?;
+                }
             }
         }
         Ok(Some(directory))
@@ -283,6 +292,8 @@ impl Directory {
             if unsafe { libc::fchmod(fd, 0o600) } != 0 {
                 return Err(io_error(std::io::Error::last_os_error()));
             }
+            #[cfg(target_os = "macos")]
+            acl::clear(&file)?;
         }
         let metadata = file.metadata().map_err(io_error)?;
         if !metadata.is_file()
@@ -295,6 +306,8 @@ impl Directory {
                 "file is not a private regular file",
             ));
         }
+        #[cfg(target_os = "macos")]
+        acl::validate(&file)?;
         Ok(Some(file))
     }
 
@@ -391,5 +404,76 @@ impl Directory {
             }
         }
         Self::sync(&self.handle, "removal")
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod acl {
+    use super::{error, io_error, AsRawFd, File, MetadataExt, MxcError};
+    use libc::{c_int, c_void};
+    use std::ptr::NonNull;
+
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+
+    // Darwin's <sys/acl.h> APIs are not exposed by the libc crate.
+    unsafe extern "C" {
+        fn acl_init(count: c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> c_int;
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+        fn acl_set_fd_np(fd: c_int, acl: *mut c_void, kind: c_int) -> c_int;
+        fn acl_get_entry(acl: *mut c_void, id: c_int, entry: *mut *mut c_void) -> c_int;
+    }
+
+    struct Acl(NonNull<c_void>);
+
+    impl Drop for Acl {
+        fn drop(&mut self) {
+            // This allocation belongs to libc, and entries borrow it only within validate.
+            unsafe { acl_free(self.0.as_ptr()) };
+        }
+    }
+
+    pub(super) fn clear(file: &File) -> Result<(), MxcError> {
+        if file.metadata().map_err(io_error)?.uid() != unsafe { libc::geteuid() } {
+            return Err(error(
+                "routing_state_permissions",
+                "new state object is not owned by the current user",
+            ));
+        }
+        let acl = Acl(NonNull::new(unsafe { acl_init(0) })
+            .ok_or_else(|| io_error(std::io::Error::last_os_error()))?);
+        // Change only the newly created object held by this descriptor.
+        if unsafe { acl_set_fd_np(file.as_raw_fd(), acl.0.as_ptr(), ACL_TYPE_EXTENDED) } != 0 {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(file: &File) -> Result<(), MxcError> {
+        let raw = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+        let Some(acl) = NonNull::new(raw).map(Acl) else {
+            let error = std::io::Error::last_os_error();
+            // With a valid descriptor, ENOENT means the object has no extended ACL.
+            return if error.raw_os_error() == Some(libc::ENOENT) {
+                Ok(())
+            } else {
+                Err(io_error(error))
+            };
+        };
+        let mut entry = std::ptr::null_mut();
+        if unsafe { acl_get_entry(acl.0.as_ptr(), ACL_FIRST_ENTRY, &mut entry) } == 0 {
+            return Err(error(
+                "routing_state_permissions",
+                "private state objects must not have extended ACL entries",
+            ));
+        }
+        let error = std::io::Error::last_os_error();
+        // Darwin reports EINVAL when an ACL has no first entry.
+        if error.raw_os_error() == Some(libc::EINVAL) {
+            Ok(())
+        } else {
+            Err(io_error(error))
+        }
     }
 }

@@ -146,6 +146,8 @@ fn namespace_initialization(env: &Environment, helper: &std::path::Path, fixture
     let ready = gate.with_extension("ready").is_file();
     let lock = state.path().join("Microsoft/MXC/w365/namespace.lock");
     let competing = if ready {
+        #[cfg(target_os = "macos")]
+        macos_chmod(&lock, &["+a", "everyone allow read,write,append"]);
         #[cfg(windows)]
         let original_permissions = lock.metadata().unwrap().permissions();
         #[cfg(windows)]
@@ -191,6 +193,11 @@ fn namespace_initialization(env: &Environment, helper: &std::path::Path, fixture
     );
     assert_eq!(fixture.count(), before + 1);
     assert!(lock.is_file());
+    #[cfg(target_os = "macos")]
+    assert!(
+        !macos_has_acl(&lock),
+        "new locks must lose inherited grants"
+    );
     fixture.reply(204, "");
     invoke(&request("deprovision", A), true).unwrap();
     assert!(!state.path().join("Microsoft/MXC/w365").join(POOL).exists());
@@ -955,6 +962,8 @@ fn routing_retirement_fixture() {
     }
     #[cfg(unix)]
     pool_preflight(&env, &fixture);
+    #[cfg(target_os = "macos")]
+    macos_acl_preflight(&env, &fixture);
     let root = env
         .record(A)
         .parent()
@@ -1140,6 +1149,103 @@ fn pool_preflight(env: &Environment, fixture: &Fixture) {
         entries,
         "successful selected-pool probes must not leave session entries"
     );
+}
+
+#[cfg(target_os = "macos")]
+fn macos_chmod(path: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("/bin/chmod")
+        .args(args)
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "chmod {args:?} {path:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn macos_has_acl(path: &std::path::Path) -> bool {
+    let output = std::process::Command::new("/bin/ls")
+        .arg("-lde")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ls {path:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .any(|line| line.trim_start().starts_with("0:"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_acl_preflight(env: &Environment, fixture: &Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let state = tempfile::tempdir().unwrap();
+    macos_chmod(
+        state.path(),
+        &[
+            "+a",
+            "everyone allow read,write,append,execute,file_inherit,directory_inherit",
+        ],
+    );
+    let inherited = state.path().join("inherited");
+    std::fs::create_dir(&inherited).unwrap();
+    std::fs::set_permissions(&inherited, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        macos_has_acl(&inherited),
+        "the fixture must inherit grants that survive chmod 0700"
+    );
+    env.set("MXC_W365_TEST_STATE_ROOT", state.path().to_str().unwrap());
+    fixture.reply(
+        200,
+        &json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)}).to_string(),
+    );
+    invoke(&provision(), true).unwrap();
+    let root = state.path().join("Microsoft/MXC/w365");
+    let pool = root.join(POOL);
+    let session = pool.join(A);
+    let paths = [
+        root.clone(),
+        pool,
+        session.clone(),
+        root.join("namespace.lock"),
+        session.join("connection.lock"),
+        session.join("connection.json"),
+    ];
+    for path in &paths {
+        assert!(
+            !macos_has_acl(path),
+            "new state must not inherit ACLs: {path:?}"
+        );
+        let permissions = path.metadata().unwrap().permissions();
+        macos_chmod(path, &["+a", "everyone allow read,write,append,execute"]);
+        std::fs::set_permissions(path, permissions).unwrap();
+        assert!(macos_has_acl(path), "chmod must not remove the unsafe ACL");
+        let before = fixture.count();
+        let result = invoke(&request("start", A), true);
+        macos_chmod(path, &["-N"]);
+        assert_eq!(
+            result.unwrap_err().details.unwrap()["code"],
+            "routing_state_permissions"
+        );
+        assert_eq!(
+            fixture.count(),
+            before,
+            "unsafe ACLs must prevent service calls"
+        );
+    }
+    fixture.reply(204, "");
+    invoke(&request("deprovision", A), true).unwrap();
+    assert!(!root.join(POOL).exists());
+    env.set("MXC_W365_TEST_STATE_ROOT", env.1.path().to_str().unwrap());
 }
 
 fn namespace_preflight(env: &Environment, fixture: &Fixture) {

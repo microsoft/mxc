@@ -182,6 +182,8 @@ New Unix directories and files retain usable owner-only modes (`0700` and
 `0600`) even when the caller uses a restrictive umask. Trusted data-directory
 links and missing trailing base directories are supported; links inside the
 protected store are not.
+On macOS, new state objects have inherited ACL entries removed; existing
+private directories and files with extended ACL entries are rejected.
 
 Later operations require the matching local record and ignore ambient endpoint
 variables, including `W365A_DP_SUFFIX`. They do not call Graph. Credentials
