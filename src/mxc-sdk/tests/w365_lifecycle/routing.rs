@@ -110,69 +110,146 @@ pub(super) fn fresh_sdk_process() {
         assert!(!env.record(A).exists());
     }
     user_data_directories(&helper, &fixture);
+    namespace_initialization(&env, &helper, &fixture);
     namespace_open_race(&env, &helper, &fixture);
     namespace_checkout_race(&env, &helper, &fixture);
     #[cfg(unix)]
     restrictive_umask(&helper, &fixture);
 }
 
+fn namespace_initialization(env: &Environment, helper: &std::path::Path, fixture: &Fixture) {
+    let state = tempfile::tempdir().unwrap();
+    env.set("MXC_W365_TEST_STATE_ROOT", state.path().to_str().unwrap());
+    let mut request_file = tempfile::NamedTempFile::new().unwrap();
+    write!(request_file, "{}", provision()).unwrap();
+    let gate = state.path().join("namespace-create.gate");
+    std::fs::write(&gate, []).unwrap();
+    fixture.reply(
+        200,
+        &json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)}).to_string(),
+    );
+    let before = fixture.count();
+    let graphs = fixture.graph_requests.lock().unwrap().len();
+    let child = std::process::Command::new(helper)
+        .arg("provision")
+        .arg(request_file.path())
+        .env("MXC_W365_TEST_STATE_NAMESPACE_CREATE_GATE", &gate)
+        .env("MXC_W365_TEST_UMASK", "0400")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !gate.with_extension("ready").try_exists().unwrap() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ready = gate.with_extension("ready").is_file();
+    let lock = state.path().join("Microsoft/MXC/w365/namespace.lock");
+    let competing = if ready {
+        #[cfg(windows)]
+        let original_permissions = lock.metadata().unwrap().permissions();
+        #[cfg(windows)]
+        {
+            let mut permissions = original_permissions.clone();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&lock, permissions).unwrap();
+        }
+        let result = invoke(&provision(), true);
+        #[cfg(windows)]
+        std::fs::set_permissions(&lock, original_permissions).unwrap();
+        Some((
+            result,
+            fixture.count(),
+            fixture.graph_requests.lock().unwrap().len(),
+        ))
+    } else {
+        None
+    };
+    std::fs::remove_file(&gate).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        ready,
+        "creator must pause before final namespace permissions"
+    );
+    let (result, count, graph_count) = competing.unwrap();
+    assert!(
+        result.is_err(),
+        "an incompletely initialized lock must fail preflight"
+    );
+    assert_eq!(
+        count, before,
+        "neither caller may allocate before initialization"
+    );
+    assert_eq!(
+        graph_count, graphs,
+        "neither caller may discover before initialization"
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(fixture.count(), before + 1);
+    assert!(lock.is_file());
+    fixture.reply(204, "");
+    invoke(&request("deprovision", A), true).unwrap();
+    assert!(!state.path().join("Microsoft/MXC/w365").join(POOL).exists());
+    env.set("MXC_W365_TEST_STATE_ROOT", env.1.path().to_str().unwrap());
+}
+
 fn namespace_checkout_race(env: &Environment, helper: &std::path::Path, fixture: &Fixture) {
+    let retirement = Fixture::new();
     for recovery in [false, true] {
         env.seed(B);
         let mut request_file = tempfile::NamedTempFile::new().unwrap();
         write!(request_file, "{}", request("deprovision", B)).unwrap();
         let gate = env.1.path().join("retirement.gate");
         std::fs::write(&gate, []).unwrap();
-        fixture.reply(204, "");
-        let child = std::process::Command::new(helper)
-            .arg("deprovision")
-            .arg(request_file.path())
-            .env("MXC_W365_TEST_STATE_RETIRE_GATE", &gate)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !gate.with_extension("ready").try_exists().unwrap() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let ready = gate.with_extension("ready").is_file();
-        let result = if ready {
-            let before = fixture.count();
-            let body = if recovery {
-                json!({"sessionId":A,"status":"Created"})
-            } else {
-                json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)})
-            };
-            fixture.reply(200, &body.to_string());
-            Some(std::thread::scope(|scope| {
-                let provision = scope.spawn(|| invoke(&provision(), true));
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while fixture.count() == before && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let checked_out = fixture.count() == before + 1;
-                std::thread::sleep(Duration::from_millis(100));
-                std::fs::remove_file(&gate).unwrap();
-                let result = provision.join().unwrap();
-                assert!(
-                    checked_out,
-                    "checkout must finish while retirement holds the namespace"
-                );
-                result
-            }))
+        let body = if recovery {
+            json!({"sessionId":A,"status":"Created"})
         } else {
-            std::fs::remove_file(&gate).unwrap();
-            None
+            json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)})
         };
-        let output = child.wait_with_output().unwrap();
-        assert!(ready, "retirement must hold the namespace before checkout");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let result = result.unwrap();
+        // A close-delimited response cannot complete until the fixture releases EOF.
+        let held = fixture.hold_reply(&format!(
+            "HTTP/1.1 200 Fixture\r\nConnection: close\r\n\r\n{body}"
+        ));
+        let result = std::thread::scope(|scope| {
+            let provision = scope.spawn(|| invoke(&provision(), true));
+            let checked_out = held.ready.recv_timeout(Duration::from_secs(10));
+            retirement.reply(204, "");
+            let child = std::process::Command::new(helper)
+                .arg("deprovision")
+                .arg(request_file.path())
+                .env("MXC_W365_TEST_STATE_RETIRE_GATE", &gate)
+                .env("MXC_W365_TEST_PORT", retirement.port.to_string())
+                .env("MXC_W365_TEST_CA", retirement.ca.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !gate.with_extension("ready").try_exists().unwrap() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let ready = gate.with_extension("ready").is_file();
+            drop(held);
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::remove_file(&gate).unwrap();
+            let result = provision.join().unwrap();
+            let output = child.wait_with_output().unwrap();
+            checked_out.expect("checkout must follow preflight before retirement begins");
+            assert!(
+                ready,
+                "retirement must hold the namespace before checkout finishes"
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            result
+        });
         if recovery {
             assert_eq!(
                 result.unwrap_err().details.unwrap()["code"],
@@ -383,6 +460,17 @@ fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
         std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o300)).unwrap();
         ancestor
     };
+    #[cfg(unix)]
+    let private_home_parent = {
+        use std::os::unix::fs::PermissionsExt;
+        let ancestor = temporary.path().join("search-only-private-home");
+        let home = ancestor.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Model the effective access of a user below a root-owned 0711 /home.
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o100)).unwrap();
+        ancestor
+    };
     #[cfg(target_os = "linux")]
     let scenarios = {
         let data = temporary.path().join("data");
@@ -407,6 +495,11 @@ fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
                 None,
                 restricted.join("home/.local/share"),
             ),
+            (
+                private_home_parent.join("home"),
+                None,
+                private_home_parent.join("home/.local/share"),
+            ),
         ]
     };
     #[cfg(target_os = "macos")]
@@ -420,6 +513,11 @@ fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
             restricted.join("home"),
             None,
             restricted.join("home/Library/Application Support"),
+        ),
+        (
+            private_home_parent.join("home"),
+            None,
+            private_home_parent.join("home/Library/Application Support"),
         ),
     ];
     #[cfg(windows)]
@@ -512,6 +610,8 @@ fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&private_home_parent, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
     }
 }
 
@@ -824,6 +924,7 @@ fn routing_retirement_fixture() {
     let env = Environment::new();
     let fixture = Fixture::new();
     fixture.configure(&env);
+    namespace_preflight(&env, &fixture);
     {
         use mxc_sdk::v1::dev::{self, JsonOptions};
         let source = request("start", A).to_string();
@@ -977,6 +1078,71 @@ fn routing_retirement_fixture() {
         );
         std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
         directory_publication(&env, &fixture);
+    }
+}
+
+fn namespace_preflight(env: &Environment, fixture: &Fixture) {
+    let root = env.record(A).ancestors().nth(3).unwrap().to_path_buf();
+    let lock = root.join("namespace.lock");
+    let target = env.1.path().join("linked-namespace");
+    std::fs::create_dir(&target).unwrap();
+    for kind in ["directory", "link", "read-only"] {
+        #[cfg(windows)]
+        let mut original_permissions = None;
+        match kind {
+            "directory" => std::fs::create_dir(&lock).unwrap(),
+            "link" => directory_link(&target, &lock),
+            _ => {
+                std::fs::write(&lock, []).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400))
+                        .unwrap();
+                }
+                #[cfg(windows)]
+                {
+                    mxc_sdk::mxc_common::filesystem_security::set_owner_only_dacl(&lock, false)
+                        .unwrap();
+                    let permissions = lock.metadata().unwrap().permissions();
+                    let mut readonly = permissions.clone();
+                    readonly.set_readonly(true);
+                    original_permissions = Some(permissions);
+                    std::fs::set_permissions(&lock, readonly).unwrap();
+                }
+            }
+        }
+        let before = fixture.count();
+        let graphs = fixture.graph_requests.lock().unwrap().len();
+        for automatic in [false, true] {
+            let mut value = provision();
+            if automatic {
+                value["w365Agents"]["provision"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("poolId");
+            }
+            assert!(invoke(&value, true).is_err(), "{kind}");
+            assert_eq!(
+                fixture.count(),
+                before,
+                "invalid {kind} lock must prevent checkout"
+            );
+            assert_eq!(
+                fixture.graph_requests.lock().unwrap().len(),
+                graphs,
+                "invalid {kind} lock must prevent discovery"
+            );
+        }
+        #[cfg(windows)]
+        if let Some(permissions) = original_permissions {
+            std::fs::set_permissions(&lock, permissions).unwrap();
+        }
+        if kind == "directory" || (cfg!(windows) && kind == "link") {
+            std::fs::remove_dir(&lock).unwrap();
+        } else {
+            std::fs::remove_file(&lock).unwrap();
+        }
     }
 }
 

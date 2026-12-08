@@ -126,6 +126,8 @@ impl Directory {
             Err(e) => return Err(failure(e)),
         };
         if create {
+            #[cfg(feature = "test-support")]
+            super::namespace_initialization_gate(name)?;
             set_owner_only_dacl(&path, false).map_err(failure)?;
             set_current_user_owner(&path).map_err(failure)?;
         }

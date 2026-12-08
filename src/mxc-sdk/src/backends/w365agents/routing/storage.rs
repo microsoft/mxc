@@ -114,6 +114,32 @@ fn lock_file(file: std::fs::File, exclusive: bool, wait: bool) -> Result<std::fs
     }
 }
 
+#[cfg(feature = "test-support")]
+fn namespace_initialization_gate(name: &str) -> Result<(), MxcError> {
+    if name != "namespace.lock" {
+        return Ok(());
+    }
+    if let Some(gate) = std::env::var_os("MXC_W365_TEST_STATE_NAMESPACE_CREATE_GATE") {
+        let gate = std::path::PathBuf::from(gate);
+        std::fs::write(gate.with_extension("ready"), [])
+            .map_err(|e| error("routing_state_io", e))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while gate
+            .try_exists()
+            .map_err(|e| error("routing_state_io", e))?
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err(error(
+                    "routing_state_io",
+                    "fixture namespace initialization gate timed out",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
 fn root_path() -> Result<PathBuf, MxcError> {
     #[cfg(feature = "test-support")]
     if let Some(path) = std::env::var_os("MXC_W365_TEST_STATE_ROOT") {

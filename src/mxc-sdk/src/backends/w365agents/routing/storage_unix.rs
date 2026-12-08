@@ -163,10 +163,13 @@ impl Directory {
             }
             let handle = unsafe { File::from_raw_fd(fd) };
             let metadata = handle.metadata().map_err(io_error)?;
-            // Missing trusted-base components are also created owner-only. Retain their
-            // parents on retries, without requiring read access to unrelated ancestors.
+            // A private base entry can be an earlier incomplete creation only where
+            // this caller can create entries. Search-only system ancestors are unrelated.
             if index >= retain_from
-                || (metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0)
+                || created
+                || (metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.mode() & 0o077 == 0
+                    && Self::can_create_in(&directory.handle)?)
             {
                 directory
                     .parents
@@ -183,6 +186,25 @@ impl Directory {
             }
         }
         Ok(Some(directory))
+    }
+
+    fn can_create_in(directory: &File) -> Result<bool, MxcError> {
+        if unsafe {
+            libc::faccessat(
+                directory.as_raw_fd(),
+                c".".as_ptr(),
+                libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        } == 0
+        {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EACCES | libc::EROFS) => Ok(false),
+            _ => Err(io_error(error)),
+        }
     }
 
     fn sync(handle: &File, phase: &str) -> Result<(), MxcError> {
@@ -255,8 +277,12 @@ impl Directory {
             };
         }
         let file = unsafe { File::from_raw_fd(fd) };
-        if flags & libc::O_EXCL != 0 && unsafe { libc::fchmod(fd, 0o600) } != 0 {
-            return Err(io_error(std::io::Error::last_os_error()));
+        if flags & libc::O_EXCL != 0 {
+            #[cfg(feature = "test-support")]
+            super::namespace_initialization_gate(value)?;
+            if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+                return Err(io_error(std::io::Error::last_os_error()));
+            }
         }
         let metadata = file.metadata().map_err(io_error)?;
         if !metadata.is_file()

@@ -171,6 +171,7 @@ Unknown-ID lookups do not create pool or session entries. Deprovision removes
 the record, its session directory and an empty pool directory; stop retains them.
 One stable `namespace.lock` file coordinates record opening and directory
 reclamation, without holding a store-wide lock during service requests.
+Preflight initializes and validates this lock before discovery or checkout.
 Routing publication waits up to two seconds for namespace contention; per-record
 locks remain non-blocking.
 If remote release succeeds but local reclamation fails, the error includes

@@ -209,6 +209,10 @@ fn read(directory: &storage::Directory, identity: &Identity) -> Result<Option<Re
 pub(super) fn preflight() -> Result<(), MxcError> {
     let directory = storage::Directory::root(true)?
         .ok_or_else(|| error("routing_state_io", "state root is missing"))?;
+    let namespace = directory.lock("namespace.lock", false, true)?;
+    namespace
+        .sync_all()
+        .map_err(|e| error("routing_state_write", e))?;
     let name = format!("preflight.{}.tmp", uuid::Uuid::new_v4());
     let result = (|| {
         let file = directory.create(&name)?;
