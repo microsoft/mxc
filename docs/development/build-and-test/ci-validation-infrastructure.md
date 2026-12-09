@@ -229,42 +229,34 @@ injection, system parameters, display-settings validation, and desktop control,
 alongside the existing handle and atom isolation cases. Inconclusive host
 operations are reported as skips, not passing policy assertions.
 
-Service-enumeration cases preserve published-contract behavior and check
-omitted, empty, false, and true development policies. The published native
-access probe requests enumeration and service-management handles without
-changing a service; management-rights host controls on PSEC 1.3 require elevation
-and BITS.
-PSEC 1.3 hosts must allow listing only for explicit true and deny management
-in every sandbox. Older hosts must reject every present services section
-before workload execution. Request-aware CLI probes check every explicit
-services shape through the shared PSEC 1.3 gate, retain native host facts on
-rejection, and must not execute a workload. The version guarantee is limited to
-explicit services; probing does not establish OS feature enablement or
-creation-policy approval. Management denial requires successful unsandboxed
-SCM create and BITS configuration/start/stop access controls for the same
-elevated identity, followed by `ERROR_ACCESS_DENIED` (5) in the sandbox. Handles
-are closed without changing services; missing tools, missing BITS, other
-errors, or failed host controls cannot count as passing denial assertions.
+Service-enumeration cases check published-contract preservation and omitted,
+empty, false, and true development policies. PSEC 1.3 hosts must allow listing
+only for explicit true and deny management in every sandbox; older hosts must
+reject any present services section before execution. Request-aware CLI probes
+check each explicit shape's PSEC 1.3 gate, preserve host facts on rejection,
+and launch no workload; they do not prove feature enablement or creation approval.
 
-Real-host PSEC 1.3 enforcement, older-host version rejection, and injected
-creation-refusal coverage are separate requirements. The library regression
-accepts version 1.3, verifies the services PSEC reaches creation, injects a
-failing HRESULT, and asserts propagation without workload launch or retry.
-It also verifies that empty-observation preparation returns JSON unchanged
-without backend serviceability, separately from nonempty candidate validation.
-The scheduled Node V1.Dev suite covers the existing executor-backed PTY route,
-including policy refusal through terminal output and exit status after startup.
+The published native access probe opens enumeration and management handles
+without changing services. Management denial requires successful unsandboxed
+SCM create and BITS configuration/start/stop access controls under the same
+elevated identity, then `ERROR_ACCESS_DENIED` (5) inside. Missing tools or BITS,
+other errors, and failed controls are not passing denial evidence.
 
-Record the build, version-query result, and enforcement results for real-host
-runs. Scheduled hosts without PSEC 1.3 report positive enforcement as not
-exercised; backend delivery still requires a successful services-enabled PSEC
-1.3 run on an OS-team-provided image. Real feature-disabled coverage is
-unverified until the OS team supplies a build/image or supported provisioning
-procedure. Only then use `-ServicesFeatureDisabled` to require creation failure
-for explicit true on a host that still advertises 1.3. The flag does not
-configure the host, and a skip or injected refusal is not real OS enforcement
-evidence.
-Use `-ServicesOnly` to run just these cases during local validation.
+Separate library regressions inject creation failure after accepting a services
+PSEC 1.3 request and require HRESULT propagation without workload or retry.
+They also check unchanged JSON for empty-observation preparation without host
+serviceability, separately from nonempty candidate validation. Scheduled Node
+V1.Dev tests cover executor-backed PTY refusal via output and exit status after
+startup.
+
+Record each real-host build, version-query result, and enforcement result.
+Pre-1.3 hosts cannot establish positive enforcement; delivery requires a
+services-enabled PSEC 1.3 run on an OS-team image. Feature-disabled coverage
+remains unverified until the OS team supplies an image or supported provisioning
+procedure. On that host, `-ServicesFeatureDisabled` requires explicit true to
+fail creation despite advertised 1.3 support; it does not configure the host.
+Neither skips nor injected failures prove OS enforcement. Use `-ServicesOnly`
+for local services-only validation.
 
 `tests/scripts/run_processcontainer_workload_tests.ps1` restores the application
 workloads for manual native-PSEC use only. It is not included in this matrix or
