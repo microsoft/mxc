@@ -96,8 +96,7 @@ command so an orphaned VM can always be reclaimed.
   oneshot.marker
   config\wxc-windows-sandbox.wsb
   rendezvous\
-    bootstrap.cmd
-    bootstrap.log
+    startup-error.txt    # present only on startup failure
     nonce.bin
     rendezvous.txt
 ```
@@ -112,8 +111,7 @@ command so an orphaned VM can always be reclaimed.
     config\wxc-windows-sandbox.wsb
     daemon.log
     rendezvous\
-      bootstrap.cmd
-      bootstrap.log
+      startup-error.txt  # present only on startup failure
       nonce.bin
       rendezvous.txt
 ```
@@ -135,7 +133,11 @@ The `.wsb` file always maps:
 
 Filesystem policy adds existing directories at the same absolute path inside
 the guest. The generated configuration disables vGPU, enables networking for
-the bridge, and runs `C:\Sandbox-Rendezvous\bootstrap.cmd`.
+the bridge, and directly runs the executable in the read-only payload mapping.
+No privileged script is read from the writable rendezvous mapping. The initial
+process stages and waits for a private controller image at
+`C:\MxcController\wxc-windows-sandbox-guest.exe`; a guest-local owner/SYSTEM
+DACL protects that directory and the elevated processes.
 
 No host runtime, including Python, is implicitly discovered or mapped.
 
@@ -145,12 +147,35 @@ No host runtime, including Python, is implicitly discovered or mapped.
 2. Validate policy and acquire the host VM mutex.
 3. Reconcile stale create-and-run markers and live VM processes.
 4. Create secured run state and write the initial launcher marker.
-5. Generate the nonce, bootstrap script, and `.wsb` file.
+5. Generate the nonce and direct-executable `.wsb` startup configuration.
 6. Launch `WindowsSandbox.exe`.
 7. Capture and persist VM ownership proof.
 8. Wait for rendezvous and authenticate the four guest channels.
 9. Send one execution request and relay stdio.
-10. Tear down the owned VM and clear the marker after confirmed exit.
+10. Request guest shutdown, allow a bounded grace period before owned forced
+    teardown, and clear the marker after confirmed exit.
+
+### Workload identity and native launch
+
+Each VM creates the local standard account `MxcWorkload` with a fresh random
+password, retained only in controller memory and wiped on drop. The controller
+loads that account's profile and environment. Commands receive its `HKCU`,
+`USERPROFILE`, and temporary directory, with `C:\MxcWorkload` as the default
+working directory; controller-profile-only tools are not inherited.
+
+The controller uses `CreateProcessWithLogonW` to create the immutable payload's
+unprivileged `--workload` process suspended. It retains the original process and
+thread handles, assigns the child to a mandatory kill-on-close job, verifies the
+standard-user token, and only then resumes execution. The worker consumes
+bounded command data and invokes the original raw `cmd.exe /C` command. This
+preserves command quoting and long commands despite the logon API's shorter
+command-line limit.
+
+Failures in account/profile setup, native launch, job assignment, or token
+validation abort execution without an administrator fallback. Root exit,
+timeout, and control disconnection terminate the job's descendant tree.
+Closing a lifecycle exec client is not a request to stop the detached daemon;
+the daemon remains responsible for its execution and timeout.
 
 ## Container Lifecycle Operations
 
@@ -222,6 +247,8 @@ Mapped roots must be absolute existing directories. The backend rejects:
 - conflicting read-only/read-write entries;
 - nested mapped roots;
 - a denied path equal to, inside, or containing a mapped share.
+- overlap with `C:\Windows`, the payload, rendezvous, private controller, work
+  directory, or either guest account's profile.
 
 A denied path outside all shares is already inaccessible because Windows
 Sandbox shares nothing by default.
@@ -231,11 +258,21 @@ afterward.
 
 ### Network and UI
 
-Create-and-run execution supports only default network policy `block`; `allow`, host filters,
-and proxies are rejected.
+Create-and-run execution requires omitted `network.egress` and `network.ingress`
+sections; supplied sections, including empty or deny-only sections, and proxies
+are rejected. Retired default-policy and host-list fields are not accepted by
+the version-specific request type.
 
 Container lifecycle operations reject network and UI policy. The guest firewall still
 enforces unconditional network lockdown.
+
+The controller enables all three firewall profiles and default-block policy,
+then verifies BFE/MpsSvc, effective profiles, interface coverage, local-policy
+applicability, and exactly two management rules before publishing readiness.
+Those rules permit only the protected controller image, host address, and
+exclusive TCP listener port. Workloads use a different read-only image and
+cannot execute the management-authorized private image. A failed verification
+or failed nonce deletion prevents readiness; there is no permissive fallback.
 
 ## Teardown and Recovery
 
@@ -333,3 +370,13 @@ PID-plus-creation-time ownership proof.
 .\tests\scripts\run_windows_sandbox_one_shot_tests.ps1
 .\tests\scripts\run_windows_sandbox_state_aware_tests.ps1
 ```
+
+CI checks `Containers-DisposableClientVM` first. A disabled or absent feature
+produces an explicit skip and no executed coverage. An enabled runner must run
+both suites serially from paired executor, guest, and daemon artifacts.
+The lifecycle suite's `-RequireExecution` switch converts unavailable-backend
+and insufficient-memory skips into failures.
+
+Both suites bracket network denial with unrestricted-guest TCP and UDP
+controls. IPv6 is tested only when the unrestricted guest has a working IPv6
+default route; absence is reported as unexercised, not as isolation evidence.

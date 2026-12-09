@@ -56,7 +56,13 @@ function Invoke-WindowsSandboxNetworkPositiveControl {
             Start-Sleep -Milliseconds 250
         } while ($true)
         if (-not $result.passed) { throw "Network positive control failed: $($result.error); artifacts: $run" }
-        Write-Host '  PASS: unrestricted guest reaches the owned host listener and external TCP control'
+        if ($Fixture.Initialized -and $Fixture.Probe.ipv6Available -ne [bool]$result.ipv6Available) {
+            throw 'Guest IPv6 control availability changed during the network checks.'
+        }
+        $Fixture.Probe.ipv6Available = [bool]$result.ipv6Available
+        $Fixture.Initialized = $true
+        Write-Host '  PASS: unrestricted guest reaches owned host TCP and external TCP/UDP controls'
+        if (-not $result.ipv6Available) { Write-Host '  IPv6 not exercised: unrestricted guest has no IPv6 default route.' }
     } finally {
         if ($held) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
@@ -72,10 +78,14 @@ function Start-WindowsSandboxNetworkFixture {
     $listener.Start()
     $fixture = [pscustomobject]@{
         Listener = $listener
+        Initialized = $false
         Root = Join-Path ([IO.Path]::GetTempPath()) ('mxc-wsb-network-' + [guid]::NewGuid().ToString('N'))
         Probe = @{
             hostEndpoint = @{ address = $address.ToString(); port = $listener.LocalEndpoint.Port }
             externalEndpoint = @{ address = '1.1.1.1'; port = 443 }
+            externalUdpEndpoint = @{ address = '162.159.200.1'; port = 123 }
+            externalIpv6Endpoint = @{ address = '2606:4700:4700::1111'; port = 443 }
+            ipv6Available = $false
         }
     }
     try {
@@ -106,6 +116,5 @@ function Get-WindowsSandboxNetworkCommand {
         ($Fixture.Probe | ConvertTo-Json -Depth 5 -Compress)))
     $script = "`$NetworkProbeBase64 = '$configuration';`n" +
         (Get-Content (Join-Path $PSScriptRoot 'windows_sandbox_network_checks.ps1') -Raw)
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
-    return "powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded"
+    return Get-WindowsSandboxPowerShellCommand -Script $script
 }

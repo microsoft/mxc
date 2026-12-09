@@ -68,6 +68,31 @@ struct Suspended {
     thread: OwnedHandle,
 }
 
+impl Suspended {
+    fn resume(
+        mut self,
+        establish_ownership: impl FnOnce(HANDLE) -> Result<()>,
+    ) -> Result<OwnedHandle> {
+        let process = self
+            .process
+            .as_ref()
+            .context("missing suspended process handle")?;
+        establish_ownership(HANDLE(process.as_raw_handle()))?;
+        // SAFETY: this is the original primary thread of the suspended, assigned child.
+        let previous = unsafe { ResumeThread(HANDLE(self.thread.as_raw_handle())) };
+        if previous == u32::MAX {
+            return Err(windows::core::Error::from_thread()).context("resume assigned workload");
+        }
+        ensure!(
+            previous == 1,
+            "unexpected workload suspend count {previous}"
+        );
+        self.process
+            .take()
+            .context("missing resumed process handle")
+    }
+}
+
 impl Drop for Suspended {
     fn drop(&mut self) {
         if let Some(process) = &self.process {
@@ -157,12 +182,10 @@ impl Child {
         }
         .context("create suspended standard-user workload")?;
         // SAFETY: successful creation returns uniquely owned process/thread handles.
-        let mut suspended = Suspended {
+        let suspended = Suspended {
             process: Some(unsafe { OwnedHandle::from_raw_handle(info.hProcess.0) }),
             thread: unsafe { OwnedHandle::from_raw_handle(info.hThread.0) },
         };
-        job.assign(info.hProcess)?;
-        identity.validate_process(info.hProcess)?;
         drop((input_read, output_write, error_write));
         let stdin = tokio::fs::File::from_std(std::fs::File::from(
             input_write.try_into_std_owned_handle()?,
@@ -172,17 +195,12 @@ impl Child {
         ));
         let stderr =
             tokio::fs::File::from_std(std::fs::File::from(error_read.try_into_std_owned_handle()?));
-        // SAFETY: this is the original primary thread of the suspended, assigned child.
-        let previous = unsafe { ResumeThread(HANDLE(suspended.thread.as_raw_handle())) };
-        ensure!(
-            previous == 1,
-            "resume assigned workload failed (suspend count {previous})"
-        );
+        let process = suspended.resume(|handle| {
+            job.assign(handle)?;
+            identity.validate_process(handle)
+        })?;
         Ok(Self {
-            process: suspended
-                .process
-                .take()
-                .context("missing suspended process handle")?,
+            process,
             job,
             stdin: Some(stdin),
             stdout: Some(stdout),
@@ -217,5 +235,91 @@ impl Drop for Child {
         if let Err(error) = self.job.terminate() {
             eprintln!("[guest] workload cleanup on drop: {error:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows::Win32::System::Threading::CreateProcessW;
+
+    fn suspended_marker(path: &std::path::Path) -> Suspended {
+        let application = wide(
+            &system_dir::system_directory()
+                .join("cmd.exe")
+                .to_string_lossy(),
+        )
+        .unwrap();
+        let mut command = wide(&format!(
+            "cmd.exe /D /C echo must-not-run>\"{}\"",
+            path.display()
+        ))
+        .unwrap();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: an owned test-only child; its guard always terminates it unless resumed.
+        unsafe {
+            CreateProcessW(
+                PCWSTR(application.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                None,
+                PCWSTR::null(),
+                &startup,
+                &mut info,
+            )
+        }
+        .unwrap();
+        Suspended {
+            process: Some(unsafe { OwnedHandle::from_raw_handle(info.hProcess.0) }),
+            thread: unsafe { OwnedHandle::from_raw_handle(info.hThread.0) },
+        }
+    }
+
+    fn assert_terminated(process: &OwnedHandle, marker: &std::path::Path) {
+        assert_eq!(
+            unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 2000) },
+            WAIT_OBJECT_0
+        );
+        assert!(
+            !marker.exists(),
+            "workload ran before mandatory launch checks completed"
+        );
+    }
+
+    #[test]
+    fn native_job_assignment_failure_terminates_without_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("unexpected.txt");
+        let child = suspended_marker(&marker);
+        let process = child.process.as_ref().unwrap().try_clone().unwrap();
+        let result = child.resume(|handle| {
+            unsafe { AssignProcessToJobObject(HANDLE::default(), handle) }
+                .context("native job assignment failure")
+        });
+        assert!(result.is_err());
+        assert_terminated(&process, &marker);
+    }
+
+    #[test]
+    fn validation_failure_terminates_assigned_child_without_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("unexpected.txt");
+        let child = suspended_marker(&marker);
+        let process = child.process.as_ref().unwrap().try_clone().unwrap();
+        let job = Job::new().unwrap();
+        let result = child.resume(|handle| {
+            job.assign(handle)?;
+            anyhow::bail!("injected token validation failure")
+        });
+        assert!(result.is_err());
+        assert_terminated(&process, &marker);
     }
 }

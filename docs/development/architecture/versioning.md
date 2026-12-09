@@ -329,6 +329,25 @@ left unchanged so the release contract stays auditable; newer schemas
 document the corrected default. Consumers that need the legacy behavior
 must set the field explicitly.
 
+### Security-servicing exception: Windows Sandbox workload authority
+
+Windows Sandbox commands run as a fresh guest-local standard account rather
+than the elevated controller identity. This maintainer-approved correction
+applies to every accepted Windows Sandbox request, including V1 SDK entrypoints.
+The controller alone owns firewall policy and management-channel authority;
+initialization and enforcement failures abort rather than restore elevated
+execution.
+
+Accepted JSON forms, stable schemas, SDK signatures, and SDK contract targets
+are unchanged. Workloads requiring guest administrator rights or tools installed
+only in the controller's profile are intentionally unsupported. The workload
+has its own profile, `HKCU`, environment, and default working directory. There
+is no compatibility switch for the former administrator authority.
+
+See the [Windows Sandbox security model](../../backends/windows-sandbox/windows-sandbox.md#security-model)
+for the corrected trust boundary and validation prerequisites. This is a
+specific security-servicing exception, not permission for unrelated V1 breaks.
+
 ### Approved telemetry behavior change
 
 The four Required events described in [Telemetry](../../telemetry.md) apply

@@ -39,7 +39,8 @@
 
 param(
     [string]$WxcExePath,
-    [int]$StartTimeoutSec = 600
+    [int]$StartTimeoutSec = 600,
+    [switch]$RequireExecution
 )
 
 $ErrorActionPreference = "Stop"
@@ -86,7 +87,8 @@ Write-Host "Binary: $WxcExec`n" -ForegroundColor Gray
 
 # ---------------- Prerequisite probes ----------------
 
-if (-not (Test-Path 'C:\Windows\System32\WindowsSandbox.exe')) {
+if (-not (Test-Path "$env:WINDIR\System32\WindowsSandbox.exe")) {
+    if ($RequireExecution) { throw 'Windows Sandbox execution is required but its optional feature is unavailable.' }
     Write-Host "SKIPPED: WindowsSandbox.exe not present (the Windows Sandbox optional feature is not enabled)" -ForegroundColor Yellow
     exit 0
 }
@@ -96,6 +98,7 @@ Assert-WindowsSandboxTestHostIdle
 $os = Get-CimInstance Win32_OperatingSystem
 $freeMb = [int]($os.FreePhysicalMemory / 1024)
 if ($freeMb -lt 2048) {
+    if ($RequireExecution) { throw "Windows Sandbox execution is required but only $freeMb MB is free." }
     Write-Host "SKIPPED: insufficient free memory before start ($freeMb MB free, need >=2048 MB). Close other workloads and retry." -ForegroundColor Yellow
     exit 0
 }
@@ -149,10 +152,12 @@ function Invoke-StateAware {
 
     $stdoutFile = [System.IO.Path]::GetTempFileName()
     $stderrFile = [System.IO.Path]::GetTempFileName()
+    $stdinFile = [System.IO.Path]::GetTempFileName()
     try {
         $proc = Start-Process -FilePath $WxcExec `
             -ArgumentList $argList `
             -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile `
+            -RedirectStandardInput $stdinFile `
             -NoNewWindow -PassThru
         $null = $proc.Handle  # cache the handle so ExitCode survives the timed wait
         if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
@@ -170,6 +175,7 @@ function Invoke-StateAware {
     } finally {
         Remove-Item $stdoutFile -ErrorAction SilentlyContinue
         Remove-Item $stderrFile -ErrorAction SilentlyContinue
+        Remove-Item $stdinFile -ErrorAction SilentlyContinue
     }
 }
 
@@ -193,6 +199,7 @@ function Show-Procs {
 $probe = Invoke-StateAware -Request @{ phase = 'provision'; containment = 'windows_sandbox' } -TimeoutSec 60
 $probeEnv = Parse-Envelope -Stdout $probe.Stdout
 if ($null -ne $probeEnv -and $probeEnv.error.code -eq 'backend_unavailable') {
+    if ($RequireExecution) { throw 'Windows Sandbox execution is required but the packaged backend is unavailable.' }
     Write-Host "SKIPPED: wxc-exec reports backend_unavailable (build without the windows_sandbox backend or --experimental off)" -ForegroundColor Yellow
     exit 0
 }
@@ -256,11 +263,17 @@ function Run-StateAwareTest {
 $script:Sid = $null
 $script:Started = $false
 $networkFixture = $null
+$dataRoot = Join-Path ([IO.Path]::GetTempPath()) ('mxc-wsb-data-' + [guid]::NewGuid().ToString('N'))
+$writeRoot = Join-Path $dataRoot ('write data ' + [char]0x03bb)
+$readRoot = Join-Path $dataRoot 'read data'
+$null = New-Item -ItemType Directory -Path $writeRoot, $readRoot
+Set-Content -LiteralPath (Join-Path $readRoot 'input.txt') -Value 'mapped-input'
 
 try {
     $networkFixture = Start-WindowsSandboxNetworkFixture
     Run-StateAwareTest 'provision mints a wsb: sandbox id' {
-        $r = Invoke-StateAware -Request @{ phase = 'provision'; containment = 'windows_sandbox' } -TimeoutSec 60
+        $r = Invoke-StateAware -Request @{ phase = 'provision'; containment = 'windows_sandbox';
+            filesystem = @{ readwritePaths = @($writeRoot); readonlyPaths = @($readRoot) } } -TimeoutSec 60
         Assert-True ($r.ExitCode -eq 0) "provision exit 0 (got $($r.ExitCode))"
         $env = Parse-Envelope -Stdout $r.Stdout
         $sid = if ($env) { [string]$env.result.sandboxId } else { $null }
@@ -331,6 +344,53 @@ try {
                 Assert-True ($r.ExitCode -eq 7) "exec surfaces child exit 7 (got $($r.ExitCode))"
             } | Out-Null
 
+            Run-StateAwareTest 'mapped data and Unicode working directory remain usable' {
+                $script = @"
+`$ErrorActionPreference = 'Stop'
+if ((Get-Location).Path -ne '$($writeRoot.Replace("'", "''"))') { throw 'Incorrect working directory' }
+if ((Get-Content -LiteralPath '$($readRoot.Replace("'", "''"))\input.txt') -ne 'mapped-input') { throw 'Read-only data unavailable' }
+try {
+    [IO.File]::WriteAllText('$($readRoot.Replace("'", "''"))\unexpected.txt', 'changed')
+    throw 'Read-only mapping accepted a write'
+} catch [UnauthorizedAccessException] {}
+[IO.File]::WriteAllText('output.txt', 'mapped-output')
+Write-Output 'mapped-data-ok'
+"@
+                $r = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid;
+                    process = @{ commandLine = (Get-WindowsSandboxPowerShellCommand -Script $script); cwd = $writeRoot } }
+                Assert-True ($r.ExitCode -eq 0 -and $r.Stdout -match 'mapped-data-ok') "mapped data and Unicode cwd (stderr=$($r.Stderr))"
+                Assert-True ((Get-Content -LiteralPath (Join-Path $writeRoot 'output.txt')) -eq 'mapped-output') 'write reached the owned host mapping'
+            } | Out-Null
+
+            Run-StateAwareTest 'stdin EOF and simultaneous large output drain' {
+                $command = Get-WindowsSandboxPowerShellCommand -Script @'
+$ErrorActionPreference = 'Stop'
+if ([Console]::In.ReadToEnd() -ne '') { throw 'Expected empty stdin' }
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+for ($i = 0; $i -lt 3000; $i++) {
+    [Console]::Out.WriteLine("stdout-$i")
+    [Console]::Error.WriteLine("stderr-$i")
+}
+[Console]::Out.WriteLine('unicode-' + [char]0x03bb)
+'@
+                $r = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid;
+                    process = @{ commandLine = $command; timeout = 30000 } }
+                Assert-True ($r.ExitCode -eq 0) "EOF and output exec exit 0 (got $($r.ExitCode))"
+                Assert-True ($r.Stdout -match 'stdout-2999' -and $r.Stderr -match 'stderr-2999') 'both streams drained completely'
+                Assert-True ($r.Stdout.Contains('unicode-' + [char]0x03bb)) 'UTF-8 output survived the bridge'
+            } | Out-Null
+
+            Run-StateAwareTest 'root exit terminates descendants on the held VM' {
+                $directory = Join-Path $writeRoot 'early-exit'
+                $null = New-Item -ItemType Directory -Path $directory
+                $command = Get-WindowsSandboxDescendantCommand -Directory $directory
+                $r = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid;
+                    process = @{ commandLine = $command; timeout = 30000 } }
+                Assert-True ($r.ExitCode -eq 0 -and (Test-Path (Join-Path $directory 'ready.txt'))) 'root launched a descendant and exited successfully'
+                Start-Sleep -Seconds 10
+                Assert-True (-not (Test-Path (Join-Path $directory 'late.txt'))) 'descendant could not write after root exit'
+            } | Out-Null
+
             # Timeout cleanup must leave the VM reusable.
             # The hardest path in `executor.rs` is "timed-out exec, reap
             # the descendant tree via the Job Object, abort the bridge
@@ -349,8 +409,10 @@ try {
             # runs a normal echo and asserts it succeeds with the
             # expected stdout.
             Run-StateAwareTest 'reused VM survives a timed-out exec' {
-                $sleepCmd = 'powershell -NoProfile -Command "Start-Sleep -Seconds 30"'
-                $timed = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid; process = @{ commandLine = $sleepCmd; timeout = 2000 } } -TimeoutSec 30
+                $directory = Join-Path $writeRoot 'timeout'
+                $null = New-Item -ItemType Directory -Path $directory
+                $sleepCmd = Get-WindowsSandboxDescendantCommand -Directory $directory -ParentWaitSeconds 30
+                $timed = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid; process = @{ commandLine = $sleepCmd; timeout = 5000 } } -TimeoutSec 30
                 # The exact exit code on timeout is backend-defined
                 # (currently non-zero "process timed out"); we just
                 # require it to be non-zero so the test does not get
@@ -364,6 +426,9 @@ try {
                 $r = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid; process = @{ commandLine = 'echo post-timeout-still-alive' } } -TimeoutSec 120
                 Assert-True ($r.ExitCode -eq 0) "post-timeout exec exit 0 (got $($r.ExitCode); stderr=$($r.Stderr.Trim()))"
                 Assert-True ($r.Stdout -match 'post-timeout-still-alive') "post-timeout exec stdout (got '[$($r.Stdout.Trim())]')"
+                Assert-True (Test-Path (Join-Path $directory 'ready.txt')) 'timed-out root had launched a descendant'
+                Start-Sleep -Seconds 10
+                Assert-True (-not (Test-Path (Join-Path $directory 'late.txt'))) 'timeout terminated the descendant tree'
             } | Out-Null
         }
     }
@@ -388,6 +453,7 @@ try {
     if ($networkFixture) {
         Complete-WindowsSandboxNetworkFixture -Fixture $networkFixture
     }
+    Remove-Item -LiteralPath $dataRoot -Recurse -Force
 }
 
 # ---------------- Summary ----------------
