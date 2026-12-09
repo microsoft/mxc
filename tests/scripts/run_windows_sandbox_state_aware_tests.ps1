@@ -95,8 +95,7 @@ if (-not (Test-Path "$env:WINDIR\System32\WindowsSandbox.exe")) {
 
 # Pre-flight: preserve other owners' state and require an idle Sandbox slot.
 Assert-WindowsSandboxTestHostIdle
-$os = Get-CimInstance Win32_OperatingSystem
-$freeMb = [int]($os.FreePhysicalMemory / 1024)
+$freeMb = Get-WindowsSandboxTestMemoryHeadroom
 if ($freeMb -lt 2048) {
     if ($RequireExecution) { throw "Windows Sandbox execution is required but only $freeMb MB is free." }
     Write-Host "SKIPPED: insufficient free memory before start ($freeMb MB free, need >=2048 MB). Close other workloads and retry." -ForegroundColor Yellow
@@ -262,6 +261,7 @@ function Run-StateAwareTest {
 
 $script:Sid = $null
 $script:Started = $false
+$script:ActiveExec = $null
 $networkFixture = $null
 $dataRoot = Join-Path ([IO.Path]::GetTempPath()) ('mxc-wsb-data-' + [guid]::NewGuid().ToString('N'))
 $writeRoot = Join-Path $dataRoot ('write data ' + [char]0x03bb)
@@ -344,20 +344,16 @@ try {
                 Assert-True ($r.ExitCode -eq 7) "exec surfaces child exit 7 (got $($r.ExitCode))"
             } | Out-Null
 
-            Run-StateAwareTest 'mapped data and Unicode working directory remain usable' {
-                $script = @"
-`$ErrorActionPreference = 'Stop'
-if ((Get-Location).Path -ne '$($writeRoot.Replace("'", "''"))') { throw 'Incorrect working directory' }
-if ((Get-Content -LiteralPath '$($readRoot.Replace("'", "''"))\input.txt') -ne 'mapped-input') { throw 'Read-only data unavailable' }
-try {
-    [IO.File]::WriteAllText('$($readRoot.Replace("'", "''"))\unexpected.txt', 'changed')
-    throw 'Read-only mapping accepted a write'
-} catch [UnauthorizedAccessException] {}
-[IO.File]::WriteAllText('output.txt', 'mapped-output')
-Write-Output 'mapped-data-ok'
-"@
+            Run-StateAwareTest 'invalid cwd returns a backend launch error' {
                 $r = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid;
-                    process = @{ commandLine = (Get-WindowsSandboxPowerShellCommand -Script $script); cwd = $writeRoot } }
+                    process = @{ commandLine = 'echo must-not-run'; cwd = 'C:\MxcWorkload\does-not-exist' } }
+                Assert-True ($r.ExitCode -ne 0 -and $r.Stderr -match '"code"\s*:\s*"backend_error"') 'launcher failure has the backend error envelope'
+                Assert-True ($r.Stderr -match 'start standard-user command') 'launcher failure retains its diagnostic'
+            } | Out-Null
+
+            Run-StateAwareTest 'mapped data and Unicode working directory remain usable' {
+                $r = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid;
+                    process = @{ commandLine = (Get-WindowsSandboxMappedDataCommand -ReadDirectory $readRoot -WriteDirectory $writeRoot); cwd = $writeRoot } }
                 Assert-True ($r.ExitCode -eq 0 -and $r.Stdout -match 'mapped-data-ok') "mapped data and Unicode cwd (stderr=$($r.Stderr))"
                 Assert-True ((Get-Content -LiteralPath (Join-Path $writeRoot 'output.txt')) -eq 'mapped-output') 'write reached the owned host mapping'
             } | Out-Null
@@ -430,6 +426,29 @@ for ($i = 0; $i -lt 3000; $i++) {
                 Start-Sleep -Seconds 10
                 Assert-True (-not (Test-Path (Join-Path $directory 'late.txt'))) 'timeout terminated the descendant tree'
             } | Out-Null
+
+            Run-StateAwareTest 'prepare an active descendant tree for stop' {
+                $directory = Join-Path $writeRoot 'stop'
+                $null = New-Item -ItemType Directory -Path $directory
+                $request = @{ version = '1.1.0-alpha'; process = @{
+                    commandLine = (Get-WindowsSandboxDescendantCommand -Directory $directory -ParentWaitSeconds 60)
+                    timeout = 90000
+                } } | ConvertTo-Json -Compress -Depth 6
+                $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($request))
+                $emptyInput = Join-Path $dataRoot 'empty-stdin'
+                $null = New-Item -ItemType File -Path $emptyInput
+                $script:ActiveExec = Start-Process -FilePath $WxcExec `
+                    -ArgumentList @('--operation', 'exec', '--container-id', $script:Sid, '--experimental', '--config-base64', $encoded) `
+                    -RedirectStandardInput $emptyInput -RedirectStandardOutput (Join-Path $dataRoot 'active-stdout') `
+                    -RedirectStandardError (Join-Path $dataRoot 'active-stderr') -PassThru
+                $null = $script:ActiveExec.Handle
+                $deadline = (Get-Date).AddSeconds(30)
+                while (-not (Test-Path (Join-Path $directory 'ready.txt')) -and
+                    -not $script:ActiveExec.HasExited -and (Get-Date) -lt $deadline) {
+                    Start-Sleep -Milliseconds 100
+                }
+                Assert-True (Test-Path (Join-Path $directory 'ready.txt')) 'execution launched a descendant before stop'
+            } | Out-Null
         }
     }
 } finally {
@@ -440,6 +459,11 @@ for ($i = 0; $i -lt 3000; $i++) {
             Start-Sleep -Seconds 3
             $procs = Show-Procs
             Assert-True ($procs -notmatch 'WindowsSandbox') "no Windows Sandbox VM remains after stop (procs: '$procs')"
+            if ($script:ActiveExec) {
+                Assert-True ($script:ActiveExec.WaitForExit(5000)) 'active exec and its output pipes closed on stop'
+                Start-Sleep -Seconds 10
+                Assert-True (-not (Test-Path (Join-Path $writeRoot 'stop\late.txt'))) 'stop terminated the active descendant tree'
+            }
         } | Out-Null
     }
     if ($script:Sid) {
@@ -449,6 +473,10 @@ for ($i = 0; $i -lt 3000; $i++) {
             $daemonRec = Join-Path $env:TEMP 'wxc-wsb\state-aware\daemon.json'
             Assert-True (-not (Test-Path $daemonRec)) "daemon.json is gone after deprovision"
         } | Out-Null
+    }
+    if ($script:ActiveExec) {
+        if (-not $script:ActiveExec.HasExited) { $script:ActiveExec.Kill(); $script:ActiveExec.WaitForExit() }
+        $script:ActiveExec.Dispose()
     }
     if ($networkFixture) {
         Complete-WindowsSandboxNetworkFixture -Fixture $networkFixture

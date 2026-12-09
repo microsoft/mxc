@@ -313,7 +313,12 @@ pub async fn launch_managed_vm(
     {
         Ok(connection) => connection,
         Err(error) => {
-            if let Some(diagnostic) = super::rendezvous::startup_error(rendezvous_dir).await? {
+            if let Some(diagnostic) = super::rendezvous::wait_for_startup_error(
+                rendezvous_dir,
+                std::time::Duration::from_secs(2),
+            )
+            .await?
+            {
                 return Err(error).context(format!("guest initialization failed: {diagnostic}"));
             }
             return Err(error).context("connect to guest agent");

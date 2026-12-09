@@ -124,6 +124,7 @@ pub async fn run(
 ) -> Result<()> {
     let nonce = Arc::new(nonce);
     let preauth_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_PREAUTH));
+    let mut clients = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -174,15 +175,21 @@ pub async fn run(
                 let guest = guest.clone();
                 let shutdown = shutdown.clone();
                 let guest_nonce = guest_nonce.clone();
-                tokio::spawn(async move {
+                clients.spawn(async move {
                     if let Err(e) = handle_client(stream, &nonce, &guest, &shutdown, &guest_nonce, permit).await {
                         eprintln!("[wsb-daemon] IPC client error: {e:#}");
                     }
                 });
             }
+            completed = clients.join_next(), if !clients.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    eprintln!("[wsb-daemon] IPC client task failed: {error}");
+                }
+            }
             _ = shutdown.notified() => break,
         }
     }
+    clients.shutdown().await;
     Ok(())
 }
 
@@ -834,6 +841,44 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_reaps_clients_before_releasing_the_guest() {
+        let (listener, addr) = bind_listener().await;
+        let shutdown = Arc::new(Notify::new());
+        let guest = Arc::new(Mutex::new(GuestSlot::Booting));
+        let server = tokio::spawn(run(
+            listener,
+            "test-nonce-deadbeef".to_owned(),
+            shutdown.clone(),
+            guest.clone(),
+            Arc::new(generate_nonce().unwrap()),
+        ));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"PING").await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while Arc::strong_count(&guest) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.notify_one();
+        timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(Arc::strong_count(&guest), 1);
+        let mut byte = [0; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), client.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

@@ -17,6 +17,32 @@ function Get-WindowsSandboxIdentityCommand {
     return Get-WindowsSandboxPowerShellCommand -Script $script
 }
 
+function Get-WindowsSandboxTestMemoryHeadroom {
+    $deadline = (Get-Date).AddSeconds(60)
+    do {
+        $free = [int]((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory / 1024)
+        if ($free -ge 2048 -or (Get-Date) -ge $deadline) { return $free }
+        Start-Sleep -Seconds 1
+    } while ($true)
+}
+
+function Get-WindowsSandboxMappedDataCommand {
+    param([Parameter(Mandatory)][string]$ReadDirectory, [Parameter(Mandatory)][string]$WriteDirectory)
+    $read = $ReadDirectory.Replace("'", "''")
+    $write = $WriteDirectory.Replace("'", "''")
+    return Get-WindowsSandboxPowerShellCommand -Script @"
+`$ErrorActionPreference = 'Stop'
+if ((Get-Location).Path -ne '$write') { throw 'Incorrect working directory' }
+if ((Get-Content -LiteralPath '$read\input.txt') -ne 'mapped-input') { throw 'Read-only data unavailable' }
+try {
+    [IO.File]::WriteAllText('$read\unexpected.txt', 'changed')
+    throw 'Read-only mapping accepted a write'
+} catch [UnauthorizedAccessException] {}
+[IO.File]::WriteAllText('output.txt', 'mapped-output')
+Write-Output 'mapped-data-ok'
+"@
+}
+
 function Get-WindowsSandboxPowerShellCommand {
     param([Parameter(Mandatory)][string]$Script)
     $stream = [IO.MemoryStream]::new()

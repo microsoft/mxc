@@ -80,12 +80,17 @@ The client sends its version as the trailing token of the `EXEC` line
 `ERR protocol …` **before** any frame exchange. Because the check is enforced by
 the daemon, it also protects a client that never consults the record. A client
 that predates versioning sends no token and is treated as the legacy version
-(`1`), so a future daemon still refuses it rather than misframing its request. A
-daemon left by a different mxc install can still authenticate (its nonce is in
-the record), but a mismatched line/frame format is rejected cleanly. Such a
-sandbox must be torn down at the process level (see `--force-reclaim`) and
-re-provisioned. `stop`/`deprovision` still use the stable single-line `STOP`
-command so an orphaned VM can always be reclaimed.
+(`1`), so a future daemon still refuses it rather than misframing its request.
+The current guest and daemon compatibility versions are both `3`: they require
+standard-user workloads and verified controller-only networking. After an
+upgrade, stop and restart older lifecycle sessions before executing again.
+Deploy matching executor, guest, and daemon binaries.
+
+A daemon left by a different mxc install can still authenticate (its nonce is in
+the record), but a mismatched line/frame format is rejected cleanly.
+`stop`/`deprovision` retain the stable single-line `STOP` command for upgrade
+recovery. Use `--force-reclaim` only when normal ownership-scoped teardown
+cannot reclaim a stale VM.
 
 ## Host State
 
@@ -96,6 +101,7 @@ command so an orphaned VM can always be reclaimed.
   oneshot.marker
   config\wxc-windows-sandbox.wsb
   rendezvous\
+    bootstrap.log
     startup-error.txt    # present only on startup failure
     nonce.bin
     rendezvous.txt
@@ -111,6 +117,7 @@ command so an orphaned VM can always be reclaimed.
     config\wxc-windows-sandbox.wsb
     daemon.log
     rendezvous\
+      bootstrap.log
       startup-error.txt  # present only on startup failure
       nonce.bin
       rendezvous.txt
@@ -176,6 +183,14 @@ validation abort execution without an administrator fallback. Root exit,
 timeout, and control disconnection terminate the job's descendant tree.
 Closing a lifecycle exec client is not a request to stop the detached daemon;
 the daemon remains responsible for its execution and timeout.
+
+The worker reports launch state through per-execution data, distinct from its
+command's exit code. The controller reads the retained original status-file
+handle rather than reopening a workload-writable path. Invalid working
+directories and other worker launch failures therefore produce backend errors,
+not ordinary command exits. Startup diagnostics are bounded to 8 KiB and
+published by rename before guest shutdown; a connection failure briefly waits
+for their publication.
 
 ## Container Lifecycle Operations
 

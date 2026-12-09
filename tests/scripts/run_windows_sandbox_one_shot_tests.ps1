@@ -71,11 +71,10 @@ function Wait-ForSandboxIdle {
 
 function Test-MemoryHeadroom {
     # If free memory is below 2 GB we cannot safely spin another sandbox VM
-    # (each VM reserves ~1-1.5 GB minimum). Skip rather than risk OOM.
-    $os = Get-CimInstance Win32_OperatingSystem
-    $freeMb = [int]($os.FreePhysicalMemory / 1024)
+    # (each VM reserves ~1-1.5 GB minimum). Allow prior guest memory to release.
+    $freeMb = Get-WindowsSandboxTestMemoryHeadroom
     if ($freeMb -lt 2048) {
-        Write-Host "    [skip] insufficient free memory (${freeMb} MB free, need >=2048 MB)" -ForegroundColor Yellow
+        Write-Host "    [fail] insufficient free memory (${freeMb} MB free, need >=2048 MB)" -ForegroundColor Yellow
         return $false
     }
     return $true
@@ -88,7 +87,8 @@ function Run-SandboxTest {
         [string]$OutputContains = "",
         [switch]$ExpectNonZero,
         [string]$CommandLine,
-        [string]$WorkingDirectory = ''
+        [string]$WorkingDirectory = '',
+        [hashtable]$Filesystem
     )
 
     $configPath = Join-Path $TestConfigs $ConfigFile
@@ -114,6 +114,7 @@ function Run-SandboxTest {
     if ($CommandLine) {
         $request = @{ version = '1.1.0-alpha'; containment = 'windows_sandbox';
             process = @{ commandLine = $CommandLine; timeout = 30000; cwd = $WorkingDirectory } }
+        if ($Filesystem) { $request.filesystem = $Filesystem }
         $json = $request | ConvertTo-Json -Compress -Depth 6
         $requestArgs = @('--config-base64', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
     }
@@ -250,6 +251,26 @@ $null = $results.Add((Run-SandboxTest 'invalid workload directory' `
     -ExpectNonZero -OutputContains 'start standard-user command'))
 $null = $results.Add((Run-SandboxTest 'long raw command' `
     -CommandLine ('echo long-command-ok' + (' ' * 1500)) -OutputContains 'long-command-ok'))
+$dataRoot = Join-Path ([IO.Path]::GetTempPath()) ('mxc-wsb-mapped-' + [guid]::NewGuid().ToString('N'))
+$readRoot = Join-Path $dataRoot 'read data'
+$writeRoot = Join-Path $dataRoot ('write data ' + [char]0x03bb)
+$null = New-Item -ItemType Directory -Path $readRoot, $writeRoot
+try {
+    Set-Content -LiteralPath (Join-Path $readRoot 'input.txt') -Value 'mapped-input'
+    $case = Run-SandboxTest 'mapped data and Unicode working directory' `
+        -CommandLine (Get-WindowsSandboxMappedDataCommand -ReadDirectory $readRoot -WriteDirectory $writeRoot) `
+        -WorkingDirectory $writeRoot -OutputContains 'mapped-data-ok' `
+        -Filesystem @{ readonlyPaths = @($readRoot); readwritePaths = @($writeRoot) }
+    if ($case.Pass -and (-not (Test-Path (Join-Path $writeRoot 'output.txt')) -or
+        (Get-Content -LiteralPath (Join-Path $writeRoot 'output.txt') -Raw) -cne 'mapped-output')) {
+        $case.Pass = $false
+        $case.Reason = 'Guest write did not reach the owned host mapping'
+        Write-Host "    FAIL: $($case.Reason)" -ForegroundColor Red
+    }
+    $null = $results.Add($case)
+} finally {
+    Remove-Item -LiteralPath $dataRoot -Recurse -Force
+}
 
 Write-Host "`n--- Network Isolation (with reachable guest controls) ---" -ForegroundColor Cyan
 $networkFixture = Start-WindowsSandboxNetworkFixture
