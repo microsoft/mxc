@@ -57,8 +57,7 @@ function Invoke-ContractCase {
                 (Test-Path -LiteralPath (Join-Path $scratch "$Name.executed"))) {
                 throw "$Name was not rejected before execution: exit=$($result.ExitCode); stderr=$($result.Stderr)"
             }
-        } elseif ($result.ExitCode -ne 0 -or $result.Stdout.Trim() -cne $ExpectedOutput -or
-            $result.Log -notmatch '"tier":"base-container"') {
+        } elseif (-not (Test-NativeProcessContainerSuccess -Result $result -ExpectedOutput $ExpectedOutput)) {
             throw "$Name did not execute successfully in native PSEC: exit=$($result.ExitCode); stdout=$($result.Stdout); stderr=$($result.Stderr)"
         }
     } finally {

@@ -35,26 +35,10 @@ try {
     if (-not $facts.baseContainerApiPresent -or $facts.baseContainerSupportsEnumeratePaths -isnot [bool]) {
         throw 'Focused enumeration validation requires a valid native PSEC capability probe.'
     }
-    $command = @($powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', $probeScript, 'enumerate', $scratch)
-    $request = @{
-        version = '1.0.0'
-        containment = 'processcontainer'
-        process = @{
-            commandLine = (($command | ForEach-Object { '"' + $_ + '"' }) -join ' ')
-            cwd = (Join-Path $scratch 'rw')
-            timeout = 30000
-        }
-        filesystem = @{
-            readwritePaths = @((Join-Path $scratch 'rw'))
-            readonlyPaths = @($env:SystemRoot, (Split-Path $probeScript -Parent))
-        }
-        ui = @{ disable = $false }
-        processContainer = @{
-            ui = @{ isolation = 'container' }
-            filesystem = @{ enumeratePaths = @((Join-Path $scratch 'enumerate')) }
-        }
-    }
+    $rw = Join-Path $scratch 'rw'
+    $request = New-NativeProbeRequest -PowerShell $powershell -ProbeScript $probeScript -Mode 'enumerate' `
+        -ScratchRoot $scratch -Cwd $rw -ReadWrite $rw
+    $request.processContainer.filesystem = @{ enumeratePaths = @((Join-Path $scratch 'enumerate')) }
     $path = Join-Path $scratch 'enumerate.json'
     $request | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path
     $probeResult = Invoke-NativeProcessContainer -WxcExec $wxc -ScratchRoot $scratch `
@@ -81,8 +65,7 @@ try {
     $result = Invoke-NativeProcessContainer -WxcExec $wxc -ScratchRoot $scratch `
         -Name 'enumerate' -Arguments @($path)
     if ($facts.baseContainerSupportsEnumeratePaths) {
-        if ($result.ExitCode -ne 0 -or $result.Stdout.Trim() -cne 'NATIVE_POLICY_OK' -or
-            $result.Log -notmatch '"tier":"base-container"') {
+        if (-not (Test-NativeProcessContainerSuccess -Result $result)) {
             throw "Enumeration enforcement failed: exit=$($result.ExitCode); stdout=$($result.Stdout); stderr=$($result.Stderr). See $scratch."
         }
         Write-Host 'PASSED: listing allowed; content read, write, and ungranted listing denied'
