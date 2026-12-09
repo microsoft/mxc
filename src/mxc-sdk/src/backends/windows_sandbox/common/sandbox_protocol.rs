@@ -334,13 +334,18 @@ mod tests {
     }
 
     #[test]
-    fn preamble_refuses_guests_before_privilege_separation() {
-        let mut bytes = encode_preamble();
-        bytes[4..].copy_from_slice(&1u32.to_le_bytes());
-        assert!(matches!(
-            validate_preamble(&bytes),
-            Err(PreambleError::VersionMismatch { actual: 1, .. })
-        ));
+    fn preamble_refuses_guests_missing_the_current_security_boundary() {
+        for actual in 1..PROTOCOL_VERSION {
+            let mut bytes = encode_preamble();
+            bytes[4..].copy_from_slice(&actual.to_le_bytes());
+            assert_eq!(
+                validate_preamble(&bytes),
+                Err(PreambleError::VersionMismatch {
+                    expected: PROTOCOL_VERSION,
+                    actual,
+                })
+            );
+        }
     }
 
     #[test]
