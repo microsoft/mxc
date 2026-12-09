@@ -3,9 +3,9 @@
 > **Audience:** MXC developers
 
 - **Status:** Proposed
-- **Issue:** Pending; maintainer scope acceptance has not been requested.
+- **Issue:** [#1464](https://github.com/microsoft/mxc/issues/1464). Maintainer scope acceptance is pending.
 - **Contributor:** @almedina_microsoft
-- **Implementation PRs:** None. A local prototype exists separately from this documentation-only proposal.
+- **Implementation PRs:** [#1974](https://github.com/microsoft/mxc/pull/1974). Implementation must not merge before maintainer design approval.
 
 ## Problem and scope
 
@@ -37,9 +37,13 @@ query brokering; host ACL edits; or publishing new typed SDK inputs.
 {
   "version": "1.1.0-alpha",
   "containment": "processcontainer",
-  "process": { "commandLine": "mapping-aware-tool.exe" },
+  "process": {
+    "commandLine": "mapping-aware-tool.exe"
+  },
   "processContainer": {
-    "driveMappings": { "allowQuery": true }
+    "driveMappings": {
+      "allowQuery": true
+    }
   }
 }
 ```
@@ -202,7 +206,8 @@ Network fixtures must not depend on production shares or credentials.
 
 ## Delivery and documentation
 
-1. Link a tracking feature issue, obtain `feature-accepted`, and resolve the
+1. Coordinate scope in [#1464](https://github.com/microsoft/mxc/issues/1464),
+   obtain `feature-accepted`, and resolve the
    host-support decision in this documentation-only PR.
 2. Obtain maintainer design approval before merging implementation.
 3. Deliver the development contract, adapter, backend capability handoff,
@@ -211,8 +216,7 @@ Network fixtures must not depend on production shares or credentials.
    filesystem guide, and validation runbook with the approved support contract.
 
 No contract publication, SDK API promotion, or experimental authorization
-change is included. This draft uses a temporary folder without an issue number;
-rename it to `<issue-number>-drive-mappings-query` when the issue exists.
+change is included.
 
 ## Open questions
 
@@ -233,6 +237,6 @@ rename it to `<issue-number>-drive-mappings-query` when the issue exists.
 - [x] No public SDK API change is proposed.
 - [x] Acceptance criteria and scheduled validation plan are specified.
 - [ ] Windows support contract and CI prerequisites are confirmed.
-- [ ] Temporary folder is renamed using the tracking issue number.
+- [x] Design folder uses tracking issue number 1464.
 - [ ] Material open questions are resolved.
 - [ ] Maintainers approve the design and change its status to Accepted.
