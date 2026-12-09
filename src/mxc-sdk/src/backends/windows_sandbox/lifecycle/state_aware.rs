@@ -1156,11 +1156,13 @@ mod tests {
             ensure_daemon_protocol(&newer).unwrap_err().code,
             MxcErrorCode::BackendUnavailable
         );
-        let elevated = daemon_record_with_protocol(control_plane::LEGACY_IPC_PROTOCOL_VERSION);
-        assert_eq!(
-            ensure_daemon_protocol(&elevated).unwrap_err().code,
-            MxcErrorCode::BackendUnavailable
-        );
+        for previous in 1..control_plane::IPC_PROTOCOL_VERSION {
+            let legacy = daemon_record_with_protocol(previous);
+            assert_eq!(
+                ensure_daemon_protocol(&legacy).unwrap_err().code,
+                MxcErrorCode::BackendUnavailable
+            );
+        }
     }
 
     #[test]
