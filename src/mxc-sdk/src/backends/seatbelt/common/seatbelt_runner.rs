@@ -43,6 +43,7 @@ use crate::mxc_common::sandbox_process::{
     take_boxed_read, take_boxed_write, wait_with_timeout, NativeStdio, PtySize, SandboxBackend,
     SandboxProcess, StdioMode, StreamCloser, WaitError,
 };
+use crate::mxc_common::termination_signals;
 use crate::mxc_common::validator::{
     validate_common, validate_network_policy_support, NetworkPolicySupport,
 };
@@ -334,6 +335,13 @@ fn spawn_exec(
         StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
     }
 
+    // From here on, Ctrl-C goes to the workload instead of ending the executor.
+    if !crate::seatbelt_common::ctrl_c::workload_starting() {
+        return Err(discard_capture(
+            capture,
+            launch_failed_response("Seatbelt: interrupted before the workload started".into()),
+        ));
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1002,6 +1010,9 @@ fn build_sandbox_command(
 ) -> Result<(Command, Option<LivePty>), ScriptResponse> {
     let mut command = Command::new(DEFAULT_SHELL);
     command.arg("-c").arg(&request.script_code);
+    // Undo `mxc-exec-mac`'s Ctrl-C handler and any blocking by a library host,
+    // so the workload gets SIGINT, SIGTERM and SIGHUP with their default effect.
+    termination_signals::unblock_in_child(&mut command);
 
     // When requested (streaming path), put the child in its own session via
     // `setsid()`, away from the host's terminal. This runs before

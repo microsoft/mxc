@@ -119,6 +119,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_child_execs_with_the_signals_unblocked_and_ignored_ones_kept() {
         let mut command = Command::new("cat");

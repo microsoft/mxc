@@ -681,6 +681,12 @@ still running, so nothing the run started outlives it. This includes:
 A status check (`try_wait`, `TryGetExitCode`) only reports the exit. Cleanup
 runs when you wait, kill, or release the process handle.
 
+### Ctrl-C
+
+Ctrl-C goes to the workload. `mxc-exec-mac` waits for it to exit, cleans up,
+and exits with code 130. Before the workload starts, Ctrl-C ends
+`mxc-exec-mac` immediately.
+
 ### How MXC finds the run's processes
 
 Each run gets eight random IDs. MXC adds two rules to the end of the run's

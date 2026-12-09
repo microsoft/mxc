@@ -14,6 +14,8 @@
 //! - [`capture_analysis`] parses `captureDenials` log reports; platform-agnostic
 //!   so it is unit-tested everywhere.
 //! - `run_marker` finds every process in a run for cleanup (macOS only).
+//! - `ctrl_c` ends `mxc-exec-mac` on Ctrl-C before the workload starts, and
+//!   keeps it alive afterwards so that cleanup runs (macOS only).
 //! - `seatbelt_runner` is gated to `target_os = "macos"` since it calls
 //!   `sandbox_init()`.
 
@@ -23,6 +25,8 @@ pub mod default_env;
 pub mod profile_builder;
 pub mod seatbelt_policy;
 
+#[cfg(target_os = "macos")]
+pub mod ctrl_c;
 #[cfg(target_os = "macos")]
 pub(crate) mod denial_capture;
 #[cfg(target_os = "macos")]
