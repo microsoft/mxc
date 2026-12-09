@@ -451,6 +451,108 @@ With valid credentials, pass the retained ID unchanged:
 Report execution and cleanup failures separately and retain the ID until release
 is accepted.
 
+## PowerShell live-test runner
+
+`tests\scripts\run_w365_command_manual.ps1` runs `Provision`, `Run` (default),
+or explicit `Release` through `wxc-exec.exe`. It requires Windows, PowerShell 7,
+Python with `msal` and `msal-extensions` (`python -m pip install msal msal-extensions`),
+and a current shipping executor built from this checkout, without `test-support`.
+It does not build the executor or create tenant resources.
+
+Supply `TenantId` and a public-client `ClientId` authorized for browser sign-in
+with a localhost redirect. Provision acquires a separate Graph token using
+`https://graph.microsoft.com/CloudPC.Read.All`, or
+`https://canary.graph.microsoft.com/CloudPC.Read.All` with
+`-GraphEnvironment canary`. Graph credentials stay in memory; the helper does not
+open a persistent Graph cache. Consent and permission to both the assigned-pool
+and pool-resource endpoints must be verified in the target tenant.
+
+CP and DP credentials are acquired separately for the same tenant, client and
+authenticated user, only for the operations needing them. Both resource IDs
+default to production `90ecec28-f5a6-42b3-9bde-dae1ca98f8b5` for
+`-GraphEnvironment public` (the default), or INT
+`274133f7-12bb-4bfb-ae3b-bd446b7e8a75` for `canary`.
+`-ControlPlaneResource` and `-DataPlaneResource`, or their config fields, override
+these defaults independently; the sign-in `ClientId` does not change.
+When both resources match, the runner supplies only `W365A_CP_TOKEN` to
+start/exec, exercising the backend's token fallback. A different DP resource
+uses `W365A_DP_TOKEN` instead. Inherited W365 credentials are not forwarded.
+The helper requests each resource's `/.default` and checks delegated
+`Computer.Get`, `Computer.See`, `Computer.Do` and `Computer.Control` permissions.
+Deployments with other permission contracts need a corresponding helper update.
+Service credentials retain the Phase 3 current-user DPAPI cache under
+`%LOCALAPPDATA%\Microsoft\MXC\w365-manual-auth`, bound to tenant/client/resource.
+This test-tool cache is separate from native routing records; no authentication
+provider or token cache is added to MXC.
+
+Pass settings as parameters or an uncommitted JSON config selected by
+`-ConfigPath`. The default path is `tests\scripts\w365-test.json`. For example:
+
+```json
+{
+  "tenantId": "<tenant-guid>",
+  "clientId": "<public-client-guid>",
+  "graphEnvironment": "canary"
+}
+```
+
+Optional config keys are `poolId`, `controlPlaneResource`
+and `dataPlaneResource`; explicit parameters take precedence. Omit `poolId`
+to try assigned pools in order, or supply it to fetch only that pool's details.
+Remove the retired
+`controlPlaneHost` and `dataPlaneSuffix` config keys/parameters.
+The runner does not consume ambient `W365A_*` credentials or endpoints.
+
+From the repository root, using the same config and receipt throughout:
+
+```powershell
+# Provision only, retaining the actual selected pool and full MXC ID.
+.\tests\scripts\run_w365_command_manual.ps1 -Operation Provision -ConfigPath .\w365-test.json -ReceiptPath .\w365-receipt.json
+$id = (Get-Content .\w365-receipt.json -Raw | ConvertFrom-Json).sessionId
+
+# Readiness and execution on that reservation; no Graph sign-in or checkout.
+.\tests\scripts\run_w365_command_manual.ps1 -ConfigPath .\w365-test.json -SessionId $id -CommandLine 'cmd.exe /c whoami' -ReceiptPath .\w365-receipt.json
+
+# Explicit release uses only CP authentication and the native routing record.
+.\tests\scripts\run_w365_command_manual.ps1 -Operation Release -ConfigPath .\w365-test.json -SessionId $id -ReceiptPath .\w365-receipt.json
+```
+
+`Run` without `SessionId` provisions, waits and executes, retaining the session
+even on failure. An explicitly empty or invalid `SessionId` is rejected, never
+treated as a request to provision. `-WxcExePath` selects an explicit executor; `-LoginHint`,
+`-ExpectedUserObjectId` and `-ForceSignIn` control browser authentication.
+Tokens go only through private helper output and per-operation child environment
+variables, never command-line arguments, config or receipts. Reuse requires the
+same user and machine's native routing record, not just a copied receipt.
+
+Receipts use `mxc-w365-manual-v3` and retain the actual pool, full opaque MXC ID,
+owner, deployment and operation outcomes. They cannot import old routing or
+Phase 3 v2 receipts. `provisionInvocationCount` counts native calls, not the
+backend's individual pool checkout attempts. The runner never retries a failed
+provision or automatically releases a session; retain reported IDs and recovery
+hosts after failures. An uncertain release cannot be replayed using its receipt.
+Matching receipts interrupted before execution or after saving a checkout ID
+can still be used for explicit release, but not another `Run`.
+After a definitive release rejection (`possiblySucceeded=false`), rerun `Release`
+with the same ID and receipt after correcting credentials or permissions.
+Use `-ForceSignIn` when a fresh sign-in is needed; no receipt editing is required.
+Release acceptance does not confirm reset or sanitization.
+If remote release succeeds but local cleanup or receipt persistence fails, the
+runner reports the known acceptance while returning failure. Reconcile local
+state instead of replaying release. Failed discovery/checkout receipts preserve
+validated pool IDs, sanitized pool-attempt diagnostics and printable `Retry-After`
+values for reconciliation.
+
+Local exec input and encoded Windows launch-size checks precede new checkout.
+The provision dry-run precedes authentication; subsequent dry-runs use the
+real ID after its routing record exists. Provision has no additional frontend
+deadline: native listing, resource and per-pool checkout budgets apply across
+all candidates. Exec also has no outer runner deadline; native connection,
+runtime and output-drain deadlines apply, including no command deadline for
+`TimeoutMs=0`. Cancelled or interrupted provisioning requires reconciliation,
+not another checkout. Long selection runs can outlive a caller's token; there
+is no refresh during a native operation.
+
 ## Offline functional fixtures
 
 The `w365_lifecycle` integration target tests lifecycle recovery, readiness,
