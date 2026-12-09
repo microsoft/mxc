@@ -5,7 +5,7 @@ function Invoke-WindowsSandboxNetworkPositiveControl {
     param([Parameter(Mandatory)]$Fixture)
 
     Assert-WindowsSandboxTestHostIdle
-    $freeMb = [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
+    $freeMb = Get-WindowsSandboxTestMemoryHeadroom
     if ($freeMb -lt 2048) { throw "Network-control VM needs at least 2048 MB free; available: $freeMb MB." }
     $mutex = [Threading.Mutex]::new($false, 'Local\wxc-wsb-vm')
     $held = $false

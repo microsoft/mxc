@@ -333,7 +333,8 @@ must set the field explicitly.
 
 Windows Sandbox commands run as a fresh guest-local standard account rather
 than the elevated controller identity. This maintainer-approved correction
-applies to every accepted Windows Sandbox request, including V1 SDK entrypoints.
+applies to every accepted Windows Sandbox request, including existing V1.Dev
+JSON entrypoints.
 The controller alone owns firewall policy and management-channel authority;
 initialization and enforcement failures abort rather than restore elevated
 execution.
@@ -343,6 +344,11 @@ are unchanged. Workloads requiring guest administrator rights or tools installed
 only in the controller's profile are intentionally unsupported. The workload
 has its own profile, `HKCU`, environment, and default working directory. There
 is no compatibility switch for the former administrator authority.
+
+Guest and lifecycle daemon compatibility version 3 requires the complete
+privilege and network boundary. Deploy paired executor/guest/daemon artifacts.
+Stop and restart pre-upgrade lifecycle sessions: execution through their old
+daemon is rejected, while stop and deprovision remain available.
 
 See the [Windows Sandbox security model](../../backends/windows-sandbox/windows-sandbox.md#security-model)
 for the corrected trust boundary and validation prerequisites. This is a

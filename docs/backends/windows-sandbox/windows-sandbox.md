@@ -211,8 +211,8 @@ are not inherited. Explicit supported work directories and ordinary mapped
 read/write data remain available.
 
 This is a maintainer-approved security-servicing correction for every accepted
-Windows Sandbox request, including V1 SDK requests. JSON forms and SDK
-signatures are unchanged. Administrator-dependent workloads are intentionally
+Windows Sandbox request, including existing V1.Dev JSON entrypoints. JSON forms
+and SDK signatures are unchanged. Administrator-dependent workloads are intentionally
 unsupported, without an opt-out to restore elevated execution.
 
 Both functional suites verify denied host/external TCP and external UDP traffic and management
@@ -228,8 +228,11 @@ No IPv6 default route is explicitly reported as unexercised coverage.
 
 The held-VM suite also checks mapped read-only/read-write data, a Unicode
 working directory, stdin EOF, large simultaneous stdout/stderr, and descendant
-cleanup after root exit and timeout. The one-shot suite checks caller
-termination after a descendant has actually started.
+cleanup after root exit, timeout, and stop during execution. The one-shot suite
+also checks mapped data and caller termination after a descendant has actually
+started. Upgrade the executor, guest, and daemon together. Older lifecycle
+sessions must be stopped and restarted; their execution compatibility is
+intentionally refused.
 
 Nightly validation schedules Windows 25H2 x64 and ARM64 candidate lanes.
 Disabled Sandbox features produce explicit skips, not execution evidence.
