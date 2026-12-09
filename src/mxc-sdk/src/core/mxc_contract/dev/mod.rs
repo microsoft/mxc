@@ -244,11 +244,12 @@ pub use request::{parse_request, validate_one_shot_request, Request, RequestPars
 pub use schema::development_schema;
 pub use stable::{
     CaptureDenials, CaptureDenialsMode, Fallback, Filesystem, Lifecycle, Lxc, Process,
-    ProcessContainer, ProcessContainerCapability, ProcessContainerFilesystem,
-    ProcessContainerNetwork, ProcessContainerUi, ProcessContainerUiIsolation,
-    ProcessContainerUiSystemSettings, RuntimeConfig, Seatbelt, SeatbeltCaptureDenials,
-    SeatbeltCustomDefault, SeatbeltCustomMachRegisters, SeatbeltCustomPosixShm,
-    SeatbeltCustomRules, SeatbeltPosixShmAccess, Telemetry, Ui, UiClipboard,
+    ProcessContainer, ProcessContainerCapability, ProcessContainerDriveMappings,
+    ProcessContainerFilesystem, ProcessContainerNetwork, ProcessContainerUi,
+    ProcessContainerUiIsolation, ProcessContainerUiSystemSettings, RuntimeConfig, Seatbelt,
+    SeatbeltCaptureDenials, SeatbeltCustomDefault, SeatbeltCustomMachRegisters,
+    SeatbeltCustomPosixShm, SeatbeltCustomRules, SeatbeltPosixShmAccess, Telemetry, Ui,
+    UiClipboard,
 };
 pub use state_aware::{probe_containment, Containment, ContainmentProbeError};
 pub use state_aware::{probe_phase, Phase, PhaseProbeError};

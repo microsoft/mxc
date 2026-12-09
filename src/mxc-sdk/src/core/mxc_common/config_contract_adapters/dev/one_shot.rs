@@ -85,6 +85,7 @@ fn convert_process_container(value: contract::ProcessContainer) -> wire::Process
         ui,
         filesystem,
         network,
+        drive_mappings,
     } = value;
     wire::ProcessContainer {
         least_privilege: least_privilege.into_option(),
@@ -101,6 +102,11 @@ fn convert_process_container(value: contract::ProcessContainer) -> wire::Process
             .into_option()
             .map(convert_process_container_filesystem),
         network: network.into_option().map(convert_process_container_network),
+        drive_mappings: drive_mappings.into_option().map(|value| {
+            wire::ProcessContainerDriveMappings {
+                allow_query: value.allow_query.into_option(),
+            }
+        }),
     }
 }
 

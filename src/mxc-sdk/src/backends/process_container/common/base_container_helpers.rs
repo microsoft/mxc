@@ -23,6 +23,7 @@ use crate::process_container_common::network_policy_helpers::{
 use crate::process_container_common::secenv::SecurityEnvironmentVersion;
 
 pub(super) const LOOPBACK_NETWORK_PEER: &str = "MXC-Loopback";
+pub(super) const DRIVE_MAPPINGS_QUERY_CAPABILITY: &str = "driveMappingsQuery";
 
 pub(super) fn has_conflicting_proxy_identity(policy: &ContainerPolicy) -> bool {
     policy.allowed_proxy_peer.is_some() && unrestricted_host_loopback_allowed(policy)
@@ -77,6 +78,14 @@ pub(super) fn effective_capabilities(
         .cloned()
         .collect();
     add_default_network_capabilities(policy, &mut capabilities);
+    if policy
+        .drive_mappings
+        .as_ref()
+        .and_then(|mappings| mappings.allow_query)
+        .unwrap_or(false)
+    {
+        ensure_capability(&mut capabilities, DRIVE_MAPPINGS_QUERY_CAPABILITY);
+    }
     if capture_requests_internet_capability(policy, capture_network_decisions) {
         // Let outbound attempts pass the capability gate so Tessera's egress
         // policy makes and records the decision. Proxy mode must remain direct-

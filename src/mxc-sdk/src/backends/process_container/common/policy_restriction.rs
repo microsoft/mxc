@@ -12,7 +12,7 @@ use crate::mxc_common::models::{
 };
 use crate::mxc_common::policy_failures::{PolicyFailureDetail as Detail, PolicyFailures};
 use crate::process_container_common::base_container_helpers::{
-    effective_capabilities, unrestricted_host_loopback_allowed,
+    effective_capabilities, unrestricted_host_loopback_allowed, DRIVE_MAPPINGS_QUERY_CAPABILITY,
 };
 use crate::process_container_common::network_policy_helpers::{
     capture_requests_internet_capability, ensure_capability,
@@ -320,7 +320,11 @@ fn remove_capability(
     policy
         .capabilities
         .retain(|entry| !capability_matches(entry, capability));
-    if capability.eq_ignore_ascii_case("internetClient") {
+    if capability.eq_ignore_ascii_case(DRIVE_MAPPINGS_QUERY_CAPABILITY) {
+        if let Some(mappings) = &mut policy.drive_mappings {
+            mappings.allow_query = Some(false);
+        }
+    } else if capability.eq_ignore_ascii_case("internetClient") {
         if let Some(egress) = &mut policy.network_egress {
             egress.default = NetworkAction::Deny;
             egress.allow.clear();

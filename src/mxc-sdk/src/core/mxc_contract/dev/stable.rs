@@ -318,6 +318,21 @@ pub struct ProcessContainer {
     /// Optional ProcessContainer-specific network settings.
     #[serde(default)]
     pub network: OptionalField<ProcessContainerNetwork>,
+    /// Optional permission to query existing drive-letter mappings.
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
+    pub drive_mappings: OptionalField<ProcessContainerDriveMappings>,
+}
+
+/// ProcessContainer drive-letter mapping permissions.
+#[derive(Debug, serde::Deserialize)]
+#[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessContainerDriveMappings {
+    /// Request the driveMappingsQuery capability. Defaults to false.
+    /// Windows must grant this capability query access to drive mappings;
+    /// it does not grant file access or permission to change mappings.
+    #[serde(default)]
+    pub allow_query: OptionalField<bool>,
 }
 
 /// ProcessContainer-specific filesystem policy.

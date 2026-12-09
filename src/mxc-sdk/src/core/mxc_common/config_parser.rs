@@ -1632,6 +1632,11 @@ fn normalize_common_request_ir(
         }
 
         process_container_network = ac.network;
+        policy.drive_mappings =
+            ac.drive_mappings
+                .map(|value| crate::mxc_common::models::DriveMappingsConfig {
+                    allow_query: value.allow_query,
+                });
     }
 
     // Filesystem section
@@ -4815,6 +4820,142 @@ mod tests {
         assert!(!message.contains('\u{1b}'), "got: {message}");
         assert!(!message.contains('\n'), "got: {message}");
         assert!(message.contains("Unsupported contract version"));
+    }
+
+    #[test]
+    fn development_drive_mappings_preserves_optional_query_permission() {
+        for (settings, expected) in [
+            (None, None),
+            (Some(serde_json::json!({})), Some(None)),
+            (
+                Some(serde_json::json!({"allowQuery": false})),
+                Some(Some(false)),
+            ),
+            (
+                Some(serde_json::json!({"allowQuery": true})),
+                Some(Some(true)),
+            ),
+        ] {
+            let mut json = serde_json::json!({
+                "version": "1.1.0-alpha",
+                "containment": "processcontainer",
+                "process": {"commandLine": "echo hi"},
+                "processContainer": {}
+            });
+            if let Some(settings) = settings {
+                json["processContainer"]["driveMappings"] = settings;
+            }
+            let MxcRequest::OneShot(request) =
+                load_mxc_request_from_json(&json.to_string(), &mut test_logger()).unwrap()
+            else {
+                panic!("expected create-and-run request");
+            };
+            assert_eq!(
+                request
+                    .policy
+                    .drive_mappings
+                    .map(|mappings| mappings.allow_query),
+                expected,
+            );
+            assert!(request.policy.capabilities.is_empty());
+        }
+    }
+
+    #[test]
+    fn drive_mappings_rejects_invalid_shapes_and_published_contracts() {
+        for settings in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!([true]),
+            serde_json::json!({"allowQuery": null}),
+            serde_json::json!({"allowQuery": "true"}),
+            serde_json::json!({"allowQuery": 1}),
+            serde_json::json!({"allowQuery": true, "allowWrite": true}),
+        ] {
+            let json = serde_json::json!({
+                "version": "1.1.0-alpha",
+                "containment": "processcontainer",
+                "process": {"commandLine": "echo hi"},
+                "processContainer": {"driveMappings": settings}
+            });
+            assert!(
+                load_mxc_request_from_json(&json.to_string(), &mut test_logger()).is_err(),
+                "accepted invalid driveMappings: {settings}",
+            );
+        }
+        for version in ["0.9.0-alpha", "1.0.0"] {
+            for settings in [
+                serde_json::json!({}),
+                serde_json::json!({"allowQuery": false}),
+                serde_json::json!({"allowQuery": true}),
+            ] {
+                let json = serde_json::json!({
+                    "version": version,
+                    "containment": "processcontainer",
+                    "process": {"commandLine": "echo hi"},
+                    "processContainer": {"driveMappings": settings}
+                });
+                let error = load_mxc_request_from_json(&json.to_string(), &mut test_logger())
+                    .unwrap_err()
+                    .to_mxc_error()
+                    .message;
+                assert!(error.contains("driveMappings"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn drive_mappings_rejects_other_backends_and_lifecycle_phases() {
+        for containment in [
+            "bubblewrap",
+            "lxc",
+            "seatbelt",
+            "wslc",
+            "isolation_session",
+            "windows_sandbox",
+            "hyperlight",
+        ] {
+            let mut json = serde_json::json!({
+                "version": "1.1.0-alpha",
+                "containment": containment,
+                "process": {"commandLine": "echo hi"},
+            });
+            if containment == "isolation_session" {
+                json["network"] = serde_json::json!({
+                    "egress": {"default": "allow"},
+                    "ingress": {"default": "allow", "hostLoopback": "allow"},
+                });
+            }
+            load_mxc_request_from_json(&json.to_string(), &mut test_logger())
+                .expect("backend control must parse without ProcessContainer settings");
+            json["processContainer"] = serde_json::json!({"driveMappings": {"allowQuery": true}});
+            assert!(
+                load_mxc_request_from_json(&json.to_string(), &mut test_logger()).is_err(),
+                "accepted ProcessContainer policy for {containment}",
+            );
+        }
+        for phase in ["provision", "start", "exec", "stop", "deprovision"] {
+            let mut json = serde_json::json!({
+                "version": "1.1.0-alpha",
+                "phase": phase,
+            });
+            if phase == "provision" {
+                json["containment"] = serde_json::json!("wslc");
+            } else {
+                json["sandboxId"] = serde_json::json!("wslc:0123456789abcdef0123456789abcdef");
+            }
+            if phase == "exec" {
+                json["process"] = serde_json::json!({"commandLine": "echo hi"});
+            }
+            load_mxc_request_from_json(&json.to_string(), &mut test_logger())
+                .expect("lifecycle control must parse without ProcessContainer settings");
+            json["processContainer"] = serde_json::json!({"driveMappings": {"allowQuery": true}});
+            let error = load_mxc_request_from_json(&json.to_string(), &mut test_logger())
+                .unwrap_err()
+                .to_mxc_error()
+                .message;
+            assert!(error.contains("processContainer"), "{phase}: {error}");
+        }
     }
 
     #[test]

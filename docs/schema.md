@@ -254,6 +254,9 @@ that can be executed independently.
     "processContainer": {                  // Process-based container-specific
         "leastPrivilege": false,           // true is rejected: PSEC has no LPAC token option
         "capabilities": ["internetClient"],
+        "driveMappings": {                // 1.1.0-alpha: request drive-letter query permission
+            "allowQuery": false           // Adds driveMappingsQuery when true; default false
+        },
         "filesystem": {
             "enumeratePaths": ["C:\\tools"] // Query/list entries without reading file contents
         },

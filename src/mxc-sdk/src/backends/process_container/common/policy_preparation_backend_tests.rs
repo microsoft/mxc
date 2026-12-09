@@ -75,6 +75,43 @@ fn filesystem_ceiling(path: &str, maximum: u64) -> PolicyFailures {
 }
 
 #[test]
+fn policy_preparation_removes_drive_query_from_every_effective_source() {
+    let _host = PolicyCapabilityGuard::set(true, true, true);
+    let mut api = reset();
+    api.version_support = Some(version);
+    let _scope = ApiScope(INJECTED_API.with(|slot| slot.replace(Some(api))));
+    let original = json!({
+        "version": "1.1.0-alpha",
+        "containment": "processcontainer",
+        "process": {"commandLine": "cmd.exe /d /c echo mxc-policy-child"},
+        "processContainer": {
+            "driveMappings": {"allowQuery": true},
+            "capabilities": ["registryRead", "DRIVEMAPPINGSQUERY"],
+        },
+    });
+    let prepared = prepare_candidate(
+        &original.to_string(),
+        &remove_capability("driveMappingsQuery"),
+    );
+    let candidate: Value = serde_json::from_str(&prepared.request_json).unwrap();
+    assert_eq!(
+        candidate["processContainer"]["driveMappings"]["allowQuery"],
+        false
+    );
+    assert_eq!(
+        candidate["processContainer"]["capabilities"],
+        json!(["registryRead"])
+    );
+    execute_accepted_candidate(&prepared.request_json);
+    STATE.with(|state| {
+        let state = state.borrow();
+        assert_eq!(state.specifications.len(), 1);
+        let spec = psec::root_as_process_security_environment(&state.specifications[0]).unwrap();
+        assert_eq!(spec.capabilities(), Some("registryRead"));
+    });
+}
+
+#[test]
 fn policy_refusal_through_public_dispatch_preserves_owned_details_without_starting_work() {
     let _host = PolicyCapabilityGuard::set(true, true, true);
     for capture in [false, true] {

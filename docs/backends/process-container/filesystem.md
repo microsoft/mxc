@@ -31,6 +31,43 @@ independently grant access to an exception, or deny access normally supplied by
 the group. Do not merge baseline exceptions into an actual request's
 `deniedPaths` as though they were authored denials.
 
+## Drive mapping queries
+
+The development contract (`"version": "1.1.0-alpha"`) accepts:
+
+```json
+{
+  "version": "1.1.0-alpha",
+  "containment": "processcontainer",
+  "process": { "commandLine": "cmd.exe /d /c echo hello" },
+  "processContainer": {
+    "driveMappings": { "allowQuery": true }
+  }
+}
+```
+
+`allowQuery` requests permission to query where existing drive letters point,
+including fixed drives, network drives, and `subst` drives. Omission, an empty
+`driveMappings` object, or `allowQuery: false` adds no capability. This is not a
+denial of access already supplied by Windows or an explicitly requested
+capability.
+
+MXC adds `driveMappingsQuery` to the capabilities in the PSEC specification.
+The host must separately grant that capability query access to its per-logon
+DOS device directory and drive symbolic links. The current PSEC API does not
+advertise those ACL grants, so accepting the capability is not proof that
+`QueryDosDeviceW` will succeed: Windows still checks access for each query.
+MXC does not edit host ACLs, broker the query, or retry outside the sandbox.
+
+This permission does not grant access to drive contents, permission to create,
+change, or delete mappings, or enumeration of all DOS device names. It does
+not grant `WNetGetConnectionW` access. Mapped-drive targets may reveal server
+and share names. Filesystem access remains governed by the normal policy.
+
+Published `0.9.0-alpha` and `1.0.0` requests reject `driveMappings`; published
+typed SDK APIs are unchanged. Development JSON entry points use the same
+parser and PSEC handoff as the executor.
+
 ## Common baseline
 
 The checked-in
