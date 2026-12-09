@@ -5,11 +5,10 @@
 
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
 use std::ptr;
 
 use anyhow::{bail, ensure, Context, Result};
-use mxc_sdk::mxc_common::{filesystem_security, system_dir};
+use mxc_sdk::mxc_common::filesystem_security;
 use mxc_sdk::windows_sandbox_common::guest_paths;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{LocalFree, ERROR_NO_SUCH_LOGON_SESSION, HANDLE, HLOCAL};
@@ -31,9 +30,6 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows::Win32::System::LibraryLoader::{
-    SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{LoadUserProfileW, UnloadUserProfile, PROFILEINFOW};
 
@@ -161,6 +157,26 @@ fn sid_string(token: HANDLE) -> Result<String> {
     result
 }
 
+pub(crate) fn protect_controller_process() -> Result<()> {
+    let mut token = HANDLE::default();
+    // SAFETY: query this process's token and take ownership of the returned handle.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .context("query controller identity")?;
+    let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    ensure!(
+        TokenInfo::read(raw(&token), TokenElevation)?
+            .get::<TOKEN_ELEVATION>()
+            .TokenIsElevated
+            != 0,
+        "controller mode requires elevation"
+    );
+    let sid = sid_string(raw(&token))?;
+    let descriptor = Descriptor::new(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))?;
+    // SAFETY: this process owns its process object and the descriptor lives through the call.
+    unsafe { SetKernelObjectSecurity(GetCurrentProcess(), DACL_SECURITY_INFORMATION, descriptor.0) }
+        .context("protect controller process authority")
+}
+
 pub(crate) struct WorkloadIdentity {
     pub(crate) name: Vec<u16>,
     password: Secret,
@@ -172,41 +188,8 @@ pub(crate) struct WorkloadIdentity {
 
 impl WorkloadIdentity {
     pub(crate) fn initialize() -> Result<Self> {
-        std::env::set_current_dir(system_dir::system_directory())
-            .context("set trusted controller working directory")?;
-        // SAFETY: restrict this process's DLL search to immutable payload/system directories.
-        unsafe {
-            SetDefaultDllDirectories(
-                LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        }
-        .context("protect controller DLL resolution")?;
-        let expected = Path::new(guest_paths::PAYLOAD).join(guest_paths::BINARY);
-        ensure!(
-            std::env::current_exe()?
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&expected.to_string_lossy()),
-            "guest controller must start from the read-only payload"
-        );
-        let controller_root = filesystem_security::lock_owner_only_directory_path(
-            Path::new(r"C:\"),
-            &[std::ffi::OsStr::new("MxcController")],
-            0,
-        )
-        .context("protect guest controller root")?;
-
-        let mut controller_token = HANDLE::default();
-        // SAFETY: query this process's token, taking ownership of the returned handle.
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut controller_token) }
-            .context("query controller identity")?;
-        let controller_token = unsafe { OwnedHandle::from_raw_handle(controller_token.0) };
-        let controller_sid = sid_string(raw(&controller_token))?;
-        let descriptor = Descriptor::new(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{controller_sid})"))?;
-        // SAFETY: this process owns its process object and the descriptor lives through the call.
-        unsafe {
-            SetKernelObjectSecurity(GetCurrentProcess(), DACL_SECURITY_INFORMATION, descriptor.0)
-        }
-        .context("protect controller process authority")?;
+        crate::controller::prepare(true)?;
+        let controller_root = crate::controller::private_root()?;
 
         let name = wide(guest_paths::ACCOUNT)?;
         let mut entropy = [0u8; 32];
