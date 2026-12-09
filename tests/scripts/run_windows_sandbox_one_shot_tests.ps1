@@ -201,6 +201,16 @@ $null = $results.Add((Run-SandboxTest 'invalid workload directory' `
 $null = $results.Add((Run-SandboxTest 'long raw command' `
     -CommandLine ('echo long-command-ok' + (' ' * 1500)) -OutputContains 'long-command-ok'))
 
+Write-Host "`n--- Network Isolation (with reachable guest controls) ---" -ForegroundColor Cyan
+$networkFixture = Start-WindowsSandboxNetworkFixture
+try {
+    $null = $results.Add((Run-SandboxTest 'workload network and management exception isolation' `
+        -CommandLine (Get-WindowsSandboxNetworkCommand -Fixture $networkFixture) `
+        -OutputContains 'workload-network-denied management-exception-protected'))
+} finally {
+    Complete-WindowsSandboxNetworkFixture -Fixture $networkFixture
+}
+
 Write-Host "`n--- Timeout Test ---" -ForegroundColor Cyan
 $null = $results.Add((Run-SandboxTest "windows_sandbox_timeout.json" -ExpectNonZero))
 
