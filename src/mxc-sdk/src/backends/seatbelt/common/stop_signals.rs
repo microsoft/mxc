@@ -1,0 +1,196 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Ctrl-C (SIGINT), SIGTERM and SIGHUP handling for `mxc-exec-mac`.
+//!
+//! Any of these stops the run at once, as in `lxc-exec`. Before the workload
+//! starts, the executor just exits: setup leaves nothing behind, and the
+//! `log stream` helper stops itself when this process exits. Afterwards, a
+//! thread kills every process in the run and lets the executor finish
+//! normally, so `captureDenials` still writes its report. A second stop
+//! signal, or [`FINISH_TIMEOUT`], exits without waiting. The exit code is
+//! 128 + the first signal's number.
+//!
+//! Only the executor binary turns this on: a library must not replace its
+//! host's signal handling or exit its process.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+
+use super::run_marker::RunMarker;
+
+const SIGNALS: [Signal; 3] = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP];
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the executor may take to finish after the kill. It covers the
+/// run's own bounded cleanup: killing processes (5 s) and waiting for the last
+/// `captureDenials` log entries (5 s), plus 5 s to spare.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(15);
+
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+static LAUNCHING: AtomicBool = AtomicBool::new(false);
+static SPAWNING: AtomicBool = AtomicBool::new(false);
+static RECEIVED: AtomicI32 = AtomicI32::new(0);
+static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static RUN: Mutex<Option<Arc<RunMarker>>> = Mutex::new(None);
+
+extern "C" fn handle(signal: libc::c_int) {
+    let first = RECEIVED
+        .compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    if first && !LAUNCHING.load(Ordering::SeqCst) {
+        // SAFETY: `_exit` is async-signal-safe.
+        unsafe { libc::_exit(128 + signal) }
+    }
+    // The first byte starts the kill; a second one ends the wait to finish.
+    let byte = 0u8;
+    // SAFETY: `write` is async-signal-safe, and the byte outlives the call.
+    unsafe {
+        libc::write(
+            WAKE_FD.load(Ordering::SeqCst),
+            std::ptr::addr_of!(byte).cast(),
+            1,
+        )
+    };
+}
+
+/// Stop the run and exit on Ctrl-C, SIGTERM or SIGHUP.
+///
+/// A signal the process was started with ignored stays ignored. Workload
+/// spawns reset these handlers before exec with
+/// [`termination_signals::unblock_in_child`].
+///
+/// [`termination_signals::unblock_in_child`]:
+///     crate::mxc_common::termination_signals::unblock_in_child
+pub fn stop_run_on_signal() -> std::io::Result<()> {
+    let (mut reader, writer) = UnixStream::pair()?;
+    WAKE_FD.store(writer.into_raw_fd(), Ordering::SeqCst);
+    std::thread::Builder::new()
+        .name("mxc-stop-signals".into())
+        .spawn(move || {
+            // Only the signal handler writes, so this returns once one arrived.
+            let _ = reader.read_exact(&mut [0u8]);
+            stop_run(reader)
+        })?;
+
+    let action = SigAction::new(
+        SigHandler::Handler(handle),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+    for signal in SIGNALS {
+        // SAFETY: a zeroed `sigaction` is a valid output buffer, and a null
+        // new action only reads the current one.
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(signal as libc::c_int, std::ptr::null(), &mut current) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if current.sa_sigaction == libc::SIG_IGN {
+            continue;
+        }
+        // SAFETY: `handle` only calls `_exit`, `write` and atomics, which are
+        // async-signal-safe.
+        unsafe { sigaction(signal, &action) }?;
+    }
+    INSTALLED.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+fn stop_run(mut wake: UnixStream) -> ! {
+    silence_closed_terminal();
+    // Lets a workload being started appear before the scan. Bounded, because
+    // a child that fails before exec can block writing its error to stderr.
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    while SPAWNING.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A launch still blocked means nothing started and the executor cannot
+    // finish, so there is nothing to wait for.
+    let stuck = SPAWNING.load(Ordering::SeqCst);
+    let marker = RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(marker) = marker {
+        if let Err(error) = marker.kill_members(CLEANUP_TIMEOUT) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "mxc-exec-mac: processes the run started could not be terminated: {error}"
+            );
+        }
+    }
+    if !stuck && wake.set_read_timeout(Some(FINISH_TIMEOUT)).is_ok() {
+        // Returns on a second stop signal or the timeout. If the executor
+        // finishes first, it exits with the same code.
+        let _ = wake.read_exact(&mut [0u8]);
+    }
+    // SAFETY: `_exit` skips flushing other threads' buffered output on purpose.
+    unsafe { libc::_exit(128 + RECEIVED.load(Ordering::SeqCst)) }
+}
+
+/// Sends stdout and stderr to `/dev/null` if their terminal has closed.
+/// Writes to a closed terminal fail, and Rust's print macros panic on that,
+/// which would replace the exit code with 101.
+fn silence_closed_terminal() {
+    let Ok(null) = File::options().write(true).open("/dev/null") else {
+        return;
+    };
+    let byte = 0u8;
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // SAFETY: a zero-length write reads nothing. On a terminal it fails
+        // only once the terminal has closed.
+        let closed = unsafe {
+            libc::isatty(fd) == 1 && libc::write(fd, std::ptr::addr_of!(byte).cast(), 0) < 0
+        };
+        if closed {
+            // SAFETY: both descriptors are open; this only replaces `fd`.
+            unsafe { libc::dup2(null.as_raw_fd(), fd) };
+        }
+    }
+}
+
+/// Held while the workload is being started.
+pub(super) struct Launch {
+    active: bool,
+}
+
+impl Drop for Launch {
+    fn drop(&mut self) {
+        if self.active {
+            SPAWNING.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Lets a stop signal kill the run's processes instead of just exiting. Hold
+/// the result until the workload has started. Returns `None` if a stop
+/// signal already arrived, so the workload must not start.
+pub(super) fn begin_launch(marker: &Arc<RunMarker>) -> Option<Launch> {
+    if !INSTALLED.load(Ordering::SeqCst) {
+        return Some(Launch { active: false });
+    }
+    *RUN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(marker));
+    let launch = Launch { active: true };
+    SPAWNING.store(true, Ordering::SeqCst);
+    LAUNCHING.store(true, Ordering::SeqCst);
+    if RECEIVED.load(Ordering::SeqCst) != 0 {
+        return None;
+    }
+    Some(launch)
+}
+
+/// `128 + signal` if a stop signal arrived. Always `None` unless
+/// [`stop_run_on_signal`] was called.
+pub fn exit_code() -> Option<i32> {
+    match RECEIVED.load(Ordering::SeqCst) {
+        0 => None,
+        signal => Some(128 + signal),
+    }
+}

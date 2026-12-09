@@ -26,7 +26,7 @@ use std::time::Instant;
 #[cfg(target_os = "macos")]
 use mxc_sdk::mxc_common::script_runner::handle_dry_run_exit;
 #[cfg(target_os = "macos")]
-use mxc_sdk::seatbelt_common::ctrl_c;
+use mxc_sdk::seatbelt_common::stop_signals;
 
 #[derive(Parser)]
 #[command(name = "mxc-exec-mac", about = "macOS sandbox executor for MXC")]
@@ -184,12 +184,10 @@ fn run_seatbelt(request: &ExecutionRequest, logger: &mut Logger) -> ! {
     // dispatch. On macOS it always resolves to Seatbelt (logging a note if the
     // request asked for a different backend) and runs it to completion.
     //
-    // Once the workload starts, survive Ctrl-C so the run is cleaned up after
-    // the workload exits.
     if !request.dry_run {
-        if let Err(error) = ctrl_c::defer_until_workload_exits() {
+        if let Err(error) = stop_signals::stop_run_on_signal() {
             emit_mxc_error_exit(&MxcError::backend_error(format!(
-                "failed to set up Ctrl-C handling: {error}"
+                "failed to set up stop signal handling: {error}"
             )));
         }
     }
@@ -243,8 +241,8 @@ fn run_seatbelt(request: &ExecutionRequest, logger: &mut Logger) -> ! {
     // with lxc-exec / wxc-exec (issue #564).
     mxc_sdk::mxc_common::script_runner::emit_backend_error_envelope(&response);
 
-    if ctrl_c::received() {
-        std::process::exit(ctrl_c::EXIT_CODE);
+    if let Some(code) = stop_signals::exit_code() {
+        std::process::exit(code);
     }
     std::process::exit(response.exit_code);
 }

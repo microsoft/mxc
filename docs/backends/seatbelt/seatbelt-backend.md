@@ -681,11 +681,15 @@ still running, so nothing the run started outlives it. This includes:
 A status check (`try_wait`, `TryGetExitCode`) only reports the exit. Cleanup
 runs when you wait, kill, or release the process handle.
 
-### Ctrl-C
+### Stopping `mxc-exec-mac`
 
-Ctrl-C goes to the workload. `mxc-exec-mac` waits for it to exit, cleans up,
-and exits with code 130. Before the workload starts, Ctrl-C ends
-`mxc-exec-mac` immediately.
+Ctrl-C, SIGTERM or SIGHUP stops the run immediately:
+`mxc-exec-mac` kills every process the run started and exits with 128 + the
+signal number (130, 143 or 129).
+
+With `captureDenials` or `--audit`, it still writes the denials report before
+exiting, which can take a few seconds. Press Ctrl-C again to exit without the
+report.
 
 ### How MXC finds the run's processes
 

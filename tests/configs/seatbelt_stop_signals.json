@@ -3,8 +3,7 @@
     "version": "1.0.0",
     "containment": "seatbelt",
     "process": {
-        "commandLine": "/bin/sh {{TESTDIR}}/ctrl_c.sh {{TESTDIR}} {{NODE}} timeout",
-        "timeout": 60000
+        "commandLine": "/bin/sh {{TESTDIR}}/stop_signals.sh {{TESTDIR}} {{NODE}} {{TAG}}"
     },
     "filesystem": {
         "readonlyPaths": ["{{NODE_ROOT}}"],

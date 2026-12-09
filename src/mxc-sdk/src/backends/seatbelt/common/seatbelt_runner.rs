@@ -24,6 +24,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::learning_mode_core::capture_output::{
@@ -62,6 +63,7 @@ use crate::seatbelt_common::profile_preparation::{
     prepare_profile, resolve_policy_path,
 };
 use crate::seatbelt_common::run_marker::RunMarker;
+use crate::seatbelt_common::stop_signals;
 
 /// How long cleanup may keep finding new processes in a run before it gives up.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -269,7 +271,8 @@ fn spawn_exec(
     // terminal so the child sees a TTY exactly when the binary does.
     let new_session = stdio == StdioMode::Pipes;
     let capture_plan = plan_denial_capture(request).map_err(profile_error_response)?;
-    let marker = RunMarker::new().map_err(|error| launch_failed_response(error.to_string()))?;
+    let marker =
+        Arc::new(RunMarker::new().map_err(|error| launch_failed_response(error.to_string()))?);
     let (mut command, pty) = build_sandbox_command(
         request,
         proxy_address,
@@ -335,13 +338,14 @@ fn spawn_exec(
         StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
     }
 
-    // From here on, Ctrl-C goes to the workload instead of ending the executor.
-    if !crate::seatbelt_common::ctrl_c::workload_starting() {
+    // From here on, a stop signal kills the run's processes instead of just
+    // ending the executor.
+    let Some(launch) = stop_signals::begin_launch(&marker) else {
         return Err(discard_capture(
             capture,
             launch_failed_response("Seatbelt: interrupted before the workload started".into()),
         ));
-    }
+    };
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -351,6 +355,7 @@ fn spawn_exec(
             ))
         }
     };
+    drop(launch);
 
     let (stdin, stdout, stderr) = match stdio {
         StdioMode::Pipes => (child.stdin.take(), child.stdout.take(), child.stderr.take()),
@@ -584,7 +589,7 @@ struct SeatbeltSandboxProcess {
     termination_error: Option<String>,
     /// Identifies every process in this run, including ones that left its
     /// session or process group.
-    marker: RunMarker,
+    marker: Arc<RunMarker>,
     /// The run's remaining processes were killed after the child exited.
     members_cleaned: bool,
     /// Reported through `warnings()`, so the exit code is kept.
@@ -2120,7 +2125,7 @@ os.close(fd)
             started: Instant::now(),
             timed_out: false,
             termination_error: None,
-            marker: RunMarker::new().unwrap(),
+            marker: Arc::new(RunMarker::new().unwrap()),
             members_cleaned: false,
             cleanup_failures: Vec::new(),
             capture: Some(capture),
