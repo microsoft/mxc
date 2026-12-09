@@ -180,9 +180,18 @@ must not narrow another selected writable grant.
 ## Composition and validation
 
 JSON Schema checks document shape, allowed fields, and reference syntax. It
-does **not** resolve references, enforce ID uniqueness across definitions,
-validate version ranges or project matching, resolve paths, or prove that
-combined policy is usable. Before executing, a client must:
+does **not** validate version ranges or project matching, resolve paths, or
+prove that combined policy is usable.
+
+`node scripts/versioning/check-tool-requirements.js <file.json> ...` checks a
+set of documents together, both against the schema and for the rules JSON
+Schema cannot express. Requirement IDs must be unique, and no set may share
+a requirement's name. Every `requirements` entry must resolve to exactly one
+local requirement or set. A `toolchain:set-name` entry must name a set in
+another document in that set. Run it on the complete catalog; it does not
+check reachability or parameter use.
+
+Before executing, a client must:
 
 1. Select the tool and applicable explicit intents, validate identity and
    version selection, and resolve all referenced requirements and sets.
@@ -213,6 +222,7 @@ in `schemas/stable/`. No stable tool-requirements schema is published yet.
 `schemas/schema-version.json`, the Rust contract registry, and
 `mxc_schema_gen` apply only to MXC config. Do not register this document there
 or regenerate it from MXC request types. The versioning test suite separately
-validates its example, negative cases, and embedded network definitions against
-MXC 1.0.0. Future changes to the supported policy subset need corresponding
-schema, documentation, and composition validation updates.
+validates its example, negative cases, the catalog checker, and embedded
+network definitions against MXC 1.0.0. Future changes to the supported policy
+subset need corresponding schema, documentation, and composition validation
+updates.

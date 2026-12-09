@@ -8,9 +8,9 @@ const { readFileSync } = require("node:fs");
 const { dirname, join, resolve } = require("node:path");
 const { test } = require("node:test");
 const Ajv = require("ajv");
+const { checkToolRequirements, schemaPath } = require("../check-tool-requirements");
 
 const root = resolve(__dirname, "..", "..", "..");
-const schemaPath = join(root, "schemas", "dev", "tool-requirements.schema.0.5.0-alpha.json");
 const examplePath = join(root, "schemas", "examples", "tool-requirements", "sample.json");
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 const schema = readJson(schemaPath);
@@ -69,6 +69,58 @@ test("credentials remain descriptive needs, not permission grants", () => {
   const credentials = document.requirements.find((requirement) => requirement.kind === "credentials");
   credentials.policy = { network: { egress: { default: "allow" } } };
   assert.equal(validate(document), false);
+});
+
+// A second toolchain whose `shared` set the sample can select as `other:shared`.
+function otherToolchain() {
+  const document = structuredClone(example);
+  document.toolchain = "other";
+  document.requirementSets = { shared: { requirements: ["sample-settings"] } };
+  document.tools = [{ ...document.tools[0], id: "other.tool", requirements: ["shared"] }];
+  delete document.intents;
+  return document;
+}
+
+test("the example catalog passes the catalog check", () => {
+  assert.deepEqual(checkToolRequirements({ sample: example }), []);
+});
+
+test("qualified set references resolve against other documents in the catalog", () => {
+  const sample = structuredClone(example);
+  sample.intents[0].requirements = ["fetch-access", "other:shared"];
+  assert.deepEqual(checkToolRequirements({ sample, other: otherToolchain() }), []);
+
+  for (const [reference, expected] of [
+    ["other:sample-settings", /does not name a set in toolchain 'other'/],
+    ["missing:shared", /toolchain 'missing', which is not in the catalog/],
+    ["sample:settings", /qualifies its own toolchain/],
+  ]) {
+    sample.intents[0].requirements = [reference];
+    const errors = checkToolRequirements({ sample, other: otherToolchain() });
+    assert.equal(errors.length, 1, JSON.stringify(errors));
+    assert.match(errors[0], expected);
+  }
+});
+
+test("requirement ids and set names share one namespace", () => {
+  const document = structuredClone(example);
+  document.requirementSets["sample-cache"] = { requirements: ["sample-cache"] };
+  assert.ok(checkToolRequirements({ sample: document }).some((error) =>
+    /set 'sample-cache' has the same name as a requirement/.test(error)));
+
+  const duplicate = structuredClone(example);
+  duplicate.requirements.push({ ...duplicate.requirements[0] });
+  assert.ok(checkToolRequirements({ sample: duplicate }).some((error) =>
+    /requirement id 'sample-settings' is defined more than once/.test(error)));
+});
+
+test("unresolved local references and set members are rejected", () => {
+  const document = structuredClone(example);
+  document.tools[0].requirements = ["no-such-name"];
+  document.requirementSets.settings.requirements = ["no-such-requirement"];
+  const errors = checkToolRequirements({ sample: document });
+  assert.ok(errors.some((error) => /'no-such-name' does not name a local requirement or set/.test(error)));
+  assert.ok(errors.some((error) => /set 'settings' lists unknown requirement 'no-such-requirement'/.test(error)));
 });
 
 test("tool requirements keep MXC 1.0.0 network definitions unchanged", () => {
