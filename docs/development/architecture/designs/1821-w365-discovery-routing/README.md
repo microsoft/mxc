@@ -57,13 +57,7 @@ eligible under those conditions: they do not prove that other pools will reject 
 Stop on Graph errors, checkout 408/5xx or any uncertain allocation; never replay an uncertain checkout.
 On checkout 429, stop selection conservatively to avoid amplifying throttling, not because
 all pools are known to be throttled. Surface available `Retry-After` information without
-automatically sleeping or retrying. Allow at most two seconds after response headers
-to receive each checkout body, capped by the remaining checkout/selection budget.
-This receive limit applies to success and error responses; it avoids abandoning
-potential cleanup identities merely because throttle headers arrived.
-Unreadable or malformed nonempty bodies remain uncertain and cannot permit
-another checkout, even with a 4xx status. Retain the HTTP status, body-error code
-and any recoverable cleanup identity. Retain per-pool failure details in the final error.
+automatically sleeping or retrying. Retain per-pool failure details in the final error.
 
 Use one 120-second selection deadline across Graph pagination, pool-detail fetches and checkout
 attempts. This is proposed MXC policy, not a service guarantee. Use a 30-second Graph listing
@@ -115,25 +109,6 @@ These shapes explain URL interpretation, not endpoint reconstruction: production
 the validated URLs returned by the service, rather than deriving hosts from pool IDs or regions.
 Preserve any other service-provided path prefixes/query parameters without assigning them new meaning.
 
-### API 3.0 checkout request and response
-
-The implementation uses the following protocol in addition to the endpoint rules above:
-
-- The initial POST carries JSON `userObjectId` and optional `sessionKind`.
-  `Local` maps to `"local"` and `HumanUser` maps to `"human"`; omitted
-  `userType` omits `sessionKind`. These replace the previous identity headers.
-- The service waits for checkout to finish before returning
-  `status: "Succeeded"`, a valid `sessionId` and the `computerUrl`.
-  MXC validates and saves these values from that initial response.
-- A POST with `x-ms-sessionId` is an existing-session lookup: it reads stored
-  state without allocating or completing a checkout. Its response does not
-  supply `computerUrl`, so MXC does not use it to complete provisioning or
-  recover data-plane routing.
-- HTTP errors, unexpected states such as `Created`, mismatched computer IDs
-  or deadline exhaustion return an error and preserve any known session ID
-  with CP-only cleanup routing. They never trigger a completion POST or an
-  automatic replay of an uncertain allocation.
-
 ## Backend applicability and availability
 
 Only `w365_agents` changes; supported hosts, authorization, probes and policy rejection remain
@@ -153,14 +128,6 @@ and use a non-nil explicit pool ID or omit `poolId` for discovery.
 Approval of this proposal must explicitly accept these restrictions for the experimental
 `1.1.0-alpha` W365 flow; they are not a claim of backward-compatible validation.
 Existing-ID operations now require a matching local routing record; old or cross-machine IDs fail explicitly, without import or implicit rediscovery.
-Explicit acceptance must also cover mandatory Graph credentials for explicit-pool
-provisioning and loss of new-version cleanup for IDs without routing records.
-Before upgrading, callers must release existing reservations with the previous
-version and original configuration; already-stranded reservations need the
-previous version or service-operator reconciliation, not another checkout.
-See the [consumer migration guidance](../../../../backends/w365agents/w365agents-backend.md#upgrading-an-experimental-w365-caller).
-Start/exec use `W365A_DP_TOKEN` when supplied, otherwise `W365A_CP_TOKEN`.
-An explicitly empty or invalid DP token fails locally without fallback.
 
 ## Design and security
 
