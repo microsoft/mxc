@@ -17,15 +17,21 @@ Add `processContainer.driveMappings.allowQuery` as an explicit opt-in request
 for the `driveMappingsQuery` Windows capability. Windows owns the corresponding
 access grants; MXC assigns the capability through the existing PSEC mechanism.
 
+This permission is limited to querying local drive-mapping metadata. It grants
+neither access to files on local drives nor network access. A local mapping may
+point to a network share; reading that mapping's target does not authorize
+connecting to the share or accessing its contents. Filesystem and network
+policies remain unchanged.
+
 Two usage scenarios:
 
 1. A developer tool resolves a fixed or `subst` drive before interpreting a
    path. With `allowQuery: true` and Windows capability grants installed, a
    query for that drive returns the same target as the host control. Reading
    an ungranted file remains denied.
-2. A tool diagnoses a mapped network drive using a drive-letter query. With
-   the same opt-in and Windows prerequisites, it can read the mapping target;
-   this does not authorize network connections or share contents.
+2. A tool inspects a local drive-letter mapping that points to a network share.
+   With the same opt-in and Windows prerequisites, it can read the locally
+   recorded target without gaining permission to connect to the share.
 
 Non-goals: creating, changing, or deleting mappings; enumerating all DOS device
 names; granting `WNetGetConnectionW` access; filesystem or network access;
@@ -36,10 +42,6 @@ query brokering; host ACL edits; or publishing new typed SDK inputs.
 ```json
 {
   "version": "1.1.0-alpha",
-  "containment": "processcontainer",
-  "process": {
-    "commandLine": "mapping-aware-tool.exe"
-  },
   "processContainer": {
     "driveMappings": {
       "allowQuery": true
@@ -133,13 +135,23 @@ No query-success guarantee should be published without that decision.
 ## Design and security
 
 ```mermaid
-flowchart LR
-    A[Development request] --> B[Contract and adapter]
-    B --> C[Normalized optional settings]
-    C --> D[ProcessContainer effective capabilities]
-    D --> E[PSEC capability list]
-    E --> F[Sandbox token]
-    F --> G[Windows checks drive query access]
+sequenceDiagram
+    participant Caller as Application / CLI
+    participant MXC
+    participant Windows as Windows / PSEC
+    participant Workload as Sandboxed workload
+
+    Caller->>MXC: Submit development request
+    MXC->>MXC: Validate request and preserve optional settings
+    opt allowQuery is true
+        MXC->>MXC: Add driveMappingsQuery capability
+    end
+    MXC->>Windows: Create environment with PSEC capability list
+    Windows-->>MXC: Environment created with sandbox token
+    MXC->>Workload: Start with sandbox token
+    Workload->>Windows: QueryDosDeviceW(drive)
+    Windows->>Windows: Check token and drive mapping ACL
+    Windows-->>Workload: Mapping target or access denied
 ```
 
 The contract owns shape validation, the adapter preserves presence, and the
@@ -193,6 +205,7 @@ builds and feature configuration must be supplied before claiming OS coverage.
 | Fixed-drive query on supported Windows | Host control succeeds; sandbox returns matching target with true |
 | Private `subst` and mapped-network-drive fixtures | Resolve fixture targets with true; restore caller-owned fixtures in finally blocks |
 | Least-privilege interaction | Ungranted file access stays denied; observed host ACLs remain unchanged |
+| Network isolation | With network policy set to deny, enabling drive-mapping queries does not enable network connections or access to share contents |
 | Buffered, streaming, executor-backed PTY | Same capability and refusal behavior; output/cancellation semantics unchanged |
 | Refusal followed by fresh creation | No leaked feature state; a subsequent valid request succeeds |
 | Host without capability query grants | Token assignment is distinct from query success; query remains denied, not brokered |
