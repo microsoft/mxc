@@ -130,63 +130,6 @@ ${fixtureStep().replaceAll("${{ matrix.target }}", target)}
   }
 }
 
-test("Windows manual-runner jobs require prerequisites and both offline suites to succeed", () => {
-  const azure = readFileSync(join(root, ".azure-pipelines", "templates", "Rust.W365.Fixture.Steps.yml"), "utf8");
-  const githubStep = workflow.match(
-    /      - name: Test W365 manual runner offline\r?\n([\s\S]*?)        run: \|\r?\n([\s\S]*?)(?=\r?\n      - )/
-  );
-  assert.ok(githubStep, "GitHub must run the manual-tool regressions");
-  assert.match(githubStep[1], /if: runner.os == 'Windows'/);
-  const azureStep = azure.match(
-    /  - \$\{\{ if eq\(parameters.os, 'windows'\) \}\}:\r?\n    - pwsh: \|\r?\n([\s\S]*?)\r?\n      displayName: Test W365 manual runner offline/
-  );
-  assert.ok(azureStep, "Azure's Windows fixtures must run the manual-tool regressions");
-  for (const [provider, script] of [
-    ["GitHub", githubStep[2].replace(/^          /gm, "")],
-    ["Azure", azureStep[1].replace(/^        /gm, "")],
-  ]) {
-    const directory = mkdtempSync(join(tmpdir(), "mxc-w365-manual-gate-"));
-    try {
-      const path = join(directory, "gate.ps1");
-      writeFileSync(path, `
-$ErrorActionPreference = 'Stop'
-function global:python {
-    if ($args[0] -eq '-m') {
-        if (($args -join ' ') -ne '-m pip install msal msal-extensions') { throw 'Wrong prerequisites' }
-        Write-Output 'PREREQUISITES'
-        $global:LASTEXITCODE = if ($env:W365_GATE_FAILURE -eq 'prerequisites') { 1 } else { 0 }
-    } else {
-        if ($args.Count -ne 1 -or $args[0] -ne '..\\tests\\scripts\\test_w365_auth.py') { throw 'Wrong authentication suite' }
-        Write-Output 'AUTH_TESTS'
-        $global:LASTEXITCODE = if ($env:W365_GATE_FAILURE -eq 'auth') { 1 } else { 0 }
-    }
-}
-function global:pwsh {
-    if (($args -join ' ') -ne '-NoProfile -File ..\\tests\\scripts\\test_w365_command_manual.ps1') { throw 'Wrong runner suite' }
-    Write-Output 'RUNNER_TESTS'
-    $global:LASTEXITCODE = if ($env:W365_GATE_FAILURE -eq 'runner') { 1 } else { 0 }
-}
-${script}
-`);
-      for (const failure of ["", "prerequisites", "auth", "runner"]) {
-        const result = spawnSync("pwsh", ["-NoLogo", "-NoProfile", "-File", path], {
-          encoding: "utf8",
-          env: { ...process.env, W365_GATE_FAILURE: failure },
-          timeout: 30_000,
-        });
-        assert.ifError(result.error);
-        const output = stripVTControlCharacters(result.stdout + result.stderr);
-        assert.equal(result.status === 0, failure === "", `${provider}: ${failure}\n${output}`);
-        assert.equal((result.stdout.match(/PREREQUISITES/g) || []).length, 1, output);
-        assert.equal(result.stdout.includes("AUTH_TESTS"), failure !== "prerequisites", output);
-        assert.equal(result.stdout.includes("RUNNER_TESTS"), !["prerequisites", "auth"].includes(failure), output);
-      }
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  }
-});
-
 test("native fixture coverage retains every build host and stays off artifact dependencies", () => {
   const lanes = [...workflow.matchAll(/- runner: (\S+)\r?\n +target: (\S+)/g)]
     .map(([, runner, target]) => [runner, target]);

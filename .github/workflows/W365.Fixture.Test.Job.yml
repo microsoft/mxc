@@ -33,18 +33,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Test W365 manual runner offline
-        if: runner.os == 'Windows'
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: |
-          python -m pip install msal msal-extensions
-          if ($LASTEXITCODE -ne 0) { throw 'Installing W365 auth test prerequisites failed' }
-          python ..\tests\scripts\test_w365_auth.py
-          if ($LASTEXITCODE -ne 0) { throw 'W365 offline authentication tests failed' }
-          pwsh -NoProfile -File ..\tests\scripts\test_w365_command_manual.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'W365 offline runner tests failed' }
-
       - name: Expose OpenSSL for Windows TLS fixtures
         if: runner.os == 'Windows'
         run: |

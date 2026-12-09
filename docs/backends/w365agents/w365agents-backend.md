@@ -555,19 +555,6 @@ is no refresh during a native operation.
 
 ## Offline functional fixtures
 
-The manual runner also has isolated regressions for Graph/service auth separation,
-optional and explicit pools, returned-pool receipts, existing-ID operations,
-recovery after routing-write failures, uncertain outcomes and credential redaction:
-
-```powershell
-# From the repository root; no sign-in, user cache access or service calls.
-python .\tests\scripts\test_w365_auth.py
-pwsh -NoProfile -File .\tests\scripts\test_w365_command_manual.ps1
-```
-
-These require the Python packages above and Windows .NET Framework's C# compiler.
-Python persistence tests use only fresh synthetic DPAPI files.
-
 The `w365_lifecycle` integration target tests lifecycle recovery, readiness,
 binary I/O, backpressure, timeouts and cleanup against loopback TLS services.
 It also tests separate Graph/CP/DP credentials, public/Canary list pagination

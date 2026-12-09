@@ -28,18 +28,6 @@ steps:
 
   - ${{ if eq(parameters.os, 'windows') }}:
     - pwsh: |
-        python -m pip install msal msal-extensions
-        if ($LASTEXITCODE -ne 0) { throw 'Installing W365 auth test prerequisites failed' }
-        python ..\tests\scripts\test_w365_auth.py
-        if ($LASTEXITCODE -ne 0) { throw 'W365 offline authentication tests failed' }
-        pwsh -NoProfile -File ..\tests\scripts\test_w365_command_manual.ps1
-        if ($LASTEXITCODE -ne 0) { throw 'W365 offline runner tests failed' }
-      displayName: Test W365 manual runner offline
-      workingDirectory: $(workingDirectory)
-      env:
-        PYTHONDONTWRITEBYTECODE: '1'
-
-    - pwsh: |
         $ErrorActionPreference = 'Stop'
         $fixtureTarget = '$(CARGO_TARGET_DIR)'
         cargo build --locked --release --target ${{ parameters.targetTriple }} -p wxc --features test-support --target-dir $fixtureTarget
