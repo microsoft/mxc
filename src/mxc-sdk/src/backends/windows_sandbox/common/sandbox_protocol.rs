@@ -137,8 +137,9 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"WSBP";
 /// always the same build; the version guards against a stale guest left over
 /// from an incompatible image and makes mismatches diagnosable. Bump this only
 /// for incompatible changes to framing, preamble semantics, or required control
-/// messages. A mismatch rejects the connection before any framed messages run.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// messages or required security capabilities. A mismatch rejects the connection
+/// before any framed messages run. Version 2 requires standard-user execution.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Length in bytes of the fixed control-channel preamble (4 magic + 4 version).
 pub const PREAMBLE_LEN: usize = 8;
@@ -330,6 +331,16 @@ mod tests {
             }
             other => panic!("expected VersionMismatch, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn preamble_refuses_guests_before_privilege_separation() {
+        let mut bytes = encode_preamble();
+        bytes[4..].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            validate_preamble(&bytes),
+            Err(PreambleError::VersionMismatch { actual: 1, .. })
+        ));
     }
 
     #[test]

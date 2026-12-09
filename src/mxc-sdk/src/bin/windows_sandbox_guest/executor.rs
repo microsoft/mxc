@@ -20,33 +20,6 @@ use crate::identity::WorkloadIdentity;
 /// Backstop budget for stdio bridge drain after child exit.
 const BRIDGE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn data_reconnect_stops_when_controller_disconnects() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut host = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut control, _) = listener.accept().await.unwrap();
-        let nonce = mxc_sdk::windows_sandbox_common::auth::generate_nonce().unwrap();
-        let reconnect = tokio::spawn(async move {
-            reconnect_streams(&mut control, &listener, &nonce, &mut Vec::new()).await
-        });
-        let mut ready = vec![0; encode_message(&ControlMessage::StreamsReady).unwrap().len()];
-        host.read_exact(&mut ready).await.unwrap();
-        drop(host);
-        let error = tokio::time::timeout(std::time::Duration::from_secs(2), reconnect)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("disconnect"));
-    }
-}
-
 struct Bridges([tokio::task::JoinHandle<()>; 3]);
 
 impl Drop for Bridges {
@@ -334,4 +307,31 @@ async fn execute_script(
     }
 
     exit_status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn data_reconnect_stops_when_controller_disconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut host = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut control, _) = listener.accept().await.unwrap();
+        let nonce = mxc_sdk::windows_sandbox_common::auth::generate_nonce().unwrap();
+        let reconnect = tokio::spawn(async move {
+            reconnect_streams(&mut control, &listener, &nonce, &mut Vec::new()).await
+        });
+        let mut ready = vec![0; encode_message(&ControlMessage::StreamsReady).unwrap().len()];
+        host.read_exact(&mut ready).await.unwrap();
+        drop(host);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), reconnect)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("disconnect"));
+    }
 }
