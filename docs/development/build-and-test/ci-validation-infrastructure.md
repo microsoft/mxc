@@ -854,11 +854,23 @@ denial capture verify enforcement when advertised and fail-closed rejection
 otherwise. Deterministic Rust tests also force each unsupported-capability
 decision through selection, dispatch, and probing under the shared test lock.
 
-The two native suites use Windows PowerShell 5.1 from
+`run_processcontainer_filesystem_matrix_test.ps1` runs last and covers filesystem
+policy combinations: single-file grants, nested and duplicate read-only,
+read-write, denied, and enumerate grants, Unicode/trailing-separator/case/long
+path forms, absent grant targets, junctions and symbolic links to unlisted
+targets, moves and deletes across grants, volume-root metadata, and a read-only
+working directory. Every case runs before the suite reports its failures. CI
+passes `-RequireSymlink`, so the host must be able to create symbolic links
+(elevated or Developer Mode); local runs skip that check otherwise. CI also
+passes `-RequireDeniedPaths` and `-RequireEnumeratePaths`, so a host whose PSEC
+lacks denied-path or enumeration-only support fails those cases; local runs
+skip them and list them in the summary.
+
+The native network, policy, and filesystem matrix suites use Windows PowerShell 5.1 from
 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` for their contained
 workloads, always with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`.
 They share `tests/scripts/lib/processcontainer_policy_probe.ps1`; Python and
-Node are not prerequisites for either suite. The timeout grandchild is a
+Node are not prerequisites for any of them. The timeout grandchild is a
 uniquely named copy of Windows PowerShell with its matching configuration.
 Global-atom calls use the shipped `wxc-ui-probe` rather than compiling C# inside
 the container. Win32k-disabled cases launch that native probe directly, without
