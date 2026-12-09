@@ -236,7 +236,7 @@ Current platforms:
 | `windows-prerelease-isolation-session` | windows | `1es-mxc-e2e-win-prerelease-isolationsesh-x64` | `1es-mxc-e2e-win-prerelease-isosesh-arm64` | same as above | same as above |
 | `windows-26h2` | windows | `1es-mxc-windows-26h2-pro-x64` | `1es-mxc-windows-26h2-pro-arm64` | process, isolation-session, wslc, windows-sandbox, microvm | process, isolation-session |
 | `windows-prerelease-26h1` | windows | `1es-mxc-windows-prerelease-26h1-x64` | `1es-mxc-windows-prerelease-26h1-arm64` | process, isolation-session, wslc, windows-sandbox, microvm | process, isolation-session |
-| `windows-25h2` | windows | `1es-mxc-e2e-windows-25h2-pro-x64` | `1es-mxc-e2e-windows-25h2-pro-arm64` | process, isolation-session, wslc, windows-sandbox, microvm | process, isolation-session |
+| `windows-25h2` | windows | `1es-mxc-e2e-windows-25h2-pro-x64` | `1es-mxc-e2e-windows-25h2-pro-arm64` | process, isolation-session, wslc, windows-sandbox, microvm | process, isolation-session, windows-sandbox |
 | `windows-24h2` | windows | `1es-mxc-e2e-windows-24h2-pro-x64` | `1es-mxc-e2e-windows-24h2-pro-arm64` | process, isolation-session, wslc, windows-sandbox, microvm | process, isolation-session |
 | `windows-23h2` | windows | `1es-mxc-e2e-windows-23h2-enterprise-x64` | *(dormant)* | wslc, windows-sandbox, microvm | — |
 | `ubuntu-26.04` | linux | `1es-mxc-e2e-ubuntu-26.04-x64` | *(dormant)* | bubblewrap, lxc | — |
@@ -578,9 +578,37 @@ get fixed or wired.
 | LXC | ✅ Good | Some networking tests fail on distros other than Ubuntu 24.04; seems to be an issue with MXC. The in-process streaming handle is covered at PR time by `lxc-e2e.yml` instead, because this matrix runs prebuilt binaries. |
 | WSLC | ✅ Good | Might have to retry hung jobs - this is an issue with overzealous agent reclaiming. |
 | IsolationSession | ✅ Good | Runs the one-shot and state-aware suites, isolated lifecycle ETW capture, the Rust SDK in-process and helper tests, the C# end-to-end tests, the Node SDK suite and the COM apartment probe. Fails when the host cannot run isolation sessions, when a suite executes nothing, or when the run changes the set of local accounts. |
-| Windows Sandbox | ⛔ Blocked | Images don't support `Containers-DisposableClientVM` opt. feature |
+| Windows Sandbox | Candidate lanes; enabled image pending | Windows 25H2 x64 and ARM64 nightly. Disabled `Containers-DisposableClientVM` explicitly skips without coverage; enabled runners must execute both suites serially. |
 | MicroVM | Experimental | Windows 25H2 x64 nightly; see [MicroVM validation](#microvm-validation). |
 | Seatbelt | ✅ Good | Failures are genuine MXC bugs. |
+
+### Windows Sandbox validation
+
+The nightly matrix includes Windows 25H2 x64 and ARM64 Sandbox candidates.
+`prepare-windows-host.ps1` checks `Containers-DisposableClientVM` before
+installing unrelated tools. Disabled or absent features emit a notice and skip
+Sandbox preparation; an unknown state or inconsistent enabled installation
+fails instead.
+
+`run_backend_validation_tests.ps1 -Backend windows-sandbox` repeats that check.
+A disabled runner writes `windows-sandbox-validation.json` with `status:
+skipped`, a reason, architecture, Windows version, and an empty
+`executedSuites` list. The console notice and GitHub step summary explicitly
+state that no Sandbox coverage ran.
+
+An enabled runner requires the paired executor, guest, and daemon from its
+downloaded artifact. It runs one-shot then lifecycle validation, using
+`-RequireExecution` for lifecycle tests so insufficient memory or an unavailable
+backend fails rather than skips. The JSON result records `passed` or `failed`
+and the suites that completed successfully. Both suites require an idle slot
+and unrestricted guest TCP/UDP controls before and after the network denial
+checks; IPv6 needs a working guest default route.
+
+The availability/skip/failure gate regression runs in Windows PR workspace CI
+without launching a VM. Candidate nightly lanes do **not** establish execution
+coverage until the runner owner supplies an enabled image. Scheduled enabled
+execution, additional supported host builds, ARM64 execution, and IPv6 on a
+guest with a usable route remain separate release evidence requirements.
 
 ### MicroVM validation
 

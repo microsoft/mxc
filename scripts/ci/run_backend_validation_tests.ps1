@@ -726,8 +726,36 @@ switch ($Backend) {
         Invoke-IsolationSessionTests
     }
     'windows-sandbox' {
-        Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_windows_sandbox_one_shot_tests.ps1') -Arguments @{
-            BinDir = $binaryDirectoryPath
+        . (Join-Path $scriptRoot 'lib\WindowsSandboxAvailability.ps1')
+        $resultDirectory = if ($TempDirectory) { $TempDirectory } else {
+            Join-Path $env:TEMP ('mxc-windows-sandbox-validation-' + [guid]::NewGuid().ToString('N'))
+        }
+        $executed = @()
+        try {
+            $availability = Get-WindowsSandboxAvailability
+            if (-not $availability.Enabled) {
+                Write-WindowsSandboxValidationResult -Directory $resultDirectory -Status skipped `
+                    -Architecture $Architecture -Reason $availability.Reason
+                $global:LASTEXITCODE = 0
+                break
+            }
+            Assert-File -Path (Join-Path $binaryDirectoryPath 'wxc-windows-sandbox-daemon.exe')
+            Assert-File -Path (Join-Path $binaryDirectoryPath 'wxc-windows-sandbox-guest.exe')
+            Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_windows_sandbox_one_shot_tests.ps1') -Arguments @{
+                BinDir = $binaryDirectoryPath
+            }
+            $executed += 'one-shot'
+            Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_windows_sandbox_state_aware_tests.ps1') -Arguments @{
+                WxcExePath = $wxc
+                RequireExecution = $true
+            }
+            $executed += 'lifecycle'
+            Write-WindowsSandboxValidationResult -Directory $resultDirectory -Status passed `
+                -Architecture $Architecture -ExecutedSuites $executed
+        } catch {
+            Write-WindowsSandboxValidationResult -Directory $resultDirectory -Status failed `
+                -Architecture $Architecture -ExecutedSuites $executed -Reason $_.Exception.Message
+            throw
         }
     }
     'wslc' {

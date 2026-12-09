@@ -10,7 +10,7 @@
 # for the sibling lifecycle (one provisioned VM held across multiple execs).
 #
 # Requires: Windows 11 Pro/Enterprise and Windows Sandbox enabled.
-# Cannot run in GitHub Actions CI (needs Hyper-V + Sandbox feature).
+# CI runners must have Hyper-V and the Sandbox feature enabled.
 #
 # Usage:
 #   .\run_windows_sandbox_one_shot_tests.ps1              # debug build
@@ -168,6 +168,56 @@ function Run-SandboxTest {
     return @{ Name = $ConfigFile; Pass = $pass; Reason = $reason }
 }
 
+function Test-CallerTermination {
+    $name = 'caller termination kills the workload tree and shuts down the guest'
+    Write-Host "  Running $name..."
+    if (-not (Wait-ForSandboxIdle) -or -not (Test-MemoryHeadroom)) {
+        return @{ Name = $name; Pass = $false; Reason = 'Sandbox prerequisites unavailable' }
+    }
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('mxc-wsb-cancel-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $root
+    $process = $null
+    $passed = $false
+    $reason = ''
+    try {
+        $request = @{
+            version = '1.1.0-alpha'; containment = 'windows_sandbox'
+            filesystem = @{ readwritePaths = @($root) }
+            process = @{ commandLine = (Get-WindowsSandboxDescendantCommand -Directory $root -ParentWaitSeconds 60); timeout = 90000 }
+        } | ConvertTo-Json -Compress -Depth 6
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($request))
+        $process = Start-Process -FilePath $WxcExec -ArgumentList @('--experimental', '--config-base64', $encoded) `
+            -RedirectStandardOutput (Join-Path $root 'stdout.txt') `
+            -RedirectStandardError (Join-Path $root 'stderr.txt') -PassThru
+        $null = $process.Handle
+        $deadline = (Get-Date).AddSeconds(90)
+        while (-not (Test-Path (Join-Path $root 'ready.txt'))) {
+            if ($process.HasExited -or (Get-Date) -ge $deadline) {
+                throw "Workload did not launch its descendant; artifacts: $root"
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        $process.Kill()
+        if (-not $process.WaitForExit(5000)) { throw 'Owned caller did not exit.' }
+        Start-Sleep -Seconds 10
+        if (Test-Path (Join-Path $root 'late.txt')) { throw 'Descendant survived the caller disconnect.' }
+        if (-not (Wait-ForSandboxIdle -TimeoutSec 30)) { throw 'Guest did not shut down after caller disconnect.' }
+        $passed = $true
+        Write-Host '    PASS' -ForegroundColor Green
+    } catch {
+        $reason = $_.Exception.Message
+        Write-Host "    FAIL: $reason" -ForegroundColor Red
+    } finally {
+        if ($process) {
+            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+            $process.Dispose()
+        }
+        if ($passed) { Remove-Item -LiteralPath $root -Recurse -Force }
+        else { Write-Host "    Artifacts retained: $root" }
+    }
+    return @{ Name = $name; Pass = $passed; Reason = $reason }
+}
+
 # Existing sessions and lifecycle records belong to their owners, not this suite.
 Write-Host "`nSandbox E2E Tests" -ForegroundColor Cyan
 Write-Host "=================" -ForegroundColor Cyan
@@ -213,6 +263,7 @@ try {
 
 Write-Host "`n--- Timeout Test ---" -ForegroundColor Cyan
 $null = $results.Add((Run-SandboxTest "windows_sandbox_timeout.json" -ExpectNonZero))
+$null = $results.Add((Test-CallerTermination))
 
 Write-Host "`n--- Multi-Exec Test (3x echo, each on its own fresh VM) ---" -ForegroundColor Cyan
 for ($iter = 1; $iter -le 3; $iter++) {
