@@ -30,6 +30,24 @@ class W365ManualExecutorFixture
             { "requestId", "safe-correlation-1" }, { "body", "SYNTHETIC_SECRET" },
             { "controlPlaneHost", "recovery.example.invalid" }
         };
+        var scenario = Environment.GetEnvironmentVariable("W365_MANUAL_FIXTURE_SCENARIO");
+        if (scenario == "checkout_pool_attempts")
+            details["poolAttempts"] = new object[] {
+                new Dictionary<string, object> {
+                    { "poolId", "11111111-1111-1111-1111-111111111111" },
+                    { "code", "auth_denied" }, { "httpStatus", 403 }, { "possiblySucceeded", false },
+                    { "body", "SYNTHETIC_SECRET" }, { "poolAttempts", new [] { "SYNTHETIC_SECRET" } }
+                },
+                new Dictionary<string, object> { { "poolId", "SYNTHETIC_SECRET" } }
+            };
+        if (scenario == "checkout_retry_after") details["retryAfter"] = "120";
+        if (scenario == "checkout_invalid_retry_after") details["retryAfter"] = "120\n";
+        if (scenario == "checkout_long_retry_after") details["retryAfter"] = new string('x', 129);
+        if (scenario == "release_local_cleanup_failure")
+        {
+            details["remoteReleaseSucceeded"] = true;
+            details["releaseRequested"] = true;
+        }
         if (possiblySucceeded.HasValue) details["possiblySucceeded"] = possiblySucceeded.Value;
         if (withId) details["sandboxId"] = Id;
         Print(new { error = new { code = "backend_error", message = "SYNTHETIC_SECRET", details = details } });
@@ -130,6 +148,9 @@ class W365ManualExecutorFixture
             if (scenario == "routing_write_failure") return Error(operation, true, "routing_state_write");
             if (scenario == "checkout_error_id") return Error(operation, true);
             if (scenario == "checkout_no_id") return Error(operation, false);
+            if (scenario == "checkout_pool_attempts") return Error(operation, false, possiblySucceeded: false);
+            if (scenario == "checkout_retry_after" || scenario == "checkout_invalid_retry_after" || scenario == "checkout_long_retry_after")
+                return Error(operation, false, "checkout_throttled", httpStatus: 429);
             if (scenario == "checkout_invalid")
             {
                 Console.WriteLine("SYNTHETIC_SECRET invalid JSON"); return 0;
@@ -155,6 +176,7 @@ class W365ManualExecutorFixture
         }
         if (operation == "exec")
         {
+            if (scenario == "exec_setup_delay") Thread.Sleep(46000);
             Console.WriteLine("guest-output-first");
             if (scenario == "large_output")
             {
@@ -177,6 +199,9 @@ class W365ManualExecutorFixture
         if (scenario == "release_missing_uncertainty") return Error(operation, true, possiblySucceeded: null);
         if (scenario == "release_failure" || scenario == "primary_and_cleanup_failure") return Error(operation, true);
         if (scenario == "release_invalid") { Print(new { result = new { } }); return 0; }
+        if (scenario == "release_local_cleanup_failure") return Error(operation, true, "routing_state_delete", possiblySucceeded: null);
+        if (scenario == "release_receipt_write_failure")
+            File.SetAttributes(Environment.GetEnvironmentVariable("W365_MANUAL_FIXTURE_RECEIPT"), FileAttributes.ReadOnly);
         Print(new { result = new { metadata = new { releaseRequested = true, restartable = false } } });
         return 0;
     }

@@ -56,6 +56,12 @@ verify certificate trust and the `localhost` hostname through both families.
 Both .NET target frameworks execute the TLS checks. Fixtures need no live
 tenant and do not establish live-service compatibility.
 
+Windows GitHub W365 fixture lanes and Azure Windows native fixture jobs also
+install `msal` and `msal-extensions` and require `test_w365_auth.py` and
+`test_w365_command_manual.ps1` to pass. These exercise the manual runner with
+synthetic authentication, DPAPI files and a .NET Framework-compiled executor;
+they never sign in, access a user's token cache or call a live service.
+
 Native fixtures require `test-support` and the OpenSSL CLI on `PATH` or selected
 by `MXC_W365_TEST_OPENSSL`. Libraries, executors and examples use isolated Cargo
 output directories; they never replace shipping artifacts. Native debug jobs

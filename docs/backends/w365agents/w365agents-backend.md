@@ -518,7 +518,8 @@ $id = (Get-Content .\w365-receipt.json -Raw | ConvertFrom-Json).sessionId
 ```
 
 `Run` without `SessionId` provisions, waits and executes, retaining the session
-even on failure. `-WxcExePath` selects an explicit executor; `-LoginHint`,
+even on failure. An explicitly empty or invalid `SessionId` is rejected, never
+treated as a request to provision. `-WxcExePath` selects an explicit executor; `-LoginHint`,
 `-ExpectedUserObjectId` and `-ForceSignIn` control browser authentication.
 Tokens go only through private helper output and per-operation child environment
 variables, never command-line arguments, config or receipts. Reuse requires the
@@ -530,15 +531,25 @@ Phase 3 v2 receipts. `provisionInvocationCount` counts native calls, not the
 backend's individual pool checkout attempts. The runner never retries a failed
 provision or automatically releases a session; retain reported IDs and recovery
 hosts after failures. An uncertain release cannot be replayed using its receipt.
+Matching receipts interrupted before execution or after saving a checkout ID
+can still be used for explicit release, but not another `Run`.
 After a definitive release rejection (`possiblySucceeded=false`), rerun `Release`
 with the same ID and receipt after correcting credentials or permissions.
 Use `-ForceSignIn` when a fresh sign-in is needed; no receipt editing is required.
 Release acceptance does not confirm reset or sanitization.
+If remote release succeeds but local cleanup or receipt persistence fails, the
+runner reports the known acceptance while returning failure. Reconcile local
+state instead of replaying release. Failed discovery/checkout receipts preserve
+validated pool IDs, sanitized pool-attempt diagnostics and printable `Retry-After`
+values for reconciliation.
 
+Local exec input and encoded Windows launch-size checks precede new checkout.
 The provision dry-run precedes authentication; subsequent dry-runs use the
 real ID after its routing record exists. Provision has no additional frontend
 deadline: native listing, resource and per-pool checkout budgets apply across
-all candidates. Cancelled or interrupted provisioning requires reconciliation,
+all candidates. Exec also has no outer runner deadline; native connection,
+runtime and output-drain deadlines apply, including no command deadline for
+`TimeoutMs=0`. Cancelled or interrupted provisioning requires reconciliation,
 not another checkout. Long selection runs can outlive a caller's token; there
 is no refresh during a native operation.
 

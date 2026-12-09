@@ -95,6 +95,25 @@ function Get-W365CleanupAuth([hashtable] $Auth, [string] $Tenant, [string] $Clie
     return $Auth
 }
 
+function Get-W365NativeArguments([string] $Exe, [string] $Operation, [hashtable] $Request,
+        [string] $Id, [switch] $DryRun) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Request -Depth 10 -Compress))
+    if ($Operation -eq 'exec' -and $bytes.Length -gt 65536) {
+        throw 'Exec request exceeds the native payload limit.'
+    }
+    $arguments = @('--experimental', '--operation', $Operation, '--config-base64',
+        [Convert]::ToBase64String($bytes))
+    if ($Id) { $arguments += '--container-id', $Id }
+    if ($DryRun) { $arguments += '--dry-run' }
+    # These arguments need no Windows quoting; include the quoted executable and terminating NUL.
+    $length = $Exe.Length + 3
+    foreach ($argument in $arguments) { $length += 1 + $argument.Length }
+    if ($length -gt 32767) {
+        throw 'Encoded native request exceeds the Windows process command-line limit.'
+    }
+    return $arguments
+}
+
 function Invoke-W365Native([string] $Exe, [string] $Operation, [hashtable] $Request,
         [string] $Id, [string] $GraphEnvironment, [string] $Token,
         [string] $GraphToken,
@@ -107,13 +126,9 @@ function Invoke-W365Native([string] $Exe, [string] $Operation, [hashtable] $Requ
     }
     $credential = if ($UseDataPlaneToken -and $Operation -in @('start', 'exec')) { 'W365A_DP_TOKEN' } else { 'W365A_CP_TOKEN' }
     $start.Environment[$credential] = $Token
-    foreach ($arg in @('--experimental', '--operation', $Operation, '--config-base64',
-            [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(
-                (ConvertTo-Json -InputObject $Request -Depth 10 -Compress))))) {
+    foreach ($arg in (Get-W365NativeArguments $Exe $Operation $Request $Id -DryRun:$DryRun)) {
         $start.ArgumentList.Add($arg)
     }
-    if ($Id) { $start.ArgumentList.Add('--container-id'); $start.ArgumentList.Add($Id) }
-    if ($DryRun) { $start.ArgumentList.Add('--dry-run') }
     try { return [Mxc.W365Manual.ChildProcess]::Run($start, $BudgetMs, $Stream.IsPresent) }
     finally {
         $null = $start.Environment.Remove('W365A_CP_TOKEN')
@@ -135,24 +150,47 @@ function ConvertFrom-W365Envelope($Native) {
     return $value
 }
 
-function Get-W365SafeError([System.Collections.IDictionary] $ErrorInfo) {
-    $safe = @{ category = 'unknown'; code = 'unknown' }
-    if ($ErrorInfo['code'] -cmatch '^[a-z_]{1,80}$') { $safe.category = $ErrorInfo['code'] }
-    $details = $ErrorInfo['details']
-    if ($details -is [System.Collections.IDictionary]) {
-        if ($details['code'] -cmatch '^[a-z_]{1,80}$') { $safe.code = $details['code'] }
+function Get-W365SafeErrorDetails($Details) {
+    $safe = @{ code = 'unknown' }
+    if ($Details -is [System.Collections.IDictionary]) {
+        if ($Details['code'] -cmatch '^[a-z_]{1,80}$') { $safe.code = $Details['code'] }
         foreach ($key in @('requestId', 'clientRequestId')) {
-            if ($details[$key] -is [string] -and $details[$key] -cmatch '^[A-Za-z0-9_.:-]{1,128}$') {
-                $safe[$key] = $details[$key]
+            if ($Details[$key] -is [string] -and $Details[$key] -cmatch '^[A-Za-z0-9_.:-]{1,128}$') {
+                $safe[$key] = $Details[$key]
             }
         }
-        if (($details['httpStatus'] -is [long] -or $details['httpStatus'] -is [int]) -and
-            $details['httpStatus'] -ge 100 -and $details['httpStatus'] -le 599) { $safe.httpStatus = $details['httpStatus'] }
-        if ($details['possiblySucceeded'] -is [bool]) { $safe.possiblySucceeded = $details['possiblySucceeded'] }
-        if ($details['controlPlaneHost'] -is [string]) {
-            Assert-W365Host $details['controlPlaneHost'] 'Native recovery controlPlaneHost'
-            $safe.controlPlaneHost = $details['controlPlaneHost']
+        if (($Details['httpStatus'] -is [long] -or $Details['httpStatus'] -is [int]) -and
+            $Details['httpStatus'] -ge 100 -and $Details['httpStatus'] -le 599) { $safe.httpStatus = $Details['httpStatus'] }
+        foreach ($key in @('possiblySucceeded', 'remoteReleaseSucceeded', 'releaseRequested')) {
+            if ($Details[$key] -is [bool]) { $safe[$key] = $Details[$key] }
         }
+        $pool = [guid]::Empty
+        if ($Details['poolId'] -is [string] -and
+            $Details['poolId'] -cmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z' -and
+            [guid]::TryParse($Details['poolId'], [ref] $pool) -and $pool -ne [guid]::Empty) {
+            $safe.poolId = $pool.ToString('D')
+        }
+        if ($Details['retryAfter'] -is [string] -and
+            $Details['retryAfter'] -cmatch '^[\x20-\x7e]{0,128}\z') {
+            $safe.retryAfter = $Details['retryAfter']
+        }
+        if ($Details['controlPlaneHost'] -is [string]) {
+            Assert-W365Host $Details['controlPlaneHost'] 'Native recovery controlPlaneHost'
+            $safe.controlPlaneHost = $Details['controlPlaneHost']
+        }
+    }
+    return $safe
+}
+
+function Get-W365SafeError([System.Collections.IDictionary] $ErrorInfo) {
+    $safe = Get-W365SafeErrorDetails $ErrorInfo['details']
+    $safe.category = 'unknown'
+    if ($ErrorInfo['code'] -cmatch '^[a-z_]{1,80}$') { $safe.category = $ErrorInfo['code'] }
+    if ($ErrorInfo['details'] -is [System.Collections.IDictionary] -and
+        $ErrorInfo['details']['poolAttempts'] -is [array]) {
+        $safe.poolAttempts = @(foreach ($attempt in $ErrorInfo['details']['poolAttempts']) {
+            if ($attempt -is [System.Collections.IDictionary]) { Get-W365SafeErrorDetails $attempt }
+        })
     }
     return $safe
 }

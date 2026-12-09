@@ -30,12 +30,18 @@ function Assert([bool] $Condition, [string] $Message) {
 
 function Invoke-Scenario([string] $Scenario, [string[]] $Extra = @(), [switch] $MissingCommand,
         [switch] $ExistingReceipt, [switch] $DefaultReceipt,
-        [switch] $Config, [switch] $NoPool, [hashtable] $ConfigOverrides = @{}) {
+        [switch] $Config, [switch] $NoPool, [hashtable] $ConfigOverrides = @{}, [string] $Location) {
     $receipt = Join-Path $scratch "$Scenario.json"
     if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log }
     if ($ExistingReceipt) { [IO.File]::WriteAllText($receipt, '{"state":"ReleaseAccepted"}') }
     $start = [Diagnostics.ProcessStartInfo]::new((Get-Command pwsh).Source)
-    foreach ($arg in @('-NoProfile', '-NonInteractive', '-File', $runner)) { $start.ArgumentList.Add($arg) }
+    $entrypoint = if ($Location) { Join-Path $scratch 'runner-in-location.ps1' } else { $runner }
+    foreach ($arg in @('-NoProfile', '-NonInteractive', '-File', $entrypoint)) { $start.ArgumentList.Add($arg) }
+    if ($Location) {
+        [IO.File]::WriteAllText($entrypoint, 'Set-Location -LiteralPath $env:W365_MANUAL_FIXTURE_LOCATION; & $env:W365_MANUAL_FIXTURE_RUNNER @args; exit $LASTEXITCODE')
+        $start.Environment['W365_MANUAL_FIXTURE_LOCATION'] = $Location
+        $start.Environment['W365_MANUAL_FIXTURE_RUNNER'] = $runner
+    }
     $parameters = [ordered]@{
         PoolId = $pool; TenantId = $pool; ClientId = $client; WxcExePath = $exe; ReceiptPath = $receipt
     }
@@ -57,7 +63,9 @@ function Invoke-Scenario([string] $Scenario, [string[]] $Extra = @(), [switch] $
         $value = if ($key -in @('ForceSignIn', 'Provision')) { $null } else { $Extra[++$i] }
         $parameters[$key] = $value
     }
-    if ($parameters.Contains('ReceiptPath')) { $receipt = $parameters.ReceiptPath }
+    if ($parameters.Contains('ReceiptPath')) {
+        $receipt = if ($Location) { [IO.Path]::GetFullPath((Join-Path $Location $parameters.ReceiptPath)) } else { $parameters.ReceiptPath }
+    }
     foreach ($key in $parameters.Keys) {
         $start.ArgumentList.Add("-$key")
         if ($null -ne $parameters[$key]) { $start.ArgumentList.Add($parameters[$key]) }
@@ -65,7 +73,7 @@ function Invoke-Scenario([string] $Scenario, [string[]] $Extra = @(), [switch] $
     $start.Environment['W365_MANUAL_FIXTURE_SCENARIO'] = $Scenario
     $start.Environment['W365_MANUAL_FIXTURE_LOG'] = $log
     $start.Environment['W365_MANUAL_FIXTURE_RECEIPT'] = $receipt
-    $start.Environment['W365_MANUAL_FIXTURE_COMMAND'] = $command
+    $start.Environment['W365_MANUAL_FIXTURE_COMMAND'] = $parameters['CommandLine']
     $start.Environment['TEMP'] = $scratch
     $start.Environment['TMP'] = $scratch
     $start.Environment['W365_MANUAL_FIXTURE_OPTIONAL_POOL'] = if ($NoPool) { '1' } else { '0' }
@@ -155,6 +163,8 @@ try {
         @{ Name = 'empty_dp_resource'; Extra = @('-DataPlaneResource', '') },
         @{ Name = 'bad_graph_environment'; Extra = @('-GraphEnvironment', 'invalid') },
         @{ Name = 'empty_pool'; Extra = @('-PoolId', '') },
+        @{ Name = 'empty_session'; Extra = @('-SessionId', '') },
+        @{ Name = 'blank_session'; Extra = @('-SessionId', ' ') },
         @{ Name = 'empty_command'; Extra = @('-CommandLine', ' ') },
         @{ Name = 'excessive_exec_timeout'; Extra = @('-TimeoutMs', '600001') },
         @{ Name = 'url_endpoint'; Extra = @('-ControlPlaneHost', 'https://control.example.invalid') },
@@ -170,6 +180,15 @@ try {
         Assert ($result.Code -ne 0 -and $result.Events.Count -eq 0 -and $null -eq $result.Journal) "$($case.Name) failed to refuse locally."
         $passed++
     }
+    $result = Invoke-Scenario 'oversized_exec_launch' -Extra @('-CommandLine', ('x' * 25000))
+    Assert ($result.Code -ne 0 -and $result.Events.Count -eq 0 -and $null -eq $result.Journal) 'Oversized native exec launch reached authentication or checkout.'
+    $passed++
+    $location = Join-Path $scratch 'powershell-location'
+    $null = New-Item -ItemType Directory -Path $location
+    $result = Invoke-Scenario 'relative_receipt' -Location $location -Extra @('-ReceiptPath', '.\relative.json')
+    Assert ($result.Code -eq 0 -and $result.Journal.state -eq 'Completed' -and
+        $result.Path -eq (Join-Path $location 'relative.json')) "Receipt did not follow Set-Location. $($result.Output)"
+    $passed++
     $result = Invoke-Scenario 'preflight_failure'
     Assert ($result.Code -ne 0 -and @($result.Events | Where-Object { $_.operation -eq 'auth' }).Count -eq 0) 'Preflight must precede auth.'
     $passed++
@@ -202,10 +221,11 @@ try {
     foreach ($scenario in @('success', 'native_defaults', 'service_default_timeout',
             'exec_nonzero', 'exec_negative', 'exec_timeout', 'checkout_error_id',
             'checkout_nonzero', 'readiness_failure', 'readiness_live', 'readiness_invalid',
-            'primary_and_cleanup_failure', 'large_output', 'long_readiness', 'journal_write_failure')) {
+            'primary_and_cleanup_failure', 'large_output', 'long_readiness', 'exec_setup_delay', 'journal_write_failure')) {
         $extra = if ($scenario -eq 'native_defaults') { @('-ForceSignIn') }
             else { @('-WorkingDirectory', 'C:\existing guest path', '-ExpectedUserObjectId', $owner, '-ForceSignIn') }
         if ($scenario -eq 'service_default_timeout') { $extra += @('-TimeoutMs', '0') }
+        if ($scenario -eq 'exec_setup_delay') { $extra += @('-TimeoutMs', '1') }
         $result = Invoke-Scenario $scenario -Extra $extra
         $operations = @($result.Events | Where-Object { $_.ContainsKey('dry') -and -not $_.dry })
         $expected = if ($scenario -in @('checkout_error_id', 'checkout_nonzero')) { 'provision' }
@@ -214,7 +234,7 @@ try {
         Assert (($operations.operation -join ',') -ceq $expected) "Incorrect lifecycle sequence for $scenario."
         Assert (@($operations.pid | Select-Object -Unique).Count -eq $operations.Count) 'Lifecycle operations did not use independent child processes.'
         Assert (@($operations | Where-Object { $_.id -and $_.id -ne "w365:${pool}:44444444-4444-4444-4444-444444444444" }).Count -eq 0) 'Cleanup or command targeted another reservation.'
-        $succeeded = $scenario -in @('success', 'environment_endpoints', 'native_defaults', 'service_default_timeout', 'large_output', 'long_readiness')
+        $succeeded = $scenario -in @('success', 'environment_endpoints', 'native_defaults', 'service_default_timeout', 'large_output', 'long_readiness', 'exec_setup_delay')
         Assert (($result.Code -eq 0) -eq $succeeded) "Wrong exit for $scenario. $($result.Output)"
         Assert ($result.Journal.remoteResetConfirmed -eq $false) 'Claimed remote reset.'
         $expectedAuthCount = if ($operations.operation -contains 'start') { 3 } else { 2 }
@@ -252,8 +272,42 @@ try {
         Assert ($result.Journal.reconciliationRequired -and -not $result.Journal.sandboxId) 'Missing ID was not recorded as uncertain.'
         $passed++
     }
+    foreach ($scenario in @('checkout_pool_attempts', 'checkout_retry_after', 'checkout_invalid_retry_after', 'checkout_long_retry_after')) {
+        $result = Invoke-Scenario $scenario -NoPool
+        $errorInfo = $result.Journal.operations[0].error
+        Assert ($result.Code -ne 0 -and -not $result.Journal.sessionId -and
+            $errorInfo.poolId -ceq '55555555-5555-5555-5555-555555555555') 'Failed automatic checkout lost its pool ID.'
+        if ($scenario -eq 'checkout_pool_attempts') {
+            Assert ($errorInfo.poolAttempts.Count -eq 2 -and
+                $errorInfo.poolAttempts[0].poolId -ceq $pool -and
+                $errorInfo.poolAttempts[0].code -ceq 'auth_denied' -and
+                $errorInfo.poolAttempts[0].httpStatus -eq 403 -and
+                $errorInfo.poolAttempts[0].possiblySucceeded -eq $false -and
+                -not $errorInfo.poolAttempts[1].ContainsKey('poolId') -and
+                -not $errorInfo.poolAttempts[0].ContainsKey('poolAttempts')) 'Pool attempts were lost or unvalidated details were retained.'
+        } elseif ($scenario -eq 'checkout_retry_after') {
+            Assert ($errorInfo.retryAfter -ceq '120' -and $result.Output.Contains('"retryAfter":"120"')) 'Throttle retry delay was suppressed.'
+        } else {
+            Assert (-not $errorInfo.ContainsKey('retryAfter')) 'Unbounded or nonprintable retry delay was retained.'
+        }
+        $passed++
+    }
 
     $id = "w365:${pool}:44444444-4444-4444-4444-444444444444"
+    foreach ($state in @('Prepared', 'provisionSubmitted')) {
+        $interrupted = Invoke-Scenario "interrupted_$state" -MissingCommand -Extra @('-Operation', 'Provision')
+        $journal = $interrupted.Journal
+        $journal.state = $state
+        [IO.File]::WriteAllText($interrupted.Path, ($journal | ConvertTo-Json -Depth 12))
+        $run = Invoke-Scenario "interrupted_${state}_run" -Extra @('-SessionId', $id, '-ReceiptPath', $interrupted.Path)
+        Assert ($run.Code -ne 0 -and $run.Events.Count -eq 0) 'Interrupted receipt permitted another Run.'
+        $release = Invoke-Scenario "interrupted_${state}_release" -MissingCommand -Extra @(
+            '-Operation', 'Release', '-SessionId', $id, '-ReceiptPath', $interrupted.Path)
+        $operations = @($release.Events | Where-Object { $_.ContainsKey('dry') -and -not $_.dry })
+        Assert ($release.Code -eq 0 -and ($operations.operation -join ',') -ceq 'deprovision' -and
+            $release.Journal.releaseAccepted) "Interrupted $state receipt blocked explicit cleanup. $($release.Output)"
+        $passed += 2
+    }
     $provisioned = Invoke-Scenario 'provision_only' -MissingCommand -Config -Extra @('-Operation', 'Provision')
     $native = @($provisioned.Events | Where-Object { $_.ContainsKey('dry') })
     Assert ($provisioned.Code -eq 0 -and $native.Count -eq 2 -and
@@ -364,6 +418,27 @@ try {
         }
         $passed++
     }
+    $release = Invoke-Scenario 'release_local_cleanup_failure' -MissingCommand -Extra @('-Operation', 'Release', '-SessionId', $id)
+    Assert ($release.Code -ne 0 -and $release.Journal.releaseAccepted -and $release.Journal.localCleanupRequired -and
+        $release.Journal.state -ceq 'ReleaseAccepted' -and -not $release.Journal.remoteResetConfirmed -and
+        $release.Journal.operations[0].outcome -ceq 'AcceptedLocalCleanupFailed' -and
+        $release.Journal.operations[0].error.remoteReleaseSucceeded -eq $true -and
+        $release.Journal.operations[0].error.releaseRequested -eq $true -and
+        $release.Output.Contains('release accepted') -and $release.Output.Contains('local routing cleanup') -and
+        -not $release.Output.Contains('Session NOT automatically released')) "Remote acceptance was hidden by local cleanup failure. $($release.Output)"
+    $retry = Invoke-Scenario 'release_local_cleanup_failure_retry' -MissingCommand -Extra @(
+        '-Operation', 'Release', '-SessionId', $id, '-ReceiptPath', $release.Path)
+    Assert ($retry.Code -ne 0 -and $retry.Events.Count -eq 0) 'Accepted remote release was replayed after local cleanup failure.'
+    $passed += 2
+    $release = Invoke-Scenario 'release_receipt_write_failure' -MissingCommand -Extra @('-Operation', 'Release', '-SessionId', $id)
+    Assert ($release.Code -ne 0 -and $release.Journal.state -ceq 'deprovisionSubmitted' -and
+        $release.Output.Contains('release accepted') -and $release.Output.Contains('NOT confirmed') -and
+        -not $release.Output.Contains('Session NOT automatically released')) "Receipt failure hid known release acceptance. $($release.Output)"
+    [IO.File]::SetAttributes($release.Path, [IO.FileAttributes]::Normal)
+    $retry = Invoke-Scenario 'release_receipt_write_failure_retry' -MissingCommand -Extra @(
+        '-Operation', 'Release', '-SessionId', $id, '-ReceiptPath', $release.Path)
+    Assert ($retry.Code -ne 0 -and $retry.Events.Count -eq 0) 'Unwritten release outcome permitted replay.'
+    $passed += 2
     foreach ($bad in @('44444444-4444-4444-4444-444444444444', 'w365:not-a-pool:44444444-4444-4444-4444-444444444444')) {
         $result = Invoke-Scenario ('bad_id_' + $passed) -Extra @('-SessionId', $bad)
         Assert ($result.Code -ne 0 -and $result.Events.Count -eq 0) 'Invalid identity reached auth or native calls.'

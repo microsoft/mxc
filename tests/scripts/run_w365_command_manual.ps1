@@ -90,13 +90,13 @@ if ($Operation -in @('Run', 'Provision')) {
 } elseif (-not $SessionId -or $PSBoundParameters.ContainsKey('CommandLine')) {
     throw 'Release requires the full opaque SessionId and no CommandLine.'
 }
-$sandboxId = if ($SessionId) { Get-W365SandboxId $SessionId } else { $null }
+$sandboxId = if ($PSBoundParameters.ContainsKey('SessionId')) { Get-W365SandboxId $SessionId } else { $null }
 if ($sandboxId) { $PoolId = $sandboxId.Split(':')[1] }
 $newProvision = -not $sandboxId
 if (-not $ReceiptPath) {
     $ReceiptPath = Join-Path ([IO.Path]::GetTempPath()) "mxc-w365-manual-$([guid]::NewGuid().ToString('N')).json"
 }
-$ReceiptPath = [IO.Path]::GetFullPath($ReceiptPath)
+$ReceiptPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReceiptPath)
 Write-Host "Token-free receipt: $ReceiptPath"
 if (-not (Test-Path -LiteralPath ([IO.Path]::GetDirectoryName($ReceiptPath)) -PathType Container)) {
     throw 'ReceiptPath parent directory must already exist.'
@@ -121,7 +121,8 @@ try {
             $journal.clientId -ine $ClientId -or $journal.graphEnvironment -ine $GraphEnvironment -or
             $journal.controlPlaneResource -ine $ControlPlaneResource -or $journal.dataPlaneResource -ine $DataPlaneResource -or
             $journal.tokenPersisted -ne $false -or
-            $journal.state -notin @('Completed', 'FailedOrUnknown', 'ReleaseAccepted', 'startSubmitted', 'execSubmitted', 'deprovisionSubmitted')) {
+            $journal.state -notin @('Prepared', 'provisionSubmitted', 'Completed', 'FailedOrUnknown',
+                'ReleaseAccepted', 'startSubmitted', 'execSubmitted', 'deprovisionSubmitted')) {
             throw 'Receipt identity, deployment, format, or state does not match; reconcile it before proceeding.'
         }
         if ($journal.releaseAccepted) { throw 'Release was already accepted; this session must not be reused.' }
@@ -144,6 +145,10 @@ try {
     $phases = if ($Operation -eq 'Release') { @('deprovision') }
         elseif ($Operation -eq 'Provision') { @('provision') }
         elseif ($sandboxId) { @('start', 'exec') } else { @('provision', 'start', 'exec') }
+    if ($newProvision -and $Operation -eq 'Run') {
+        # Check the future exec launch before allocating; its real routing record does not exist yet.
+        $null = Get-W365NativeArguments $exe 'exec' $execRequest "w365:${TenantId}:${ClientId}" -DryRun
+    }
     # Later dry-runs require the routing record created by provision.
     $preflight = if ($newProvision) { @('provision') } else { $phases }
     foreach ($phase in $preflight) {
@@ -203,7 +208,7 @@ try {
         $budget = switch ($phase) {
             'provision' { 0 }
             'start' { 135000 }
-            'exec' { $(if ($TimeoutMs -eq 0) { 300000 } else { $TimeoutMs }) + 45000 }
+            'exec' { 0 }
             'deprovision' { 45000 }
         }
         $graphToken = if ($phase -eq 'provision') { $graphAuth.Token } else { '' }
@@ -224,10 +229,15 @@ try {
                     $sandboxId = Get-W365SandboxId $envelope.error.details['sandboxId']
                 }
                 $record.error = Get-W365SafeError $envelope.error
-                if ($phase -eq 'deprovision' -and $record.error.ContainsKey('possiblySucceeded') -and
-                    $record.error.possiblySucceeded -eq $false) {
-                    $releaseRejected = $true
-                    $record.outcome = 'Rejected'
+                if ($phase -eq 'deprovision') {
+                    if ($record.error['remoteReleaseSucceeded'] -eq $true -or $record.error['releaseRequested'] -eq $true) {
+                        $journal.releaseAccepted = $true
+                        $journal.localCleanupRequired = $true
+                        $record.outcome = 'AcceptedLocalCleanupFailed'
+                    } elseif ($record.error.ContainsKey('possiblySucceeded') -and $record.error.possiblySucceeded -eq $false) {
+                        $releaseRejected = $true
+                        $record.outcome = 'Rejected'
+                    }
                 }
                 throw "Native $phase failed: $($record.error | ConvertTo-Json -Compress)."
             }
@@ -280,7 +290,10 @@ try {
         catch { Write-Host 'Receipt update failed; preserve the earlier journal and reconcile the outcome.' }
     }
     Write-Host "Failure: $failure"
-    if ($sandboxId) { Write-Host "Session NOT automatically released. MXC SessionId: $sandboxId" }
+    if ($journalCreated -and $journal.releaseAccepted) {
+        Write-Host 'Terminal release accepted; remote reset/sanitization is NOT confirmed.'
+        if ($journal['localCleanupRequired']) { Write-Host 'Reconcile local routing cleanup; do not replay remote release.' }
+    } elseif ($sandboxId) { Write-Host "Session NOT automatically released. MXC SessionId: $sandboxId" }
     elseif ($journalCreated) { Write-Host 'Provision failed without a cleanup ID; reconcile before another checkout.' }
     if ($null -ne $commandExit -and $commandExit -ne 0) { exit $commandExit }
     exit 1
