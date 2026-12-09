@@ -14,6 +14,7 @@ public readonly struct WaitResult
     /// <summary>
     /// True if the run hit its <see cref="ContainerRequest.TimeoutMs"/> and the
     /// process (and its tree) were killed before exiting normally.
+    /// In an existing IsolationSession, descendants may continue running.
     /// </summary>
     public bool TimedOut { get; init; }
 }

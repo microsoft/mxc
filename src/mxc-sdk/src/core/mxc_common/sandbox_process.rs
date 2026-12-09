@@ -256,18 +256,18 @@ pub trait SandboxProcess: Send {
     fn id(&self) -> u32;
 
     /// Request termination of the sandboxed process **and its descendants**
-    /// (a process-tree kill). On Unix the child leads its own process group
-    /// and this signals the whole group (an immediate `SIGKILL`, no graceful
-    /// `SIGTERM` first); on Windows it terminates the job
-    /// object the child is assigned to. Reaping happens in
-    /// [`wait`](SandboxProcess::wait).
+    /// (a process-tree kill). Backends that own a Unix process group send `SIGKILL` to
+    /// the group; those that own a Windows job terminate the job. In an existing
+    /// IsolationSession, only the launched process is targeted; descendants may
+    /// continue running. Reaping happens in [`wait`](SandboxProcess::wait).
     fn kill(&mut self) -> std::io::Result<()>;
 
     /// Request termination because the execution deadline elapsed.
     ///
     /// The default uses the same process-tree termination primitive as
-    /// [`kill`](SandboxProcess::kill). Wrappers may override this to preserve
-    /// timeout-specific reporting while delegating the actual termination.
+    /// [`kill`](SandboxProcess::kill), with the same IsolationSession exception.
+    /// Wrappers may override this to preserve timeout-specific reporting while
+    /// delegating the actual termination.
     /// Once requested, a later successful terminal observation is reported as
     /// timed out; callers must invoke this only after the deadline elapsed.
     fn kill_for_timeout(&mut self) -> std::io::Result<()> {
@@ -300,6 +300,8 @@ pub trait SandboxProcess: Send {
     /// killing the child — for abandoning a stream a backgrounded descendant is
     /// holding open past the foreground command's exit (a plain
     /// [`kill`](SandboxProcess::kill) would also take that descendant down).
+    /// In an existing IsolationSession, `kill` targets only the launched
+    /// process, so the descendant may keep stdout open.
     ///
     /// Intended for a stream the caller has **taken** and is reading:
     /// [`close`](StreamCloser::close) abandons that read, and may be called
@@ -574,6 +576,8 @@ pub enum StdioMode {
     /// stdin/stdout/stderr are fresh pipes the caller drives via the handle's
     /// `take_*` accessors (the `mxc` library / streaming path). The child sees
     /// no TTY and leads its own process group so it can be tree-terminated.
+    /// In an existing IsolationSession, killing the launched process does
+    /// not stop the session; descendants may continue running.
     Pipes,
     /// The child inherits the current process's stdin/stdout/stderr (the CLI
     /// executor path): its output goes straight to the binary's own stdio, so

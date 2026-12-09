@@ -62,19 +62,25 @@ public interface IMxcProcess : IDisposable
     Task<(WaitResult Result, byte[] Stdout, byte[] Stderr)> WaitForExitWithOutputAsync(
         CancellationToken cancellationToken = default);
 
-    /// <summary>Kill the child and its process tree.</summary>
+    /// <summary>
+    /// Kill the child and its process tree.
+    /// In an existing IsolationSession, only the launched process is targeted;
+    /// descendants may continue running.
+    /// </summary>
     void Kill();
 }
 
 /// <summary>
-/// A live process spawned by <see cref="MxcContainer.Spawn(ContainerRequest)"/>.
+/// A live process returned by <see cref="MxcContainer.Spawn"/>
+/// or <see cref="MxcLifecycle.SpawnInContainer"/>.
 /// </summary>
 /// <remarks>
 /// <para>
 /// Stream the child's stdio with <see cref="StandardInput"/> /
 /// <see cref="StandardOutput"/> / <see cref="StandardError"/>, wait for it with
 /// <see cref="Wait"/> / <see cref="WaitAsync"/>, or kill it (and its whole tree)
-/// with <see cref="Kill"/>. Each standard stream is a separate object;
+/// with <see cref="Kill"/>, subject to the IsolationSession exception described there.
+/// Each standard stream is a separate object;
 /// different streams may be used concurrently on different threads, but a
 /// single stream must be driven from one thread at a time (its native
 /// reads/writes are serialized internally, since the underlying handle is not
@@ -101,7 +107,8 @@ public interface IMxcProcess : IDisposable
 /// <para>
 /// <b>Disposal.</b> <see cref="Dispose"/> kills the child tree if it is still
 /// running and releases the native handles (draining and awaiting any internal
-/// readers first). If it is skipped, the finalizers on the underlying
+/// readers first). The same IsolationSession exception applies as for <see cref="Kill"/>.
+/// If disposal is skipped, the finalizers on the underlying
 /// <see cref="System.Runtime.InteropServices.SafeHandle"/>s still reclaim the
 /// native handles and kill the child.
 /// </para>
@@ -484,8 +491,11 @@ public class MxcProcess : IMxcProcess
     /// <remarks>
     /// This is a status probe only. Call <see cref="Wait"/> or
     /// <see cref="WaitAsync(CancellationToken)"/> after exit to complete
-    /// backend finalization, reclaim descendants, and make output metadata
-    /// available. While a wait is finishing the cleanup of a process it killed
+    /// backend cleanup, reclaim descendants where supported, and make any
+    /// output metadata available. For a command launched into an existing
+    /// IsolationSession, waiting does not stop the session; descendants may
+    /// continue running.
+    /// While a wait is finishing the cleanup of a process it killed
     /// at its timeout, this returns <see langword="false"/> until that cleanup
     /// completes.
     /// </remarks>
@@ -871,7 +881,11 @@ public class MxcProcess : IMxcProcess
         return ms.ToArray();
     }
 
-    /// <summary>Kill the child and its whole process tree.</summary>
+    /// <summary>
+    /// Kill the child and its whole process tree.
+    /// In an existing IsolationSession, only the launched process is targeted;
+    /// descendants may continue running.
+    /// </summary>
     /// <remarks>
     /// Returns at once without killing anything if a wait has already seen the
     /// process exit, or killed it at its timeout, and is finishing its cleanup;

@@ -211,6 +211,11 @@ export class MxcProcess {
     return this.waitPromise;
   }
 
+  /**
+   * Kill the child and its process tree.
+   * In an existing IsolationSession, only the launched process is targeted;
+   * descendants may continue running.
+   */
   kill(): void {
     this.throwIfDisposed();
     if (this.phase !== 'active' || this.killRequested) return;

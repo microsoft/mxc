@@ -476,6 +476,10 @@ export class MxcProcess {
 ```
 
 
+`kill()` requests termination of the launched process. In an existing
+IsolationSession, descendants may continue running. For create-and-run
+execution, `kill()` also stops the IsolationSession that MXC created.
+
 `wait()` rejects with `MxcError` when MXC cannot obtain a terminal process
 result after admission. The rejection preserves `code`, `message`,
 `operation`, `nativeCode`, and `remediation`; it is not converted into an exit

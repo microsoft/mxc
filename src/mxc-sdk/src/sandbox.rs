@@ -388,6 +388,8 @@ impl MxcProcess {
     }
 
     /// Kill the child.
+    /// In an existing IsolationSession, only the launched process is targeted;
+    /// descendants may continue running.
     pub fn kill(&mut self) -> std::io::Result<()> {
         self.inner.kill()
     }
@@ -590,6 +592,8 @@ impl MxcPtyProcess {
     }
 
     /// Kill the container process tree.
+    /// In an existing IsolationSession, only the launched process is targeted;
+    /// descendants may continue running.
     pub fn kill(&self) -> std::io::Result<()> {
         self.lock_process().kill()
     }

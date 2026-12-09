@@ -342,6 +342,10 @@ impl MxcProcess {
 ```
 
 
+`kill()` requests termination of the launched process. In an existing
+IsolationSession, descendants may continue running. For create-and-run
+execution, `kill()` also stops the IsolationSession that MXC created.
+
 The detailed wait methods preserve structured backend failures that occur
 after process admission. The existing methods retain their `std::io::Error`
 contracts and render the same message text. A cached terminal failure is

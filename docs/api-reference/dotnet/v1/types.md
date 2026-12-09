@@ -692,7 +692,7 @@ public static class MxcPlatform
 
 ## `Microsoft.Mxc.Sdk.V1.MxcProcess`
 
-A live process spawned by MxcContainer.Spawn(ContainerRequest).
+A live process returned by `MxcContainer.Spawn` or `MxcLifecycle.SpawnInContainer`.
 
 ```csharp
 public class MxcProcess : IMxcProcess
@@ -721,6 +721,10 @@ public class MxcProcess : IMxcProcess
 }
 ```
 
+
+`Kill()` requests termination of the launched process. In an existing
+IsolationSession, descendants may continue running. For create-and-run
+execution, `Kill()` also stops the IsolationSession that MXC created.
 
 `TryGetExitCode`, `Wait`, `WaitAsync`, and `WaitForExitWithOutputAsync` throw
 `MxcException` when MXC cannot obtain a terminal process result after
