@@ -84,6 +84,87 @@ function Invoke-MatrixOperation {
 Assert-Probe ([bool]$SecurityReady -eq [bool]$SecurityRelease) 'Security handshake requires ready and release paths'
 
 switch ($Mode) {
+    'drive-mappings' {
+        $spec = Read-Spec
+        Add-Type @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+public static class MxcDriveMappings {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenGroups { public uint Count; public SidAndAttributes First; }
+    [DllImport("kernelbase.dll", CharSet = CharSet.Unicode)]
+    private static extern int DeriveCapabilitySidsFromName(string name,
+        out IntPtr groups, out uint groupCount, out IntPtr capabilities, out uint capabilityCount);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int informationClass,
+        IntPtr information, uint length, out uint required);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint QueryDosDeviceW(string name, StringBuilder target, uint length);
+
+    private static void FreeSids(IntPtr array, uint count) {
+        if (array == IntPtr.Zero) return;
+        for (int i = 0; i < count; i++) LocalFree(Marshal.ReadIntPtr(array, i * IntPtr.Size));
+        LocalFree(array);
+    }
+
+    public static bool HasQueryCapability() {
+        IntPtr groups = IntPtr.Zero, capabilities = IntPtr.Zero, buffer = IntPtr.Zero;
+        uint groupCount = 0, capabilityCount = 0;
+        try {
+            Marshal.ThrowExceptionForHR(DeriveCapabilitySidsFromName("driveMappingsQuery",
+                out groups, out groupCount, out capabilities, out capabilityCount));
+            if (capabilityCount != 1) throw new InvalidOperationException("Expected one capability SID.");
+            string expected = new SecurityIdentifier(Marshal.ReadIntPtr(capabilities)).Value;
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) {
+                uint size;
+                if (GetTokenInformation(identity.Token, 30, IntPtr.Zero, 0, out size) ||
+                    Marshal.GetLastWin32Error() != 122) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "TokenCapabilities size query failed.");
+                }
+                buffer = Marshal.AllocHGlobal(checked((int)size));
+                if (!GetTokenInformation(identity.Token, 30, buffer, size, out size))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                int count = Marshal.ReadInt32(buffer);
+                int offset = Marshal.OffsetOf(typeof(TokenGroups), "First").ToInt32();
+                int stride = Marshal.SizeOf(typeof(SidAndAttributes));
+                for (int i = 0; i < count; i++) {
+                    SidAndAttributes entry = (SidAndAttributes)Marshal.PtrToStructure(
+                        IntPtr.Add(buffer, offset + i * stride), typeof(SidAndAttributes));
+                    if (new SecurityIdentifier(entry.Sid).Value == expected && (entry.Attributes & 4) != 0)
+                        return true;
+                }
+            }
+            return false;
+        } finally {
+            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+            FreeSids(groups, groupCount);
+            FreeSids(capabilities, capabilityCount);
+        }
+    }
+}
+'@
+        Assert-Probe ([MxcDriveMappings]::HasQueryCapability() -eq [bool]$spec.capability) `
+            'driveMappingsQuery capability did not match the requested permission'
+        Assert-Blocked { [IO.File]::ReadAllText([IO.Path]::Combine($Root, 'unlisted\seed.txt')) }
+        if ($spec.query) {
+            $target = [Text.StringBuilder]::new(32768)
+            $length = [MxcDriveMappings]::QueryDosDeviceW($spec.drive, $target, $target.Capacity)
+            if ($length -eq 0) {
+                $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                Assert-Probe ($errorCode -eq 5) "QueryDosDeviceW failed unexpectedly: $errorCode"
+                [Console]::Error.WriteLine('DRIVE_MAPPING_QUERY_UNAVAILABLE: Windows has not granted driveMappingsQuery access to this drive mapping.')
+            } else {
+                Assert-Probe ($target.ToString() -ceq $spec.target) 'Drive mapping target differs from the host control'
+            }
+        }
+    }
     'denied-file' {
         if ([int]$ProbeArguments[0]) {
             Assert-Blocked { [IO.File]::ReadAllText('secret.txt') }

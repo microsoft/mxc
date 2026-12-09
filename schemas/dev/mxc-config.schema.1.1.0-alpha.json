@@ -1282,6 +1282,10 @@
           "$ref": "#/definitions/CaptureDenials",
           "description": "Optional capture-denials policy."
         },
+        "driveMappings": {
+          "$ref": "#/definitions/ProcessContainerDriveMappings",
+          "description": "Optional permission to query existing drive-letter mappings."
+        },
         "filesystem": {
           "$ref": "#/definitions/ProcessContainerFilesystem",
           "description": "Optional ProcessContainer-specific filesystem policy."
@@ -1308,6 +1312,17 @@
     "ProcessContainerCapability": {
       "pattern": "^(?![\\s\\S]*,)(?!(?:[lL][eE][aA][rR][nN][iI][nN][gG][mM][oO][dD][eE][lL][oO][gG][gG][iI][nN][gG]|[pP][eE][rR][mM][iI][sS][sS][iI][vV][eE][lL][eE][aA][rR][nN][iI][nN][gG][mM][oO][dD][eE])$)[\\s\\S]*$",
       "type": "string"
+    },
+    "ProcessContainerDriveMappings": {
+      "additionalProperties": false,
+      "description": "ProcessContainer drive-letter mapping permissions.",
+      "properties": {
+        "allowQuery": {
+          "description": "Request the driveMappingsQuery capability. Defaults to false. Windows must grant this capability query access to drive mappings; it does not grant file access or permission to change mappings.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
     },
     "ProcessContainerFilesystem": {
       "additionalProperties": false,

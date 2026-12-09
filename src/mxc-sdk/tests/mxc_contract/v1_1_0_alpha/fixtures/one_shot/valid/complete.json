@@ -41,6 +41,9 @@
     "injection": true
   },
   "processContainer": {
+    "driveMappings": {
+      "allowQuery": true
+    },
     "leastPrivilege": true,
     "learningMode": false,
     "capabilities": [

@@ -280,7 +280,15 @@ cases vary whether `process.cwd` is supplied and use a separate launcher
 directory. An overlapping-list case checks that the diagnostic identifies the
 invalid path after normalization removes duplicate entries.
 
-The policy suite also runs the native CLI contract boundary cases, including
+The policy suite also runs development
+`processContainer.driveMappings.allowQuery` cases. They inspect
+the child token for `driveMappingsQuery` with the object omitted, empty,
+disabled, and enabled, and verify that unlisted file access stays denied
+without changing fixture ACLs. A separate query compares the sandbox's system
+drive target with a host `QueryDosDeviceW` control. Access denied is reported
+as an unexercised Windows ACL prerequisite, not a successful query test.
+
+The native CLI contract boundary cases include
 the six network-policy rejection shapes and a launched valid control for each
 minimum/stable/development contract, and issue #694's DOS/NT final-path
 regression. The SDK bundle builder compiles the

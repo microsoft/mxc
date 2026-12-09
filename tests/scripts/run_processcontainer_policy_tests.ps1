@@ -246,6 +246,45 @@ function New-FilesystemPolicyRequest {
 }
 $filesystem = New-FilesystemPolicyRequest
 Invoke-PolicyCase -Name 'filesystem-grants-denials-and-aliases' -Request $filesystem -ObserveSecurity
+foreach ($setting in @('omitted', 'empty', 'false', 'true')) {
+    $spec = ConvertTo-NativeProbeArgument @{ capability = ($setting -eq 'true'); query = $false }
+    $driveMappings = New-PolicyRequest -Mode 'drive-mappings' -ProbeArguments @($spec)
+    $driveMappings.version = '1.1.0-alpha'
+    if ($setting -ne 'omitted') {
+        $driveMappings.processContainer.driveMappings = @{}
+        if ($setting -ne 'empty') {
+            $driveMappings.processContainer.driveMappings.allowQuery = ($setting -eq 'true')
+        }
+    }
+    Invoke-PolicyCase -Name "drive-mappings-$setting-token-and-filesystem" -Request $driveMappings -ObserveSecurity
+}
+Add-Type @'
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MxcHostDriveMapping {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint QueryDosDeviceW(string name, StringBuilder target, uint length);
+}
+'@
+$systemDrive = [IO.Path]::GetPathRoot($env:SystemRoot).TrimEnd('\')
+$hostDriveTarget = [Text.StringBuilder]::new(32768)
+if (-not [MxcHostDriveMapping]::QueryDosDeviceW($systemDrive, $hostDriveTarget, $hostDriveTarget.Capacity)) {
+    throw "Host QueryDosDeviceW control failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+}
+$querySpec = ConvertTo-NativeProbeArgument @{
+    capability = $true; query = $true; drive = $systemDrive; target = $hostDriveTarget.ToString()
+}
+$driveQuery = New-PolicyRequest -Mode 'drive-mappings' -ProbeArguments @($querySpec)
+$driveQuery.version = '1.1.0-alpha'
+$driveQuery.processContainer.driveMappings = @{ allowQuery = $true }
+Invoke-PolicyCase -Name 'drive-mappings-query-matches-host-target' -Request $driveQuery -ValidateResult {
+    param($Result)
+    if ($Result.Stderr.Contains('DRIVE_MAPPING_QUERY_UNAVAILABLE:')) {
+        Write-Host 'NOT EXERCISED: drive query access requires the Windows driveMappingsQuery ACL grants; token handoff was checked separately.'
+        return $false
+    }
+    return $true
+}
 $secret = Join-Path $ScratchRoot 'rw\secret.txt'
 Set-Content -LiteralPath $secret -Value 'DENIED_FILE_CONTROL' -NoNewline
 if ((Get-Content -LiteralPath $secret -Raw) -cne 'DENIED_FILE_CONTROL') {

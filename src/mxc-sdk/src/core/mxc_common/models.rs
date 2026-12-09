@@ -791,6 +791,9 @@ impl LearningModeCapability {
 pub struct ContainerPolicy {
     pub least_privilege_mode: bool,
     pub capabilities: Vec<String>,
+    /// ProcessContainer drive-mapping query permission; omission is preserved
+    /// until the backend resolves the default.
+    pub drive_mappings: Option<DriveMappingsConfig>,
     pub readwrite_paths: Vec<String>,
     pub readonly_paths: Vec<String>,
     pub enumerate_paths: Vec<String>,
@@ -850,6 +853,14 @@ pub struct ContainerPolicy {
     /// `Some`, the runner records the sandboxed process's ungranted access
     /// attempts to a learning-mode ETL trace. `None` disables capture.
     pub capture_denials: Option<CaptureDenialsConfig>,
+}
+
+/// ProcessContainer drive-letter mapping permissions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DriveMappingsConfig {
+    /// Whether to request query access. The backend defaults omission to false.
+    pub allow_query: Option<bool>,
 }
 
 /// Windows denial-capture settings (from `processContainer.captureDenials`).

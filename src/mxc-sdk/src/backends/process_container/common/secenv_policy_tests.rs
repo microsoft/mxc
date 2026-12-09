@@ -288,6 +288,50 @@ fn parsed_request(json: &str) -> crate::mxc_common::models::ExecutionRequest {
     }
 }
 
+#[test]
+fn drive_mappings_query_reaches_psec_creation_without_a_workload_on_refusal() {
+    use crate::mxc_common::logger::{Logger, Mode};
+    use crate::mxc_common::sandbox_process::{SandboxBackend, StdioMode};
+    use crate::process_container_common::base_container_runner::BaseContainerRunner;
+    use crate::process_container_common::test_env::PolicyCapabilityGuard;
+
+    let _host = PolicyCapabilityGuard::set(true, true, true);
+    for enabled in [false, true] {
+        let mut api = reset();
+        api.version_support = Some(version);
+        let _scope = ApiScope(INJECTED_API.with(|slot| slot.replace(Some(api))));
+        let request = parsed_request(
+            &serde_json::json!({
+                "version": "1.1.0-alpha",
+                "containment": "processcontainer",
+                "process": {"commandLine": "must-not-run"},
+                "processContainer": {
+                    "capabilities": ["registryRead"],
+                    "driveMappings": {"allowQuery": enabled},
+                },
+            })
+            .to_string(),
+        );
+        let error = BaseContainerRunner::new()
+            .spawn(&request, &mut Logger::new(Mode::Buffer), StdioMode::Pipes)
+            .err()
+            .expect("native refusal must propagate");
+        assert!(error.error_message.contains("Windows blocked creation"));
+        STATE.with(|state| {
+            let state = state.borrow();
+            assert_eq!(state.specifications.len(), 1);
+            assert!(!state.calls.contains(&"launch"));
+            let spec = crate::process_security_environment_spec::process_security_environment_layout::
+                root_as_process_security_environment(&state.specifications[0]).unwrap();
+            assert_eq!(spec.capabilities(), Some(if enabled {
+                "registryRead,driveMappingsQuery"
+            } else {
+                "registryRead"
+            }));
+        });
+    }
+}
+
 fn prepare_candidate(
     original: &str,
     failures: &PolicyFailures,

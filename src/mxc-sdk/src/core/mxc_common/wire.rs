@@ -146,6 +146,16 @@ pub struct ProcessContainer {
     pub filesystem: Option<ProcessContainerFilesystem>,
     /// ProcessContainer-specific network configuration.
     pub network: Option<ProcessContainerNetwork>,
+    /// ProcessContainer drive-letter mapping permissions.
+    pub drive_mappings: Option<ProcessContainerDriveMappings>,
+}
+
+/// ProcessContainer drive-letter mapping permissions.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessContainerDriveMappings {
+    /// Whether to request query access to existing drive mappings.
+    pub allow_query: Option<bool>,
 }
 
 /// ProcessContainer-specific filesystem configuration.

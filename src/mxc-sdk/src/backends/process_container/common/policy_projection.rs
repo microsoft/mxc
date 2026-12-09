@@ -191,6 +191,19 @@ fn project_request(
             Some(Value::from(new)),
         )?;
     }
+    if before.policy.drive_mappings != after.policy.drive_mappings {
+        let allow_query = after
+            .policy
+            .drive_mappings
+            .as_ref()
+            .and_then(|mappings| mappings.allow_query)
+            .ok_or_else(projection_error)?;
+        set(
+            &mut json,
+            &[process_container, "driveMappings", "allowQuery"],
+            Some(Value::Bool(allow_query)),
+        )?;
+    }
     if after.policy.capture_denials.is_none()
         && !after.policy.capabilities.iter().any(|entry| {
             LearningModeCapability::from_capability_name(entry)
