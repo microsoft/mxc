@@ -1,0 +1,77 @@
+{
+  "$schema": "../../dev/tool-requirements.schema.0.5.0-alpha.json",
+  "schemaVersion": 0,
+  "mxcSchemaVersion": "1.0.0",
+  "toolchain": "sample",
+  "displayName": "Sample tools",
+  "parameters": {
+    "sampleCache": {
+      "type": "path",
+      "description": "Resolved sample package cache directory.",
+      "defaults": {
+        "windows": "${LOCALAPPDATA}/sample/cache",
+        "linux": "${HOME}/.cache/sample",
+        "macos": "${HOME}/Library/Caches/sample"
+      },
+      "redirectedBy": { "env": ["SAMPLE_CACHE"] }
+    }
+  },
+  "requirements": [
+    {
+      "id": "sample-settings",
+      "policy": { "filesystem": { "readonlyPaths": ["${HOME}/.sample/settings"] } }
+    },
+    {
+      "id": "sample-cache",
+      "policy": { "filesystem": { "readwritePaths": ["${sampleCache}"] } }
+    },
+    {
+      "id": "sample-fetch-network",
+      "policy": {
+        "network": {
+          "egress": {
+            "default": "deny",
+            "allow": [{
+              "to": [{ "cidr": "198.51.100.0/24" }],
+              "ports": [{ "protocol": "tcp", "port": 443 }]
+            }]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-account",
+      "kind": "credentials",
+      "description": "Fetching private packages requires signing in with sample-login."
+    }
+  ],
+  "requirementSets": {
+    "settings": { "requirements": ["sample-settings"] },
+    "fetch-access": { "requirements": ["sample-account", "sample-fetch-network"] }
+  },
+  "tools": [
+    {
+      "id": "sample.sample-build",
+      "tool": "sample-build",
+      "executables": ["sample-build"],
+      "version": "0.1.0",
+      "requirements": ["settings", "sample-cache"]
+    },
+    {
+      "id": "sample.sample-inspect",
+      "tool": "sample-inspect",
+      "executables": ["sample-inspect"],
+      "version": "0.1.0",
+      "requirements": ["settings"]
+    }
+  ],
+  "intents": [
+    {
+      "id": "sample.sample-build.fetch",
+      "intent": "fetch",
+      "tool": "sample-build",
+      "version": "0.1.0",
+      "requirements": ["fetch-access"]
+    }
+  ]
+}
