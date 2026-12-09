@@ -56,7 +56,7 @@ WindowsSandbox.exe
 1. Validate policy and reject an existing Tokio runtime before side effects.
 2. Acquire the per-session mutex for the host's single Windows Sandbox VM.
 3. Reconcile any stale create-and-run marker and provably-owned orphan.
-4. Create secured per-run state, a launch nonce, bootstrap script, and `.wsb`
+4. Create secured per-run state, a launch nonce, and `.wsb`
    configuration.
 5. Launch `WindowsSandbox.exe` and record PID-plus-creation-time ownership proof.
 6. Wait for guest rendezvous and open authenticated control, stdin, stdout, and
@@ -158,6 +158,9 @@ non-default values.
 
 Mapped paths must be absolute existing directories. Files, nested mapped roots,
 and conflicting read-only/read-write entries are rejected.
+Mappings overlapping the guest's Windows directory, controller payload,
+rendezvous, controller-private state, workload work directory, or controller
+and workload profiles are rejected.
 
 ### Container lifecycle operations
 
@@ -169,6 +172,11 @@ network lockdown.
 ## Security Model
 
 - **VM boundary:** workload code runs in a separate Windows instance.
+- **Guest privilege separation:** an elevated controller manages networking,
+  while commands and descendants run as the guest-local standard account
+  `MxcWorkload`. Each fresh VM has fresh credentials. The process is created
+  suspended and assigned to a mandatory kill-on-close job before execution.
+  Initialization failures never fall back to administrator execution.
 - **Authenticated channels:** every guest TCP connection presents a random
   per-launch 32-byte nonce and a channel-role byte.
 - **Role-based pairing:** sockets are paired by declared role, not TCP accept
@@ -182,6 +190,16 @@ network lockdown.
   time and restores the guest slot before reporting terminal completion.
 
 Same-user processes remain within the backend's trust boundary.
+This refers to host processes running as the same host user, not workload
+authority over the elevated guest controller. The controller starts directly
+from the read-only payload mapping; writable mappings contain no privileged
+bootstrap code. Failure to remove the launch nonce prevents readiness.
+
+Workloads that require guest administrator rights are unsupported. The workload
+has its own profile, `HKCU`, and temporary directory; its default working
+directory is `C:\MxcWorkload`. Tools installed only in the controller's profile
+are not inherited. Explicit supported work directories and ordinary mapped
+read/write data remain available.
 
 ## Prerequisites
 

@@ -8,6 +8,23 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use tokio::io::AsyncReadExt;
+
+pub(crate) async fn startup_error(directory: &Path) -> Result<Option<String>> {
+    let path = directory.join(crate::windows_sandbox_common::guest_paths::STARTUP_ERROR);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("read guest startup diagnostics"),
+    };
+    let mut bytes = Vec::new();
+    file.take(8193).read_to_end(&mut bytes).await?;
+    anyhow::ensure!(
+        bytes.len() <= 8192,
+        "guest startup diagnostic exceeds 8 KiB"
+    );
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
 
 /// Maximum time to wait for the guest agent's rendezvous file.
 pub const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(360);
@@ -27,6 +44,9 @@ pub async fn wait_for_rendezvous(
     let deadline = tokio::time::Instant::now() + timeout;
 
     loop {
+        if let Some(error) = startup_error(rendezvous_dir).await? {
+            anyhow::bail!("guest initialization failed: {error}");
+        }
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!(
                 "timed out waiting for rendezvous file {:?} after {:?}",
@@ -64,6 +84,45 @@ pub async fn cleanup(rendezvous_dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn initialization_failure_is_reported_without_waiting_for_rendezvous() {
+        let directory = tempfile::tempdir().unwrap();
+        tokio::fs::write(
+            directory
+                .path()
+                .join(crate::windows_sandbox_common::guest_paths::STARTUP_ERROR),
+            "initialize workload identity: account creation denied",
+        )
+        .await
+        .unwrap();
+        let error = wait_for_rendezvous(
+            directory.path(),
+            Duration::from_secs(30),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("account creation denied"));
+    }
+
+    #[tokio::test]
+    async fn oversized_startup_diagnostics_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        tokio::fs::write(
+            directory
+                .path()
+                .join(crate::windows_sandbox_common::guest_paths::STARTUP_ERROR),
+            vec![b'x'; 8193],
+        )
+        .await
+        .unwrap();
+        assert!(startup_error(directory.path())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("8 KiB"));
+    }
 
     #[tokio::test]
     async fn wait_for_rendezvous_success() {

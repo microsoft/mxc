@@ -5,17 +5,69 @@
 
 mod executor;
 mod firewall;
+mod identity;
 mod job;
 mod listener;
+mod process;
 
 use anyhow::{Context, Result};
 
 /// Path to the rendezvous folder mapped from the host.
-const RENDEZVOUS_DIR: &str = r"C:\sandbox-rendezvous";
+use mxc_sdk::windows_sandbox_common::guest_paths::RENDEZVOUS as RENDEZVOUS_DIR;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+struct ShutdownGuest;
+
+impl Drop for ShutdownGuest {
+    fn drop(&mut self) {
+        // Closing the frontend forcibly can leave the compute system alive.
+        let shutdown = mxc_sdk::mxc_common::system_dir::system_directory().join("shutdown.exe");
+        match std::process::Command::new(shutdown)
+            .args(["/s", "/t", "0", "/f"])
+            .status()
+        {
+            Ok(status) if status.success() => {}
+            Ok(status) => eprintln!("[guest] shutdown request failed: {status}"),
+            Err(error) => eprintln!("[guest] request shutdown: {error}"),
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
+
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--workload") {
+        anyhow::ensure!(args.len() == 2, "expected workload launch data path");
+        std::process::exit(process::run_workload(std::path::Path::new(&args[1]))?);
+    }
+    anyhow::ensure!(args.is_empty(), "unexpected guest controller arguments");
+    let log = std::fs::File::create(std::path::Path::new(RENDEZVOUS_DIR).join("bootstrap.log"))
+        .context("open guest bootstrap diagnostics")?;
+    // SAFETY: log remains owned until run has finished and all diagnostics are written.
+    unsafe { SetStdHandle(STD_ERROR_HANDLE, HANDLE(log.as_raw_handle())) }
+        .context("redirect guest diagnostics")?;
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run());
+    if let Err(error) = &result {
+        eprintln!("[guest] startup/execution failed: {error:#}");
+        let path = std::path::Path::new(RENDEZVOUS_DIR)
+            .join(mxc_sdk::windows_sandbox_common::guest_paths::STARTUP_ERROR);
+        if let Err(write_error) = std::fs::write(path, format!("{error:#}")) {
+            eprintln!("[guest] publish startup failure: {write_error}");
+        }
+    }
+    result
+}
+
+async fn run() -> Result<()> {
     eprintln!("[guest] starting");
+    let identity =
+        identity::WorkloadIdentity::initialize().context("initialize workload identity")?;
+    let _shutdown = ShutdownGuest;
 
     // Without the nonce, host connections cannot be authenticated.
     let nonce = mxc_sdk::windows_sandbox_common::auth::read_and_consume_nonce_file(
@@ -30,11 +82,10 @@ async fn main() -> Result<()> {
     );
 
     // Pre-authorise before binding to avoid an interactive firewall prompt.
-    if let Err(err) = firewall::pre_authorize().await {
-        eprintln!("[guest] firewall pre-authorization failed (continuing): {err:#}");
-    } else {
-        eprintln!("[guest] firewall pre-authorized");
-    }
+    firewall::pre_authorize()
+        .await
+        .context("firewall pre-authorization failed")?;
+    eprintln!("[guest] firewall pre-authorized");
 
     let (tcp_listener, local_addr) = listener::bind_and_advertise(RENDEZVOUS_DIR)
         .await
@@ -60,6 +111,7 @@ async fn main() -> Result<()> {
         stderr_stream,
         &tcp_listener,
         &nonce,
+        &identity,
     )
     .await
 }
