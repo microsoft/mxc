@@ -124,6 +124,7 @@ fn add_mapped_root(
     }
 
     let components = path_components(&display);
+    validate_guest_mapping(&display).map_err(OneShotError::Policy)?;
 
     for existing in roots.iter() {
         if existing.components == components {
@@ -151,6 +152,20 @@ fn add_mapped_root(
         components,
         read_only,
     });
+    Ok(())
+}
+
+/// Validate the guest destination as well as host-side filesystem policy.
+pub(crate) fn validate_guest_mapping(path: &str) -> Result<(), String> {
+    let components = path_components(path);
+    for reserved in crate::windows_sandbox_common::guest_paths::RESERVED_ROOTS {
+        let trusted = path_components(reserved);
+        if components.starts_with(&trusted) || trusted.starts_with(&components) {
+            return Err(format!(
+                "mapped path {path:?} overlaps reserved Windows Sandbox path {reserved:?}"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -432,6 +447,23 @@ mod tests {
     }
 
     // ===== filesystem =====
+
+    #[test]
+    fn guest_mappings_cannot_shadow_trusted_paths() {
+        for path in [
+            r"C:\",
+            r"c:\sandbox-guest",
+            r"C:\Sandbox-Guest\subdir",
+            r"C:\x\..\MxcController",
+            r"C:\WINDOWS\System32",
+            r"C:\Users",
+            r"C:\MxcWorkload",
+        ] {
+            assert!(validate_guest_mapping(path).is_err(), "{path}");
+        }
+        assert!(validate_guest_mapping(r"C:\workspace").is_ok());
+        assert!(validate_guest_mapping(r"C:\MxcControllerData").is_ok());
+    }
 
     #[test]
     fn readwrite_and_readonly_paths_become_mapped_folders() {

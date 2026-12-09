@@ -24,6 +24,7 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $TestConfigs = Join-Path $RepoRoot "tests\configs"
+. (Join-Path $PSScriptRoot 'windows_sandbox_test_helpers.ps1')
 
 # Find binaries
 if (-not $BinDir) {
@@ -43,9 +44,7 @@ if (-not (Test-Path $WxcExec)) {
 }
 
 # Preflight: check Windows Sandbox is available
-$sandboxFeature = dism /online /get-featureinfo /featurename:Containers-DisposableClientVM 2>&1 |
-    Select-String "State"
-if ($sandboxFeature -notmatch "Enabled") {
+if (-not (Test-Path "$env:WINDIR\System32\WindowsSandbox.exe")) {
     Write-Host "ERROR: Windows Sandbox feature is not enabled." -ForegroundColor Red
     Write-Host "Run: dism /online /enable-feature /featurename:Containers-DisposableClientVM /all" -ForegroundColor Yellow
     exit 1
@@ -53,23 +52,15 @@ if ($sandboxFeature -notmatch "Enabled") {
 
 # Helpers
 function Wait-ForSandboxIdle {
-    # Each Run-SandboxTest spawns a fresh, disposable Windows Sandbox VM. The
-    # VM's `WindowsSandbox*` host processes are reaped by the one-shot
-    # teardown path, but the `vmmem*` Hyper-V memory residue can take longer
-    # to release (Hyper-V backend cooldown). Running tests back-to-back
-    # without waiting for that residue can stack vmmem processes and OOM the
-    # host on memory-constrained machines.
-    #
-    # Wait until: no WindowsSandbox* processes remain AND fewer than 2 vmmem*
-    # processes remain (one residual is normal — vmmemCmZygote always exists
-    # on hosts with Containers feature enabled).
+    # Observe the current session's slot without stopping another owner.
     param([int]$TimeoutSec = 60)
 
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
-        $wsb = @(Get-Process -Name "WindowsSandbox*" -ErrorAction SilentlyContinue)
-        $vmmem = @(Get-Process -Name "vmmem*" -ErrorAction SilentlyContinue)
-        if ($wsb.Count -eq 0 -and $vmmem.Count -le 1) {
+        $sessionId = (Get-Process -Id $PID).SessionId
+        $wsb = @(Get-Process -Name "WindowsSandbox*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -eq $sessionId })
+        if ($wsb.Count -eq 0) {
             return $true
         }
         Start-Sleep -Seconds 2
@@ -95,11 +86,13 @@ function Run-SandboxTest {
         [string]$ConfigFile,
         [int]$ExpectedExit = 0,
         [string]$OutputContains = "",
-        [switch]$ExpectNonZero
+        [switch]$ExpectNonZero,
+        [string]$CommandLine,
+        [string]$WorkingDirectory = ''
     )
 
     $configPath = Join-Path $TestConfigs $ConfigFile
-    if (-not (Test-Path $configPath)) {
+    if (-not $CommandLine -and -not (Test-Path $configPath)) {
         return @{ Name = $ConfigFile; Pass = $false; Reason = "Config file not found" }
     }
 
@@ -107,7 +100,9 @@ function Run-SandboxTest {
 
     # Pre-flight: ensure prior test's VM has fully released, and we have
     # enough free memory to launch another VM.
-    [void](Wait-ForSandboxIdle -TimeoutSec 60)
+    if (-not (Wait-ForSandboxIdle -TimeoutSec 60)) {
+        return @{ Name = $ConfigFile; Pass = $false; Reason = 'Sandbox slot remains busy' }
+    }
     if (-not (Test-MemoryHeadroom)) {
         return @{ Name = $ConfigFile; Pass = $false; Reason = "Insufficient memory for new VM" }
     }
@@ -115,7 +110,14 @@ function Run-SandboxTest {
     # wxc-exec outputs base64-encoded stdout/stderr when not attached to a
     # terminal (e.g. when daemon was started via Start-Process). We capture
     # everything and try to decode any base64 lines we find.
-    $output = & $WxcExec --debug --experimental $configPath 2>&1 | Out-String
+    $requestArgs = @($configPath)
+    if ($CommandLine) {
+        $request = @{ version = '1.1.0-alpha'; containment = 'windows_sandbox';
+            process = @{ commandLine = $CommandLine; timeout = 30000; cwd = $WorkingDirectory } }
+        $json = $request | ConvertTo-Json -Compress -Depth 6
+        $requestArgs = @('--config-base64', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
+    }
+    $output = & $WxcExec --debug --experimental @requestArgs 2>&1 | Out-String
     $exitCode = $LASTEXITCODE
 
     # Build a combined string: raw output + any decoded base64 lines.
@@ -166,14 +168,10 @@ function Run-SandboxTest {
     return @{ Name = $ConfigFile; Pass = $pass; Reason = $reason }
 }
 
-# Clean up stale processes
+# Existing sessions and lifecycle records belong to their owners, not this suite.
 Write-Host "`nSandbox E2E Tests" -ForegroundColor Cyan
 Write-Host "=================" -ForegroundColor Cyan
-Write-Host "`nCleaning up stale sandbox processes..." -ForegroundColor Yellow
-Get-Process -Name "wxc-windows-sandbox-daemon","WindowsSandbox*" -ErrorAction SilentlyContinue |
-    ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
-Remove-Item "$env:TEMP\wxc-sandbox-rendezvous\*" -ErrorAction SilentlyContinue
-Start-Sleep 5
+Assert-WindowsSandboxTestHostIdle
 
 # The one-shot Windows Sandbox path (`containment: "windows_sandbox"` with no
 # state-aware phase envelope) spawns a fresh, disposable VM per invocation
@@ -195,6 +193,13 @@ $null = $results.Add((Run-SandboxTest "windows_sandbox_powershell.json" -OutputC
 $null = $results.Add((Run-SandboxTest "windows_sandbox_powershell_env.json" -OutputContains "ComputerName="))
 $null = $results.Add((Run-SandboxTest "windows_sandbox_stderr.json" -OutputContains "stdout-message"))
 $null = $results.Add((Run-SandboxTest "windows_sandbox_exit_code.json" -ExpectedExit 42))
+$null = $results.Add((Run-SandboxTest 'standard workload identity' `
+    -CommandLine (Get-WindowsSandboxIdentityCommand) -OutputContains 'standard-workload-ok'))
+$null = $results.Add((Run-SandboxTest 'invalid workload directory' `
+    -CommandLine 'echo must-not-run' -WorkingDirectory 'C:\MxcWorkload\does-not-exist' `
+    -ExpectNonZero -OutputContains 'start standard-user command'))
+$null = $results.Add((Run-SandboxTest 'long raw command' `
+    -CommandLine ('echo long-command-ok' + (' ' * 1500)) -OutputContains 'long-command-ok'))
 
 Write-Host "`n--- Timeout Test ---" -ForegroundColor Cyan
 $null = $results.Add((Run-SandboxTest "windows_sandbox_timeout.json" -ExpectNonZero))
@@ -220,10 +225,5 @@ if ($failed -eq 0) {
         Write-Host "  FAIL: $($_.Name) - $($_.Reason)" -ForegroundColor Red
     }
 }
-
-# Cleanup
-Write-Host "`nFinal cleanup of any lingering Windows Sandbox processes..." -ForegroundColor Yellow
-Get-Process -Name "WindowsSandbox*","wxc-windows-sandbox-daemon" -ErrorAction SilentlyContinue |
-    ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
 
 exit $(if ($failed -gt 0) { 1 } else { 0 })
