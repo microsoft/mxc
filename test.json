@@ -1,8 +1,0 @@
-{
-    "$schema": "../../schemas/stable/mxc-config.schema.1.0.0.json",
-    "version": "1.0.0",
-    "containment": "seatbelt",
-    "process": {
-        "commandLine": "echo hi; sleep 5; echo bye"
-    }
-}
