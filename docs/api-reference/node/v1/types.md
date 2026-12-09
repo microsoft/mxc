@@ -476,9 +476,15 @@ export class MxcProcess {
 ```
 
 
-`kill()` requests termination of the launched process. In an existing
-IsolationSession, descendants may continue running. For create-and-run
-execution, `kill()` also stops the IsolationSession that MXC created.
+`kill()` requests termination of the process and its tree where supported.
+What stops and when depends on the backend. In an existing IsolationSession,
+`kill()` targets only MXC's `cmd.exe` wrapper. The requested command and its
+children may keep running until the session is stopped. For a create-and-run
+IsolationSession, `kill()` also stops the session MXC created for the command.
+
+A [WSLC streaming command](../../../backends/wslc/wslc-state-aware.md) may keep
+running until the container is deleted. [W365 Agents](../../../backends/w365agents/w365agents-backend.md)
+reports that killing a live remote command is unsupported.
 
 `wait()` rejects with `MxcError` when MXC cannot obtain a terminal process
 result after admission. The rejection preserves `code`, `message`,

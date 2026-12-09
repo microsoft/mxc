@@ -63,9 +63,9 @@ public interface IMxcProcess : IDisposable
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Kill the child and its process tree.
-    /// In an existing IsolationSession, only the launched process is targeted;
-    /// descendants may continue running.
+    /// Kill the child and its process tree where supported. In an existing
+    /// IsolationSession, only MXC's <c>cmd.exe</c> wrapper is targeted. The requested
+    /// command and its children may keep running until the session is stopped.
     /// </summary>
     void Kill();
 }
@@ -79,7 +79,7 @@ public interface IMxcProcess : IDisposable
 /// Stream the child's stdio with <see cref="StandardInput"/> /
 /// <see cref="StandardOutput"/> / <see cref="StandardError"/>, wait for it with
 /// <see cref="Wait"/> / <see cref="WaitAsync"/>, or kill it (and its whole tree)
-/// with <see cref="Kill"/>, subject to the IsolationSession exception described there.
+/// with <see cref="Kill"/>, subject to the backend limits described there.
 /// Each standard stream is a separate object;
 /// different streams may be used concurrently on different threads, but a
 /// single stream must be driven from one thread at a time (its native
@@ -105,12 +105,12 @@ public interface IMxcProcess : IDisposable
 /// handle is freed afterwards, never underneath it.
 /// </para>
 /// <para>
-/// <b>Disposal.</b> <see cref="Dispose"/> kills the child tree if it is still
-/// running and releases the native handles (draining and awaiting any internal
-/// readers first). The same IsolationSession exception applies as for <see cref="Kill"/>.
+/// <b>Disposal.</b> <see cref="Dispose"/> kills the child tree where supported
+/// and releases the native handles. Internal readers finish before their stream handles
+/// are released. The same backend limits apply as for <see cref="Kill"/>.
 /// If disposal is skipped, the finalizers on the underlying
 /// <see cref="System.Runtime.InteropServices.SafeHandle"/>s still reclaim the
-/// native handles and kill the child.
+/// native handles.
 /// </para>
 /// </remarks>
 public class MxcProcess : IMxcProcess
@@ -493,8 +493,8 @@ public class MxcProcess : IMxcProcess
     /// <see cref="WaitAsync(CancellationToken)"/> after exit to complete
     /// backend cleanup, reclaim descendants where supported, and make any
     /// output metadata available. For a command launched into an existing
-    /// IsolationSession, waiting does not stop the session; descendants may
-    /// continue running.
+    /// IsolationSession, waiting does not stop the session. The requested
+    /// command and its children may outlive MXC's <c>cmd.exe</c> wrapper.
     /// While a wait is finishing the cleanup of a process it killed
     /// at its timeout, this returns <see langword="false"/> until that cleanup
     /// completes.
@@ -669,8 +669,7 @@ public class MxcProcess : IMxcProcess
             // timeout as a duration from the call
             // (WaitForSingleObject(h, timeout_ms) on Windows, Instant::now() + d
             // on Unix), so it would grant a second full budget, up to 2x the
-            // policy timeout. Killing the tree first lets the native wait reap
-            // an already-dead process.
+            // policy timeout. Request termination before starting the native wait.
             if (deadlinePassed)
             {
                 Kill();
@@ -882,9 +881,9 @@ public class MxcProcess : IMxcProcess
     }
 
     /// <summary>
-    /// Kill the child and its whole process tree.
-    /// In an existing IsolationSession, only the launched process is targeted;
-    /// descendants may continue running.
+    /// Kill the child and its whole process tree where supported. In an existing
+    /// IsolationSession, only MXC's <c>cmd.exe</c> wrapper is targeted. The requested
+    /// command and its children may keep running until the session is stopped.
     /// </summary>
     /// <remarks>
     /// Returns at once without killing anything if a wait has already seen the
@@ -1024,9 +1023,8 @@ public class MxcProcess : IMxcProcess
 
     private void ReleaseNative(bool joinDrainsInBackground)
     {
-        // Free the sandbox handle first: mxc_sandbox_free kills the child tree,
-        // closing the child's stdout/stderr write ends so any blocked reader or
-        // drain task gets EOF and unblocks.
+        // Free the sandbox handle before joining readers so backend cleanup
+        // can close the child's stdout/stderr write ends.
         _handle.Dispose();
 
         // A descendant that outlives the process can keep its output open.

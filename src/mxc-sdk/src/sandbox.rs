@@ -387,15 +387,16 @@ impl MxcProcess {
         self.inner.id()
     }
 
-    /// Kill the child.
-    /// In an existing IsolationSession, only the launched process is targeted;
-    /// descendants may continue running.
+    /// Kill the child and its process tree where supported. In an existing
+    /// IsolationSession, only MXC's `cmd.exe` wrapper is targeted. The requested
+    /// command and its children may keep running until the session is stopped.
     pub fn kill(&mut self) -> std::io::Result<()> {
         self.inner.kill()
     }
 
     /// Request timeout termination and permanently classify a later successful
     /// terminal observation as timed out. Call only after the deadline elapsed.
+    /// The same backend limits apply as for [`kill`](Self::kill).
     #[doc(hidden)]
     pub fn kill_for_timeout(&mut self) -> std::io::Result<()> {
         self.inner.kill_for_timeout()
@@ -591,14 +592,15 @@ impl MxcPtyProcess {
         self.lock_process().try_wait()
     }
 
-    /// Kill the container process tree.
-    /// In an existing IsolationSession, only the launched process is targeted;
-    /// descendants may continue running.
+    /// Kill the container process tree where supported. In an existing
+    /// IsolationSession, only MXC's `cmd.exe` wrapper is targeted. The requested
+    /// command and its children may keep running until the session is stopped.
     pub fn kill(&self) -> std::io::Result<()> {
         self.lock_process().kill()
     }
 
     /// Mark the process timed out and kill it using the backend's timeout path.
+    /// The same backend limits apply as for [`kill`](Self::kill).
     pub fn kill_for_timeout(&self) -> std::io::Result<()> {
         self.lock_process().kill_for_timeout()
     }

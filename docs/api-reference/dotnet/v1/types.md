@@ -722,9 +722,11 @@ public class MxcProcess : IMxcProcess
 ```
 
 
-`Kill()` requests termination of the launched process. In an existing
-IsolationSession, descendants may continue running. For create-and-run
-execution, `Kill()` also stops the IsolationSession that MXC created.
+`Kill()` requests termination of the process and its tree where supported.
+What stops and when depends on the backend. In an existing IsolationSession,
+`Kill()` targets only MXC's `cmd.exe` wrapper. The requested command and its
+children may keep running until the session is stopped. For a create-and-run
+IsolationSession, `Kill()` also stops the session MXC created for the command.
 
 `TryGetExitCode`, `Wait`, `WaitAsync`, and `WaitForExitWithOutputAsync` throw
 `MxcException` when MXC cannot obtain a terminal process result after

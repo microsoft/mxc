@@ -212,9 +212,10 @@ export class MxcProcess {
   }
 
   /**
-   * Kill the child and its process tree.
-   * In an existing IsolationSession, only the launched process is targeted;
-   * descendants may continue running.
+   * Kill the child and its process tree where supported. What stops and when
+   * depends on the backend. In an existing IsolationSession, only MXC's `cmd.exe`
+   * wrapper is targeted; the requested command and its children may keep running
+   * until the session is stopped.
    */
   kill(): void {
     this.throwIfDisposed();
@@ -372,7 +373,7 @@ export class MxcProcess {
   }
 
   // A native wait here would write a denial report the caller never sees.
-  // Freeing the handle still kills and cleans up the process tree.
+  // Freeing the handle still runs the backend's cleanup.
   private async cleanupDisposedProcess(): Promise<void> {
     try {
       await this.driver.free();

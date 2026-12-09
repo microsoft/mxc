@@ -256,16 +256,18 @@ pub trait SandboxProcess: Send {
     fn id(&self) -> u32;
 
     /// Request termination of the sandboxed process **and its descendants**
-    /// (a process-tree kill). Backends that own a Unix process group send `SIGKILL` to
-    /// the group; those that own a Windows job terminate the job. In an existing
-    /// IsolationSession, only the launched process is targeted; descendants may
-    /// continue running. Reaping happens in [`wait`](SandboxProcess::wait).
+    /// (a process-tree kill) where supported. Backends that own a Unix process
+    /// group send `SIGKILL` to the group without sending `SIGTERM` first; those
+    /// that own a Windows job terminate the job. In an existing IsolationSession,
+    /// only MXC's `cmd.exe` wrapper is targeted. The requested command and its
+    /// children may keep running until the session is stopped.
+    /// Reaping happens in [`wait`](SandboxProcess::wait).
     fn kill(&mut self) -> std::io::Result<()>;
 
     /// Request termination because the execution deadline elapsed.
     ///
     /// The default uses the same process-tree termination primitive as
-    /// [`kill`](SandboxProcess::kill), with the same IsolationSession exception.
+    /// [`kill`](SandboxProcess::kill), with the same backend limits.
     /// Wrappers may override this to preserve timeout-specific reporting while
     /// delegating the actual termination.
     /// Once requested, a later successful terminal observation is reported as
@@ -299,9 +301,9 @@ pub trait SandboxProcess: Send {
     /// [`take_stdout`](SandboxProcess::take_stdout), on demand, **without**
     /// killing the child — for abandoning a stream a backgrounded descendant is
     /// holding open past the foreground command's exit (a plain
-    /// [`kill`](SandboxProcess::kill) would also take that descendant down).
-    /// In an existing IsolationSession, `kill` targets only the launched
-    /// process, so the descendant may keep stdout open.
+    /// [`kill`](SandboxProcess::kill) would also take that descendant down
+    /// on backends that kill the tree). In an existing IsolationSession, `kill`
+    /// targets only MXC's `cmd.exe` wrapper, so the command may keep stdout open.
     ///
     /// Intended for a stream the caller has **taken** and is reading:
     /// [`close`](StreamCloser::close) abandons that read, and may be called
@@ -576,8 +578,6 @@ pub enum StdioMode {
     /// stdin/stdout/stderr are fresh pipes the caller drives via the handle's
     /// `take_*` accessors (the `mxc` library / streaming path). The child sees
     /// no TTY and leads its own process group so it can be tree-terminated.
-    /// In an existing IsolationSession, killing the launched process does
-    /// not stop the session; descendants may continue running.
     Pipes,
     /// The child inherits the current process's stdin/stdout/stderr (the CLI
     /// executor path): its output goes straight to the binary's own stdio, so
