@@ -26,8 +26,9 @@ preserve compatibility with the older supported host.
   in the same workflow run, so what gets tested is exactly what got built.
 
 - IsolationSession also downloads `telemetry-test-executor-<target>`, a separate
-  local-only debug executor with `test-support` and `isosession-test-support`. Shipping
-  release binaries never enable the consent/policy test overrides.
+  local-only debug executor with `test-support`, `isosession-test-support`, and
+  `isosession-new`. Shipping release binaries never enable the consent/policy test
+  overrides.
 
 - The matrix is **declarative**. `scripts/ci/validation-test-matrix.json` is the
   only file you edit to change *what runs where*;
@@ -308,8 +309,11 @@ Before the Node lifecycle and .NET suites, the dispatcher stops every
 session left by an earlier suite cannot hold its store. CI passes
 `-AllowMachineMutation` to allow this; without it, both suites are skipped.
 
-Every scheduled `isolation-session` job runs the same binaries and suites twice:
+Every scheduled `isolation-session` job runs the same suites twice:
 first with the legacy implementation, then with the new implementation.
+The legacy command suites use the production executor; the new command suites
+and their initial probe use the test-only `wxc-exec.exe` under `telemetry-test`,
+built with `isosession-new`.
 Both passes run even if a suite fails in the first pass. Each pass
 checks the set of local accounts before and after the suites. The uploaded
 `mxc-test-temp/legacy` and `mxc-test-temp/new` directories contain separate
@@ -317,21 +321,34 @@ validation logs, SDK test results, and lifecycle telemetry traces.
 
 The second pass adds `--experimental --use-new-isosession` to workload,
 lifecycle, and probe commands, but not telemetry consent commands. The in-process Rust, .NET,
-Node, and apartment tests use native payloads built with `isosession-test-support`.
-This feature enables the IsolationSession backend and its test controls without
+Node, and apartment tests use native payloads built with
+`isosession-test-support,isosession-new`.
+`isosession-test-support` enables the backend and its test controls without
 enabling shared `test-support`. The combined native test library and telemetry
-test executor enable both features.
+test executor also enable `test-support`. `isosession-new` separately permits
+selection of the new implementation; test support alone does not permit it.
 In those tests and the telemetry test executor, each concrete manager checks
 `MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL` (`legacy` or `new`) when it activates.
 Direct library tests set `MXC_TEST_USE_NEW_ISOSESSION=1` only in the new pass.
 The command-line tests do the opposite: the legacy pass sets the variable but omits
 the flag, and the new pass supplies the flag with the variable unset. This checks
 that the executable's choice wins for `--probe`, create-and-run, and lifecycle operations.
-The production executor's `--probe` check confirms that isolation sessions are
+Each pass's initial `--probe` check confirms that isolation sessions are
 available. It cannot show which probe ran because both probes currently give
 the same answer. Each pass therefore also runs `--probe` with the test executor
 and requires exactly one line naming the expected probe.
 The create-and-run workload must also return its expected exit code, 42.
+
+The production executor stays built without `isosession-new`.
+`tests/scripts/test_isolation_session_build_gate.ps1` verifies that it rejects
+new-implementation probing, create-and-run execution, and provisioning with a
+missing-build-feature error. This check runs in both Windows build jobs and
+once before the scheduled IsolationSession passes, even if the host cannot
+run isolation sessions. Its output is saved in `build-feature-rejection.log`
+under the validation results directory. A failed check is reported without
+preventing either implementation pass from running.
+The Windows unit-test job still runs without the feature. It also runs the
+IsolationSession and probe tests, and `wxc` argument tests, with the feature on.
 
 The IsolationSession command-line suite also checks that piped and file stdin
 reach the workload when stdout is a console. A workload reads one line and

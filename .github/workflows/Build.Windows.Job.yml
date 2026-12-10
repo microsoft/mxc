@@ -145,11 +145,15 @@ jobs:
             -BinaryDirectory 'src/target/${{ matrix.target }}/release' `
             -Features '${{ matrix.features }}'
 
+      - name: Test new IsolationSession rejection for build without isosession-new feature
+        shell: pwsh
+        run: ..\tests\scripts\test_isolation_session_build_gate.ps1 -WxcExePath target\${{ matrix.target }}\release\wxc-exec.exe
+
       - name: Build debug executor for isolated telemetry smoke tests
         env:
           MXC_TELEMETRY_COMPONENT_PATH: ''
           MXC_TELEMETRY_TEST_KEYWORDS: '1'
-        run: cargo build --locked -p wxc --features "test-support isosession-test-support"
+        run: cargo build --locked -p wxc --features "test-support isosession-test-support isosession-new"
 
       - name: Test telemetry ETW assertions, lifecycle requests and consent fixtures
         shell: pwsh
