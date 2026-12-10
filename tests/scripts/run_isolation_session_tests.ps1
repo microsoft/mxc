@@ -268,6 +268,7 @@ function Run-IsolationSessionTest {
     try {
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
+        # Omit --debug so an echoed command can't satisfy a workload output check.
         $output = & $WxcExec @isoSessionArgs @configArgs 2>&1 | Out-String
         $exitCode = $LASTEXITCODE
         $ErrorActionPreference = $prevPref
