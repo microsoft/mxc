@@ -108,11 +108,13 @@ fn assert_delivered(request: impl Fn() -> ContainerRequest) {
 }
 
 fn assert_caught(mode: &str, output: &str) {
+    // A macOS terminal echoes the end-of-input byte sent when stdin closes as
+    // "^D", which can share a line with the first trap's output.
     for sig in ["HUP", "INT", "TERM"] {
         assert!(
             output
                 .lines()
-                .any(|line| line.trim_end() == format!("CAUGHT_{sig}")),
+                .any(|line| line.trim_end().ends_with(&format!("CAUGHT_{sig}"))),
             "{mode}: SIG{sig} sent to the workload never reached its trap. Output:\n{output}"
         );
     }

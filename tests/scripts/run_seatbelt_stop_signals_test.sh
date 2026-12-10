@@ -76,11 +76,14 @@ EOF
 # Runs mxc-exec-mac as the foreground job of a pseudo-terminal, the way an
 # interactive shell would. Once the workload is ready it either presses Ctrl-C,
 # so the terminal decides which processes receive SIGINT, or sends the given
-# signal to mxc-exec-mac alone.
+# signal to mxc-exec-mac alone. A "-BLOCKED" suffix starts mxc-exec-mac with
+# the stop signals blocked, as some launchers do.
 cat >"$TESTDIR/stop_signals.py" <<'EOF'
 import os, pty, select, signal, sys, termios, time
 
 stop = sys.argv.pop(1)
+blocked = stop.endswith("-BLOCKED")
+stop = stop.split("-")[0]
 pid, fd = pty.fork()
 if pid == 0:
     # Session leader standing in for the user's shell. It must outlive the job,
@@ -98,6 +101,8 @@ if pid == 0:
         os.read(ready_r, 1)
         signal.signal(signal.SIGTTOU, signal.SIG_DFL)
         signal.signal(signal.SIGINT, signal.SIG_DFL)
+        if blocked:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
         os.execv(sys.argv[1], sys.argv[1:])
     try:
         os.setpgid(job, job)
@@ -183,7 +188,8 @@ expect_gone() {
 }
 
 # Stops a run with STOP (INT means pressing Ctrl-C and INT2 pressing it twice;
-# TERM or HUP are sent to mxc-exec-mac alone) and checks that the run left
+# TERM or HUP are sent to mxc-exec-mac alone; a -BLOCKED suffix starts it with
+# them blocked) and checks that the run left
 # nothing behind. Any further arguments go to mxc-exec-mac.
 expect_stop_ends_run() {
     local name="$1" stop="$2" code="$3" config="$4" tag="$5"
@@ -213,6 +219,8 @@ expect_stop_ends_run "Ctrl-C, workload ignores it" INT 130 seatbelt_stop_signals
 expect_stop_ends_run "SIGTERM" TERM 143 seatbelt_stop_signals_timeout.json term
 expect_stop_ends_run "SIGHUP" HUP 129 seatbelt_stop_signals.json hup
 expect_stop_ends_run "Ctrl-C pressed twice" INT2 130 seatbelt_stop_signals.json int-twice
+expect_stop_ends_run "Ctrl-C, launcher blocked the signals" INT-BLOCKED 130 seatbelt_stop_signals.json int-blocked
+expect_stop_ends_run "SIGTERM, launcher blocked the signals" TERM-BLOCKED 143 seatbelt_stop_signals.json term-blocked
 
 # Ctrl-C ends an --audit run the same way, but the report is still written.
 echo "STOP_SIGNALS_SECRET" >"$TESTDIR.secret"
@@ -234,13 +242,13 @@ else
 fi
 rm -f "$REPORT" "${REPORT%.json}.verbose.json"
 
-# A sandbox cannot be applied inside another, so the child writes its error
-# before exec. With stderr full and unread, that write blocks the launch, and
-# SIGTERM must still end mxc-exec-mac.
+# A sandbox cannot be applied inside another, so the launch fails before exec.
+# With stderr full and unread, the failed child must not be left blocked
+# writing there, and its reason must still reach the error mxc-exec-mac reports.
 STUCK_CONFIG="$(render seatbelt_stop_signals.json TESTDIR "$TESTDIR" NODE "$NODE" NODE_ROOT "$NODE_ROOT" TAG stuck)"
 [ -f "$STUCK_CONFIG" ] || fail "config was not rendered: $STUCK_CONFIG"
 OUT="$("$PYTHON" - "$MXC_EXEC_MAC" "$STUCK_CONFIG" <<'EOF'
-import fcntl, os, signal, subprocess, sys, time
+import fcntl, os, subprocess, sys, time
 r, w = os.pipe()
 flags = fcntl.fcntl(w, fcntl.F_GETFL)
 fcntl.fcntl(w, fcntl.F_SETFL, flags | os.O_NONBLOCK)
@@ -252,26 +260,34 @@ except BlockingIOError:
 fcntl.fcntl(w, fcntl.F_SETFL, flags)
 p = subprocess.Popen(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)"] + sys.argv[1:],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=w)
+os.close(w)
 time.sleep(1.5)
-if p.poll() is not None:
-    print(f"MXC_EXIT=early-{p.returncode}")
-    sys.exit()
-p.send_signal(signal.SIGTERM)
+children = subprocess.run(["/usr/bin/pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
+print(f"CHILDREN={','.join(children) or 'none'}")
+stderr = b""
+while True:
+    chunk = os.read(r, 65536)
+    if not chunk:
+        break
+    stderr += chunk
 try:
     print(f"MXC_EXIT={p.wait(15)}")
 except subprocess.TimeoutExpired:
     print("MXC_EXIT=still-running")
     p.kill()
     p.wait()
-os.close(w)
-while os.read(r, 65536):
-    pass
+print(stderr.lstrip(b"x").decode(errors="replace"))
 EOF
 )"
-if grep -qx "MXC_EXIT=143" <<<"$OUT"; then
-    pass "[lifetime] SIGTERM during a blocked launch: mxc-exec-mac exited with code 143"
+if grep -qx "CHILDREN=none" <<<"$OUT"; then
+    pass "[lifetime] failed launch with stderr full: no child left blocked"
 else
-    fail_soft "[lifetime] SIGTERM during a blocked launch: mxc-exec-mac did not exit with code 143" "$OUT"
+    fail_soft "[lifetime] failed launch with stderr full: a child was left behind" "$OUT"
+fi
+if grep -q "^MXC_EXIT=[0-9]" <<<"$OUT" && grep -q "sandbox_init rejected the profile: ." <<<"$OUT"; then
+    pass "[lifetime] failed launch with stderr full: mxc-exec-mac exited and reported sandbox_init's reason"
+else
+    fail_soft "[lifetime] failed launch with stderr full: no exit or no sandbox_init reason" "$OUT"
 fi
 
 summary "Seatbelt stop signals"

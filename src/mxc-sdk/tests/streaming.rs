@@ -10,6 +10,7 @@
 #![cfg(target_os = "macos")]
 
 mod inherited_stdio_contract;
+mod termination_signals_contract;
 mod unix_pty_contract;
 
 use mxc_sdk::v1::{
@@ -1263,4 +1264,12 @@ i=0; while [ $(($(wc -l < "$LOG"))) -lt 200 ] && [ $i -lt 200 ]; do sleep 0.05; 
         "the process chain kept running after wait() returned ({before} -> {after} hops)"
     );
     drop(proc);
+}
+
+#[test]
+fn streaming_seatbelt_delivers_termination_signals_despite_host_mask() {
+    termination_signals_contract::assert_delivered_despite_host_mask(
+        "streaming_seatbelt_delivers_termination_signals_despite_host_mask",
+        || seatbelt_request(termination_signals_contract::COMMAND, 30_000),
+    );
 }

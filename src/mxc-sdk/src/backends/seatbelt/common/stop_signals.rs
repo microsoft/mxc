@@ -62,7 +62,8 @@ extern "C" fn handle(signal: libc::c_int) {
 
 /// Stop the run and exit on Ctrl-C, SIGTERM or SIGHUP.
 ///
-/// A signal the process was started with ignored stays ignored. Workload
+/// A signal the process was started with ignored stays ignored. One it was
+/// started with blocked is unblocked, so it still stops the run. Workload
 /// spawns reset these handlers before exec with
 /// [`termination_signals::unblock_in_child`].
 ///
@@ -71,19 +72,13 @@ extern "C" fn handle(signal: libc::c_int) {
 pub fn stop_run_on_signal() -> std::io::Result<()> {
     let (mut reader, writer) = UnixStream::pair()?;
     WAKE_FD.store(writer.into_raw_fd(), Ordering::SeqCst);
-    std::thread::Builder::new()
-        .name("mxc-stop-signals".into())
-        .spawn(move || {
-            // Only the signal handler writes, so this returns once one arrived.
-            let _ = reader.read_exact(&mut [0u8]);
-            stop_run(reader)
-        })?;
 
     let action = SigAction::new(
         SigHandler::Handler(handle),
         SaFlags::SA_RESTART,
         SigSet::empty(),
     );
+    let mut handled = SigSet::empty();
     for signal in SIGNALS {
         // SAFETY: a zeroed `sigaction` is a valid output buffer, and a null
         // new action only reads the current one.
@@ -97,15 +92,26 @@ pub fn stop_run_on_signal() -> std::io::Result<()> {
         // SAFETY: `handle` only calls `_exit`, `write` and atomics, which are
         // async-signal-safe.
         unsafe { sigaction(signal, &action) }?;
+        handled.add(signal);
     }
+    // The stop thread inherits this, so it can take the signals even while
+    // workload spawns block them on this thread.
+    handled.thread_unblock()?;
+    std::thread::Builder::new()
+        .name("mxc-stop-signals".into())
+        .spawn(move || {
+            // Only the signal handler writes, so this returns once one arrived.
+            let _ = reader.read_exact(&mut [0u8]);
+            stop_run(reader)
+        })?;
     INSTALLED.store(true, Ordering::SeqCst);
     Ok(())
 }
 
 fn stop_run(mut wake: UnixStream) -> ! {
     silence_closed_terminal();
-    // Lets a workload being started appear before the scan. Bounded, because
-    // a child that fails before exec can block writing its error to stderr.
+    // Lets a workload being started appear before the scan. Bounded, so a
+    // launch that never returns cannot keep the executor alive.
     let deadline = Instant::now() + CLEANUP_TIMEOUT;
     while SPAWNING.load(Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));

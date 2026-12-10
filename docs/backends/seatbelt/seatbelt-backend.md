@@ -685,7 +685,8 @@ runs when you wait, kill, or release the process handle.
 
 Ctrl-C, SIGTERM or SIGHUP stops the run immediately:
 `mxc-exec-mac` kills every process the run started and exits with 128 + the
-signal number (130, 143 or 129).
+signal number (130, 143 or 129). This also works when the program that started
+`mxc-exec-mac` blocked these signals.
 
 With `captureDenials` or `--audit`, it still writes the denials report before
 exiting, which can take a few seconds. Press Ctrl-C again to exit without the

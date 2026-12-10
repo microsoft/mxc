@@ -183,7 +183,6 @@ fn run_seatbelt(request: &ExecutionRequest, logger: &mut Logger) -> ! {
     // Backend selection lives in `mxc_sdk::mxc_engine::run`, the single home for one-shot
     // dispatch. On macOS it always resolves to Seatbelt (logging a note if the
     // request asked for a different backend) and runs it to completion.
-    //
     if !request.dry_run {
         if let Err(error) = stop_signals::stop_run_on_signal() {
             emit_mxc_error_exit(&MxcError::backend_error(format!(
