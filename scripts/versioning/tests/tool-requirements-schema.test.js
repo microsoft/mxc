@@ -22,6 +22,29 @@ test("tool requirements example validates against its declared schema", () => {
   assert.equal(validate(example), true, JSON.stringify(validate.errors));
 });
 
+test("documentation examples match the sample and pass the catalog checker", () => {
+  const doc = readFileSync(join(root, "docs", "tool-requirements.md"), "utf8");
+  const blocks = [...doc.matchAll(/```json\r?\n([\s\S]*?)```/g)].map((match) => JSON.parse(match[1]));
+  assert.deepEqual(blocks.find((block) => block.toolchain), example);
+
+  const fragment = blocks.find((block) => block.parameters && !block.toolchain);
+  const document = {
+    schemaVersion: 0,
+    mxcSchemaVersion: "1.0.0",
+    toolchain: "examples",
+    displayName: "Documentation examples",
+    ...fragment,
+    tools: [{
+      id: "examples.example",
+      tool: "example",
+      executables: ["example"],
+      version: "0.1.0",
+      requirements: fragment.requirements.map((requirement) => requirement.id),
+    }],
+  };
+  assert.deepEqual(checkToolRequirements({ "examples.json": document }), []);
+});
+
 for (const collection of ["tools", "intents"]) {
   test(`${collection} can mix requirement ids, local sets, and qualified sets`, () => {
     const document = structuredClone(example);

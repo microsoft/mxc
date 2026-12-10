@@ -7,7 +7,7 @@
   "parameters": {
     "sampleCache": {
       "type": "path",
-      "description": "Resolved sample package cache directory.",
+      "description": "Sample package cache.",
       "defaults": {
         "windows": "${LOCALAPPDATA}/sample/cache",
         "linux": "${HOME}/.cache/sample",
@@ -19,14 +19,17 @@
   "requirements": [
     {
       "id": "sample-settings",
+      "rationale": "Both commands read the user's settings.",
       "policy": { "filesystem": { "readonlyPaths": ["${HOME}/.sample/settings"] } }
     },
     {
       "id": "sample-cache",
+      "rationale": "The builder reuses and updates downloaded packages.",
       "policy": { "filesystem": { "readwritePaths": ["${sampleCache}"] } }
     },
     {
       "id": "sample-fetch-network",
+      "rationale": "Fetching from the example package server requires outbound HTTPS.",
       "policy": {
         "network": {
           "egress": {

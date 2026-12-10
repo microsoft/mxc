@@ -2,180 +2,430 @@
 
 > **Audience:** MXC consumers and developers
 
+Toolchain and Intent Requirements record what common developer tools need from
+an MXC process container, so each MXC consumer doesn't have to rediscover
+those needs before running the tools in a container.
+
+**Toolchain Requirements** describe what a toolchain's tools (`node`, `cargo`,
+`az`) need to work normally. **Intent Requirements** add what a specific
+operation needs, such as a fetch that needs the network. They are functional
+guidance, not IT policy, a security guarantee, or a guarantee a tool will run.
+Managed, user, and session restrictions always win.
+
+- **One file per toolchain**, such as the Node.js ecosystem (`node`, `npm`,
+  `npx`, `yarn`).
+
+- **Each file owns its tools' identity**: executable names, project markers,
+  version ranges, requirement sets, and the requirements each tool selects.
+
+- **Permissions use MXC policy.** A requirement's `policy` is a fragment of
+  [MXC 1.0.0 policy](containment-policy/1.0.0/policy.md): `filesystem`,
+  `process.env`, and `network`.
+
+- **Parameters** name locations a user can move (`${npmCache}`), with
+  per-platform defaults and the environment variables or config settings that
+  redirect them. The client resolves them when the command starts.
+
+- **Credentials, hints, platform selection, and cache-redirect conditions**
+  are requirement fields with no MXC policy equivalent.
+
+This is an authoring format, not an MXC execution API. MXC does not load these
+documents or resolve their references. A client selects, resolves, and
+composes requirements into an [MXC request](schema.md); see
+[Composition and validation](#composition-and-validation).
+
 The [development JSON Schema](../schemas/dev/tool-requirements.schema.0.5.0-alpha.json)
-describes what developer tools need from a process container. Toolchain
-Requirements describe normal operation; explicitly selected Intent Requirements
-add what an operation needs. They are functional guidance, not IT policy,
-a security guarantee, or a guarantee a tool will run. Managed, user, and session
-restrictions always win.
+defines the format, and [sample.json](../schemas/examples/tool-requirements/sample.json)
+is a complete example.
 
-This is a proposed authoring format, not a new MXC execution API. MXC does not
-load these documents or resolve their references. A consuming client must
-implement selection, resolution, composition, and validation before submitting
-an [MXC request](schema.md). No catalog loader or enforcement changes are
-included here.
+## Reading the outlines
 
-## Document
+The outlines below use YAML-style notation for readability; they are not
+literal documents. Toolchain files and the examples are JSON. **(required)**
+marks required fields; others are optional. `a | b` means one of those values,
+and `[ T ]` means a list. Unknown fields are rejected.
 
-One JSON file describes a toolchain. The [fictional sample](../schemas/examples/tool-requirements/sample.json)
-shows two tools sharing settings and a fetch intent adding network and sign-in
-requirements. It is not a validated catalog of real tools.
-
-The following YAML outlines describe JSON fields. Only fields marked
-`required` are required. Unknown properties are rejected.
+## Toolchain file (`<toolchain>.json`)
 
 ```yaml
 $schema: schema-location
-schemaVersion: 0                     # required; schema major, not MXC version
-mxcSchemaVersion: "1.0.0"             # required; policy fragment contract
-toolchain: identifier                # required; matches <toolchain>.json
-displayName: text                    # required
+schemaVersion: 0                  # (required) schema major version, not the MXC version
+mxcSchemaVersion: "1.0.0"         # (required) MXC config schema for policy fragments
+toolchain: identifier             # (required) matches the file name
+displayName: text                 # (required) e.g. "Node.js ecosystem"
 description: text
-parameters: { name: Parameter }
-requirements: [ Requirement ]        # required; local definitions with unique ids
+parameters:                       # locations the user can move; see Parameters
+  <name>: Parameter
+requirements: [ Requirement ]     # (required) definitions; ids unique in this file
 requirementSets:
-  set-name:
+  <set-name>:                     # e.g. npm-base
     description: text
-    requirements: [ requirement-id ] # required; nonempty, unique local ids only
-tools: [ ToolPolicy ]                # required; nonempty
-intents: [ IntentPolicy ]
+    requirements: [ requirement-id ]  # (required) at least one, local ids only
+tools: [ ToolPolicy ]             # (required) at least one
+intents: [ IntentPolicy ]         # optional operation-specific additions
 ```
 
-Identifiers are lowercase kebab-case. Parameter names are lowerCamelCase.
-Requirement IDs and set names share one local namespace and must not collide.
+Identifiers are lowercase kebab-case, and parameter names are lowerCamelCase.
+Requirement IDs and set names share one namespace in a file and must not
+collide. A set grants nothing until a tool or intent selects it, and every
+requirement and set must be selected by at least one tool or intent in the
+catalog.
 
 ## Selecting requirements
 
-Tools and intents each have one `requirements` list:
+Tools and intents select requirements with one `requirements` list. Each
+entry is a requirement ID, a set name, or `toolchain:set-name`:
 
 ```json
-{
-  "requirements": ["sample-cache", "settings", "other-toolchain:shared-settings"]
-}
+{ "requirements": ["sample-cache", "settings", "node:npm-base"] }
 ```
 
-Each unqualified name resolves to either a requirement ID or a set name in the
-current document. `toolchain:set-name` selects a set in another toolchain;
-its members resolve against that other document's requirements and parameters.
-Resolve every reference, reject missing or ambiguous names, then deduplicate
-requirements by defining toolchain and requirement ID. Order does not change
-the result. Sets contain only local requirement IDs, not other sets, so set
-expansion cannot recurse. Every definition and set must be reachable from at
-least one tool or intent in the catalog.
+- `sample-cache` and `settings` resolve to a requirement or set in the same
+  file. A name that matches neither is rejected.
 
-Version 0.5.0-alpha replaces 0.4.0-alpha's separate `uses` list. Move its set
-references into `requirements`, alongside any direct requirement IDs. `uses`
-is rejected, not ignored. Rename any set that collides with a requirement ID
-and update its references. The root `requirements` still defines objects;
-a set's `requirements` still lists local requirement IDs.
+- `node:npm-base` selects the `npm-base` set in `node.json`. Its members
+  resolve against that file's requirements and parameters. Only sets can be
+  referenced across files.
+
+A set lists only local requirement IDs, not other sets, so expanding a set
+never recurses. After resolving every entry, the client removes duplicates by
+defining toolchain and requirement ID; order doesn't change the result.
+
+## ToolPolicy
 
 ```yaml
-# ToolPolicy
-id: toolchain.tool                   # required
-tool: identifier                     # required
-executables: [ name ]                # required; nonempty, unique
-version: semver                      # required; bump when effective requirements change
-toolVersions: npm-semver-range       # absent: all versions
+tool: identifier                  # (required) e.g. npx
+id: text                          # (required) <toolchain>.<tool>, e.g. node.npx
+executables: [ name ]             # (required) e.g. [mvn, mvnw]; each name selects one tool
+version: semver                   # (required) bump when effective requirements change
+toolVersions: range               # npm semver range, e.g. ">=1.21 <2"; absent: all versions
 description: text
-projectMarkers: [ filename-pattern ]
-requirements: [ requirement-id | set-name | "toolchain:set-name" ]
-
-# IntentPolicy
-id: toolchain.tool.intent            # required; or toolchain.intent
-intent: identifier                   # required
-tool: identifier                     # absent: every tool in the toolchain
-version: semver                      # required
-description: text
+projectMarkers: [ filename-pattern ]  # e.g. [package.json] or ["*.csproj"]
 requirements: [ requirement-id | set-name | "toolchain:set-name" ]
 ```
 
-Executable names are lowercase, path-stripped, and without `.exe`, `.cmd`,
-`.bat`, or `.ps1`. Aliases for the same tool share one policy. Policies for the
-same tool must not have overlapping version ranges.
+Executable names are lowercase, without a folder or a `.exe`, `.cmd`, `.bat`,
+or `.ps1` extension. Aliases for the same tool share one policy. Policies for
+the same tool must not have overlapping version ranges.
 
-Project markers indicate tool use, not permission to select requirements.
-Match names at the working-directory root, case-insensitively: `*` matches
-zero or more characters, `?` matches one, and a leading wildcard does not match
-a name starting with `.`. Paths and recursive matching are not supported.
-Intents are selected explicitly and only add requirements; command parsing
-does not infer an intent.
+**Network access** belongs in a requirement's `policy.network` fragment, using
+the shape from the declared MXC config schema. Tools and intents have no
+separate network field.
 
-## Requirements and parameters
+**Project markers** tell a client that a project uses a tool, not that it must
+select those requirements. For example, `package.json` suggests Node.js and
+`*.csproj` suggests .NET. Patterns match file names in the working-directory
+root, case-insensitively: `*` matches zero or more characters and `?` matches
+one, and a leading wildcard doesn't match a name starting with `.`. Paths and
+recursive matching aren't supported.
+
+## IntentPolicy
+
+An intent describes an operation rather than an executable. For example,
+`git add` can work locally, while `git push` needs network access and may need
+credentials. Intent Requirements add to a tool's requirements; they never
+remove any. A client selects an intent explicitly; it isn't inferred from the
+command line.
 
 ```yaml
-# Requirement
-id: identifier                      # required
-description: text                   # required for credentials or hint
-rationale: text
-kind: credentials | hint            # absent: permission requirement
-platforms: [ windows | linux | macos ] # absent: all three
-onlyWhen: network-denied
-policy:                             # required without kind
+intent: identifier                # (required) e.g. fetch
+id: text                          # (required) <toolchain>.<tool>.<intent>,
+                                  # or <toolchain>.<intent> for every tool
+tool: identifier                  # absent: every tool in the toolchain
+version: semver                   # (required)
+description: text
+requirements: [ requirement-id | set-name | "toolchain:set-name" ]
+```
+
+## Parameters
+
+A parameter names a location the user can move. Paths in a requirement's
+`policy` refer to it as `${name}`.
+
+```yaml
+<name>:                           # lowerCamelCase, e.g. npmCache
+  type: path | pathList           # (required) pathList: every entry of a path list
+  description: text               # (required)
+  defaults:                       # where the tool looks when nothing redirects it
+    windows: path-expression      # e.g. "${LOCALAPPDATA}/npm-cache"
+    linux: path-expression
+    macos: path-expression
+  redirectedBy:                   # what the client checks when the command starts
+    env: [ VARIABLE ]             # e.g. [npm_config_cache, NPM_CONFIG_CACHE]
+    config:
+      - configFile: path-expression  # (required) e.g. "${HOME}/.npmrc"
+        format: colon | equals | go-env | nuget-add | xml-text  # (required)
+        key: text                    # (required) e.g. cache
+        platforms: [ windows | linux | macos ]  # absent: all
+```
+
+**Path expressions** start with `${name}` and optionally append `/path`, using
+`/` on every platform and no `..` segments. Paths are prefixes, not globs.
+
+**Built-in parameters** are never declared: `${HOME}` (the user's profile
+folder, not the `HOME` variable), `${LOCALAPPDATA}` and `${APPDATA}` (Windows
+only), `${DESKTOP}`, `${DOCUMENTS}`, `${DOWNLOADS}`, and `${HOST_CACHE}` (the
+host's private per-user cache; a host without one skips requirements that use
+it). Any other `${name}` must be a declared parameter, and every declared
+parameter must be used.
+
+**Resolution.** When the command starts, the client resolves each parameter:
+
+- Every redirect that is set contributes a location: a nonempty environment
+  variable, or a key present in the config file. Environment names match
+  case-insensitively on Windows.
+
+- A relative config value is relative to that config file's folder. A
+  `pathList` value is split on `;` on Windows and `:` elsewhere.
+
+- If nothing is set, the platform default applies. With no default,
+  requirements that use the parameter grant nothing on that platform.
+
+- A result that isn't absolute, is a filesystem root, or is the user's
+  profile folder itself is rejected rather than granted.
+
+Config formats identify the value syntax: `colon` is `key: value`, `equals` is
+`key=value`, `go-env` is Go's environment file, `nuget-add` reads an
+`<add key="..." value="...">` entry, and `xml-text` reads `<key>value</key>`.
+A missing config file or key isn't a chosen location.
+
+## Requirement
+
+```yaml
+id: identifier                    # (required) unique in this file, e.g. npm-cache
+description: text                 # the need itself; required for credentials and hint
+rationale: text                   # why it is needed
+kind: credentials | hint          # absent: a permission requirement with a policy
+platforms: [ windows | linux | macos ]  # absent: all three
+onlyWhen: network-denied          # apply only when the composed policy denies the network
+policy:                           # (required without kind) MXC policy fragment
   filesystem:
     readonlyPaths: [ path-expression ]
     readwritePaths: [ path-expression ]
   process:
-    env: [ "NAME=value" ]
-  network: MXC-1.0.0-network-policy
-file: true
-replaces: requirement-id
-unlessSet: [ parameter-name | "${VARIABLE}" ]
-
-# Parameter
-type: path | pathList                # required
-description: text                   # required
-defaults:
-  windows: builtin-path
-  linux: builtin-path
-  macos: builtin-path
-redirectedBy:
-  env: [ VARIABLE ]
-  config:
-    - configFile: builtin-path       # required
-      format: colon | equals | go-env | nuget-add | xml-text # required
-      key: text                     # required
-      platforms: [ windows | linux | macos ]
+    env: [ "NAME=value" ]         # value may use ${parameters}; never overwrites a set variable
+  network: MXC network policy     # egress and ingress, from mxcSchemaVersion
+file: true                        # the paths are single files
+replaces: requirement-id          # cache redirect: that requirement's writable paths become read-only
+unlessSet: [ parameter-name | "${VARIABLE}" ]  # skip the redirect if the user chose a location
 ```
 
-Permission fragments use a subset of [MXC 1.0.0 policy](containment-policy/1.0.0/policy.md):
-`filesystem.readonlyPaths`, `filesystem.readwritePaths`, `process.env`, and
-`network`. The client supplies `process.commandLine` and the rest of the
-request. Credentials and hints require a nonempty description and cannot
-carry `policy`, `file`, `replaces`, or `unlessSet`; they grant nothing.
+| Requirement field | MXC equivalent |
+|---|---|
+| `policy.filesystem.readonlyPaths` / `readwritePaths` | `filesystem.readonlyPaths` / `readwritePaths` |
+| `policy.process.env` | `process.env`, layered over the launch environment |
+| `policy.network` | `network` egress and ingress policy |
+| `parameters`, `${name}` | None; the client resolves them before building the MXC request |
+| `kind`, `platforms`, `onlyWhen`, `file`, `replaces`, `unlessSet` | None |
 
-Path expressions start with `${name}` and optionally append `/path`, using
-`/` on every platform and no `..` segments. Paths are prefixes, not globs.
-Clients resolve these built-ins, which must not be declared as parameters:
-`${HOME}` (the profile folder, not the environment variable), `${DESKTOP}`,
-`${DOCUMENTS}`, `${DOWNLOADS}`, `${LOCALAPPDATA}`, `${APPDATA}`, and
-`${HOST_CACHE}` (a private per-user host cache). The two app-data tokens are
-Windows-only. Hosts without a private cache skip requirements using
-`${HOST_CACHE}`.
+The `policy` fragment is a subset of MXC policy, not a complete one: MXC's
+`process` also requires a `commandLine`, which the client supplies with the
+rest of the request. Credentials and hints need a nonempty description, can't
+carry `policy`, `file`, `replaces`, or `unlessSet`, and grant nothing.
 
-At command start, every nonempty environment source and every present config
-key contributes a location. Use the platform default only when no source is
-set; without a source or default, paths using that parameter grant nothing.
-Resolve relative config values against the config file's directory. A
-`pathList` uses `;` on Windows and `:` elsewhere. Match environment names
-case-insensitively on Windows. Reject nonabsolute results, filesystem roots,
-and the profile folder itself rather than granting them. Reject undeclared
-parameters and unused parameter definitions.
+**Missing paths.** Missing read-only paths are skipped. Before granting a
+missing writable path, the client creates a folder, or with `file: true` an
+empty file and its parent folders. `file` requires a filesystem policy.
 
-Config formats identify the value syntax: `colon` is `key: value`, `equals`
-is `key=value`, `go-env` is Go's environment file, `nuget-add` reads an
-`<add key="..." value="...">` entry, and `xml-text` reads `<key>value</key>`.
-A missing config file or key is not a chosen location.
+**Cache redirects.** A requirement with `process.env` can point a tool's cache
+into `${HOST_CACHE}` so the container doesn't write to the user's shared
+cache. A redirect never overwrites a variable already set in the launch
+environment.
 
-Missing readonly paths are skipped. Before granting a missing writable path,
-the client creates a directory, or an empty file and its parents with
-`file: true`. `file` requires filesystem policy. Redirects require process
-policy and never overwrite a variable already set in the launch environment.
-`replaces` names a local filesystem requirement whose writable cache paths
-become readonly while the redirect applies. `unlessSet` skips the whole redirect
-if a listed variable is set or a listed parameter has a chosen redirect
-source; a default is not a choice. These fields do not reference sets.
-Apply redirects after ordinary filesystem requirements. A readonly replacement
-must not narrow another selected writable grant.
+- `replaces` names the local requirement for the usual cache. Its writable
+  paths become read-only while the redirect applies.
+
+- `unlessSet` skips the whole redirect when the user chose a location. A
+  parameter name matches when any of its `redirectedBy` sources is set; a
+  default isn't a choice. A `${VARIABLE}` entry matches when that variable is
+  set.
+
+The client applies redirects after ordinary filesystem requirements. A
+read-only replacement must not narrow another selected writable grant.
+
+### Requirement examples
+
+- `cargo-home-registry`: the Cargo registry, wherever `CARGO_HOME` puts it.
+
+- `maven-repository`: the Maven repository named in `settings.xml`; nothing if
+  the user didn't set one.
+
+- `npm-cache`: npm's usual cache, on every platform.
+
+- `npm-cache-redirect`: redirects npm's cache to the host's private cache on
+  Windows, unless the user chose a location.
+
+- `npm-offline`: npm's offline flag when the network is denied.
+
+- `azure-account`: a sign-in only the user can provide.
+
+```json
+{
+  "parameters": {
+    "cargoHome": {
+      "type": "path",
+      "description": "Cargo home folder.",
+      "defaults": { "windows": "${HOME}/.cargo", "linux": "${HOME}/.cargo", "macos": "${HOME}/.cargo" },
+      "redirectedBy": { "env": ["CARGO_HOME"] }
+    },
+    "mavenRepository": {
+      "type": "path",
+      "description": "Maven local repository chosen in settings.xml.",
+      "redirectedBy": {
+        "config": [{ "configFile": "${HOME}/.m2/settings.xml", "format": "xml-text", "key": "localRepository" }]
+      }
+    },
+    "npmCache": {
+      "type": "path",
+      "description": "npm cache folder.",
+      "defaults": { "windows": "${LOCALAPPDATA}/npm-cache", "linux": "${HOME}/.npm", "macos": "${HOME}/.npm" },
+      "redirectedBy": {
+        "env": ["npm_config_cache", "NPM_CONFIG_CACHE"],
+        "config": [{ "configFile": "${HOME}/.npmrc", "format": "equals", "key": "cache" }]
+      }
+    }
+  },
+  "requirements": [
+    {
+      "id": "cargo-home-registry",
+      "policy": { "filesystem": { "readwritePaths": ["${cargoHome}/registry"] } }
+    },
+    {
+      "id": "maven-repository",
+      "policy": { "filesystem": { "readwritePaths": ["${mavenRepository}"] } }
+    },
+    {
+      "id": "npm-cache",
+      "policy": { "filesystem": { "readwritePaths": ["${npmCache}"] } }
+    },
+    {
+      "id": "npm-cache-redirect",
+      "platforms": ["windows"],
+      "policy": {
+        "filesystem": { "readwritePaths": ["${HOST_CACHE}/sandbox/packages/npm"] },
+        "process": { "env": ["npm_config_cache=${HOST_CACHE}/sandbox/packages/npm"] }
+      },
+      "replaces": "npm-cache",
+      "unlessSet": ["npmCache", "${npm_config_userconfig}", "${npm_config_globalconfig}"]
+    },
+    {
+      "id": "npm-offline",
+      "onlyWhen": "network-denied",
+      "policy": { "process": { "env": ["npm_config_offline=true"] } }
+    },
+    {
+      "id": "azure-account",
+      "kind": "credentials",
+      "description": "Most commands need a signed-in Azure account (az login)."
+    }
+  ]
+}
+```
+
+## Complete example
+
+This `sample.json` demonstrates the structure; its tools and requirements
+aren't real. Both commands read settings, and only the builder writes a cache.
+The optional `fetch` intent selects a set that adds a sign-in prerequisite and
+an MXC network requirement.
+
+```json
+{
+  "$schema": "../../dev/tool-requirements.schema.0.5.0-alpha.json",
+  "schemaVersion": 0,
+  "mxcSchemaVersion": "1.0.0",
+  "toolchain": "sample",
+  "displayName": "Sample tools",
+  "parameters": {
+    "sampleCache": {
+      "type": "path",
+      "description": "Sample package cache.",
+      "defaults": {
+        "windows": "${LOCALAPPDATA}/sample/cache",
+        "linux": "${HOME}/.cache/sample",
+        "macos": "${HOME}/Library/Caches/sample"
+      },
+      "redirectedBy": { "env": ["SAMPLE_CACHE"] }
+    }
+  },
+  "requirements": [
+    {
+      "id": "sample-settings",
+      "rationale": "Both commands read the user's settings.",
+      "policy": { "filesystem": { "readonlyPaths": ["${HOME}/.sample/settings"] } }
+    },
+    {
+      "id": "sample-cache",
+      "rationale": "The builder reuses and updates downloaded packages.",
+      "policy": { "filesystem": { "readwritePaths": ["${sampleCache}"] } }
+    },
+    {
+      "id": "sample-fetch-network",
+      "rationale": "Fetching from the example package server requires outbound HTTPS.",
+      "policy": {
+        "network": {
+          "egress": {
+            "default": "deny",
+            "allow": [{
+              "to": [{ "cidr": "198.51.100.0/24" }],
+              "ports": [{ "protocol": "tcp", "port": 443 }]
+            }]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-account",
+      "kind": "credentials",
+      "description": "Fetching private packages requires signing in with sample-login."
+    }
+  ],
+  "requirementSets": {
+    "settings": { "requirements": ["sample-settings"] },
+    "fetch-access": { "requirements": ["sample-account", "sample-fetch-network"] }
+  },
+  "tools": [
+    {
+      "id": "sample.sample-build",
+      "tool": "sample-build",
+      "executables": ["sample-build"],
+      "version": "0.1.0",
+      "requirements": ["settings", "sample-cache"]
+    },
+    {
+      "id": "sample.sample-inspect",
+      "tool": "sample-inspect",
+      "executables": ["sample-inspect"],
+      "version": "0.1.0",
+      "requirements": ["settings"]
+    }
+  ],
+  "intents": [
+    {
+      "id": "sample.sample-build.fetch",
+      "intent": "fetch",
+      "tool": "sample-build",
+      "version": "0.1.0",
+      "requirements": ["fetch-access"]
+    }
+  ]
+}
+```
+
+On Windows, with `SAMPLE_CACHE` unset, `sample-build` produces this MXC policy
+fragment:
+
+```json
+{ "filesystem": {
+    "readonlyPaths": ["C:\\Users\\user\\.sample\\settings"],
+    "readwritePaths": ["C:\\Users\\user\\AppData\\Local\\sample\\cache"] } }
+```
+
+With `SAMPLE_CACHE=D:\cache`, the writable path is `D:\cache` instead.
+Selecting `fetch` adds the HTTPS policy and the sign-in prerequisite. The
+composed policy is validated against MXC and can't override a network deny.
+No requirement can make a denied path accessible or a restricted read-only
+path writable.
 
 ## Composition and validation
 
@@ -185,11 +435,11 @@ prove that combined policy is usable.
 
 `node scripts/versioning/check-tool-requirements.js <file.json> ...` checks a
 set of documents together, both against the schema and for the rules JSON
-Schema cannot express. Each file must be named `<toolchain>.json`, after its
-`toolchain` value. Requirement IDs must be unique, and no set may share
-a requirement's name. Every `requirements` entry must resolve to exactly one
-local requirement or set. A `toolchain:set-name` entry must name a set in
-another document in that set. Run it on the complete catalog; it does not
+Schema can't express. Each file must be named `<toolchain>.json`, after its
+`toolchain` value. Requirement IDs must be unique, and no set may share a
+requirement's name. Every `requirements` entry must resolve to exactly one
+local requirement or set, and a `toolchain:set-name` entry must name a set in
+another document in that set. Run it on the complete catalog; it doesn't
 check reachability or parameter use.
 
 Before executing, a client must:
@@ -198,7 +448,7 @@ Before executing, a client must:
    version selection, and resolve all referenced requirements and sets.
 2. Resolve platform conditions and parameters, apply redirects, and combine
    fragments with its baseline. Reject conflicting environment values or
-   network defaults; explicit denies and baseline restrictions cannot be
+   network defaults; explicit denies and baseline restrictions can't be
    widened by a requirement.
 3. Determine whether `network-denied` applies from the composed network
    policy. Reject indeterminate overlapping selectors rather than guessing
@@ -206,24 +456,23 @@ Before executing, a client must:
 4. Validate the complete request against the declared MXC schema and let the
    selected backend enforce policy or reject unsupported settings.
 
-Check-in validation for a real catalog should exercise each tool and applicable
-tool-plus-intent on every platform with representative resolved values.
-The tests here validate this schema and its fictional example, not a client
+Check-in validation for a real catalog should exercise each tool and
+applicable tool-plus-intent on every platform with representative resolved
+values. The tests here validate this schema and its examples, not a client
 implementation or real tool behavior.
 
 ## Versioning and maintenance
 
-This hand-authored schema continues the catalog's 0.4.0-alpha line as
-0.5.0-alpha. Its version is independent of MXC config versions.
-`schemaVersion: 0` identifies the major line; `$schema` selects the exact
-authoring schema. Breaking pre-1.0 revisions advance the minor alpha version.
-Development artifacts live in `schemas/dev/`; publication on freeze belongs
-in `schemas/stable/`. No stable tool-requirements schema is published yet.
+The schema version is independent of MXC config versions. `schemaVersion: 0`
+identifies the major line, and `$schema` selects the exact schema. Breaking
+pre-1.0 revisions advance the minor alpha version. Development artifacts live
+in `schemas/dev/`; publication on freeze belongs in `schemas/stable/`. No
+stable tool-requirements schema is published yet.
 
 `schemas/schema-version.json`, the Rust contract registry, and
-`mxc_schema_gen` apply only to MXC config. Do not register this document there
-or regenerate it from MXC request types. The versioning test suite separately
-validates its example, negative cases, the catalog checker, and embedded
-network definitions against MXC 1.0.0. Future changes to the supported policy
-subset need corresponding schema, documentation, and composition validation
-updates.
+`mxc_schema_gen` apply only to MXC config. Don't register this schema there or
+regenerate it from MXC request types. The versioning test suite validates the
+sample and this page's examples, negative cases, the catalog checker, and the
+embedded network definitions against MXC 1.0.0. Future changes to the
+supported policy subset need matching schema, documentation, and composition
+validation updates.
