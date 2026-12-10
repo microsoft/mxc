@@ -5,7 +5,9 @@
 ///
 /// Versions are matched by their complete registered spelling. No semantic
 /// version ranges or normalization are applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Variants are declared in release order, so comparisons follow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ContractVersion {
     /// The `0.9.0-alpha` contract.
     V0_9_0Alpha,

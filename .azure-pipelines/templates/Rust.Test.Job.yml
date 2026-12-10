@@ -1,0 +1,94 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+parameters:
+- name: isOfficialBuild
+  type: boolean
+- name: matrix
+  type: object
+
+jobs:
+- ${{ each item in parameters.matrix }}:
+  - job: test_rust_${{ item.os }}
+    displayName: Test Rust (${{ item.os }})
+    timeoutInMinutes: 240
+    pool:
+      ${{ if eq(item.os, 'macos') }}:
+        name: Azure Pipelines
+        vmImage: macOS-15-arm64
+        os: macOS
+      ${{ else }}:
+        name: Azure-Pipelines-1ESPT-ExDShared
+        image: ${{ iif(eq(item.os, 'windows'), 'windows-latest', 'ubuntu-latest') }}
+        os: ${{ item.os }}
+    variables:
+      targetTriple: ${{ item.triplet }}
+      workingDirectory: $(Build.SourcesDirectory)/${{ item.directory }}
+      configTomlPath: $(Build.SourcesDirectory)/.cargo/config.toml
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '1'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      ${{ if eq(item.os, 'windows') }}:
+        CARGO_TARGET_DIR: c:/t/tests
+      ${{ else }}:
+        CARGO_TARGET_DIR: $(Agent.TempDirectory)/rust-tests
+      ${{ if eq(item.os, 'macos') }}:
+        testArgs: -p ${{ join(' -p ', item.packages) }} -- --skip 'core_modules::mxc_pty::tests::'
+      ${{ elseif eq(parameters.isOfficialBuild, true) }}:
+        testArgs: --offline --no-fail-fast --features "${{ item.features }}"
+      ${{ else }}:
+        testArgs: --no-default-features --features "${{ item.features }}"
+
+    ${{ if eq(parameters.isOfficialBuild, true) }}:
+      templateContext:
+        rust:
+          rustToolchain:
+            toolchainFeed: https://microsoft.pkgs.visualstudio.com/Dart/_packaging/Mxc-Azure-Feed/nuget/v3/index.json
+            version: 'ms-prod-1.93'
+            additionalTargets: $(targetTriple)
+          workingDirectory: $(workingDirectory)
+          authenticateOptions:
+            configFile: $(configTomlPath)
+          installOptions:
+            configFile: $(configTomlPath)
+          cacheOptions:
+            enabled: false
+            enableTargetCache: false
+          ${{ if eq(item.os, 'macos') }}:
+            setupOptions:
+              setupPython: true
+              pythonArtifactFeeds: Dart/Mxc-Azure-Feed
+
+    steps:
+    - checkout: self
+    - ${{ if eq(item.os, 'linux') }}:
+      - script: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+        displayName: Install Linux TLS build dependencies
+    - template: Rust.Setup.Steps.yml@self
+      parameters:
+        isOfficialBuild: ${{ parameters.isOfficialBuild }}
+        targetTriple: $(targetTriple)
+    # cargo test compiles its own targets; a separate cargo build is redundant.
+    - script: cargo test --locked --release --target $(targetTriple) $(testArgs)
+      displayName: Test native packages
+      workingDirectory: $(workingDirectory)
+
+    - ${{ if eq(item.os, 'linux') }}:
+      - script: |
+          set -euo pipefail
+          cargo test --locked --release --target $(targetTriple) -p mxc-sdk --lib mxc_common::
+          cargo test --locked --release --target $(targetTriple) -p mxc-sdk --doc
+          cargo test --locked --release --target $(targetTriple) -p mxc-sdk --features schema-gen --test mxc_contract_v0_9_0_alpha --test mxc_contract_v1_0_0 --test mxc_contract_v1_1_0_alpha --test mxc_contract_version_boundaries
+          cargo test --locked --release --target $(targetTriple) -p mxc-sdk -p mxc_ffi --lib state_aware
+          cargo test --locked --release --target $(targetTriple) -p mxc-sdk --test state_aware
+        displayName: Test common contracts and state-aware SDK boundaries
+        workingDirectory: $(Build.SourcesDirectory)/src
+    - ${{ if eq(item.os, 'macos') }}:
+      - script: |
+          set -euo pipefail
+          cargo test --locked --release --target $(targetTriple) -p mxc-sdk -p mxc_ffi --lib state_aware
+          cargo test --locked --release --target $(targetTriple) -p mxc-sdk --test state_aware
+        displayName: Test state-aware SDK boundaries
+        workingDirectory: $(Build.SourcesDirectory)/src

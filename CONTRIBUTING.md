@@ -127,8 +127,8 @@ Follow the [feature authoring guide](./docs/development/guides/authoring-a-new-f
    contribute, say so. Work with maintainers on scope; they record the shared
    plan with `feature-accepted`.
 2. For changes needing a design/API spec, develop and review it together in a
-   documentation PR. Approval and merge come before implementation, including
-   draft implementation PRs, so contributors can build on an agreed design.
+   documentation PR. The required design and API proposal must be approved
+   before implementation is merged.
 3. Implement the agreed design with functional tests and documentation. Use
    the issue to coordinate progress until the agreed work is complete.
 
@@ -178,7 +178,8 @@ This project requires contributors to sign the [Microsoft Contributor License Ag
 
 Start with the approach discussed in your issue. For features, the
 [feature guide](./docs/development/guides/authoring-a-new-feature.md) explains
-how to agree on scope and complete any design review before implementation.
+how to agree on scope and complete any required design review before merging
+implementation.
 
 1. Fork the repository if you haven't already.
 2. Clone your fork locally.

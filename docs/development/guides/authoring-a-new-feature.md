@@ -9,13 +9,13 @@ Maintainer responsibilities are in [MAINTAINERS.md](../../../MAINTAINERS.md).
 
 You are welcome to start with a problem or a rough idea. A complete design is
 not needed to begin the conversation. The goal is to shape a useful feature
-together and settle important design questions before you invest in implementation.
+together and settle important design questions before merging implementation.
 
 | Where you are | Start here |
 | --- | --- |
 | You have a feature idea | [Open or find an issue](#1-start-with-a-github-issue). |
 | Maintainers accepted the issue | [Agree on the design](#2-agree-on-the-design). |
-| Your issue is accepted and any required spec is approved and merged | [Choose the implementation layers](#choose-the-layers-to-change). |
+| You are planning implementation | [Choose the implementation layers](#choose-the-layers-to-change). |
 
 ## 1. Start with a GitHub issue
 
@@ -37,7 +37,7 @@ For security reports, follow [SECURITY.md](../../../SECURITY.md), not a public i
 
 ### When a spec is required
 
-An approved and merged spec PR is required for:
+Maintainer approval of the applicable spec is required before merging:
 
 - Request schema or policy changes, including defaults and enforcement.
 - New or changed public APIs.
@@ -102,30 +102,29 @@ Design and applicable API review form one approval stage. After a maintainer
 approves your design, change its status from **Proposed** to **Accepted**
 before merge.
 
-Review and merge the required design spec and API proposal before implementing.
-This gives contributors and reviewers a stable plan for the work.
+Obtain maintainer approval of the required design spec and API proposal before
+merging implementation. This gives contributors and reviewers an agreed plan
+for the work.
 Maintainers record the review decisions with labels on the tracking issue:
 
 | Label | What it means |
 | --- | --- |
 | `feature-accepted` | Contributors and maintainers have agreed on scope and who plans to contribute. |
-| `design-approved` | The required design spec is approved and merged. |
-| `api-approved` | The applicable API proposal is approved and merged. |
+| `design-approved` | Maintainers have approved the required design spec. |
+| `api-approved` | Maintainers have approved the applicable API proposal. |
 
 If your feature has no public API changes, API approval is not required.
-Labels do not replace review and merge.
+Labels record the completed review decisions.
 
 If implementation reveals a need for a material design or API change, bring
-it back to the discussion and update the spec together. Complete review and
-merge of the revision before implementing the affected changes. Work that
-still follows the agreed design can continue.
+it back to the discussion and update the spec together. Obtain renewed
+maintainer approval of the revision before merging the affected implementation.
 
-## 3. Implement the accepted design
+## 3. Implement the feature
 
-With scope agreed and any required spec approved and merged, you are ready to
-implement and open an implementation PR, including a draft. Link the issue
-and merged spec so reviewers can follow the shared plan. A draft implementation
-PR is a useful place to collaborate as the work takes shape.
+Develop the feature in reviewable implementation PRs. Link the issue and
+design/API spec PRs so reviewers can follow the shared plan. Use draft
+implementation PRs to collaborate and run applicable CI as the work takes shape.
 
 ### Choose the layers to change
 
@@ -166,8 +165,8 @@ and [Node](../../../sdk/node/README.md). Windows OS changes may also need the
 
 ### Plan the implementation PRs
 
-Use separate implementation PRs in this order, skipping stages that do not
-apply. These are dependencies, not deadlines or additional approval stages:
+Merge separate implementation PRs in this dependency order, skipping stages
+that do not apply. Keep each PR buildable and validated:
 
 1. **Request contract:** update development-contract types, adapters, and fixtures,
    then regenerate artifacts in a separate PR. Keep unsupported requests rejected.
@@ -177,7 +176,7 @@ apply. These are dependencies, not deadlines or additional approval stages:
    rejection elsewhere. Split large changes into working, reviewable slices.
 3. **Public SDK/API:** provide equivalent feature and operation support in Rust,
    .NET, and Node through idiomatic APIs. Backend support may differ.
-   Add SDK support only after the intended backend behavior and functional
+   Merge SDK support after the intended backend behavior and functional
    coverage are ready. Use the versioned API agreed in the proposal.
    This work may span multiple PRs.
 
@@ -216,8 +215,8 @@ concrete scenarios and expected results, not full test implementations.
 
 - Test enforcement, unsupported requests, relevant policy interactions, errors,
   and cleanup. Unit or request-construction tests do not replace functional tests.
-- Before SDK exposure, use development-contract fixtures and native test entry
-  points to validate backend behavior.
+- Before merging SDK exposure, use development-contract fixtures and native test
+  entry points to validate backend behavior.
 - Test each affected public SDK path, not only the executor. Cover request
   mapping, results, discovery, cancellation, and resource ownership as applicable.
 - Run backend scenarios in the applicable scheduled/nightly CI suite. Include

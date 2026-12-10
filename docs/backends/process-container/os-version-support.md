@@ -11,6 +11,27 @@ This is the reference for **Windows OS support of the `processcontainer` and `is
 | 26H2 | [26300.9550](https://support.microsoft.com/en-us/servicing/os/windows-11/2026/09/kb5124010-windows-11-24h2-25h2-update) | [26300.9550](https://support.microsoft.com/en-us/servicing/os/windows-11/2026/09/kb5124010-windows-11-24h2-25h2-update) |
 | 26H1 | [28000.2804](https://support.microsoft.com/en-us/servicing/os/windows-11/2026/08/kb5120996-windows-11-26h1-update) | [28000.3086](https://support.microsoft.com/en-us/servicing/os/windows-11/2026/09/kb5124006-windows-11-26h1-update) |
 
+Meeting the Session Isolation build does not guarantee that isolation sessions
+are available; see
+[IsolationSession availability](../isolation-session/availability.md).
+
+## Merged output pipes
+
+The Rust V1 `spawn_with_extended_options` and
+`dev::spawn_with_extended_options_json` operations accept
+`SpawnStdio::MergedPipes`. The C ABI uses
+`mxc_spawn_extended_json` with `MXC_SPAWN_STDIO_MERGED_PIPES` (`2`).
+Both child output handles refer to one pipe, read as stdout; stderr is absent.
+The child handles are independently owned: closing stdout does not close
+stderr, and closing stderr does not close stdout.
+Stdin and container cleanup responsibilities are unchanged. This mode needs
+only the normal ProcessContainer prerequisites above, not a newer PSEC API.
+The .NET V1 `SpawnWithExtendedOptions` and
+`V1.Dev.MxcContainer.SpawnWithExtendedOptionsJson` accept
+`SpawnStdio.MergedPipes`, returning combined output through `StandardOutput`
+and null `StandardError`. Other backends reject it before container creation.
+Node V1 stdio options remain separate pipes or inherited streams.
+
 ## Learning Mode capture compatibility
 
 `processContainer.captureDenials` selects its capture provider by runtime

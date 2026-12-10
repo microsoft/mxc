@@ -615,7 +615,7 @@ export interface Seatbelt {
    */
   extraMachLookups?: string[];
   /**
-   * Whether GUI application access is allowed.
+   * Allows all Mach lookups and registrations, IOKit user clients, and POSIX shared memory, plus writes to the system temp folders. This includes system services that can make network requests for the sandbox.
    */
   guiAccess?: boolean;
   /**

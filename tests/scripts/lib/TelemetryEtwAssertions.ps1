@@ -1,6 +1,31 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+function Assert-DistinctExecutorProcessIds {
+    param([Parameter(Mandatory)][object[]]$Invocations)
+
+    $processIds = @($Invocations | ForEach-Object { [int]$_.ProcessId })
+    if (@($processIds | Where-Object { $_ -le 0 }).Count -gt 0) {
+        throw 'Each invocation must have a positive executor PID.'
+    }
+    $shared = @($processIds | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name)
+    if ($shared.Count -gt 0) {
+        throw "Executors shared process ID $($shared -join ', '), so their events cannot be told apart."
+    }
+}
+
+function Assert-ExecutorsHeld {
+    param(
+        [Parameter(Mandatory)][object[]]$Invocations,
+        [Parameter(Mandatory)][AllowEmptyCollection()][int[]]$HeldProcessIds
+    )
+
+    $unheld = @($Invocations | ForEach-Object ProcessId | Where-Object { $HeldProcessIds -notcontains $_ })
+    if ($unheld.Count -gt 0) {
+        throw "Executor process IDs not held until the trace was checked: $($unheld -join ', ')."
+    }
+}
+
 function Assert-TelemetryExecutionTrace {
     param(
         [Parameter(Mandatory)][string]$XmlText,
@@ -11,11 +36,7 @@ function Assert-TelemetryExecutionTrace {
     )
 
     if ($Invocations.Count -eq 0) { throw 'No executor invocations were recorded.' }
-    $processIds = @($Invocations | ForEach-Object { [int]$_.ProcessId })
-    if (@($processIds | Where-Object { $_ -le 0 }).Count -gt 0 -or
-        @($processIds | Select-Object -Unique).Count -ne $Invocations.Count) {
-        throw 'Each invocation must have a distinct positive executor PID.'
-    }
+    Assert-DistinctExecutorProcessIds -Invocations $Invocations
     if ($RequireLifecycles) {
         foreach ($lifecycle in 1, 2, 3) {
             $phases = @($Invocations | Where-Object { $_.Lifecycle -eq $lifecycle } | ForEach-Object Phase)

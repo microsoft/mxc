@@ -14,6 +14,74 @@ parameters:
     type: boolean
     default: false
 
+  - name: nativeTargets
+    type: object
+    default:
+      - os: windows
+        arch: x64
+        component: WXC
+        triplet: x86_64-pc-windows-msvc
+        directory: src
+        features: hyperlight isolation_session microvm wslc dotnetsdk
+        runTests: true
+      - os: windows
+        arch: arm64
+        component: WXC
+        triplet: aarch64-pc-windows-msvc
+        directory: src
+        features: hyperlight isolation_session microvm wslc
+        runTests: false
+      - os: linux
+        arch: x64
+        component: LXC
+        triplet: x86_64-unknown-linux-gnu
+        directory: src/tools/lxc
+        features: hyperlight
+        runTests: true
+      - os: linux
+        arch: arm64
+        component: LXC
+        triplet: aarch64-unknown-linux-gnu
+        directory: src/tools/lxc
+        features: hyperlight
+        runTests: false
+      - os: macos
+        arch: arm64
+        triplet: aarch64-apple-darwin
+        directory: src
+        features: ''
+        packages:
+          - mxc_darwin
+          - mxc-sdk
+          - unix_test_proxy
+          - mxc_ffi
+        runTests: true
+
+  - name: nodeTestPlatforms
+    type: object
+    default:
+      - os: windows
+        triplet: x86_64-pc-windows-msvc
+        targets:
+          - name: windows_node24
+            os: windows
+            nodeVersion: '24.21.0'
+          - name: windows_node26
+            os: windows
+            nodeVersion: '26.8.0'
+      - os: linux
+        triplet: x86_64-unknown-linux-gnu
+        targets:
+          - name: linux
+            os: linux
+            nodeVersion: '24.x'
+      - os: macos
+        triplet: aarch64-apple-darwin
+        targets:
+          - name: macos
+            os: macos
+            nodeVersion: '24.x'
+
   - name: ESRPInfo
     type: object
     default:
@@ -33,38 +101,69 @@ stages:
 
 - stage: Build_Binaries
   displayName: 'Build Executables'
+  dependsOn: []
   jobs:
 
     - template: Rust.Build.Job.yml
       parameters:
         isOfficialBuild: ${{ parameters.isOfficialBuild }}
         matrix:
-          - name: windows_x64
-            os: windows
-            arch: x64
-            component: WXC
-          - name: windows_arm64
-            os: windows
-            arch: arm64
-            component: WXC
-          - name: linux_x64
-            os: linux
-            arch: x64
-            component: LXC
-          - name: linux_arm64
-            os: linux
-            arch: arm64
-            component: LXC
+          - ${{ each target in parameters.nativeTargets }}:
+            - ${{ if ne(target.os, 'macos') }}:
+              - ${{ target }}
 
         ESRPInfo: ${{ parameters.ESRPInfo }}
 
     # macOS uses a separate template because it runs on a different
     # pool (Microsoft-hosted). The produced artifact name follows the same
     # scheme (mxc-binaries-<triplet>) so Package_MXC_NPM_SDK can consume it.
-    - template: Mac.Build.Job.yml
+    - ${{ each target in parameters.nativeTargets }}:
+      - ${{ if eq(target.os, 'macos') }}:
+        - template: Mac.Build.Job.yml
+          parameters:
+            target: ${{ target }}
+            isOfficialBuild: ${{ parameters.isOfficialBuild }}
+            ESRPInfo: ${{ parameters.ESRPInfo }}
+
+- stage: Rust_Tests
+  displayName: 'Rust Tests'
+  dependsOn: []
+  jobs:
+  - template: Rust.Test.Job.yml
+    parameters:
+      isOfficialBuild: ${{ parameters.isOfficialBuild }}
+      matrix:
+        - ${{ each target in parameters.nativeTargets }}:
+          - ${{ if eq(target.runTests, true) }}:
+            - ${{ target }}
+
+- stage: Native_Fixtures
+  displayName: 'Native Fixtures'
+  dependsOn: []
+  jobs:
+  - template: Native.Fixtures.Job.yml
+    parameters:
+      isOfficialBuild: ${{ parameters.isOfficialBuild }}
+
+- ${{ each platform in parameters.nodeTestPlatforms }}:
+  - stage: Build_Node_Test_Support_${{ platform.os }}
+    displayName: 'Build Node Test Support (${{ platform.os }})'
+    dependsOn: []
+    jobs:
+    - template: Node.Native.Test.Build.Job.yml
       parameters:
         isOfficialBuild: ${{ parameters.isOfficialBuild }}
-        ESRPInfo: ${{ parameters.ESRPInfo }}
+        targets:
+          - os: ${{ platform.os }}
+            triplet: ${{ platform.triplet }}
+
+- stage: Build_DotNet_Test_Support
+  displayName: 'Build .NET Test Support'
+  dependsOn: []
+  jobs:
+  - template: DotNet.Native.Test.Build.Job.yml
+    parameters:
+      isOfficialBuild: ${{ parameters.isOfficialBuild }}
 
 - stage: Validate_DotNet_Pipeline
   displayName: 'Validate .NET Pipeline'
@@ -131,15 +230,17 @@ stages:
     parameters:
       debug: ${{ parameters.debug }}
 
-- stage: Node_SDK_Integration_Tests
-  displayName: 'Node SDK Integration Tests'
-  dependsOn:
-  - Package_MXC
-  - Validate_Package_Locks
-  jobs:
-  - template: SDK.Integration.Test.Job.yml
-    parameters:
-      debug: ${{ parameters.debug }}
+- ${{ each platform in parameters.nodeTestPlatforms }}:
+  - stage: Node_SDK_Integration_Tests_${{ platform.os }}
+    displayName: 'Node SDK Integration Tests (${{ platform.os }})'
+    dependsOn:
+    - Package_MXC
+    - Build_Node_Test_Support_${{ platform.os }}
+    jobs:
+    - template: SDK.Integration.Test.Job.yml
+      parameters:
+        debug: ${{ parameters.debug }}
+        targets: ${{ platform.targets }}
 
 - stage: DotNet_SDK_Tests
   displayName: '.NET SDK Tests'
@@ -147,5 +248,6 @@ stages:
   - Build_Binaries
   - Validate_Package_Locks
   - Validate_DotNet_Pipeline
+  - Build_DotNet_Test_Support
   jobs:
   - template: DotNet.Test.Job.yml

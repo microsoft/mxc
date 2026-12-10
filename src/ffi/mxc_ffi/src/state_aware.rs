@@ -40,7 +40,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
 use mxc_sdk::__ffi::{
-    execute_lifecycle_capture_json, execute_lifecycle_for_run_json, execute_lifecycle_json,
+    execute_lifecycle_buffered_json, execute_lifecycle_for_run_json, execute_lifecycle_json,
     run_lifecycle_json as run_state_aware_json, spawn_in_container_with_pty_json,
 };
 use mxc_sdk::v1::MxcPtySize;
@@ -252,7 +252,7 @@ pub unsafe extern "C" fn mxc_exec_state_aware_capture_json(
     unsafe {
         exec_streaming(
             "mxc_exec_state_aware_capture_json",
-            execute_lifecycle_capture_json,
+            execute_lifecycle_buffered_json,
             request_json_utf8,
             experimental,
             out_handle,
@@ -387,7 +387,7 @@ pub unsafe extern "C" fn mxc_run_state_aware_exec_json(
             }
         };
         crate::execute_output(
-            execute_lifecycle_capture_json(request_json, experimental != 0).and_then(|process| {
+            execute_lifecycle_buffered_json(request_json, experimental != 0).and_then(|process| {
                 process.wait_with_output().map_err(|error| {
                     mxc_sdk::v1::Error::new(
                         crate::ErrorCode::BackendError,
@@ -685,7 +685,7 @@ mod tests {
                     }
                     let mut handle = ptr::null_mut();
                     let mut error = MxcErrorDetail::none();
-                    let execute = if mode == "capture" {
+                    let execute = if mode == "buffered" {
                         mxc_exec_state_aware_capture_json
                     } else if mode == "once-stream" {
                         crate::mxc_spawn_json
@@ -753,7 +753,7 @@ mod tests {
         copy_directory(&bundle, invalid.path());
         std::fs::write(invalid.path().join("guest/vmlinux"), b"modified").unwrap();
         let mut failures = Vec::new();
-        for mode in ["stream", "capture", "once-stream", "once-capture"] {
+        for mode in ["stream", "buffered", "once-stream", "once-capture"] {
             let state = tempfile::tempdir().unwrap();
             let mut child = std::process::Command::new(&exe)
                 .args([
@@ -1071,12 +1071,12 @@ mod tests {
                 };
                 if phase == "exec" {
                     value["process"] = serde_json::json!({"commandLine":"echo must-not-run"});
-                    let error = mxc_sdk::mxc_engine::exec_state_aware_capture_json(
+                    let error = mxc_sdk::mxc_engine::exec_state_aware_buffered_json(
                         &value.to_string(),
                         experimental,
                     )
                     .err()
-                    .expect("W365 SDK capture must not execute a workload");
+                    .expect("W365 SDK buffered execution must not execute a workload");
                     assert_eq!(status_from_error_code(error.code), expected);
                 }
                 let mut out = call_opt(&value.to_string(), phase == "exec", experimental);

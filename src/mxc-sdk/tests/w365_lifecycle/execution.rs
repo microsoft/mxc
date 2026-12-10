@@ -28,9 +28,7 @@ impl ExecFixture {
         let (tls, key) = fixture_tls(&cert);
         #[cfg(not(windows))]
         let tls = fixture_tls(&cert);
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
+        let (listeners, port) = loopback_listeners().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let scripts = Arc::new(Mutex::new(VecDeque::<Script>::new()));
@@ -38,9 +36,9 @@ impl ExecFixture {
         let (work, seen, stop_worker) = (scripts.clone(), requests.clone(), stop.clone());
         let worker = std::thread::spawn(move || {
             while !stop_worker.load(std::sync::atomic::Ordering::Relaxed) {
-                let socket = match listener.accept() {
-                    Ok((socket, _)) => socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let socket = match accept_loopback(&listeners) {
+                    Ok(Some(socket)) => socket,
+                    Ok(None) => {
                         std::thread::sleep(Duration::from_millis(5));
                         continue;
                     }
@@ -982,6 +980,35 @@ fn native_execution_failure_and_disposal_fixture() {
     writer.join().unwrap();
     reader.join().unwrap();
 
+    // With telemetry collected, the SDK reports this exit as a timeout.
+    if !mxc_sdk::mxc_telemetry::REQUIRED_COLLECTION_ELIGIBLE {
+        let (observed, observed_rx) = mpsc::channel();
+        fixture.script(move |stream| {
+            started(stream);
+            assert!(eof(stream).is_empty());
+            exit(stream, 7);
+            let mut byte = [0];
+            let _ = observed.send(stream.read(&mut byte).map_err(|error| error.kind()));
+        });
+        let mut process = spawn(&exec_request()).unwrap();
+        drop(process.take_stdin());
+        // The close shows the relay has read EXIT.
+        let observed = observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(
+                observed,
+                Ok(0)
+                    | Err(std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted)
+            ),
+            "{observed:?}"
+        );
+        let error = process.kill_for_timeout().unwrap_err().to_string();
+        assert!(error.contains("remote_termination_unsupported"), "{error}");
+        assert_eq!(process.wait().unwrap(), WaitResult::Exited(7));
+    }
+
     let count = fixture.fixture.count();
     for change in [
         json!({"commandLine":" "}),
@@ -1071,23 +1098,19 @@ fn fragmented_tls_deadline(env: &Environment) {
     let (tls, _key) = fixture_tls(&cert);
     #[cfg(not(windows))]
     let tls = fixture_tls(&cert);
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let (listeners, port) = loopback_listeners().unwrap();
     env.set("MXC_W365_TEST_CA", ca.path().to_str().unwrap());
-    env.set(
-        "MXC_W365_TEST_PORT",
-        &listener.local_addr().unwrap().port().to_string(),
-    );
+    env.set("MXC_W365_TEST_PORT", &port.to_string());
     env.set("MXC_W365_TEST_TIMEOUT_MS", "5000");
     let (accepted, accepted_rx) = mpsc::channel();
     let (flight, flight_rx) = mpsc::channel();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = stop.clone();
-    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
         let socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            match accept_loopback(&listeners) {
+                Ok(Some(socket)) => break socket,
+                Ok(None) => {
                     if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }

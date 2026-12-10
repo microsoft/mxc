@@ -65,6 +65,10 @@ extends:
 
         displayName: Publish npm packages
         steps:
+        - template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self
+          parameters:
+            requireReleaseTag: true
+
         - task: PowerShell@2
           displayName: Select npm packages
           inputs:
@@ -77,7 +81,7 @@ extends:
             MXC_NPM_PACKAGES: ${{ join(',', parameters.npmPackages) }}
 
         - ${{ if containsValue(parameters.npmPackages, 'publish-nvx-runtime') }}:
-          - task: EsrpRelease@10
+          - task: EsrpRelease@14
             displayName: Publish NVX runtime package to npm
             inputs:
               connectedservicename: $(serviceName)
@@ -97,7 +101,7 @@ extends:
               mainpublisher: ESRPRELPACMAN
               domaintenantid: $(tenantId)
         - ${{ if containsValue(parameters.npmPackages, 'publish-sdk') }}:
-          - task: EsrpRelease@10
+          - task: EsrpRelease@14
             displayName: Publish SDK package to npm
             inputs:
               connectedservicename: $(serviceName)

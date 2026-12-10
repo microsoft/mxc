@@ -18,6 +18,10 @@ const repoRoot = join(__dirname, "..", "..");
 const adoTemplates = [
   ".azure-pipelines/templates/Rust.Build.Job.yml",
   ".azure-pipelines/templates/Mac.Build.Job.yml",
+  ".azure-pipelines/templates/Rust.Test.Job.yml",
+  ".azure-pipelines/templates/Native.Fixtures.Job.yml",
+  ".azure-pipelines/templates/Node.Native.Test.Build.Job.yml",
+  ".azure-pipelines/templates/DotNet.Native.Test.Build.Job.yml",
   ".azure-pipelines/templates/Package.Crates.Job.yml",
   ".azure-pipelines/templates/Publish.CratesIo.Job.yml",
 ];

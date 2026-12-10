@@ -89,6 +89,45 @@ functions take NUL-terminated UTF-8 JSON strings. The schemas specify fields
 and values; backend validation checks whether the requested policy can run.
 For full lifecycle examples, see [container lifecycle JSON requests](#container-lifecycle-json-requests).
 
+### Service enumeration (development contract only)
+
+Version `1.1.0-alpha` supports native Windows ProcessContainer service enumeration:
+
+```json
+{
+    "version": "1.1.0-alpha",
+    "containment": "processcontainer",
+    "process": { "commandLine": "sc.exe query type= service state= all" },
+    "processContainer": {
+        "services": { "enumerateVisible": true }
+    }
+}
+```
+
+Only explicit `enumerateVisible: true` grants enumeration of visible services,
+not creation, configuration, or control. MXC uses PSEC 1.3, not a caller-visible
+capability name. Omission, `{}`, and `false` add no permission and do not revoke
+independent grants.
+
+Any present `services` section requires native Windows ProcessContainer and
+PSEC 1.3; unsupported hosts and other backends reject it before creation.
+Omission preserves existing behavior and version requirements. Published
+contracts and typed V1 inputs neither expose the setting nor gain an implicit
+grant; V1.Dev JSON APIs accept it in development-contract requests.
+
+Policy preparation preserves services policy and checks candidate compatibility
+when observations are nonempty. Empty observations return valid, authorized
+JSON unchanged, even on unsupported hosts; this does not approve execution.
+Request-aware `wxc-exec --probe <config>` uses creation's PSEC 1.3 gate for
+present services sections. Host-only probes do not check this policy, and
+omitted services retain existing probe behavior. Probing does not approve OS
+creation; launch rechecks the selected PSEC version.
+
+Direct native in-process PTY is unsupported. Node V1.Dev `spawnWithPtyJson`
+enforces the policy through `wxc-exec` under ConPTY. Its Promise resolves at
+executor startup; later refusal produces terminal output and a nonzero exit,
+not a rejected startup Promise.
+
 ### Directional networking (supported contracts)
 
 Supported contracts from `0.9.0-alpha` use explicit egress and ingress policy
@@ -269,6 +308,8 @@ that can be executed independently.
                                            // path in output metadata. Defaults to false.
                                            // Retention requires a terminal wait; abandoning the
                                            // process handle deletes the internal trace.
+                                           // Retained ETLs 7 or more days old may be deleted when
+                                           // any later capture starts; move them to keep them.
                                            // Requires compatible native PSEC capture support.
         }
                                            // Omit outputPath for a managed JSON output file.
@@ -285,19 +326,53 @@ that can be executed independently.
 
     "seatbelt": {                          // macOS Seatbelt settings (macOS only)
         "profileOverride": null,           // Optional raw TinyScheme profile (escape hatch)
-        "guiAccess": false,                // Allow GUI Mach services / IOKit / pty for window-drawing apps
         "nestedPty": true,                 // Allow inner process to allocate its own pty (posix_openpt)
         "keychainAccess": false,           // Allow Keychain via securityd / trustd / cfprefsd / lsd.*
-        "extraMachLookups": [],            // Additional Mach service global-names the inner process may resolve
+        "customMachLookups": {             // 1.1.0-alpha: Mach services the process may look up.
+            "default": "deny",             // "deny" (default) or "allow" (grant all except deny)
+            "allow": ["com.apple.fonts*"], // Exact names; a trailing * matches a prefix
+            "deny": []                     // Always blocked, even with default "allow"
+        },
+        "customMachRegisters": {           // 1.1.0-alpha: Mach services the process may register.
+            "global": {                    // Names published through launchd
+                "default": "deny",         // "deny" (default) or "allow" (grant all except deny)
+                "allow": ["com.example.MyApp.*"], // Exact names; a trailing * matches a prefix
+                "deny": []                 // Always blocked, even with default "allow"
+            },
+            "local": {                     // Names visible only inside the process
+                "default": "deny",
+                "allow": [],
+                "deny": []
+            }
+        },
+        "customIoKits": {                  // 1.1.0-alpha: IOKit user-client classes the process may open.
+            "default": "deny",             // "deny" (default) or "allow" (grant all except deny)
+            "allow": ["IOSurfaceRootUserClient"], // Class names; a trailing * matches a prefix
+            "deny": []                     // Always blocked, even with default "allow"
+        },
+        "customPosixShm": {                // 1.1.0-alpha: POSIX shared memory names (max 31 bytes).
+            "default": "deny",             // "deny" (default), "read", "readWrite", "create", or "own"
+            "read": [],                    // Only read. A trailing * matches a prefix
+            "readWrite": [],               // Only read and write
+            "create": [],                  // Only read, write, and create
+            "own": ["/com.example.MyApp.*"], // Read, write, create, and delete
+            "deny": []                     // Always blocked
+        },
         "captureDenials": {                // 1.1.0-alpha: record what the sandbox blocked.
                                            // Not combinable with profileOverride.
-            "mode": "block",               // "block" (default) or "allow" (default-denied access is
-                                           // allowed and recorded; explicit denies still apply)
+            "mode": "block",               // "block" (default): blocked access is recorded.
+                                           // "allow": access that is usually blocked by a 
+                                           // "default" value or an omitted setting 
+                                           // (except hostLoopback) is allowed and recorded. 
+                                           // Everything else still blocks; see the
+                                           // Seatbelt guide's Learning mode section.
             "outputPath": "~/denials.json",// Absolute or ~/ path; parent dir must exist. Omit for a
                                            // temp file. Actual path is printed on stderr.
             "retainEtl": false             // Keep the raw log as a .seatbelt.log and report its
                                            // path as etlPath
-        }
+        },
+        "guiAccess": false,                // Deprecated in 1.1.0-alpha. Grants broad access to mach services, IOKit user-clients, POSIX shared memory, and more, including system services that can make network requests for the sandbox. Replaced with the "custom" fields above.
+        "extraMachLookups": [],            // Deprecated in 1.1.0-alpha. Additional Mach service global-names the inner process may resolve. Replaced with customMachLookups.allow.
     },
 
     "telemetry": {                         // Telemetry (Windows only)
@@ -461,6 +536,14 @@ On Windows, `deniedPaths` is enforced natively when PSEC advertises
 `PSE_SUPPORT_FS_DENY`; on a host without it, a request with `deniedPaths` is
 rejected before execution.
 
+ProcessContainer requires fully qualified Windows paths in `readwritePaths`,
+`readonlyPaths`, `deniedPaths`, and `processContainer.filesystem.enumeratePaths`.
+Use an absolute drive path such as `C:\workspace\secret.txt` or a fully
+qualified UNC path. Relative paths such as `secret.txt`, `C:secret.txt`, and
+`\secret.txt` are rejected before execution, including during dry-run
+validation. Policy paths are not resolved against `process.cwd` or the
+launcher's working directory.
+
 Windows BaseContainer can also receive access through Windows permissions granted
 to `ALL_APPLICATION_PACKAGES`. An applicable explicit `deniedPaths` rule takes
 precedence over access supplied by that group. See
@@ -483,14 +566,15 @@ child, remove its grant or add the child itself to `deniedPaths`.
 
 #### Filesystem probe timeouts
 
-Bubblewrap, LXC, and WSLC check filesystem policy just before enforcement.
-Listed aliases of the same object are tightened to the most restrictive intent
-(`denied` > `readonly` > `readwrite`), then delegation checks require read access
-for read-only grants and read/write access for writable grants. Missing paths
-are skipped; other access-check failures reject the request. Object identities
-that cannot be determined reject the request when denied paths are present,
-and otherwise produce a warning. These checks do not eliminate races between
-validation and mounting.
+Bubblewrap, LXC, WSLC, and Seatbelt check filesystem policy just before
+enforcement. Listed aliases of the same object are tightened to the most
+restrictive intent (`denied` > `readonly` > `readwrite`). Bubblewrap, LXC, and
+WSLC then run delegation checks that require read access for read-only grants
+and read/write access for writable grants. Missing paths are skipped; other
+access-check failures reject the request. Object identities that cannot be
+determined reject the request when denied paths are present, and otherwise
+produce a warning. These checks do not eliminate races between validation and
+mounting.
 
 Each policy-path probe has a **five-second deadline**, including time waiting
 for a worker. This also covers the parser's advisory existence probes on all
@@ -517,7 +601,10 @@ timeout therefore cannot unload code beneath a blocked worker. If that lifetime
 protection cannot be established, the probe fails without starting a worker.
 
 On Unix, delegation uses the real UID/GID; a root-running LXC executor still
-checks root's access, not a pre-elevation user's access. These deadlines bound
+checks root's access, not a pre-elevation user's access. Bubblewrap root
+launches additionally check grants against the workload's mapped host UID/GID
+with no supplementary groups; see [root callers](backends/bwrap/bubblewrap-backend.md#root-callers).
+These deadlines bound
 policy probes, not total sandbox startup, backend mount operations, or workload
 I/O if the filesystem becomes unavailable after validation.
 

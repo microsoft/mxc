@@ -23,6 +23,44 @@ import {
 } from '../../bindings/pty.js';
 import { spawnProcessContainerWithPtyJson } from '../../bindings/process-container-pty.js';
 import { runBindingStateAwareRequestAsync } from '../../bindings/state-aware.js';
+import { prepareBindingPolicyJsonAsync } from '../../bindings/policy-preparation.js';
+import { serializePolicyFailures, type PolicyFailures } from './policy-failures.js';
+import {
+  checkPolicyPreparationRequest,
+  parsePreparedPolicyRequest,
+  type PolicyPreparationOptions,
+  type PreparedPolicyRequest,
+} from './policy-preparation.js';
+
+export {
+  PolicyFailureNativeCodes,
+  PolicyFailureOutcomes,
+  PolicyFailureClasses,
+  PolicyFailureReasons,
+  PolicyFailureActions,
+  PolicyFailureResourceKinds,
+  PolicyFailureValueKinds,
+  PolicyFailureAccessValues,
+  PolicyFailureFlags,
+  PolicyFailureVersions,
+  parsePolicyFailures,
+  serializePolicyFailures,
+  mergePolicyFailures,
+  policyFailuresFromError,
+  type PolicyFailures,
+  type PolicyFailureResult,
+  type PolicyFailureDetail,
+} from './policy-failures.js';
+
+export {
+  parsePreparedPolicyRequest,
+  serializePreparedPolicyRequest,
+  type PolicyPreparationOptions,
+  type PreparedPolicyRequest,
+  type PolicyPreparationChange,
+  type JsonPointer,
+  type JsonValue,
+} from './policy-preparation.js';
 
 /** Authorization supplied independently of the JSON contract version. */
 export interface JsonOptions {
@@ -162,6 +200,24 @@ export async function spawnJson(json: string, options: JsonOptions = {}): Promis
   return spawnBindingSandboxProcessJson(json, options.experimental === true, timeoutMs);
 }
 
+/** Prepare a candidate without creating a container or changing either input. */
+export async function preparePolicyJson(
+  requestJson: string,
+  failures: PolicyFailures,
+  options: PolicyPreparationOptions = {},
+): Promise<PreparedPolicyRequest> {
+  checkOptions('preparePolicyJson', options);
+  checkPolicyPreparationRequest(requestJson);
+  const json = await prepareBindingPolicyJsonAsync(
+    requestJson, serializePolicyFailures(failures), options.experimental === true,
+  );
+  try {
+    return parsePreparedPolicyRequest(json);
+  } catch {
+    throw new MxcError('backend_error', 'native policy preparation returned a malformed result');
+  }
+}
+
 /** Spawn a one-shot request with stdio chosen in the options. */
 export async function spawnWithExtendedOptionsJson(
   json: string,
@@ -203,7 +259,7 @@ export async function runInContainerJson(
   checkOptions('runInContainerJson', options);
   const { timeoutMs } = requestInfo(json, 'runInContainerJson', 'exec');
   const proc = await spawnStateAwareBindingSandboxProcessAsync(
-    json, options.experimental === true, timeoutMs, true, 'capture',
+    json, options.experimental === true, timeoutMs, true, 'buffered',
   );
   let failed = false;
   try {

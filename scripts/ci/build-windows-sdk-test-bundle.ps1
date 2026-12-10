@@ -116,7 +116,7 @@ if (Test-Path -LiteralPath $OutputDirectory) {
 }
 $OutputDirectory = New-Directory $OutputDirectory
 
-$sdkPackage = @('-p', 'mxc-sdk', '--features', 'isolation_session')
+$sdkPackage = @('-p', 'mxc-sdk', '--features', 'isosession-test-support')
 if (-not $WxcExecPath) {
     $WxcExecPath = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'wxc', '--features', 'isolation_session')) 'wxc-exec'
 }
@@ -124,6 +124,7 @@ $testArtifacts = Invoke-CargoBuild (@('test') + $sdkPackage + @(
     '--test', 'isolation_session', '--test', 'sdk_helpers',
     '--test', 'streaming_processcontainer', '--no-run'))
 $probeArtifacts = Invoke-CargoBuild (@('build') + $sdkPackage + @('--example', 'sta_probe'))
+$servicesProbe = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'wxc_ui_probe')) 'wxc-ui-probe'
 $nativeFeatures = 'isolation_session,wslc'
 if ($Architecture -eq 'x64') { $nativeFeatures += ',mxc-sdk/microvm' }
 $nativeLibrary = Invoke-CargoBuild @('build', '-p', 'mxc_ffi', '--features', $nativeFeatures) |
@@ -135,7 +136,7 @@ if (-not $nativeLibrary) {
     throw 'cargo reported no mxc_ffi.dll.'
 }
 $testNativeLibrary = Invoke-CargoDebugBuild @(
-    'build', '-p', 'mxc_ffi', '--features', "$nativeFeatures,test-support") |
+    'build', '-p', 'mxc_ffi', '--features', "$nativeFeatures,test-support,isosession-test-support") |
     Where-Object { $_.target.name -eq 'mxc_ffi' } |
     ForEach-Object { $_.filenames } |
     Where-Object { [IO.Path]::GetExtension($_) -eq '.dll' } |
@@ -155,11 +156,22 @@ $wslcGateway = Join-Path (Split-Path -Parent $nativeLibrary) 'mxc-wslc-gateway.t
 $sdkBin = New-Directory (Join-Path $nodeSdkRoot "bin\$Architecture")
 $retiredPlm = Join-Path $sdkBin 'plm.exe'
 if (Test-Path -LiteralPath $retiredPlm) { Remove-Item -LiteralPath $retiredPlm }
-Copy-Item -LiteralPath $WxcExecPath, $nativeLibrary, $wslcDaemon, $wslcSdk, $wslcGateway -Destination $sdkBin -Force
+Copy-Item -LiteralPath $WxcExecPath, $servicesProbe, $nativeLibrary, $wslcDaemon, $wslcSdk, $wslcGateway -Destination $sdkBin -Force
 foreach ($project in $nodeSdkRoot, $integrationRoot) {
     Push-Location $project
     try {
-        Invoke-Checked "npm ci in $project" { npm ci }
+        # Registry timeouts are transient.
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                Invoke-Checked "npm ci in $project" { npm ci }
+                break
+            }
+            catch {
+                if ($attempt -ge 3) { throw }
+                Write-Warning "$($_.Exception.Message) Retrying in $(15 * $attempt) seconds."
+                Start-Sleep -Seconds (15 * $attempt)
+            }
+        }
         Invoke-Checked "npm run build in $project" { npm run build }
     }
     finally {
@@ -186,7 +198,7 @@ foreach ($source in $testNativeLibrary, $testWslcDaemon) {
     }
 }
 
-Copy-Item -LiteralPath $WxcExecPath -Destination (New-Directory (Join-Path $OutputDirectory "bin\$Architecture"))
+Copy-Item -LiteralPath $WxcExecPath, $servicesProbe -Destination (New-Directory (Join-Path $OutputDirectory "bin\$Architecture"))
 
 $inproc = New-Directory (Join-Path $OutputDirectory 'inproc')
 $finalPathProbe = Join-Path $inproc 'mxc-final-path-probe.exe'
@@ -213,7 +225,7 @@ Copy-Item -LiteralPath $nodeExe, (Join-Path (Split-Path -Parent $nodeExe) 'LICEN
 
 Copy-Item -Path (Join-Path $repoRoot 'tests\configs\isolation_session_*.json') -Destination (New-Directory (Join-Path $OutputDirectory 'test_configs'))
 $scriptsOut = New-Directory (Join-Path $OutputDirectory 'test_scripts')
-foreach ($name in 'run_isolation_session_tests.ps1', 'run_isolation_session_state_aware_tests.ps1', 'run_isolation_session_resize_smoke.ps1') {
+foreach ($name in 'run_isolation_session_tests.ps1', 'run_isolation_session_state_aware_tests.ps1', 'run_isolation_session_resize_smoke.ps1', 'run_isolation_session_network_test.ps1') {
     Copy-Item -LiteralPath (Join-Path $repoRoot "tests\scripts\$name") -Destination $scriptsOut
 }
 $helperPaths = @(& (Join-Path $PSScriptRoot 'stage-isolation-session-test-helpers.ps1') `
@@ -266,7 +278,7 @@ $manifest = [ordered]@{
     build_id       = $BuildId
     pipeline       = $Pipeline
     triplet        = $triple
-    features       = @('isolation_session', 'wslc', 'dotnetsdk', 'node-sdk-integration')
+    features       = @('isolation_session', 'isosession-test-support', 'test-support', 'wslc', 'dotnetsdk', 'node-sdk-integration')
 }
 if ($Architecture -eq 'x64') { $manifest['features'] += 'microvm' }
 if ($Package) {
@@ -277,6 +289,7 @@ $manifest | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $Outpu
 $required = @(
     'manifest.json',
     "bin\$Architecture\wxc-exec.exe",
+    "bin\$Architecture\wxc-ui-probe.exe",
     'inproc\mxc-sdk-isolation-session-tests.exe',
     'inproc\mxc-sdk-helpers-tests.exe',
     'inproc\mxc-sdk-process-container-streaming-tests.exe',
@@ -302,12 +315,14 @@ $required = @(
     'sdk-integration\dist\nvx-json.test.js',
     'sdk-integration\dist\packaged-runtime-test.js',
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\mxc_ffi.dll",
+    "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\wxc-ui-probe.exe",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\wxc-wslc-daemon.exe",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\wslcsdk.dll",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\mxc-wslc-gateway.tar",
     'test_scripts\run_isolation_session_tests.ps1',
     'test_scripts\run_isolation_session_state_aware_tests.ps1',
-    'test_scripts\run_isolation_session_resize_smoke.ps1'
+    'test_scripts\run_isolation_session_resize_smoke.ps1',
+    'test_scripts\run_isolation_session_network_test.ps1'
 )
 if ($Architecture -eq 'x64') {
     $required += @(
@@ -353,11 +368,22 @@ foreach ($test in 'dev_json_one_shot_pty_supports_interactive_input', 'dev_json_
 Assert-Discovery 'SDK helper tests' '(?m)^[1-9][0-9]* tests, 0 benchmarks\r?$' {
     & (Join-Path $inproc 'mxc-sdk-helpers-tests.exe') --list
 }
-foreach ($test in 'streaming_processcontainer_bidirectional_stdio', 'dev_json_processcontainer_capture_and_pipes',
-    'inherited_stdio_processcontainer_uses_caller_stdio') {
+& (Join-Path $PSScriptRoot 'test-policy-preparation-test-results.ps1')
+$requiredProcessContainerTests = @(
+    'streaming_processcontainer_bidirectional_stdio'
+    'dev_json_processcontainer_capture_and_pipes'
+    'dev_json_processcontainer_policy_feedback_restricts_current_request'
+    'inherited_stdio_processcontainer_uses_caller_stdio'
+    'merged_pipes_processcontainer_preserves_order_and_stdin_eof'
+    'merged_pipes_processcontainer_keeps_other_output_handle_open'
+)
+foreach ($test in $requiredProcessContainerTests) {
     Assert-Discovery "ProcessContainer $test" "(?m)^${test}: test\r?$" {
         & (Join-Path $inproc 'mxc-sdk-process-container-streaming-tests.exe') --list --ignored --exact $test
     }
+}
+Assert-Discovery 'ProcessContainer merged-pipes rejection' '(?m)^merged_pipes_rejects_unsupported_backends_before_launch: test\r?$' {
+    & (Join-Path $inproc 'mxc-sdk-process-container-streaming-tests.exe') --list --exact merged_pipes_rejects_unsupported_backends_before_launch
 }
 foreach ($test in 'streaming_wslc_spawn_forwards_stdin', 'streaming_wslc_run_reads_end_of_file', 'streaming_wslc_lifecycle_stdin') {
     Assert-Discovery "WSLC $test" "(?m)^${test}: test\r?$" {
@@ -370,8 +396,26 @@ Assert-Discovery '.NET tests' 'Microsoft\.Mxc\.Sdk\.Tests' {
 Assert-Discovery '.NET streaming tests' 'MxcProcessTests\.Streaming_WritesStdin_AndReadsEchoedStdout' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
 }
+Assert-Discovery '.NET native merged-pipes test' 'MxcProcessTests\.NativeMergedPipes_PreservesOrderAndStdinEof' {
+    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
+}
+Assert-Discovery '.NET public merged-pipes test' 'MxcProcessTests\.SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof' {
+    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
+}
 Assert-Discovery '.NET exact-JSON creation tests' 'MxcProcessTests\.DevJson_CapturesOutputAndStreamsInput' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
+}
+Assert-Discovery '.NET prepared exact-JSON creation test' 'MxcProcessTests\.DevJson_CapturesOutputAndStreamsInput\(version: \\"1\.1\.0-alpha\\", preparePolicy: True\)' {
+    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -preEnumerateTheories -class '*.MxcProcessTests'
+}
+Assert-Discovery '.NET non-executing preparation test' 'DevEntryPointTests\.PolicyPreparationReturnsOwnedNativeRequestsWithoutLaunching' {
+    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.DevEntryPointTests'
+}
+foreach ($test in 'PolicyPreparationStoragePreservesLargeTextWithoutHtmlExpansion',
+    'PolicyPreparationStoragePreservesDuplicateCommentMembers') {
+    Assert-Discovery ".NET native preparation storage $test" "DevEntryPointTests\.$test\(nativePreparation: True\)" {
+        & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -preEnumerateTheories -class '*.DevEntryPointTests'
+    }
 }
 Assert-Discovery '.NET exact-JSON PTY tests' 'MxcContainerIsolationSessionE2ETests\.DevJson_PtySupportsInteractiveInputAndExitStatus' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcContainerIsolationSessionE2ETests'
@@ -421,7 +465,10 @@ try {
     Assert-Discovery 'Node ProcessContainer suite' '(?m)^[^A-Za-z0-9]*tests\s+[1-9][0-9]*\r?$' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/windows-process-container.test.js
     }
-    Assert-Discovery 'Node exact-JSON creation suite' '(?s)(?=.*V1.Dev spawnWithPtyJson supports an interactive terminal)(?=.*V1.Dev installs both npm packages and discovers NVX without overrides)' {
+    Assert-Discovery 'Node exact-JSON creation suite' '(?s)(?=.*V1.Dev spawnWithPtyJson supports an interactive terminal)(?=.*V1.Dev ProcessContainer services preserve executor-backed PTY enforcement and refusal)(?=.*V1.Dev installs both npm packages and discovers NVX without overrides)' {
+        & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/dev.test.js
+    }
+    Assert-Discovery 'Node prepared exact-JSON creation test' 'V1.Dev prepares filesystem ceilings for caller-accepted strict creation' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/dev.test.js
     }
     Assert-Discovery 'Node NVX JSON lifecycle suite' 'V1.Dev NVX JSON lifecycle capture, live streams and overflow recovery' {

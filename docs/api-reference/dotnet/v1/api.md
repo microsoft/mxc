@@ -13,6 +13,7 @@ Callers do not supply JSON or a schema version.
 |---|---|---|---|
 | Capture stdout and stderr | `Run` / `RunAsync` | `RunInContainer` / `RunInContainerAsync` | `ExecutionResult` |
 | Live standard pipes | `Spawn` / `SpawnAsync` | `SpawnInContainer` / `SpawnInContainerAsync` | `MxcProcess` |
+| Combined stdout/stderr pipe (ProcessContainer) | `SpawnWithExtendedOptions` with `SpawnStdio.MergedPipes` | — | `MxcProcess` |
 | Interactive terminal | `SpawnWithPty` | `SpawnInContainerWithPty` | `MxcPtyProcess` |
 | The caller's own standard input, output, and error | `SpawnWithExtendedOptions` with `SpawnStdio.Inherit` | — | `MxcProcess` |
 
@@ -21,7 +22,8 @@ execution takes the `ContainerId` returned by provision, `ExecutionRequest`,
 and operation options. Create-and-run PTY support covers IsolationSession, Bubblewrap,
 LXC, and Seatbelt direct execution. Existing-container PTY support remains
 IsolationSession-only. Seatbelt PTY rejects `guiAccess`. Terminal handles
-give the caller explicit input, output, resize, and process ownership.
+give the caller explicit input, output, resize, and process ownership; there
+is no separate public attached-console launch API.
 `SpawnWithExtendedOptions` takes extensible options; its default
 `SpawnStdio.Pipes` behaves like `Spawn`. `SpawnStdio.Inherit` instead attaches
 the workload to whatever the calling process's standard streams already are,
@@ -30,6 +32,11 @@ ProcessContainer, Bubblewrap, and Seatbelt. Typed V1 does not accept
 ["MXC request JSON"](https://github.com/microsoft/mxc/blob/main/docs/schema.md#mxc-request-json); the
 [V1.Dev exact-JSON API](https://github.com/microsoft/mxc/blob/main/docs/api-reference/dotnet/v1/dev.md)
 accepts caller-authored requests separately.
+
+`SpawnStdio.MergedPipes` is ProcessContainer-only. Both output streams share
+one pipe read through `StandardOutput`; `StandardError` is null. Pipe writes
+retain their order, but MXC cannot remove buffering performed by the workload.
+Stdin and process ownership are unchanged.
 
 Captured existing-container execution closes its output readers on timeout
 and returns the text collected so far with `TimedOut = true`.
@@ -171,6 +178,11 @@ Spawn a complete request with stdio and other controls chosen in the options.
 With `SpawnStdio.Inherit` the returned process has no streams to take, and
 backends other than ProcessContainer, Bubblewrap, and Seatbelt throw
 `MxcException` with `ErrorCode.UnsupportedContainment`.
+
+With `SpawnStdio.MergedPipes`, ProcessContainer combines stdout and stderr in
+`StandardOutput`; `StandardError` is null. Other backends reject the mode with
+`ErrorCode.UnsupportedContainment` before creating a container. Undefined
+stdio enum values throw `MxcException` with `ErrorCode.MalformedRequest`.
 
 ```csharp
 public static MxcProcess SpawnWithExtendedOptions(
@@ -355,6 +367,9 @@ On Windows, ProcessContainer requires native PSEC support. Other supported
 backends are detected independently; the host is unsupported when none are available.
 MicroVM is reported when available, but execution requires the development
 JSON API; typed V1 requests cannot select it. Availability is advisory.
+
+For what IsolationSession availability depends on, see
+[IsolationSession availability](https://github.com/microsoft/mxc/blob/main/docs/backends/isolation-session/availability.md).
 
 ```csharp
 public static PlatformSupport GetPlatformSupport();

@@ -27,6 +27,7 @@ import {
 } from './native-stdio.js';
 import {
   AbiErrorDetailType,
+  createAbiErrorDetail,
   decodeString,
   nativeStatusError,
   parseStringArray,
@@ -108,7 +109,7 @@ export interface StreamingNativeFacade extends LifecycleNativeFacade {
     error: AbiErrorDetail,
     completion: NativeSpawnCompletion,
   ): void;
-  stateAwareExecCaptureAsync(
+  stateAwareExecBufferedAsync(
     request: string,
     experimental: number,
     outHandle: Pointer[],
@@ -213,7 +214,7 @@ function bindStreamingNativeFacade(
     ],
   });
 
-  let stateAwareExecCaptureBinding: typeof stateAwareExecBinding | undefined;
+  let stateAwareExecBufferedBinding: typeof stateAwareExecBinding | undefined;
 
   // For run-to-completion helpers: a WSLC workload reads end-of-file on stdin.
   const stateAwareExecForRunBinding = bindNativeFunction<KoffiFunc<(
@@ -259,8 +260,8 @@ function bindStreamingNativeFacade(
     stateAwareExecForRunAsync(request, experimental, outHandle, error, completion) {
       stateAwareExecForRunBinding.async(request, experimental, outHandle, error, completion);
     },
-    stateAwareExecCaptureAsync(request, experimental, outHandle, error, completion) {
-      stateAwareExecCaptureBinding ??= bindNativeFunction<KoffiFunc<(
+    stateAwareExecBufferedAsync(request, experimental, outHandle, error, completion) {
+      stateAwareExecBufferedBinding ??= bindNativeFunction<KoffiFunc<(
         request: string,
         experimental: number,
         outHandle: Pointer[],
@@ -275,7 +276,7 @@ function bindStreamingNativeFacade(
           koffi.out(koffi.pointer(AbiErrorDetailType)),
         ],
       });
-      stateAwareExecCaptureBinding.async(request, experimental, outHandle, error, completion);
+      stateAwareExecBufferedBinding.async(request, experimental, outHandle, error, completion);
     },
     id: bindNativeFunction(handle, {
       symbol: 'mxc_sandbox_id',
@@ -372,7 +373,7 @@ type StateAwareSandboxProcessFactory = (
   experimental: boolean,
   timeoutMs: number | undefined,
   forRun: boolean,
-  output: 'stream' | 'capture',
+  output: 'stream' | 'buffered',
 ) => MxcProcess;
 let stateAwareSandboxProcessFactory: StateAwareSandboxProcessFactory | undefined;
 let oneShotSyncProcessFactory:
@@ -423,7 +424,7 @@ class KoffiLifecycleDriver implements NativeLifecycleDriver {
     this.pollExit[0] = 0;
     this.pollRunning[0] = 1;
     this.pollTimedOut[0] = 0;
-    const error = {} as AbiErrorDetail;
+    const error = createAbiErrorDetail();
     try {
       const status = this.native.tryWait(
         this.handle,
@@ -453,7 +454,7 @@ class KoffiLifecycleDriver implements NativeLifecycleDriver {
     return new Promise((resolve, reject) => {
       const exit = [0];
       const timedOut = [0];
-      const detail = {} as AbiErrorDetail;
+      const detail = createAbiErrorDetail();
       let freed = false;
       const freeDetail = (): void => {
         if (freed) return;
@@ -665,7 +666,7 @@ async function createStreamingDriverWith(
   spawn: StreamingNativeFacade['spawn'],
 ): Promise<NativeLifecycleDriver> {
   const outHandle: Pointer[] = [null];
-  const error = {} as AbiErrorDetail;
+  const error = createAbiErrorDetail();
   const status = await new Promise<number>((resolve, reject) => {
     spawn(
       requestJson,
@@ -693,7 +694,7 @@ export function createStreamingDriverSync(
   experimental = false,
 ): NativeLifecycleDriver {
   const outHandle: Pointer[] = [null];
-  const error = {} as AbiErrorDetail;
+  const error = createAbiErrorDetail();
   const status = native.spawnSync(
     JSON.stringify(request),
     experimental ? 1 : 0,
@@ -843,7 +844,7 @@ export function createStateAwareStreamingDriver(
   factory: NativeStreamFactory,
 ): NativeLifecycleDriver {
   const outHandle: Pointer[] = [null];
-  const error = {} as AbiErrorDetail;
+  const error = createAbiErrorDetail();
   const status = native.stateAwareExec(
     requestJson,
     experimental ? 1 : 0,
@@ -908,12 +909,12 @@ export async function createStateAwareStreamingDriverAsync(
   native: StreamingNativeFacade,
   factory: NativeStreamFactory,
   forRun = false,
-  output: 'stream' | 'capture' = 'stream',
+  output: 'stream' | 'buffered' = 'stream',
 ): Promise<NativeLifecycleDriver> {
   const outHandle: Pointer[] = [null];
-  const error = {} as AbiErrorDetail;
-  const exec = output === 'capture'
-    ? native.stateAwareExecCaptureAsync.bind(native)
+  const error = createAbiErrorDetail();
+  const exec = output === 'buffered'
+    ? native.stateAwareExecBufferedAsync.bind(native)
     : forRun
       ? native.stateAwareExecForRunAsync.bind(native)
       : native.stateAwareExecAsync.bind(native);
@@ -939,7 +940,7 @@ export async function spawnStateAwareBindingSandboxProcessAsync(
   experimental: boolean,
   timeoutMs?: number,
   forRun = false,
-  output: 'stream' | 'capture' = 'stream',
+  output: 'stream' | 'buffered' = 'stream',
 ): Promise<MxcProcess> {
   if (stateAwareSandboxProcessFactory !== undefined) {
     return stateAwareSandboxProcessFactory(requestJson, experimental, timeoutMs, forRun, output);

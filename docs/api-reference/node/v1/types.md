@@ -418,7 +418,14 @@ export interface LxcConfig {
 ## `@microsoft/mxc-sdk/v1::MxcError`
 
 Typed error thrown by the MXC SDK in response to a native JSON error object.
-
+Native status decoding preserves backend-specific `details` together with
+`details.ffiStatus`. `details` can contain policy resource paths.
+`console.log` and `util.inspect`
+use the SDK's custom inspector and omit `details`, even with `getters` enabled.
+`JSON.stringify(error)`, object copies, `util.inspect` with both
+`customInspect: false` and `getters: true`, and Node's uncaught-error printer
+when `util.inspect.defaultOptions.getters` is enabled include it. Filter
+`details` before logging or serializing an error.
 ```typescript
 export class MxcError extends Error {
   readonly code: ErrorCode;
@@ -636,7 +643,10 @@ export interface ProbeOutput {
 
 ## `@microsoft/mxc-sdk/v1::ProcessContainerConfig`
 
-ProcessContainer configuration for the Windows process-level backend.
+ProcessContainer configuration for the Windows process-level backend. A
+retained ETL (`captureDenials.retainEtl`) 7 or more days old may be deleted when
+any later ProcessContainer capture starts, including one without `retainEtl`.
+Move a trace elsewhere to keep it longer.
 
 ```typescript
 export interface ProcessContainerConfig {
@@ -843,6 +853,9 @@ How `spawnWithExtendedOptions` connects the workload's standard streams.
 export type SpawnStdio = 'pipes' | 'inherit';
 ```
 
+Node V1 does not expose the merged-output pipe mode available in the Rust and
+.NET SDKs and the C ABI. Use `'pipes'` for separate standard streams or
+`'inherit'` for the calling process's streams.
 
 ## `@microsoft/mxc-sdk/v1::SpawnExtendedOptions`
 

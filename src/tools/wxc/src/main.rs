@@ -51,6 +51,11 @@ struct Cli {
     #[arg(long)]
     experimental: bool,
 
+    /// Use the new IsolationSession implementation for this invocation (default: legacy).
+    /// Requires --experimental. With --probe, checks availability of the new implementation.
+    #[arg(long, requires = "experimental")]
+    use_new_isosession: bool,
+
     /// Parse and validate config then exit without executing
     #[arg(long = "dry-run")]
     dry_run: bool,
@@ -972,14 +977,10 @@ fn main() {
     // `getPlatformSupport()` on every first call. It does not spawn a
     // sandbox.
     //
-    // It does activate WinRT: `isolation_session_available()` resolves the
-    // IsolationSession activation factory. That probe owns and releases its
-    // own COM apartment, so it neither needs nor disturbs the process-wide
-    // init below — this ordering is not a claim that the probe is COM-free.
-    //
-    // Run before COM initialization and console-handler installation.
+    // The IsolationSession probe can activate WinRT and manages its own COM
+    // apartment. Run before console-handler installation.
     if cli.probe {
-        let request = if let Some(decoded) = decoded_config.as_ref() {
+        let mut request = if let Some(decoded) = decoded_config.as_ref() {
             // Parse using the existing pipeline but route logger output to
             // an in-memory buffer that we discard — the probe must not
             // emit anything other than its JSON line on stdout.
@@ -1007,6 +1008,7 @@ fn main() {
         } else {
             mxc_sdk::mxc_common::models::ExecutionRequest::default()
         };
+        request.use_new_isosession = Some(cli.use_new_isosession);
         let output = match mxc_sdk::mxc_engine::probe_execution_request(Some(&request)) {
             Ok(output) => output,
             Err(error) => emit_mxc_error_exit(&error.into_mxc_error()),
@@ -1023,19 +1025,7 @@ fn main() {
         return;
     }
 
-    // Initialize COM/WinRT for backends that use WinRT APIs (Isolation Session).
-    // COINIT_MULTITHREADED is benign for backends that don't use COM.
-    //
-    // SAFETY: `CoInitializeEx` is sound to call once at process start before
-    // any WinRT or COM activation. `pvReserved` must be `None` per the API
-    // contract. The return value is intentionally ignored — repeat-init
-    // outcomes (`S_FALSE`, `RPC_E_CHANGED_MODE`) are benign here.
-    let _ = unsafe {
-        windows::Win32::System::Com::CoInitializeEx(
-            None,
-            windows::Win32::System::Com::COINIT_MULTITHREADED,
-        )
-    };
+    // Backend and shared Windows code initialize COM only where required.
 
     #[cfg(target_os = "windows")]
     if let Err(error) = install_executor_ctrl_handler() {
@@ -1146,8 +1136,7 @@ fn main() {
         }
     }
 
-    // --probe is handled at the top of `main` (before COM init) for
-    // SDK first-call latency. See note there.
+    // --probe is handled at the top of `main` for SDK first-call latency.
 
     // Initialize diagnostics before unpacking the input so lifecycle source
     // and decode failures use the same envelope contract as parser failures.
@@ -1237,6 +1226,7 @@ fn main() {
             &mut logger,
         );
         parsed.set_experimental_enabled(cli.experimental);
+        parsed.set_use_new_isosession(cli.use_new_isosession);
         parsed.set_dry_run(cli.dry_run);
         run_state_aware_main(parsed, cli.dry_run, telemetry_active, &mut logger)
     }
@@ -1276,6 +1266,7 @@ fn main() {
 
     let mut request = request;
     request.experimental_enabled = cli.experimental;
+    request.use_new_isosession = Some(cli.use_new_isosession);
     request.dry_run = cli.dry_run;
 
     // ── Telemetry init ──────────────────────────────────────────────
@@ -1671,6 +1662,21 @@ mod tests {
 
     fn encoded_policy(json: &str) -> String {
         base64_encode(json.as_bytes())
+    }
+
+    #[test]
+    fn cli_requires_experimental_to_select_new_isosession() {
+        for mode in ["policy.json", "--probe"] {
+            let err = Cli::try_parse_from(["wxc-exec", mode, "--use-new-isosession"])
+                .err()
+                .expect("selection without experimental opt-in must fail");
+            assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+            assert!(!parse_cli(&["wxc-exec", mode, "--experimental"]).use_new_isosession);
+            assert!(
+                parse_cli(&["wxc-exec", mode, "--experimental", "--use-new-isosession"])
+                    .use_new_isosession
+            );
+        }
     }
 
     #[test]

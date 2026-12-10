@@ -9,7 +9,9 @@
 pub struct SeatbeltConfig {
     /// Replace the generated sandbox profile entirely.
     pub profile_override: Option<String>,
-    /// Allow GUI applications to reach WindowServer and related services.
+    /// Allow all Mach lookups and registrations, IOKit user clients, and POSIX
+    /// shared memory, plus writes to the system temp folders. This includes
+    /// system services that can make network requests for the sandbox.
     pub gui_access: bool,
     /// Allow the contained process to allocate nested pseudo-terminals.
     pub nested_pty: bool,

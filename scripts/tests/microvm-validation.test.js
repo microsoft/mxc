@@ -10,12 +10,13 @@ const {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } = require("node:fs");
 const { tmpdir } = require("node:os");
-const { delimiter, join, resolve } = require("node:path");
+const { delimiter, dirname, join, resolve } = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const { pathToFileURL } = require("node:url");
@@ -37,6 +38,7 @@ const microvmFixtures = [
 let scratch;
 let fixture;
 let tools;
+let npmCommand;
 
 function fixtureEnvironment(overrides = {}) {
   return {
@@ -46,6 +48,50 @@ function fixtureEnvironment(overrides = {}) {
     npm_config_cache: join(scratch, "npm-cache"),
     ...overrides,
   };
+}
+
+function packFixture(directory) {
+  const deadline = performance.now() + 30_000;
+  const options = () => ({
+    cwd: directory,
+    env: fixtureEnvironment(),
+    encoding: "utf8",
+    timeout: Math.max(1, Math.floor(deadline - performance.now())),
+  });
+  if (!npmCommand) {
+    const name = process.platform === "win32" ? "npm.cmd" : "npm";
+    assert.ok(process.env.PATH, "npm packaging fixtures require PATH");
+    const executable = process.env.PATH.split(delimiter)
+      .map((directory) => join(directory.replaceAll('"', ""), name))
+      .find(existsSync);
+    assert.ok(executable, `${name} must be installed on PATH`);
+    if (process.platform === "win32") {
+      const base = dirname(executable);
+      const bundledNode = join(base, "node.exe");
+      const node = existsSync(bundledNode) ? bundledNode : process.execPath;
+      const prefixScript = join(base, "node_modules", "npm", "bin", "npm-prefix.js");
+      let cli = join(base, "node_modules", "npm", "bin", "npm-cli.js");
+      if (existsSync(prefixScript)) {
+        const prefix = spawnSync(node, [prefixScript], options());
+        assert.ifError(prefix.error);
+        assert.equal(prefix.status, 0, prefix.stdout + prefix.stderr);
+        const configured = join(prefix.stdout.trim(), "node_modules", "npm", "bin", "npm-cli.js");
+        if (existsSync(configured)) cli = configured;
+      }
+      assert.ok(existsSync(cli), `npm CLI not found beside ${executable}`);
+      npmCommand = [node, cli];
+    } else {
+      npmCommand = [process.execPath, realpathSync(executable)];
+    }
+  }
+  const result = spawnSync(npmCommand[0], [
+    npmCommand[1], "pack", "--ignore-scripts", "--offline", "--json", "--timing",
+  ], options());
+  if (result.error || result.status !== 0) {
+    console.error(`npm pack in ${directory} using ${npmCommand.join(" ")}\n` +
+      `${result.stdout || ""}\n${result.stderr || ""}`);
+  }
+  return result;
 }
 
 function runScript(script, args, env) {
@@ -399,7 +445,12 @@ function azureBundleStep() {
     match[2].trim(),
     "and(succeeded(), eq('${{ item.os }}', 'windows'), eq('${{ item.arch }}', 'x64'))"
   );
-  assert.ok(pipeline.indexOf(match[0]) < pipeline.search(/displayName: Publish\r?\n/));
+  const output = pipeline.match(
+    /    templateContext:\r?\n      outputs:\r?\n      - output: pipelineArtifact\r?\n        targetPath: ([^\r\n]+)\r?\n        artifactName: ([^\r\n]+)/
+  );
+  assert.ok(output, "Azure builds must declare the staged binaries as an artifact");
+  assert.equal(output[1].trim(), "$(outputDirectory)/$(targetTriple)");
+  assert.equal(output[2].trim(), "$(artifactBaseName)");
   const signing = pipeline.match(/        signPattern: \|\r?\n((?:            .*\r?\n)+)/);
   assert.ok(signing, "Windows signing patterns must remain explicit");
   assert.doesNotMatch(signing[1], /aci.edge|openvmm|direct-images|guest[\\/]|[*?]/);
@@ -500,10 +551,16 @@ test("npm pack excludes NVX runtime and validation payloads without removing sup
   const artifactSuite = join(result.outputDirectory, result.triplet, "nvx-e2e-tests.exe");
   writeFileSync(artifactSuite, validationSuite);
   writeFileSync(join(x64, "nvx-e2e-tests.exe"), validationSuite);
-  const probeSuites = ["x64", "arm64"].flatMap((arch) =>
-    ["mxc-filesystem-probe-tests", "mxc-filesystem-probe-tests.exe"].map((name) => ({ arch, name }))
+  const validationSuites = ["x64", "arm64"].flatMap((arch) =>
+    [
+      "mxc-filesystem-probe-tests",
+      "mxc-filesystem-probe-tests.exe",
+      "wxc_e2e_tests_e2e_lxc_network_capability",
+      "wxc_e2e_tests_e2e_lxc_static_network",
+      "streaming_lxc",
+    ].map((name) => ({ arch, name }))
   );
-  for (const { arch, name } of probeSuites) {
+  for (const { arch, name } of validationSuites) {
     const directory = join(binaryRoot, arch);
     mkdirSync(directory, { recursive: true });
     writeFileSync(join(directory, name), validationSuite);
@@ -517,13 +574,7 @@ test("npm pack excludes NVX runtime and validation payloads without removing sup
   ].join("\n"));
   const copied = runScript(script, [], {});
   assert.equal(copied.status, 0, copied.output);
-  const packed = spawnSync("npm pack --ignore-scripts --offline --json", {
-    cwd: packageRoot,
-    env: fixtureEnvironment(),
-    shell: true,
-    encoding: "utf8",
-    timeout: 30_000,
-  });
+  const packed = packFixture(packageRoot);
   assert.ifError(packed.error);
   assert.equal(packed.status, 0, packed.stdout + packed.stderr);
   const packedInfo = JSON.parse(packed.stdout)[0];
@@ -541,23 +592,17 @@ test("npm pack excludes NVX runtime and validation payloads without removing sup
   assert.deepEqual(fileDigests(join(result.outputDirectory, result.triplet, "aci-edge-sandboxes")), expected);
   assert.deepEqual(readFileSync(artifactSuite), validationSuite);
   assert.deepEqual(readFileSync(join(x64, "nvx-e2e-tests.exe")), validationSuite);
-  for (const { arch, name } of probeSuites) {
+  for (const { arch, name } of validationSuites) {
     assert.deepEqual(readFileSync(join(binaryRoot, arch, name)), validationSuite);
   }
 
   rmSync(join(binaryRoot, ".npmignore"));
-  const unfiltered = spawnSync("npm pack --ignore-scripts --offline --json", {
-    cwd: packageRoot,
-    env: fixtureEnvironment(),
-    shell: true,
-    encoding: "utf8",
-    timeout: 30_000,
-  });
+  const unfiltered = packFixture(packageRoot);
   assert.ifError(unfiltered.error);
   assert.equal(unfiltered.status, 0, unfiltered.stdout + unfiltered.stderr);
   const unfilteredFiles = JSON.parse(unfiltered.stdout)[0].files.map(({ path }) => path);
   assert.ok(unfilteredFiles.includes("bin/x64/nvx-e2e-tests.exe"));
-  for (const { arch, name } of probeSuites) {
+  for (const { arch, name } of validationSuites) {
     assert.ok(unfilteredFiles.includes(`bin/${arch}/${name}`));
   }
   assert.deepEqual(unfilteredFiles.filter((path) => path.includes("aci-edge-sandboxes")), []);
@@ -570,9 +615,7 @@ test("npm pack excludes NVX runtime and validation payloads without removing sup
   copyFileSync(join(root, "sdk", "node-nvx-runtime", "README.md"), join(runtimeRoot, "README.md"));
   renameSync(join(x64, "aci-edge-sandboxes"), join(runtimeRoot, "aci-edge-sandboxes"));
   assert.deepEqual(fileDigests(join(runtimeRoot, "aci-edge-sandboxes")), expected);
-  const runtimePack = spawnSync("npm pack --ignore-scripts --offline --json", {
-    cwd: runtimeRoot, shell: true, encoding: "utf8", timeout: 30_000,
-  });
+  const runtimePack = packFixture(runtimeRoot);
   assert.ifError(runtimePack.error);
   assert.equal(runtimePack.status, 0, runtimePack.stdout + runtimePack.stderr);
   const runtimeFiles = JSON.parse(runtimePack.stdout)[0].files.map(({ path }) => path);
@@ -836,7 +879,7 @@ function stage(mode = "") {
 }
 
 function requireModuleLifetime(mode = "") {
-  const workflow = readFileSync(join(root, ".github", "workflows", "Build.Windows.Job.yml"), "utf8");
+  const workflow = readFileSync(join(root, ".github", "workflows", "Test.Windows.Job.yml"), "utf8");
   const block = workflow.match(
     /      - name: Require NVX module lifetime regression\n[\s\S]*?        run: \|\n((?:          [^\n]*\n)+)/
   );

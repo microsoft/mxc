@@ -141,7 +141,7 @@ public abstract class Containment
         [JsonPropertyName("profileOverride")]
         public string? ProfileOverride { get; set; }
 
-        /// <summary>Allow GUI applications to reach WindowServer and related services.</summary>
+        /// <summary>Allow all Mach lookups and registrations, IOKit user clients, and POSIX shared memory, plus writes to the system temp folders. This includes system services that can make network requests for the sandbox.</summary>
         [JsonPropertyName("guiAccess")]
         public bool GuiAccess { get; set; }
 

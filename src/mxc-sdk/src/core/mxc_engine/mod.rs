@@ -34,6 +34,7 @@ mod dispatch;
 mod error;
 mod experimental;
 mod platform;
+mod policy_preparation;
 mod probe;
 #[cfg(target_os = "windows")]
 mod request_probe;
@@ -47,6 +48,7 @@ pub use error::{Error, ErrorCode};
 #[cfg(all(target_os = "windows", feature = "isolation_session"))]
 pub use platform::isolation_session_available;
 pub use platform::{platform_support, BubblewrapNetworkSupport, PlatformSupport, ProxyEnforcement};
+pub(crate) use policy_preparation::prepare_policy_json;
 pub use probe::{available_backends, to_json_pretty, AvailableBackend, BackendCapability};
 #[cfg(target_os = "windows")]
 pub use request_probe::{probe_execution_request, ProbeFacts, ProbeOutput, UiCapabilitySupport};
@@ -54,8 +56,9 @@ pub use request_probe::{probe_execution_request, ProbeFacts, ProbeOutput, UiCapa
 pub use run::resolve_runner_for_audit;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub use run::{log_policy_hash, resolve_runner, run, ResolvedRunner};
+pub use state_aware::exec_state_aware_buffered_json as exec_state_aware_capture_json;
 pub use state_aware::{
-    exec_state_aware_attached, exec_state_aware_capture_json, exec_state_aware_json,
+    exec_state_aware_attached, exec_state_aware_buffered_json, exec_state_aware_json,
     exec_state_aware_pty_json, exec_typed_state_aware_attached_request,
     exec_typed_state_aware_pty_request, exec_typed_state_aware_request, run_state_aware,
     run_state_aware_json, run_typed_state_aware_request, EngineProvisionMetadata,
@@ -319,27 +322,27 @@ pub fn spawn_one_shot_pty_json(
     })
 }
 
-pub fn spawn_with_inherited_stdio(
+pub fn spawn_with_stdio(
     request: &ExecutionRequest,
+    stdio: crate::mxc_common::sandbox_process::StdioMode,
 ) -> Result<Box<dyn SandboxProcess>, Error> {
     spawn_execution_request_with_logger_and(
         request,
         Logger::new(Mode::Buffer),
-        dispatch::spawn_inherited_stdio_runner,
+        |request, logger| dispatch::spawn_with_stdio_runner(request, logger, stdio),
     )
 }
 
-pub fn spawn_one_shot_inherited_stdio_json(
+pub fn spawn_one_shot_with_stdio_json(
     request_json: &str,
     experimental: bool,
+    stdio: crate::mxc_common::sandbox_process::StdioMode,
 ) -> Result<Box<dyn SandboxProcess>, Error> {
     let mut logger = Logger::new(Mode::Buffer);
     let request = parse_one_shot_json(request_json, experimental, &mut logger)?;
-    spawn_execution_request_with_logger_and(
-        &request,
-        logger,
-        dispatch::spawn_inherited_stdio_runner,
-    )
+    spawn_execution_request_with_logger_and(&request, logger, |request, logger| {
+        dispatch::spawn_with_stdio_runner(request, logger, stdio)
+    })
 }
 
 pub(crate) struct TelemetryRegistration {
@@ -1283,7 +1286,10 @@ mod telemetry_process_tests {
             }),
             ..Default::default()
         };
-        let error = match spawn_with_inherited_stdio(&request) {
+        let error = match spawn_with_stdio(
+            &request,
+            crate::mxc_common::sandbox_process::StdioMode::Inherit,
+        ) {
             Ok(_) => panic!("inherited stdio must reject the vm backend"),
             Err(error) => error,
         };
@@ -1301,7 +1307,12 @@ mod telemetry_process_tests {
         telemetry::consent::set_consent(false, "test").unwrap();
         let json =
             r#"{"version":"1.1.0-alpha","containment":"vm","process":{"commandLine":"exit 0"}}"#;
-        assert!(spawn_one_shot_inherited_stdio_json(json, false).is_err());
+        assert!(spawn_one_shot_with_stdio_json(
+            json,
+            false,
+            crate::mxc_common::sandbox_process::StdioMode::Inherit,
+        )
+        .is_err());
         let expected = usize::from(crate::mxc_telemetry::REQUIRED_COLLECTION_ELIGIBLE);
         assert_eq!(test_sink::take_starts().len(), expected);
         assert_eq!(test_sink::take_executions().len(), expected);
