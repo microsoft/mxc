@@ -336,26 +336,12 @@ jobs:
           LXC_EXEC: ${{ github.workspace }}/src/target/${{ matrix.target }}/release/lxc-exec
         run: bash tests/scripts/run_bwrap_network_proxy_test.sh
 
-      - name: Install LXC
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            lxc lxc-templates iptables debootstrap uidmap bridge-utils busybox-static apparmor dbus-user-session
-
-          # Load the LXC AppArmor profiles before starting containers.
-          sudo apparmor_parser -rT /etc/apparmor.d/lxc-containers
-          sudo systemctl daemon-reload
-          sudo systemctl start lxc-net
-          sudo systemctl is-active --quiet lxc-net
-
-      - name: Prepare root sandbox identities on the disposable CI host
+      - name: Reserve Bubblewrap root IDs on the disposable CI host
         working-directory: ${{ github.workspace }}
         run: |
           python3 scripts/ci/test_bwrap_root_ids.py
           sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" \
-            python3 scripts/ci/bwrap-root-ids.py setup --disposable-ci-host --configure-lxc \
+            python3 scripts/ci/bwrap-root-ids.py setup --disposable-ci-host \
             --backup-directory "$RUNNER_TEMP/mxc-bwrap-root-ids"
 
       - name: Test Bubblewrap workload identities and capabilities
@@ -392,33 +378,7 @@ jobs:
             sudo -n "$payload" --ignored --exact "$test_name"
           done
 
-      - name: Test Rust SDKs
-        working-directory: src
-        shell: bash
-        run: |
-          set -euo pipefail
-          caller_uid="$(id -u)"
-          sudo -n systemctl start "user@$caller_uid.service"
-          export XDG_RUNTIME_DIR="/run/user/$caller_uid"
-          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-          systemd-run --user --scope --quiet -p Delegate=yes \
-            bash ../scripts/ci/run-lxc-user-tests.sh \
-            cargo test --locked --release --target "${{ matrix.target }}" \
-              -p mxc-sdk -p mxc_ffi
-
-      - name: Test Linux platform support
-        working-directory: src
-        shell: bash
-        env:
-          MXC_PLATFORM_SUPPORT_HOST_TESTS: "1"
-        run: |
-          sudo --preserve-env=MXC_PLATFORM_SUPPORT_HOST_TESTS,HOME,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR \
-            env "PATH=$PATH" \
-            cargo test --locked --release --target "${{ matrix.target }}" \
-              -p mxc-sdk -p mxc_ffi \
-              --test platform_support --test platform_support_linux_host
-
-      - name: Restore root sandbox identity configuration
+      - name: Restore Bubblewrap root ID configuration
         if: always()
         working-directory: ${{ github.workspace }}
         run: |
@@ -447,3 +407,83 @@ jobs:
             src/target/${{ matrix.target }}/release/streaming_lxc
           if-no-files-found: error
           retention-days: 1
+
+  test-rust:
+    name: Rust tests (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/src/target
+    defaults:
+      run:
+        working-directory: src
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Surface toolchain file at repo root
+        run: cp rust-toolchain.toml ../rust-toolchain.toml
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          target: ${{ matrix.target }}
+          override: false
+          rustflags: ''
+
+      - name: Point cargo at the MxcDependencies feed
+        uses: ./.github/actions/setup-cargo-feed
+
+      - name: Install Linux sandbox test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libssl-dev pkg-config bubblewrap slirp4netns iproute2 \
+            lxc lxc-templates iptables debootstrap uidmap bridge-utils busybox-static apparmor dbus-user-session
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apparmor_parser -rT /etc/apparmor.d/lxc-containers
+          sudo systemctl daemon-reload
+          sudo systemctl start lxc-net
+          sudo systemctl is-active --quiet lxc-net
+
+      - name: Prepare root sandbox identities on the disposable CI host
+        working-directory: ${{ github.workspace }}
+        run: |
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            python3 scripts/ci/bwrap-root-ids.py setup --disposable-ci-host --configure-lxc \
+            --backup-directory "$RUNNER_TEMP/mxc-bwrap-root-ids"
+
+      - name: Test Rust SDKs
+        env:
+          MXC_PLATFORM_SUPPORT_HOST_TESTS: "1"
+        run: |
+          set -euo pipefail
+          cargo clean
+          caller_uid="$(id -u)"
+          sudo -n systemctl start "user@$caller_uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$caller_uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemd-run --user --scope --quiet -p Delegate=yes \
+            bash ../scripts/ci/run-lxc-user-tests.sh \
+            cargo test --locked --release --target "${{ matrix.target }}" \
+              -p lxc -p mxc-sdk -p mxc_ffi
+
+      - name: Restore root sandbox identity configuration
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            python3 scripts/ci/bwrap-root-ids.py restore --disposable-ci-host \
+            --backup-directory "$RUNNER_TEMP/mxc-bwrap-root-ids"

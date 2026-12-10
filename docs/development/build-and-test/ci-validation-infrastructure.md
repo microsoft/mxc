@@ -209,15 +209,18 @@ uploaded either way — see [Log collection](#log-collection).
 
 ## CI-only Linux platform-support tests
 
-Linux Rust build jobs run the SDK and FFI suites without elevation.
+Linux Rust test jobs run the SDK and FFI suites without elevation, with
+`MXC_PLATFORM_SUPPORT_HOST_TESTS=1` on the normal test command.
 A temporary per-user LXC configuration uses the runner's subordinate UID/GID
 ranges, and the SDK command runs in a delegated user scope.  The original
 configuration and home permissions are restored when the command exits,
 including on failure.
 System-LXC networking fixtures remain in the privileged LXC E2E jobs.
-A separate root-only step runs the platform-support tests, including package
-scenarios that install and remove backend packages and proxy tools.
-The Linux SDK integration jobs also enable those package scenarios.
+The package fixture elevates itself to run scenarios that install and remove
+backend packages and proxy tools.  Test builds remain separate from published
+binary outputs.
+The Node and .NET Linux SDK test jobs also enable those package scenarios
+through their existing test commands.
 
 Do not enable these tests on a development host.
 

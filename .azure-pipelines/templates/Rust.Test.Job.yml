@@ -29,6 +29,8 @@ jobs:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       ${{ if eq(item.os, 'windows') }}:
         CARGO_TARGET_DIR: c:/t/tests
+      ${{ elseif eq(item.os, 'linux') }}:
+        CARGO_TARGET_DIR: $(Build.SourcesDirectory)/src/target
       ${{ else }}:
         CARGO_TARGET_DIR: $(Agent.TempDirectory)/rust-tests
       ${{ if eq(item.os, 'macos') }}:
@@ -64,16 +66,46 @@ jobs:
       - script: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
-        displayName: Install Linux TLS build dependencies
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libssl-dev pkg-config bubblewrap slirp4netns iproute2 \
+            lxc lxc-templates iptables debootstrap uidmap bridge-utils busybox-static apparmor dbus-user-session
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apparmor_parser -rT /etc/apparmor.d/lxc-containers
+          sudo systemctl daemon-reload
+          sudo systemctl start lxc-net
+          sudo systemctl is-active --quiet lxc-net
+        displayName: Install Linux sandbox test dependencies
+      - script: |
+          set -euo pipefail
+          sudo -n env TF_BUILD="$TF_BUILD" \
+            python3 scripts/ci/bwrap-root-ids.py setup --disposable-ci-host --configure-lxc \
+            --backup-directory "$(Agent.TempDirectory)/mxc-bwrap-root-ids"
+        displayName: Prepare root sandbox identities on the disposable CI host
+        workingDirectory: $(Build.SourcesDirectory)
     - template: Rust.Setup.Steps.yml@self
       parameters:
         isOfficialBuild: ${{ parameters.isOfficialBuild }}
         targetTriple: $(targetTriple)
-    # cargo test compiles its own targets; a separate cargo build is redundant.
-    - script: cargo test --locked --release --target $(targetTriple) $(testArgs)
-      displayName: Test native packages
-      workingDirectory: $(workingDirectory)
+    - ${{ if eq(item.os, 'linux') }}:
+      - script: |
+          set -euo pipefail
+          cargo clean
+          caller_uid="$(id -u)"
+          sudo -n systemctl start "user@$caller_uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$caller_uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemd-run --user --scope --quiet -p Delegate=yes \
+            bash ../scripts/ci/run-lxc-user-tests.sh \
+            cargo test --locked --release --target "$(targetTriple)" $(testArgs) \
+              -p lxc -p mxc-sdk -p mxc_ffi
+        displayName: Test native packages
+        workingDirectory: $(Build.SourcesDirectory)/src
+        env:
+          MXC_PLATFORM_SUPPORT_HOST_TESTS: "1"
+    - ${{ else }}:
+      - script: cargo test --locked --release --target $(targetTriple) $(testArgs)
+        displayName: Test native packages
+        workingDirectory: $(workingDirectory)
 
     - ${{ if eq(item.os, 'linux') }}:
       - script: |
@@ -85,6 +117,14 @@ jobs:
           cargo test --locked --release --target $(targetTriple) -p mxc-sdk --test state_aware
         displayName: Test common contracts and state-aware SDK boundaries
         workingDirectory: $(Build.SourcesDirectory)/src
+      - script: |
+          set -euo pipefail
+          sudo -n env TF_BUILD="$TF_BUILD" \
+            python3 scripts/ci/bwrap-root-ids.py restore --disposable-ci-host \
+            --backup-directory "$(Agent.TempDirectory)/mxc-bwrap-root-ids"
+        displayName: Restore root sandbox identity configuration
+        condition: always()
+        workingDirectory: $(Build.SourcesDirectory)
     - ${{ if eq(item.os, 'macos') }}:
       - script: |
           set -euo pipefail
