@@ -9,9 +9,10 @@ namespace Microsoft.Mxc.Sdk;
 
 /// <summary>
 /// Owns a native <c>MxcSandbox*</c>. Releasing it calls <c>mxc_sandbox_free</c>,
-/// which kills the child tree where supported. The <see cref="SafeHandle"/>
-/// finalizer releases the handle even if the caller skips disposal, and the
-/// reference count defers the free until in-flight native calls finish.
+/// which kills the child tree where supported. A <see cref="SafeHandle"/> to a
+/// dropped-without-Dispose process is still reclaimed (and its child killed) by
+/// the finalizer, and so a free can never race an in-flight native call (the
+/// refcount defers the actual free).
 /// </summary>
 internal sealed class MxcSandboxHandle : SafeHandle
 {
