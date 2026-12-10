@@ -85,6 +85,7 @@ fn convert_process_container(value: contract::ProcessContainer) -> wire::Process
         ui,
         filesystem,
         network,
+        services,
     } = value;
     wire::ProcessContainer {
         least_privilege: least_privilege.into_option(),
@@ -101,6 +102,11 @@ fn convert_process_container(value: contract::ProcessContainer) -> wire::Process
             .into_option()
             .map(convert_process_container_filesystem),
         network: network.into_option().map(convert_process_container_network),
+        services: services
+            .into_option()
+            .map(|services| wire::ProcessContainerServices {
+                enumerate_visible: services.enumerate_visible.into_option(),
+            }),
     }
 }
 

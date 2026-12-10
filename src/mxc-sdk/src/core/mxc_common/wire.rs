@@ -146,6 +146,16 @@ pub struct ProcessContainer {
     pub filesystem: Option<ProcessContainerFilesystem>,
     /// ProcessContainer-specific network configuration.
     pub network: Option<ProcessContainerNetwork>,
+    /// Native Windows ProcessContainer service enumeration policy.
+    pub services: Option<ProcessContainerServices>,
+}
+
+/// Native Windows ProcessContainer service enumeration policy.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessContainerServices {
+    /// Whether to enumerate services visible to the sandbox.
+    pub enumerate_visible: Option<bool>,
 }
 
 /// ProcessContainer-specific filesystem configuration.

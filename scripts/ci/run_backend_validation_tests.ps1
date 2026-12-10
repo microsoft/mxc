@@ -263,6 +263,7 @@ function Invoke-ProcessContainerStreamingTests {
             'V1.Dev runJson captures output and exit status',
             'V1.Dev spawnJson supports bidirectional pipes',
             'V1.Dev spawnWithPtyJson supports an interactive terminal',
+            'V1.Dev ProcessContainer services preserve executor-backed PTY enforcement and refusal',
             'V1.Dev prepares filesystem ceilings for caller-accepted strict creation',
             'spawnWithExtendedOptions with inherited stdio uses the calling process stdio',
             'V1.Dev spawnWithExtendedOptionsJson with inherited stdio uses the calling process stdio'

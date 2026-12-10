@@ -635,6 +635,10 @@ export interface ProcessContainer {
    */
   network?: ProcessContainerNetwork;
   /**
+   * Optional service enumeration policy for native Windows ProcessContainer.
+   */
+  services?: ProcessContainerServices;
+  /**
    * Optional ProcessContainer-specific user-interface policy.
    */
   ui?: ProcessContainerUi;
@@ -660,6 +664,16 @@ export interface ProcessContainerNetwork {
    * Optional loopback peer the contained process may reach in addition to the configured runtime proxy. Requires `runtimeConfig.networkProxy`.
    */
   allowedProxyPeer?: string;
+}
+
+/**
+ * Native Windows ProcessContainer service enumeration policy.
+ */
+export interface ProcessContainerServices {
+  /**
+   * Allow enumeration of services visible to the sandbox. Only explicit true adds permission; omitted and false do not.
+   */
+  enumerateVisible?: boolean;
 }
 
 /**

@@ -291,6 +291,35 @@ injection, system parameters, display-settings validation, and desktop control,
 alongside the existing handle and atom isolation cases. Inconclusive host
 operations are reported as skips, not passing policy assertions.
 
+Service-enumeration cases check published-contract preservation and omitted,
+empty, false, and true development policies. PSEC 1.3 hosts must allow listing
+only for explicit true and deny management in every sandbox; older hosts must
+reject any present services section before execution. Request-aware CLI probes
+check each explicit shape's PSEC 1.3 gate, preserve host facts on rejection,
+and launch no workload; they do not prove feature enablement or creation approval.
+
+The published native access probe opens enumeration and management handles
+without changing services. Management denial requires successful unsandboxed
+SCM create and BITS configuration/start/stop access controls under the same
+elevated identity, then `ERROR_ACCESS_DENIED` (5) inside. Missing tools or BITS,
+other errors, and failed controls are not passing denial evidence.
+
+Separate library regressions inject creation failure after accepting a services
+PSEC 1.3 request and require HRESULT propagation without workload or retry.
+They also check unchanged JSON for empty-observation preparation without host
+serviceability, separately from nonempty candidate validation. Scheduled Node
+V1.Dev tests cover executor-backed PTY refusal via output and exit status after
+startup.
+
+Record each real-host build, version-query result, and enforcement result.
+Pre-1.3 hosts cannot establish positive enforcement; delivery requires a
+services-enabled PSEC 1.3 run on an OS-team image. Feature-disabled coverage
+remains unverified until the OS team supplies an image or supported provisioning
+procedure. On that host, `-ServicesFeatureDisabled` requires explicit true to
+fail creation despite advertised 1.3 support; it does not configure the host.
+Neither skips nor injected failures prove OS enforcement. Use `-ServicesOnly`
+for local services-only validation.
+
 `tests/scripts/run_processcontainer_workload_tests.ps1` restores the application
 workloads for manual native-PSEC use only. It is not included in this matrix or
 called by the native policy suite.

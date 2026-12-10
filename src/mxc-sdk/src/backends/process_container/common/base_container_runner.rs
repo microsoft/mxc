@@ -265,6 +265,7 @@ pub(crate) enum BaseContainerRequestDecision {
     PolicyIncompatible,
     DeniedPathsUnsupported,
     EnumeratePathsUnsupported,
+    ServicesPolicyUnsupported,
     NativeCaptureUnavailable,
 }
 
@@ -293,6 +294,8 @@ impl BaseContainerRequestDecision {
                 "Windows ProcessContainer requires native PSEC enumeration-only access support for this request",
             Self::NativeCaptureUnavailable =>
                 "Windows ProcessContainer requires native Learning Mode capture support for this request",
+            Self::ServicesPolicyUnsupported =>
+                "Windows ProcessContainer requires PSEC 1.3 service enumeration support for processContainer.services",
         };
         Some(message.to_owned())
     }
@@ -467,6 +470,9 @@ impl BaseContainerRunner {
             version =
                 version.max(SecurityEnvironmentSupport::FileSystemEnumerate.required_version());
         }
+        if request.policy.services.is_some() {
+            version = version.max(SecurityEnvironmentVersion::V1_3);
+        }
 
         version
     }
@@ -482,7 +488,9 @@ impl BaseContainerRunner {
             // SDK v2: unavailable (backend_unavailable). See docs/development/plans/sdk-v2-error-codes.md.
             return ScriptResponse::rejected(PSEC_BASELINE_UNSUPPORTED_MSG);
         }
-        ScriptResponse::rejected(if !request.policy.enumerate_paths.is_empty() {
+        ScriptResponse::rejected(if request.policy.services.is_some() {
+            "Windows ProcessContainer requires PSEC 1.3 service enumeration support for processContainer.services"
+        } else if !request.policy.enumerate_paths.is_empty() {
             PSEC_ENUMERATE_PATHS_UNSUPPORTED_MSG
         } else {
             "the required Process Security Environment schema version is not supported"
@@ -527,6 +535,14 @@ impl BaseContainerRunner {
         }
         if !request.policy.denied_paths.is_empty() && !Self::supports_native_denied_paths() {
             return BaseContainerRequestDecision::DeniedPathsUnsupported;
+        }
+        if request.policy.services.is_some()
+            && !matches!(
+                secenv::supports_version(SecurityEnvironmentVersion::V1_3),
+                Ok(true)
+            )
+        {
+            return BaseContainerRequestDecision::ServicesPolicyUnsupported;
         }
 
         BaseContainerRequestDecision::Serviceable
@@ -3639,6 +3655,89 @@ mod tests {
             assert_eq!(
                 BaseContainerRunner::choose_min_required_psec_version_for_request(&request),
                 SecurityEnvironmentVersion::V1_0
+            );
+        }
+    }
+
+    #[test]
+    fn services_policy_serializes_as_psec_v1_3_without_named_capability() {
+        for services in [None, Some(None), Some(Some(false)), Some(Some(true))] {
+            let mut request = ExecutionRequest::default();
+            request.policy.services = services.map(|enumerate_visible| {
+                crate::mxc_common::models::ProcessContainerServicesPolicy { enumerate_visible }
+            });
+            request.policy.capabilities = vec!["registryRead".to_string()];
+            let version =
+                BaseContainerRunner::choose_min_required_psec_version_for_request(&request);
+            assert_eq!(
+                version,
+                if services.is_some() {
+                    SecurityEnvironmentVersion::V1_3
+                } else {
+                    SecurityEnvironmentVersion::V1_0
+                },
+            );
+            let bytes = build_psec_v1_security_environment_spec(&request, version, false);
+            let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
+            assert_eq!(
+                spec.services().map(|services| services.enumerate_visible()),
+                services.map(|value| value.unwrap_or(false))
+            );
+            assert_eq!(spec.capabilities(), Some("registryRead"));
+
+            request.policy.enumerate_paths = vec!["C:\\tools".to_string()];
+            let version =
+                BaseContainerRunner::choose_min_required_psec_version_for_request(&request);
+            assert_eq!(
+                version,
+                if services.is_some() {
+                    SecurityEnvironmentVersion::V1_3
+                } else {
+                    SecurityEnvironmentVersion::V1_1
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn services_omission_never_grants_enumeration_on_newer_hosts() {
+        for version in [
+            SecurityEnvironmentVersion::V1_0,
+            SecurityEnvironmentVersion::V1_1,
+            SecurityEnvironmentVersion::V1_3,
+        ] {
+            let bytes = build_psec_v1_security_environment_spec(
+                &ExecutionRequest::default(),
+                version,
+                false,
+            );
+            let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
+            assert!(spec.services().is_none());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "processContainer.services requires PSEC 1.3")]
+    fn services_policy_cannot_be_serialized_under_legacy_psec_version() {
+        let mut request = ExecutionRequest::default();
+        request.policy.services = Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+            enumerate_visible: Some(true),
+        });
+        build_psec_v1_security_environment_spec(&request, SecurityEnvironmentVersion::V1_1, false);
+    }
+
+    #[test]
+    fn services_policy_rejects_unavailable_basecontainer() {
+        let _guard =
+            crate::process_container_common::test_env::CaptureCapabilityGuard::set(false, false);
+        for enumerate_visible in [None, Some(false), Some(true)] {
+            let mut request = ExecutionRequest::default();
+            request.policy.services =
+                Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+                    enumerate_visible,
+                });
+            assert!(
+                !BaseContainerRunner::can_backend_service_request(&request).can_service_request()
             );
         }
     }
