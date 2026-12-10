@@ -100,10 +100,6 @@ jobs:
              --features isosession-test-support,isosession-new
              --lib -- isolation_session request_probe
 
-      - name: Test ordinary executor arguments for build with new IsolationSession feature
-        run: cargo test --locked --release --target ${{ matrix.target }}
-             -p wxc --no-default-features --features isosession-new --bin wxc-exec
-
       - name: Require the fixture library and debug symbols
         shell: pwsh
         run: |

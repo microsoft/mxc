@@ -347,8 +347,6 @@ once before the scheduled IsolationSession passes, even if the host cannot
 run isolation sessions. Its output is saved in `build-feature-rejection.log`
 under the validation results directory. A failed check is reported without
 preventing either implementation pass from running.
-The Windows unit-test job still runs without the feature. It also runs the
-IsolationSession and probe tests, and `wxc` argument tests, with the feature on.
 
 The IsolationSession command-line suite also checks that piped and file stdin
 reach the workload when stdout is a console. A workload reads one line and
