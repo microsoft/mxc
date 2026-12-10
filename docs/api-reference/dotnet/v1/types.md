@@ -377,6 +377,10 @@ public enum ErrorCode
 The result of running a command to completion with `MxcContainer.Run` or
 `MxcLifecycle.RunInContainer`.
 
+When `RunInContainer` reports `TimedOut` in an existing IsolationSession,
+the requested command and its children may still be running after MXC's
+`cmd.exe` wrapper exits.
+
 ```csharp
 public sealed class ExecutionResult
 {

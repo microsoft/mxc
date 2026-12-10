@@ -229,7 +229,7 @@ pub enum WaitResult {
     /// `cmd.exe` wrapper, so the requested command and its children may continue
     /// running.
     ///
-    /// That lifecycle route is reachable through
+    /// To run a command in an existing IsolationSession, use
     /// [`spawn_in_container`](crate::v1::container::spawn_in_container) when the
     /// backend is compiled in via this crate's `isolation_session` feature.
     /// IsolationSession requires no runtime experimental opt-in.
