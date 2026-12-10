@@ -215,19 +215,19 @@ pub enum WaitResult {
     /// The process exited with this code. On Unix a process terminated by a
     /// signal (rather than exiting normally) surfaces as `Exited(-1)`.
     Exited(i32),
-    /// The request's timeout elapsed while the process was running, and
-    /// the process is no longer running.
+    /// The request's timeout elapsed while the process MXC launched was running.
+    /// That process has exited by the time this result is reported.
     ///
-    /// **Deadline spent, and the process is gone.** Whether it was killed or
-    /// exited on its own a moment past the deadline is not distinguished: both
-    /// missed the deadline the caller asked for, and reporting the exit code
-    /// one of them happened to produce would hide that.
+    /// Whether it was killed or exited on its own a moment past the deadline
+    /// is not distinguished: both missed the deadline the caller asked for,
+    /// and reporting the exit code one of them happened to produce would hide that.
     ///
-    /// How far "gone" reaches depends on the backend. A process-spawning
-    /// backend kills the whole tree. A backend whose only primitive is the
-    /// foreground process, such as IsolationSession execution in an existing
-    /// container, confirms that process, and a descendant the workload backgrounded is
-    /// reclaimed when the container is stopped and deprovisioned rather than here.
+    /// How far termination reaches depends on the backend. Backends that spawn
+    /// the command in a Unix process group or Windows job can kill that group
+    /// or job. For create-and-run IsolationSession, MXC attempts to stop the
+    /// session it created; in an existing IsolationSession, MXC targets only its
+    /// `cmd.exe` wrapper, so the requested command and its children may continue
+    /// running.
     ///
     /// That lifecycle route is reachable through
     /// [`spawn_in_container`](crate::v1::container::spawn_in_container) when the
@@ -388,8 +388,8 @@ impl MxcProcess {
     }
 
     /// Kill the child and its process tree where supported. In an existing
-    /// IsolationSession, only MXC's `cmd.exe` wrapper is targeted. The requested
-    /// command and its children may keep running until the session is stopped.
+    /// IsolationSession, `kill()` targets only MXC's `cmd.exe` wrapper.
+    /// The requested command and its children may continue running after the wrapper exits.
     pub fn kill(&mut self) -> std::io::Result<()> {
         self.inner.kill()
     }
@@ -593,8 +593,8 @@ impl MxcPtyProcess {
     }
 
     /// Kill the container process tree where supported. In an existing
-    /// IsolationSession, only MXC's `cmd.exe` wrapper is targeted. The requested
-    /// command and its children may keep running until the session is stopped.
+    /// IsolationSession, the requested command and its children may continue
+    /// running, as with [`MxcProcess::kill`].
     pub fn kill(&self) -> std::io::Result<()> {
         self.lock_process().kill()
     }

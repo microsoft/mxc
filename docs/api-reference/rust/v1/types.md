@@ -343,10 +343,10 @@ impl MxcProcess {
 
 
 `kill()` requests termination of the process and its tree where supported.
-What stops and when depends on the backend. In an existing IsolationSession,
-`kill()` targets only MXC's `cmd.exe` wrapper. The requested command and its
-children may keep running until the session is stopped. For a create-and-run
-IsolationSession, `kill()` also stops the session MXC created for the command.
+In an existing IsolationSession, `kill()` targets only MXC's `cmd.exe` wrapper.
+The requested command and its children may continue running after the wrapper exits.
+For a create-and-run IsolationSession, `kill()` also stops the session MXC created
+for the command.
 `kill_for_timeout()` has the same termination scope.
 
 The detailed wait methods preserve structured backend failures that occur
@@ -360,8 +360,8 @@ replayed on later waits and does not prove that the process exited.
 A live container process attached to a caller-controlled pseudo-terminal.
 
 `kill()` and `kill_for_timeout()` have the same limits as on
-[`MxcProcess`](#mxc_sdkv1mxcprocess): in an existing IsolationSession they
-target only MXC's `cmd.exe` wrapper, so the requested command may keep running.
+[`MxcProcess`](#mxc_sdkv1mxcprocess): in an existing IsolationSession the
+requested command and its children may continue running.
 
 ```rust
 pub struct MxcPtyProcess {

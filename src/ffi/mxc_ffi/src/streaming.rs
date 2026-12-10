@@ -1317,8 +1317,8 @@ pub unsafe extern "C" fn mxc_sandbox_wait_with_error(
 }
 
 /// Kill the child and its whole process tree where supported. In an existing
-/// IsolationSession, only MXC's `cmd.exe` wrapper is targeted. The requested command
-/// and its children may keep running until the session is stopped. Reaping happens
+/// IsolationSession, this targets only MXC's `cmd.exe` wrapper. The requested command
+/// and its children may continue running after the wrapper exits. Reaping happens
 /// in a subsequent [`mxc_sandbox_wait`] / [`mxc_sandbox_try_wait`] or in [`mxc_sandbox_free`].
 ///
 /// # Safety

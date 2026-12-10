@@ -212,10 +212,9 @@ export class MxcProcess {
   }
 
   /**
-   * Kill the child and its process tree where supported. What stops and when
-   * depends on the backend. In an existing IsolationSession, only MXC's `cmd.exe`
-   * wrapper is targeted; the requested command and its children may keep running
-   * until the session is stopped.
+   * Kill the child and its process tree where supported. In an existing
+   * IsolationSession, `kill()` targets only MXC's `cmd.exe` wrapper.
+   * The requested command and its children may continue running after the wrapper exits.
    */
   kill(): void {
     this.throwIfDisposed();

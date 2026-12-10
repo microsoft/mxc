@@ -63,9 +63,9 @@ public interface IMxcProcess : IDisposable
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Kill the child and its process tree where supported. In an existing
-    /// IsolationSession, only MXC's <c>cmd.exe</c> wrapper is targeted. The requested
-    /// command and its children may keep running until the session is stopped.
+    /// Kill the child and its whole process tree where supported. In an existing
+    /// IsolationSession, <see cref="Kill"/> targets only MXC's <c>cmd.exe</c> wrapper.
+    /// The requested command and its children may continue running after the wrapper exits.
     /// </summary>
     void Kill();
 }
@@ -492,9 +492,7 @@ public class MxcProcess : IMxcProcess
     /// This is a status probe only. Call <see cref="Wait"/> or
     /// <see cref="WaitAsync(CancellationToken)"/> after exit to complete
     /// backend cleanup, reclaim descendants where supported, and make any
-    /// output metadata available. For a command launched into an existing
-    /// IsolationSession, waiting does not stop the session. The requested
-    /// command and its children may outlive MXC's <c>cmd.exe</c> wrapper.
+    /// output metadata available. Waiting does not stop an existing IsolationSession.
     /// While a wait is finishing the cleanup of a process it killed
     /// at its timeout, this returns <see langword="false"/> until that cleanup
     /// completes.
@@ -669,7 +667,8 @@ public class MxcProcess : IMxcProcess
             // timeout as a duration from the call
             // (WaitForSingleObject(h, timeout_ms) on Windows, Instant::now() + d
             // on Unix), so it would grant a second full budget, up to 2x the
-            // policy timeout. Request termination before starting the native wait.
+            // policy timeout. Kill first so the native wait can reap the child
+            // without granting it a second timeout period to run.
             if (deadlinePassed)
             {
                 Kill();
@@ -880,11 +879,7 @@ public class MxcProcess : IMxcProcess
         return ms.ToArray();
     }
 
-    /// <summary>
-    /// Kill the child and its whole process tree where supported. In an existing
-    /// IsolationSession, only MXC's <c>cmd.exe</c> wrapper is targeted. The requested
-    /// command and its children may keep running until the session is stopped.
-    /// </summary>
+    /// <inheritdoc cref="IMxcProcess.Kill"/>
     /// <remarks>
     /// Returns at once without killing anything if a wait has already seen the
     /// process exit, or killed it at its timeout, and is finishing its cleanup;
