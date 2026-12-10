@@ -74,4 +74,31 @@ if ($errorEnvelope.code -ne 'backend_error' -or
     throw "Expected a backend_error refusal with rebuild guidance and no Windows call: $($result.Stdout)"
 }
 Write-Host '[PASS] provision reports the missing build feature without a Windows error'
+
+$null = Invoke-GatedCommand -Arguments @('--dry-run', '--config-base64', $encodedRun)
+Write-Host '[PASS] create-and-run dry-run rejects the missing build feature'
+
+$identity = '{"version":1,"agentUserName":"unused-build-gate-account"}'
+$sandboxId = 'iso:' + [Convert]::ToBase64String(
+    [Text.Encoding]::UTF8.GetBytes($identity)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+foreach ($phase in @('provision', 'start', 'exec', 'stop', 'deprovision')) {
+    $arguments = @('--dry-run', '--operation', $phase)
+    if ($phase -eq 'provision') {
+        $encoded = $encodedProvision
+    } else {
+        $arguments += @('--container-id', $sandboxId)
+        $request = @{ version = '1.0.0' }
+        if ($phase -eq 'exec') { $request.process = $run.process }
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(
+            ($request | ConvertTo-Json -Depth 5 -Compress)))
+    }
+    $result = Invoke-GatedCommand -Arguments ($arguments + @('--config-base64', $encoded))
+    $errorEnvelope = ($result.Stdout | ConvertFrom-Json).error
+    if ($errorEnvelope.code -ne 'backend_error' -or
+        $errorEnvelope.operation -or $errorEnvelope.nativeCode -or
+        $errorEnvelope.remediation -notmatch '--features isosession-new') {
+        throw "Expected a dry-run build-feature refusal for ${phase}: $($result.Stdout)"
+    }
+    Write-Host "[PASS] $phase dry-run rejects the missing build feature"
+}
 $global:LASTEXITCODE = 0

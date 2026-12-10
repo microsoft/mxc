@@ -172,6 +172,12 @@ file writes through SDK `run`, `spawn`, and `spawn_with_pty`.
 
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 
+The Azure IsolationSession test bundle uses `enableNewIsoSession` to select
+`isosession-new` for its executor and native test payloads. The setting is enabled
+for `main` and disabled for `feature/isolation-session-internal`. Enable it only
+for source branches that declare `isosession-new`; feature availability is not
+detected automatically. Shipping builds are unchanged.
+
 The standalone bundle builder publishes the .NET tests for `net10.0`.
 The Azure two-branch template evaluates the selected checkout's test project,
 prefers `net10.0`, and falls back to `net8.0` for older branches. It fails if
@@ -341,7 +347,8 @@ The create-and-run workload must also return its expected exit code, 42.
 
 The production executor stays built without `isosession-new`.
 `tests/scripts/test_isolation_session_build_gate.ps1` verifies that it rejects
-new-implementation probing, create-and-run execution, and provisioning with a
+new-implementation probing, create-and-run execution, provisioning, and dry runs
+of create-and-run and all supported lifecycle operations with a
 missing-build-feature error. This check runs in both Windows build jobs and
 once before the scheduled IsolationSession passes, even if the host cannot
 run isolation sessions. Its output is saved in `build-feature-rejection.log`

@@ -51,7 +51,7 @@ each command, including cleanup. `--experimental` alone does not select it.
 The executable must also have been built with the opt-in `isosession-new`
 Cargo feature. A build that includes `isolation_session` but not `isosession-new`
 rejects new-implementation requests with `backend_error` and rebuild guidance
-instead of falling back to legacy, including for `--probe`.
+instead of falling back to legacy, including for `--probe` and `--dry-run`.
 
 From `src`, build an executable with this selection enabled:
 

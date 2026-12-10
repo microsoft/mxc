@@ -17,7 +17,7 @@ use crate::mxc_common::validator::{validate_network_policy_support, NetworkPolic
 use super::manager::{self, log_sandbox_torn_down, TeardownOutcome};
 use super::policy::{reject_unhonorable_environment, validate_provision_policy};
 use super::process_options::build_process_options;
-use super::IsolationSessionRunner;
+use super::{use_new_implementation, IsolationSessionRunner};
 
 /// Refuses the `lifecycle` settings the backend cannot honor.
 ///
@@ -68,6 +68,7 @@ impl ScriptRunner for IsolationSessionRunner {
                 | NetworkPolicySupport::HOST_LOOPBACK,
         )?;
         reject_unhonorable_environment(request).map_err(ScriptResponse::from)?;
+        use_new_implementation(request.use_new_isosession)?;
         Ok(())
     }
 
@@ -310,6 +311,20 @@ mod tests {
         // so it must not be refused — the gate is value-based for this reason.
         let runner = IsolationSessionRunner::new();
         runner.validate_runner(&canonical_request()).unwrap();
+    }
+
+    #[test]
+    fn validate_runner_checks_new_implementation_build_requirement() {
+        let runner = IsolationSessionRunner::new();
+        let mut request = canonical_request();
+        request.use_new_isosession = Some(true);
+        let result = runner.validate_runner(&request);
+        if cfg!(feature = "isosession-new") {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.error_message.contains("--features isosession-new"));
+        }
     }
 
     #[test]
