@@ -62,6 +62,11 @@ fn platform_support_reports_installed_linux_backends() {
                 .is_some_and(|reason| !reason.trim().is_empty()),
             "An unsupported host must explain why: {scenario}: {support:?}"
         );
+    } else {
+        assert!(
+            support.reason.is_none(),
+            "A supported host must not report a failure reason: {scenario}: {support:?}"
+        );
     }
     if scenario == "missing-proxy-tools" {
         assert!(

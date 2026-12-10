@@ -335,8 +335,12 @@ describe('native Linux platform support', () =>
   {
     for (const { report, expected } of [
       {
-        report: { isSupported: true, reason: 'Bubblewrap is unavailable', availableMethods: ['lxc'] },
+        report: { isSupported: true, reason: null, availableMethods: ['lxc'] },
         expected: { isSupported: true, availableMethods: ['lxc'] },
+      },
+      {
+        report: { isSupported: true, reason: null, availableMethods: ['bubblewrap'] },
+        expected: { isSupported: true, availableMethods: ['bubblewrap'] },
       },
       {
         report: { isSupported: false, reason: 'Neither Linux backend is available', availableMethods: [] },

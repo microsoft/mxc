@@ -16,8 +16,11 @@ fn platform_support_reports_host() {
 
     let support = platform_support();
     assert_eq!(support.is_supported, !support.available_methods.is_empty());
-    #[cfg(not(target_os = "linux"))]
-    assert_eq!(support.reason.is_some(), !support.is_supported);
+    assert_eq!(
+        support.reason.is_some(),
+        !support.is_supported,
+        "{support:?}"
+    );
     #[cfg(target_os = "linux")]
     if !support.is_supported {
         assert!(

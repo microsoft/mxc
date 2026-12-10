@@ -412,7 +412,7 @@ export function _probeBubblewrapNetwork(): BubblewrapNetworkSupport {
 
 function computeSupport(windowsProbe: ProbeRunner = probeRunner): { support: PlatformSupport; transientFailure: boolean } {
   const platform = os.platform();
-  const support: PlatformSupport = { isSupported: false, availableMethods: [] };
+  const support: PlatformSupport = { isSupported: false, reason: '', availableMethods: [] };
 
   // Tier and UI fields come only from the Windows probe, so they stay omitted
   // elsewhere.
@@ -437,18 +437,20 @@ function computeSupport(windowsProbe: ProbeRunner = probeRunner): { support: Pla
 
   if (platform === 'linux')
   {
-    const report = JSON.parse(readPlatformSupportJson()) as {
+    const { isSupported, reason, availableMethods } = JSON.parse(readPlatformSupportJson()) as {
       isSupported: boolean;
       reason: string | null;
       availableMethods: ContainmentBackend[];
     };
-    support.isSupported = report.isSupported;
-    support.availableMethods = report.availableMethods;
-    if (!report.isSupported && report.reason !== null)
+    const linuxSupport: PlatformSupport = { isSupported, availableMethods };
+    if (!isSupported && reason !== null)
     {
-      support.reason = report.reason;
+      linuxSupport.reason = reason;
     }
-    return { support, transientFailure: !report.isSupported || Boolean(report.reason) };
+    return {
+      support: linuxSupport,
+      transientFailure: !availableMethods.includes('bubblewrap') || !availableMethods.includes('lxc'),
+    };
   }
 
   if (platform !== 'win32') {

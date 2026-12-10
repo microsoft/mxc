@@ -162,7 +162,7 @@ pub fn platform_support() -> PlatformSupport {
 
         PlatformSupport {
             is_supported,
-            reason: Some(unavalible_reason),
+            reason: (!is_supported).then_some(unavalible_reason),
             available_methods: avalible_methods,
             bubblewrap_network: None,
         }
