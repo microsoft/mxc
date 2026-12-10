@@ -12,7 +12,8 @@ pub struct BwrapContainer {}
 impl BackendContainer for BwrapContainer {
     // Check that everything is installed.
     fn can_be_used_on_host(&self) -> Result<(), String> {
-        println!("Checking bwrap version");
+        let mut logger = Logger::new(Mode::Buffer);
+        logger.log_line("Checking bwrap version");
         let seccomp_and_version = bwrap_version::probe_bwrap();
         if let Err(error) = seccomp_and_version {
             return Err(error.to_string());
@@ -21,14 +22,14 @@ impl BackendContainer for BwrapContainer {
         proxy_network::probe_proxy_enforcement()?;
 
         // set up to launch a simple container.
-        let mut logger = Logger::new(Mode::Buffer);
         let request = serde_json::from_str(
             r#"{
                 "version": "1.0.0",
-                "containerId": "bwrap-hello-world",
+                "containerId": "bwrap-hello-world-test",
                 "containment": "bubblewrap",
                 "process": {
-                    "commandLine": "echo hello world; echo waiting 5 seconds; sleep 5; echo done",
+                    "commandLine": "Inside a bubblewrap container!",
+                    "timeout": 10000,
                     "cwd": "/"
                 }
             }"#,
@@ -41,7 +42,7 @@ impl BackendContainer for BwrapContainer {
         .map_err(|error| error.to_string())?;
 
         let mut runner = BubblewrapScriptRunner::new();
-        let result = runner.spawn(&request, &mut logger, StdioMode::Pty(Default::default()));
+        let result = runner.spawn(&request, &mut logger, StdioMode::Pipes);
         let outcome = MxcProcess::new(result.map_err(|response| response.error_message)?)
             .wait()
             .map_err(|error| error.to_string())?;

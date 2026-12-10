@@ -355,6 +355,8 @@ fn run_bwrap_version_until(
         return Err(probe_timeout(timeout));
     };
 
+    crate::mxc_common::module_lifetime::pin_current_module()
+        .map_err(|detail| probe_internal_error(&detail))?;
     let (sender, receiver) = mpsc::sync_channel(1);
     let worker = thread::Builder::new()
         .name("bwrap-probe".to_string())
