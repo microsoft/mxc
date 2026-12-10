@@ -268,12 +268,8 @@ function Run-IsolationSessionTest {
     try {
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        # --debug flips wxc-exec's Logger into Mode::Console so its output
-        # (including "Isolation Session: agent user = <name>") goes to
-        # stdout. Without --debug, one-shot keeps Logger in Mode::Buffer
-        # and never flushes the buffer, so the agent name is lost and
-        # leaks cannot be correlated to a specific test.
-        $output = & $WxcExec @isoSessionArgs --debug @configArgs 2>&1 | Out-String
+        # Omit --debug so an echoed command can't satisfy a workload output check.
+        $output = & $WxcExec @isoSessionArgs @configArgs 2>&1 | Out-String
         $exitCode = $LASTEXITCODE
         $ErrorActionPreference = $prevPref
     } catch {
@@ -343,15 +339,6 @@ function Run-IsolationSessionTest {
         foreach ($line in $meaningful) {
             Write-Host "    > $($line.TrimEnd())" -ForegroundColor Gray
         }
-    }
-
-    # Log the OS-assigned agent user name from wxc-exec's stderr (relayed
-    # via 2>&1 into $output). The runner prints "Isolation Session: agent
-    # user = <name>" once per provision. Correlates leftover local users
-    # back to specific tests during post-run inspection.
-    $agentMatch = [regex]::Match($output, 'Isolation Session: agent user = (\S+)')
-    if ($agentMatch.Success) {
-        Write-Host "    agent: $($agentMatch.Groups[1].Value)" -ForegroundColor DarkGray
     }
 
     return @{ Name = $ConfigFile; Pass = $pass; Skipped = $false; Reason = $reason }

@@ -69,14 +69,7 @@ function Stop-LoopbackAnchor {
     & $Anchor.Stop
 }
 
-# Command line that fetches the anchor from inside a sandbox.
-#
-# Deliberately a bare curl rather than a `&& echo REACHED || echo BLOCKED`
-# token pair: the one-shot runner invokes wxc-exec with --debug, which echoes
-# the command line, so any verdict token spelled here would appear in the
-# captured output whether or not the probe ran. The anchor's response body
-# cannot be echoed that way, which makes it the only honest oracle -- and
-# curl's non-zero exit on a failed connect covers the negative side.
+# The anchor's response body confirms that the sandbox reached it.
 function Get-LoopbackAnchorCommand {
     param(
         [Parameter(Mandatory)][string]$Url,
