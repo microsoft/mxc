@@ -102,6 +102,13 @@ test("qualified set references resolve against other documents in the catalog", 
   }
 });
 
+test("a document's toolchain must match its file name", () => {
+  assert.deepEqual(checkToolRequirements({ [join("catalog", "sample.json")]: example }), []);
+  const errors = checkToolRequirements({ [join("catalog", "node.json")]: example });
+  assert.equal(errors.length, 1, JSON.stringify(errors));
+  assert.match(errors[0], /toolchain 'sample' must match the file name 'node\.json'/);
+});
+
 test("requirement ids and set names share one namespace", () => {
   const document = structuredClone(example);
   document.requirementSets["sample-cache"] = { requirements: ["sample-cache"] };

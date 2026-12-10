@@ -15,7 +15,7 @@
 "use strict";
 
 const { readdirSync, readFileSync } = require("fs");
-const { join, resolve } = require("path");
+const { basename, join, resolve } = require("path");
 const Ajv = require("ajv");
 
 const root = resolve(__dirname, "..", "..");
@@ -29,7 +29,8 @@ function schemaValidator() {
   return validateSchema;
 }
 
-// `documents` maps a display name (usually the file path) to parsed JSON.
+// `documents` maps a file path, whose base name must be `<toolchain>.json`
+// (or `<toolchain>`), to parsed JSON.
 // Returns a list of error messages; an empty list means the catalog is valid.
 function checkToolRequirements(documents) {
   const errors = [];
@@ -41,6 +42,12 @@ function checkToolRequirements(documents) {
       for (const error of validate.errors) {
         errors.push(`${name}${error.instancePath || ""}: ${error.message}`);
       }
+      continue;
+    }
+    // Qualified references resolve by toolchain, so the file name must agree.
+    const fileToolchain = basename(name).replace(/\.json$/i, "");
+    if (fileToolchain !== document.toolchain) {
+      errors.push(`${name}: toolchain '${document.toolchain}' must match the file name '${fileToolchain}.json'`);
       continue;
     }
     if (byToolchain.has(document.toolchain)) {

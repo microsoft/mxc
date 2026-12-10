@@ -185,7 +185,8 @@ prove that combined policy is usable.
 
 `node scripts/versioning/check-tool-requirements.js <file.json> ...` checks a
 set of documents together, both against the schema and for the rules JSON
-Schema cannot express. Requirement IDs must be unique, and no set may share
+Schema cannot express. Each file must be named `<toolchain>.json`, after its
+`toolchain` value. Requirement IDs must be unique, and no set may share
 a requirement's name. Every `requirements` entry must resolve to exactly one
 local requirement or set. A `toolchain:set-name` entry must name a set in
 another document in that set. Run it on the complete catalog; it does not
