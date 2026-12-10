@@ -268,8 +268,7 @@ function Run-IsolationSessionTest {
     try {
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        # Include wxc-exec diagnostics in the output shown on failure.
-        $output = & $WxcExec @isoSessionArgs --debug @configArgs 2>&1 | Out-String
+        $output = & $WxcExec @isoSessionArgs @configArgs 2>&1 | Out-String
         $exitCode = $LASTEXITCODE
         $ErrorActionPreference = $prevPref
     } catch {
