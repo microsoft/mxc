@@ -543,7 +543,11 @@ function Invoke-IsolationSessionSuites {
                 -RequiredTests @('dev_json_one_shot_pty_supports_interactive_input',
                     'dev_json_lifecycle_preserves_execution_and_caller_ownership',
                     'relayed_pipe_and_file_stdin_reach_eof_with_redirected_stdout',
-                    'a_workload_reading_stdin_to_eof_terminates_when_the_writer_drops')
+                    'a_workload_reading_stdin_to_eof_terminates_when_the_writer_drops',
+                    'typed_pty_in_an_existing_container_behaves_as_a_terminal',
+                    'typed_one_shot_pty_supports_interactive_input',
+                    'typed_one_shot_pty_reports_a_timeout',
+                    'typed_one_shot_pty_killed_for_timeout_reports_a_timeout')
         }
         'Rust SDK helpers' = {
             Get-LibtestFailure (Invoke-LoggedNative -FilePath $helperTests -ArgumentList '--test-threads=1' -LogName 'isolation-session-rust-helpers.log')
