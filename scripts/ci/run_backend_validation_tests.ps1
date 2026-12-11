@@ -536,7 +536,11 @@ function Invoke-IsolationSessionSuites {
         'Node' = {
             Invoke-NodeIntegrationSuite -Bundle $bundle -Name 'isolation-session' -TestFile 'isolation-session-state-aware.test.js' `
                 -RequiredTests @('V1.Dev preserves lifecycle responses, captured exec, pipes, PTY, and caller ownership',
-                    'V1.Dev captured timeout returns partial output despite descendant-held pipes')
+                    'V1.Dev captured timeout returns partial output despite descendant-held pipes',
+                    'spawnInContainerWithPty behaves as a terminal',
+                    'spawnWithPty supports interactive input',
+                    'spawnWithPty reports a timeout',
+                    'V1.Dev spawnWithPtyJson supports interactive input')
         }
         'Rust' = {
             Get-LibtestFailure -Run (Invoke-LoggedNative -FilePath $inProcTests -ArgumentList @('--test-threads=1', '--show-output') -LogName 'isolation-session-rust.log') `

@@ -535,8 +535,8 @@ cases that use private mounts, run as PID 1 of their own PID namespace, so any
 process they leave behind ends with them.
 
 ProcessContainer's required V1.Dev cases cover capture and bidirectional
-pipes in Rust, .NET, and Node, plus Node's executor-backed PTY. Rust and .NET
-direct PTY cases run in IsolationSession. Node's `dev.test.js` also runs
+pipes in Rust, .NET, and Node, plus Node's executor-backed PTY. Rust, .NET, and
+Node direct PTY cases run in IsolationSession. Node's `dev.test.js` also runs
 against Bubblewrap and Seatbelt in Linux and macOS PR integration jobs.
 
 Inherited-stdio cases run the SDK in a child process and check that the
@@ -548,7 +548,10 @@ case in their streaming suites and the Node case in `dev.test.js`.
 IsolationSession and WSLC require V1.Dev lifecycle, captured/piped exec,
 validation, and cleanup cases. IsolationSession also covers existing-container
 PTYs; its Rust and Node cases check partial capture on timeout with
-descendant-held pipes. WSLC also requires its stdin cases in Rust, .NET, and
+descendant-held pipes. Its typed PTY cases in Rust, .NET, and Node check that
+a shell in an existing container behaves as a terminal, and that a
+create-and-run PTY takes input and reports its exit code and timeout.
+WSLC also requires its stdin cases in Rust, .NET, and
 Node: spawn gives the command a writable stdin pipe, and run gives it
 end-of-file, for new and existing containers. Bundle discovery and runtime
 result gates require the named scenarios to pass. A skipped Node suite lists no
