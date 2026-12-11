@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text;
 using Microsoft.Mxc.Sdk;
@@ -287,6 +288,99 @@ public class MxcLifecycleE2ETests
             var result = proc.Wait();
 
             Assert.True(result.TimedOut);
+        }
+    }
+
+    /// <summary>
+    /// A terminal in an existing container passes typed input, sizes, output,
+    /// Ctrl+C, non-ASCII text, colour and the exit code.
+    /// </summary>
+    [Fact]
+    public async Task SpawnInContainerWithPty_BehavesAsATerminal()
+    {
+        IsolationSessionHost.Require();
+
+        var started = ProvisionAndStart();
+        using (started.Teardown)
+        {
+            using var terminal = MxcLifecycle.SpawnInContainerWithPty(
+                started.Id,
+                new ExecutionRequest(PtyShell.Command),
+                new SpawnInContainerWithPtyOptions { Size = new MxcPtySize(30, 90) });
+            var shell = new PtyShell(terminal);
+
+            shell.AssertTypedInputArrives();
+            Assert.False(
+                terminal.TryGetExitCode(out _),
+                "the output must arrive while the shell waits for input");
+
+            var printed = shell.Run(PtyShell.ConsoleSize);
+            Assert.True(
+                PtyShell.ContainsWord(printed, "MXC_30x90"),
+                $"the console did not have the spawn size: {printed}");
+
+            terminal.Resize(new MxcPtySize(40, 120));
+            // Ask until the new size shows, rather than assuming the resize
+            // lands before the next command runs.
+            var resizing = Stopwatch.StartNew();
+            while (true)
+            {
+                printed = shell.Run(PtyShell.ConsoleSize);
+                if (PtyShell.ContainsWord(printed, "MXC_40x120"))
+                {
+                    break;
+                }
+                Assert.True(
+                    resizing.Elapsed < PtyShell.Bound,
+                    $"the resize did not reach the shell: {printed}");
+            }
+
+            Assert.Contains("MXC_stderr", shell.Run("echo %MXC_MARK%_stderr 1>&2"));
+
+            // The shell reports the code points it received, and prints text
+            // built from code points, so a conversion and its inverse cannot
+            // hide each other.
+            shell.Type("set MXC_TEXT=été Ω ж\r");
+            printed = shell.Run(
+                "powershell -NoProfile -Command "
+                + "\"Write-Host ('MXC_' + (([int[]][char[]]$env:MXC_TEXT) -join '_'))\"");
+            Assert.True(
+                PtyShell.ContainsWord(printed, "MXC_233_116_233_32_937_32_1078"),
+                $"non-ASCII input did not reach the shell intact: {printed}");
+            Assert.Contains(
+                "MXC_été Ω ж",
+                shell.Run(
+                    "powershell -NoProfile -Command \"Write-Host ('MXC_' + [char]0xE9 + 't' + "
+                    + "[char]0xE9 + ' ' + [char]0x3A9 + ' ' + [char]0x436)\""));
+
+            shell.Run(
+                "powershell -NoProfile -Command "
+                + "\"Write-Host ($env:MXC_MARK + '_colour') -ForegroundColor Red\"");
+            var foreground = PtyShell.ForegroundAt(shell.Received, "MXC_colour");
+            // -ForegroundColor Red asks for bright red, colour 9. How the
+            // console sends brightness is not under test, so red, colour 1,
+            // also passes.
+            Assert.True(
+                foreground is 1 or 9,
+                $"the colour did not reach the PTY: {foreground?.ToString() ?? "null"}");
+
+            shell.Type("echo %MXC_MARK%_ping& ping -t 127.0.0.1\r");
+            shell.WaitFor("ping's output", output =>
+            {
+                var text = PtyShell.StripEscapes(output);
+                var ping = text.IndexOf("MXC_ping", StringComparison.Ordinal);
+                return ping >= 0 && text.IndexOf("127.0.0.1", ping, StringComparison.Ordinal) >= 0
+                    ? text
+                    : null;
+            });
+            shell.Type("\u0003");
+            // ping -t runs until it is interrupted, so the shell running the
+            // next command shows that Ctrl+C stopped ping and not the shell.
+            shell.Run("echo %MXC_MARK%_continued");
+
+            var result = await shell.ExitAsync(23);
+            Assert.False(result.TimedOut);
+            Assert.Equal(23, result.ExitCode);
         }
     }
 

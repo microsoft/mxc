@@ -555,7 +555,10 @@ function Invoke-IsolationSessionSuites {
         'C#' = {
             Invoke-XunitClasses -Bundle $bundle -Name 'isolation-session' -Classes 'MxcContainerIsolationSessionE2ETests', 'MxcLifecycleE2ETests' `
                 -RequiredMethods @('DevJson_PtySupportsInteractiveInputAndExitStatus',
-                    'DevJson_LifecyclePreservesResponsesExecutionAndCallerOwnership')
+                    'DevJson_LifecyclePreservesResponsesExecutionAndCallerOwnership',
+                    'SpawnInContainerWithPty_BehavesAsATerminal',
+                    'SpawnWithPty_SupportsInteractiveInput',
+                    'SpawnWithPty_ReportsATimeout')
         }
         'apartment probe' = {
             $modes = [ordered]@{
