@@ -15,6 +15,8 @@ pub mod base_container_runner;
 #[cfg(target_os = "windows")]
 pub mod capture_output;
 #[cfg(target_os = "windows")]
+pub mod config_generation;
+#[cfg(target_os = "windows")]
 mod environment;
 #[cfg(target_os = "windows")]
 pub mod job_object;

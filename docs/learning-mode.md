@@ -129,6 +129,115 @@ stays enforced:
    is supplied through config and takes effect directly, allowing and recording
    every access check.
 
+### Generate and test a Windows ProcessContainer policy
+
+`wxc-exec --generate-config` builds a candidate from denial evidence, then runs
+the workload **under enforcement**. Use trusted, repeatable workloads and
+disposable inputs/outputs. Generation never resets your fixtures or overwrites
+the baseline. Choose `--proposal-only` if executing the workload again would have
+side effects you don't want.
+
+| Evidence | Default | With `--proposal-only` |
+| --- | --- | --- |
+| Saved `denials.json` | No permissive run; test the candidate under enforcement. | No workload execution. |
+| `--audit` | One **permissive** run, then test under enforcement if capture succeeds and the workload exits 0. | One permissive run only. |
+
+During permissive capture, denied accesses may be allowed. The denials and trace
+are kept in the audit directory reported on stderr. A nonzero live capture exit
+is preserved; it isn't a reason to grant access. Standalone `--audit` still
+requires a config and produces its usual compatibility artifacts.
+
+```text
+wxc-exec --generate-config denials.json --config baseline.json
+wxc-exec --generate-config denials.json --config baseline.json --max-retries 5
+wxc-exec --generate-config denials.json --proposal-only -- OrderSummary.exe
+wxc-exec --generate-config --audit --config baseline.json --check .\Check-Report.ps1
+wxc-exec --generate-config --audit -- OrderSummary.exe
+```
+
+The prototype accepts Windows ProcessContainer create-and-run requests in the
+`1.0.0` contract. With no baseline, supply workload arguments after `--`. The
+generated baseline has no explicit content or capability grants, denies network
+access, and sets `ui.disable: false` for Win32k startup compatibility. A supplied
+baseline retains its own command and UI settings; invalid input is not replaced
+with defaults. A permissive capture request is not an enforced baseline.
+Only the temporary audit request is permissive. Enforcement attempts use native
+deny-and-record; the generator's capture settings are not added to the candidate.
+
+**Optional functional check.** Without `--check`, success means only that the
+enforced workload exited 0. With `--check`, MXC additionally runs the named
+`.ps1` file after each successful enforced workload; the script must also exit 0.
+It runs in **Windows PowerShell on the host as the invoking user**, using the
+CLI's working directory, `-NoProfile -NonInteractive -File`, and the host's
+execution policy. Supply only a trusted script and keep its directory and
+dependencies outside workload-writable locations. No script is inferred from
+evidence or output. `--check` cannot be combined with `--proposal-only`.
+
+The check gets this attempt's output file paths in `MXC_WORKLOAD_STDOUT` and
+`MXC_WORKLOAD_STDERR`. Treat their contents as data, not commands. For example:
+
+```powershell
+# Check-Report.ps1: verify what this run printed, not a stale report from capture.
+$total = [IO.File]::ReadAllText($env:MXC_WORKLOAD_STDOUT).Trim()
+if ($total -ne 'Total: $45') { Write-Output "Unexpected total: $total"; exit 1 }
+exit 0
+```
+
+For file-based checks, arrange for fresh outputs on each attempt. A check that
+only tests whether `report.txt` exists can pass on a report left by the audit.
+Likewise, to test registry access, have the **workload** perform the lookup and
+check its result; a successful host lookup says nothing about sandbox access.
+
+**Retry budget.** By default MXC tests the initial candidate and allows **3
+enforced retries** (4 enforced runs total). Set `--max-retries N` to a
+nonnegative integer to change that ceiling. `--max-retries 0` still tests the
+candidate once; `--proposal-only` skips enforcement entirely and cannot be
+combined with an explicit retry limit. The permissive `--audit` capture never
+consumes a retry.
+
+**When verification fails.** Each retry tests one change on top of the candidate
+that just ran. MXC considers a previously withheld resource only if the failed
+attempt records matching access by the workload process, and the failure names
+that resource. For example, the workload can report an access-denied error with
+the full path on stderr. A workload or failed check can also report a line such
+as `Required read: HKCU:\Environment` or `Required write: C:\work\out.txt`.
+A check should report that only when it has identified a missing *workload*
+operation, not when the checker itself fails to open a file. An exit code, an
+old denial, or `report.txt already exists` is not enough.
+
+An exact-file trial still has to satisfy the filesystem rules below. A registry
+read has no per-key grant: MXC asks before trying the broad `registryRead`
+capability and never approves it from redirected input. If fixing one read
+exposes a different withheld resource, MXC can test that next change even if
+the exit code is the same. It stops on success, a failure that still names a
+previously tried access, no single supported next change, denied approval, or
+an exhausted budget. All trial grants are provisional: if verification never
+passes, the report returns the original candidate without **any** of them.
+
+**Output and exit status.** Stdout is one JSON report: `candidate`,
+`baselineSource`, the initial `observations`, and `verification`. Only `passed`
+means the candidate met the stated `criterion`; `notRun`, `failed`, and `error`
+are distinct. `verification.maxRetries` gives the budget when verification ran.
+`verification.attempts` records completed attempts, workload and
+check exit codes (`null` if no check ran), any trial, the denials path, and the
+directory containing `stdout.log`, `stderr.log`, and, when run, `check.log`.
+Each attempt has its own output directory under the user's temp directory.
+Workload output above 8 MiB per stream is a verification error, not a pass on
+partial output. A completed failure returns the workload or check's nonzero
+exit code. Review retained artifacts locally; they can contain sensitive data.
+
+Generation proposes exact reads or writes for verified existing local files.
+It inspects metadata on the generating host, not file contents. Use the same
+fixture paths and host as the capture; this is not a portable reconstruction of
+filesystem state. Missing files, directory creation, ambiguous paths, registry
+observations and writes under the Windows directory are not turned into grants.
+It does not infer a directory grant from the number of siblings. Truncated
+actionable captures are rejected. Even an untruncated `denials.json` is not a
+list of every operation the workload performed. The observed PIDs are reported,
+not used to distinguish required workload access from helper-process activity.
+Review the candidate before adoption: passing one workload or test does not
+establish that every observed access is necessary.
+
 ## Relationship to denial capture
 
 Injecting these capabilities makes the OS *emit* learning-mode events. The

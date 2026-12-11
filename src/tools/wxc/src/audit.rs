@@ -9,8 +9,10 @@ mod config_inputs;
 
 use std::path::{Path, PathBuf};
 
+use mxc_sdk::learning_mode_core::DenialsDocument;
 use mxc_sdk::mxc_common::models::{
-    CaptureDenialsConfig, CaptureDenialsMode, ExecutionRequest, ScriptResponse,
+    CaptureDenialsConfig, CaptureDenialsMode, ExecutionRequest, SandboxOutputMetadata,
+    ScriptResponse,
 };
 
 #[derive(Debug)]
@@ -22,8 +24,10 @@ pub struct AuditContext {
 pub fn prepare_request(
     request: &mut ExecutionRequest,
     config_path: Option<PathBuf>,
-) -> Result<AuditContext, String> {
-    prepare_request_in(request, config_path, compatibility::default_log_dir())
+) -> Result<(AuditContext, bool), String> {
+    let context = prepare_request_in(request, config_path, compatibility::default_log_dir())?;
+    let injected = super::apply_permissive_learning_mode(&mut request.policy.capabilities);
+    Ok((context, injected))
 }
 
 fn prepare_request_in(
@@ -50,10 +54,30 @@ pub fn finalize(
     exe_dir: &Path,
     verbose: bool,
 ) -> Result<Vec<String>, String> {
-    let metadata = response
-        .output_metadata
-        .as_mut()
-        .ok_or_else(|| "captureDenials returned no output metadata".to_string())?;
+    let (document, cleanup_warnings) =
+        finish_capture(response.output_metadata.as_deref_mut(), context)?;
+    compatibility::postprocess_denials(
+        &document,
+        &compatibility::PostProcessOptions {
+            log_dir: context.log_dir.clone(),
+            config_path: context.config_path.clone(),
+            trace_path: context.log_dir.join("trace.etl"),
+            denials_path: context.log_dir.join("denials.json"),
+            verbose,
+        },
+        exe_dir,
+    )
+    .map_err(|error| format!("failed to generate audit compatibility artifacts: {error:#}"))?;
+
+    Ok(cleanup_warnings)
+}
+
+pub(super) fn finish_capture(
+    metadata: Option<&mut SandboxOutputMetadata>,
+    context: &AuditContext,
+) -> Result<(DenialsDocument, Vec<String>), String> {
+    let metadata =
+        metadata.ok_or_else(|| "captureDenials returned no output metadata".to_string())?;
     if let Some(error) = metadata.capture_denials_error.as_ref() {
         return Err(format!(
             "captureDenials finalization failed: {}; retained ETL: {}",
@@ -149,23 +173,10 @@ pub fn finalize(
     )?;
     remove_empty_managed_directory(source_etl.parent(), &context.log_dir)?;
 
-    compatibility::postprocess_denials(
-        &document,
-        &compatibility::PostProcessOptions {
-            log_dir: context.log_dir.clone(),
-            config_path: context.config_path.clone(),
-            trace_path: final_etl.clone(),
-            denials_path: final_denials.clone(),
-            verbose,
-        },
-        exe_dir,
-    )
-    .map_err(|error| format!("failed to generate audit compatibility artifacts: {error:#}"))?;
-
-    Ok(cleanup_warnings)
+    Ok((document, cleanup_warnings))
 }
 
-fn validate_metadata(
+pub(super) fn validate_metadata(
     capture: &mxc_sdk::mxc_common::models::CaptureDenialsOutput,
     document: &mxc_sdk::learning_mode_core::DenialsDocument,
 ) -> Result<(), String> {

@@ -4,6 +4,8 @@
 #[cfg(target_os = "windows")]
 mod audit;
 #[cfg(target_os = "windows")]
+mod generate_config;
+#[cfg(target_os = "windows")]
 use std::fmt::Write;
 use std::process;
 #[cfg(target_os = "windows")]
@@ -215,6 +217,37 @@ struct Cli {
     #[cfg(target_os = "windows")]
     #[arg(long)]
     audit_verbose: bool,
+
+    /// Generate and test an enforced policy from saved denials or one permissive --audit run.
+    /// Supply --config BASELINE or workload argv after --.
+    #[cfg(target_os = "windows")]
+    #[arg(long, value_name = "DENIALS_JSON", num_args = 0..=1, conflicts_with_all = [
+        "config_path", "config_base64", "debug", "experimental", "dry_run", "log_file",
+        "operation", "setup_hyperlight", "setup_wslc", "probe", "telemetry_consent",
+        "force_reclaim", "audit_verbose"
+    ])]
+    generate_config: Option<Option<String>>,
+
+    /// Generate a proposal without enforcement reruns. With --audit, capture still runs once.
+    #[cfg(target_os = "windows")]
+    #[arg(long, requires = "generate_config", conflicts_with = "check")]
+    proposal_only: bool,
+
+    /// Run this trusted PowerShell script on the host after each successful enforced workload.
+    #[cfg(target_os = "windows")]
+    #[arg(long, value_name = "SCRIPT.ps1", requires = "generate_config")]
+    check: Option<String>,
+
+    /// Maximum enforced retries after the initial test. Set to 0 to test once without refining.
+    #[cfg(target_os = "windows")]
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 3,
+        requires = "generate_config",
+        conflicts_with = "proposal_only"
+    )]
+    max_retries: u32,
 
     /// Command to run inside the container, overriding `process.commandLine`
     /// from the policy. The command must follow a `--` separator so normal
@@ -956,6 +989,22 @@ fn install_executor_ctrl_handler() -> windows::core::Result<()> {
 fn main() {
     let cli = parse_cli().normalize_named_config_command();
 
+    #[cfg(target_os = "windows")]
+    if let Some(path) = &cli.generate_config {
+        match generate_config::run(
+            path.as_deref(),
+            cli.audit,
+            cli.config.as_deref(),
+            &cli.command,
+            cli.proposal_only,
+            cli.check.as_deref(),
+            cli.max_retries,
+        ) {
+            Ok(code) => process::exit(code),
+            Err(error) => emit_mxc_error_exit(&error),
+        }
+    }
+
     if let Some(action) = cli.telemetry_consent {
         let outcome = telemetry::consent_cli::handle_consent_command(
             action,
@@ -1346,8 +1395,8 @@ fn main() {
             );
             emit_mxc_error_exit(&MxcError::policy_validation(message));
         }
-        let injected = apply_permissive_learning_mode(&mut request.policy.capabilities);
-        let context = match audit::prepare_request(&mut request, config_file_path(&cli)) {
+        let (context, injected) = match audit::prepare_request(&mut request, config_file_path(&cli))
+        {
             Ok(context) => context,
             Err(message) => {
                 telemetry::emit_early_exit_with_kind(

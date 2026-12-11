@@ -838,6 +838,11 @@ the checked filesystem write/read smoke. Network cases verify omitted and explic
 deny, allow with either ingress default, and successful proxy access paired with
 denied direct access to other IPv4/IPv6 loopback endpoints. It retains stdout,
 stderr, request JSON, and diagnostic logs under the job's temporary directory.
+On native-capture hosts the policy suite checks live and saved-evidence config
+generation with supplied and generated baselines, proposal-only execution counts,
+enforced reruns with an optional host PowerShell check, and sequential exact-file
+refinements under default, zero, and overridden retry budgets. Completed chains
+are kept only on success; a fixture error must not widen the candidate.
 `run_processcontainer_policy_tests.ps1` also runs allowed and forbidden filesystem
 operations, canonical/extended/available-8.3 aliases, unsupported-policy rejection
 before workload execution, Win32k on/off controls, bidirectional atom isolation

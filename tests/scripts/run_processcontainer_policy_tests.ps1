@@ -797,6 +797,8 @@ foreach ($atomCase in @(
 $realLocalAppData = $env:LOCALAPPDATA
 $env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path $ScratchRoot 'localappdata') -Force).FullName
 if ($facts.nativeCaptureAvailable) {
+    & (Join-Path $PSScriptRoot 'test_processcontainer_config_generation.ps1') `
+        -WxcExec $WxcExec -WorkDirectory (Join-Path $ScratchRoot 'config-generation')
     $capture = New-PolicyRequest -Mode 'denial'
     $capture.processContainer.captureDenials = @{ outputPath = (Join-Path $ScratchRoot 'capture.json') }
     $captureCase = if ($accessOnlyFallback) { 'native-denial-capture-access-only-fallback' } else { 'native-denial-capture' }
@@ -807,6 +809,12 @@ if ($facts.nativeCaptureAvailable) {
     $document = Get-Content -LiteralPath $documents[0].FullName -Raw | ConvertFrom-Json
     if (-not @($document.denials | Where-Object resource -Like '*unlisted*').Count) {
         throw 'Native capture did not record the denied workload access.'
+    }
+    $generated = & $WxcExec --generate-config $documents[0].FullName --proposal-only -- unused-fixture-command.exe
+    if ($LASTEXITCODE -ne 0) { throw 'Could not generate a proposal from the native capture.' }
+    $proposal = $generated -join "`n" | ConvertFrom-Json
+    if (-not @($proposal.candidate.filesystem.readonlyPaths | Where-Object { $_ -like '*\unlisted\seed.txt' }).Count) {
+        throw 'Expected a read-only proposal for the exact denied fixture file.'
     }
     $pointer = @($captureResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |
         ForEach-Object { $_ | ConvertFrom-Json })
