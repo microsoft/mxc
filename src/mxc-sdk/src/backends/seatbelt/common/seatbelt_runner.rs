@@ -1096,6 +1096,22 @@ pub(crate) fn apply_profile_before_exec(
     let (reader, writer) = UnixStream::pair()?;
     writer.set_nonblocking(true)?;
     reader.set_nonblocking(true)?;
+    // A reader dropped too early then fails the write with EPIPE instead of
+    // killing the child with SIGPIPE, which `spawn` would report as success.
+    let no_sigpipe: libc::c_int = 1;
+    // SAFETY: `writer` is an open socket and the option value is a c_int.
+    if unsafe {
+        libc::setsockopt(
+            writer.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            std::ptr::from_ref(&no_sigpipe).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
     let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
     // SAFETY: The closure runs after fork(), before exec(). It only makes
     // async-signal-safe fd calls and sandbox_init with a pre-allocated
@@ -1105,17 +1121,36 @@ pub(crate) fn apply_profile_before_exec(
     unsafe {
         command.pre_exec(move || {
             // sandbox_init also prints its failure to stderr, so point stderr
-            // elsewhere while it runs.
-            let stderr = libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3);
-            if stderr < 0 || libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) < 0 {
+            // elsewhere while it runs, then restore fd 2 exactly as it was:
+            // closed, or open with its original close-on-exec flag.
+            let stderr_flags = libc::fcntl(libc::STDERR_FILENO, libc::F_GETFD);
+            let saved_stderr = if stderr_flags < 0 {
+                None
+            } else {
+                let fd = libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Some(fd)
+            };
+            if libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             let mut errorbuf: *mut libc::c_char = std::ptr::null_mut();
             let rc = sandbox_init(profile_cstr.as_ptr(), 0, &mut errorbuf);
-            if libc::dup2(stderr, libc::STDERR_FILENO) < 0 {
-                return Err(std::io::Error::last_os_error());
+            match saved_stderr {
+                None => {
+                    libc::close(libc::STDERR_FILENO);
+                }
+                Some(fd) => {
+                    if libc::dup2(fd, libc::STDERR_FILENO) < 0
+                        || libc::fcntl(libc::STDERR_FILENO, libc::F_SETFD, stderr_flags) < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::close(fd);
+                }
             }
-            libc::close(stderr);
             if rc != 0 {
                 if !errorbuf.is_null() {
                     let bytes = CStr::from_ptr(errorbuf).to_bytes();
@@ -1138,7 +1173,7 @@ pub(crate) struct SandboxInitError(UnixStream);
 impl SandboxInitError {
     /// The reported reason, if any. Read it after `spawn` fails: by then the
     /// child has exited, so everything it wrote is available.
-    fn reason(&self) -> Option<String> {
+    pub(crate) fn reason(&self) -> Option<String> {
         let mut bytes = Vec::new();
         let _ = (&self.0).read_to_end(&mut bytes);
         let reason = String::from_utf8_lossy(&bytes).trim().to_string();
@@ -2376,5 +2411,24 @@ os.close(fd)
             .expect_err("a later wait must not report success");
         assert_eq!(first.to_string(), second.to_string());
         assert!(process.output_metadata().is_none());
+    }
+
+    #[test]
+    fn rejected_profile_fails_spawn_even_if_its_reason_is_unread() {
+        let profile = CString::new("(version 1)(not-a-rule)").unwrap();
+        for keep_reason in [true, false] {
+            let mut command = Command::new("/usr/bin/true");
+            let sandbox_init_error =
+                apply_profile_before_exec(&mut command, profile.clone()).expect("apply profile");
+            let sandbox_init_error = keep_reason.then_some(sandbox_init_error);
+            let error = command
+                .spawn()
+                .map(|mut child| child.wait())
+                .expect_err("spawn must fail when sandbox_init rejects the profile");
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
+            if let Some(sandbox_init_error) = sandbox_init_error {
+                assert!(sandbox_init_error.reason().is_some());
+            }
+        }
     }
 }

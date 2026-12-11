@@ -30,6 +30,45 @@ fn seatbelt_inherited_stdio_uses_caller_stdio() {
     );
 }
 
+/// A library host can close stderr after startup. The workload must then see
+/// fd 2 closed (a write fails with EBADF), not an internal MXC descriptor
+/// that kills it with SIGPIPE.
+#[test]
+fn seatbelt_inherited_stdio_keeps_a_closed_stderr_closed() {
+    const HOST_ENV: &str = "MXC_CLOSED_STDERR_HOST";
+    if std::env::var_os(HOST_ENV).is_some() {
+        // SAFETY: closes this test host's own stderr; nothing else uses it.
+        unsafe { libc::close(libc::STDERR_FILENO) };
+        let mut options = mxc_sdk::v1::SpawnExtendedOptions::default();
+        options.stdio = mxc_sdk::v1::SpawnStdio::Inherit;
+        let mut process = mxc_sdk::v1::spawn_with_extended_options(
+            seatbelt_request("(echo x >&2); echo \"rc=$?\"", 30_000),
+            options,
+        )
+        .expect("spawn with inherited stdio");
+        assert_eq!(process.wait().expect("wait"), WaitResult::Exited(0));
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "seatbelt_inherited_stdio_keeps_a_closed_stderr_closed",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(HOST_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run closed-stderr host");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "host failed: {stdout}");
+    assert!(
+        stdout.split_whitespace().any(|word| word == "rc=1"),
+        "the workload's stderr write should fail with EBADF (rc=1), not SIGPIPE (rc=141):\n{stdout}"
+    );
+}
+
 /// A Seatbelt streaming request (`/tmp` read-write) with the given command and
 /// timeout (ms; `0` == run until exit, required for interactive/long cases).
 #[cfg(target_os = "macos")]

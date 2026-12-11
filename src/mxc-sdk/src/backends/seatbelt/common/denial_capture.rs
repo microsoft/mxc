@@ -346,11 +346,12 @@ fn emit_marker(tag: &str, marker: CaptureMarker, deadline: Instant) -> Result<()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    apply_profile_before_exec(&mut command, profile)
+    let sandbox_init_error = apply_profile_before_exec(&mut command, profile)
         .map_err(|e| format!("captureDenials could not run its log marker probe: {e}"))?;
-    let mut probe = command
-        .spawn()
-        .map_err(|e| format!("captureDenials could not run its log marker probe: {e}"))?;
+    let mut probe = command.spawn().map_err(|e| {
+        let reason = sandbox_init_error.reason().unwrap_or_else(|| e.to_string());
+        format!("captureDenials could not run its log marker probe: {reason}")
+    })?;
     loop {
         match probe.try_wait() {
             Ok(Some(_)) => return Ok(()),
@@ -649,7 +650,8 @@ mod tests {
             .arg("/private/etc/hosts")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        apply_profile_before_exec(&mut command, CString::new(profile).unwrap()).unwrap();
+        let _sandbox_init_error =
+            apply_profile_before_exec(&mut command, CString::new(profile).unwrap()).unwrap();
         assert!(!command.status().unwrap().success());
 
         let collected = collector.finish().unwrap();

@@ -242,13 +242,90 @@ else
 fi
 rm -f "$REPORT" "${REPORT%.json}.verbose.json"
 
+# Stops mxc-exec-mac with SIGTERM before it starts the workload. "pending"
+# starts it with SIGTERM already pending but blocked, so the signal arrives as
+# soon as mxc-exec-mac can handle it. "helper" sends SIGTERM once mxc-exec-mac
+# has started its first helper process (the --audit log collector).
+cat >"$TESTDIR/stop_before_launch.py" <<'EOF'
+import os, signal, subprocess, sys, time
+
+when, output = sys.argv[1], open(sys.argv[2], "wb")
+
+def block_pending_sigterm():
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    os.kill(os.getpid(), signal.SIGTERM)
+
+p = subprocess.Popen(sys.argv[3:], stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                     start_new_session=True,
+                     preexec_fn=block_pending_sigterm if when == "pending" else None)
+if when == "helper":
+    helper = None
+    deadline = time.monotonic() + 10
+    while helper is None and p.poll() is None and time.monotonic() < deadline:
+        pids = subprocess.run(["/usr/bin/pgrep", "-P", str(p.pid)],
+                              capture_output=True, text=True).stdout.split()
+        helper = int(pids[0]) if pids else None
+    print(f"HELPER={helper or 'none'}")
+    if helper:
+        os.kill(p.pid, signal.SIGTERM)
+try:
+    print(f"MXC_EXIT={p.wait(15)}")
+except subprocess.TimeoutExpired:
+    print("MXC_EXIT=still-running")
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+EOF
+
+# Runs stop_before_launch.py and checks that mxc-exec-mac exited with 143 and
+# the workload never started. Sets OUT to the driver's and mxc-exec-mac's output.
+expect_stopped_before_launch() {
+    local name="$1" when="$2" tag="$3" config
+    shift 3
+    config="$(render seatbelt_stop_signals_timeout.json TESTDIR "$TESTDIR" NODE "$NODE" NODE_ROOT "$NODE_ROOT" TAG "$tag")"
+    [ -f "$config" ] || fail "config was not rendered: $config"
+    OUT="$("$PYTHON" "$TESTDIR/stop_before_launch.py" "$when" "$TESTDIR/stop-$tag.log" "$MXC_EXEC_MAC" "$@" "$config" 2>&1)
+$(cat "$TESTDIR/stop-$tag.log" 2>/dev/null)"
+    if grep -qx "MXC_EXIT=143" <<<"$OUT"; then
+        pass "[lifetime] $name: mxc-exec-mac exited with code 143"
+    else
+        fail_soft "[lifetime] $name: mxc-exec-mac did not exit with code 143" "$OUT"
+    fi
+    # The workload creates $tag.<name> files as it starts its processes.
+    if compgen -G "$TESTDIR/$tag.*" >/dev/null; then
+        LEAKED="$LEAKED $(sed -En 's/^(MAIN|BACKGROUND|PGROUP|ORPHAN|DESCENDANT|GRANDCHILD)=([0-9]+)$/\2/p' <<<"$OUT" | tr '\n' ' ')"
+        fail_soft "[lifetime] $name: the workload started" "$(ls "$TESTDIR/$tag".*)"
+    else
+        pass "[lifetime] $name: the workload never started"
+    fi
+}
+
+expect_stopped_before_launch "SIGTERM pending at startup" pending pending
+
+expect_stopped_before_launch "SIGTERM during --audit setup" helper audit-setup --audit
+HELPER="$(sed -n 's/^HELPER=\([0-9][0-9]*\)$/\1/p' <<<"$OUT")"
+if [ -z "$HELPER" ]; then
+    fail_soft "[lifetime] SIGTERM during --audit setup: no helper process appeared" "$OUT"
+else
+    for _ in $(seq 1 100); do
+        pgrep -g "$HELPER" >/dev/null || break
+        sleep 0.05
+    done
+    if pgrep -g "$HELPER" >/dev/null; then
+        LEAKED="$LEAKED $(pgrep -g "$HELPER" | tr '\n' ' ')"
+        fail_soft "[lifetime] SIGTERM during --audit setup: the log collector outlived the run" \
+            "$(ps -o pid=,command= -p "$(pgrep -g "$HELPER" | paste -sd, -)")"
+    else
+        pass "[lifetime] SIGTERM during --audit setup: the log collector was stopped"
+    fi
+fi
+
 # A sandbox cannot be applied inside another, so the launch fails before exec.
 # With stderr full and unread, the failed child must not be left blocked
 # writing there, and its reason must still reach the error mxc-exec-mac reports.
 STUCK_CONFIG="$(render seatbelt_stop_signals.json TESTDIR "$TESTDIR" NODE "$NODE" NODE_ROOT "$NODE_ROOT" TAG stuck)"
 [ -f "$STUCK_CONFIG" ] || fail "config was not rendered: $STUCK_CONFIG"
 OUT="$("$PYTHON" - "$MXC_EXEC_MAC" "$STUCK_CONFIG" <<'EOF'
-import fcntl, os, subprocess, sys, time
+import fcntl, os, select, signal, subprocess, sys, time
 r, w = os.pipe()
 flags = fcntl.fcntl(w, fcntl.F_GETFL)
 fcntl.fcntl(w, fcntl.F_SETFL, flags | os.O_NONBLOCK)
@@ -259,22 +336,29 @@ except BlockingIOError:
     pass
 fcntl.fcntl(w, fcntl.F_SETFL, flags)
 p = subprocess.Popen(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)"] + sys.argv[1:],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=w)
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=w,
+                     start_new_session=True)
 os.close(w)
 time.sleep(1.5)
 children = subprocess.run(["/usr/bin/pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout.split()
 print(f"CHILDREN={','.join(children) or 'none'}")
 stderr = b""
-while True:
+deadline = time.monotonic() + 15
+while select.select([r], [], [], max(0, deadline - time.monotonic()))[0]:
     chunk = os.read(r, 65536)
     if not chunk:
         break
     stderr += chunk
 try:
-    print(f"MXC_EXIT={p.wait(15)}")
+    print(f"MXC_EXIT={p.wait(max(0, deadline - time.monotonic()))}")
 except subprocess.TimeoutExpired:
     print("MXC_EXIT=still-running")
-    p.kill()
+    for pid in children:
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except OSError:
+            pass
+    os.killpg(p.pid, signal.SIGKILL)
     p.wait()
 print(stderr.lstrip(b"x").decode(errors="replace"))
 EOF
