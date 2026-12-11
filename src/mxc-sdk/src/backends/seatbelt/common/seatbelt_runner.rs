@@ -52,7 +52,9 @@ use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 #[cfg(test)]
 use crate::seatbelt_common::default_env::DEFAULT_SANDBOX_PATH;
 use crate::seatbelt_common::default_env::{env_pairs, resolved_env};
-use crate::seatbelt_common::denial_capture::{CollectedEvents, DenialCollector, MAX_TRACE_BYTES};
+use crate::seatbelt_common::denial_capture::{
+    time_since, CollectedEvents, DenialCollector, MAX_TRACE_BYTES,
+};
 #[cfg(test)]
 use crate::seatbelt_common::profile_builder::build_profile_with_proxy;
 use crate::seatbelt_common::profile_builder::{build_profile_with_terminals, ProfileError};
@@ -661,7 +663,15 @@ impl SeatbeltSandboxProcess {
         trace_path: Option<&Path>,
         exit_code: Option<i32>,
     ) -> std::io::Result<()> {
-        if !collected.drained() {
+        if let Some(since) = collected.kernel_log_quarantined {
+            self.capture_warnings.push(format!(
+                "macOS stopped saving kernel logs {} ago after a burst of logging triggered quarantine. \
+                 The denials report now contains the denials captured live from the macOS \
+                 log buffer. The buffer can drop denials under heavy load, so the denials report may be \
+                 incomplete. To restore saving, restart the Mac or run 'sudo killall logd'",
+                time_since(since)
+            ));
+        } else if !collected.drained() {
             self.capture_warnings.push(format!(
                 "Seatbelt captureDenials could not confirm that all sandbox log events were \
                  received; the denials report {} may be incomplete",
@@ -2308,11 +2318,18 @@ os.close(fd)
 
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("captureDenials"), "{error}");
-        let warnings = process.warnings();
+        // A host whose kernel log saving stopped adds an incomplete-report warning.
+        let failures = |process: &SeatbeltSandboxProcess| -> Vec<String> {
+            let warnings = process.warnings().into_iter();
+            warnings
+                .filter(|warning| warning.contains("failed"))
+                .collect()
+        };
+        let warnings = failures(&process);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("failed after the run timed out"));
         process.wait().unwrap_err();
-        assert_eq!(process.warnings().len(), 1, "later waits don't repeat it");
+        assert_eq!(failures(&process).len(), 1, "later waits don't repeat it");
     }
 
     #[test]

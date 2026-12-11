@@ -493,17 +493,19 @@ adds a warning; the report and verbose file are not affected.
   marked truncated. macOS limits each report to about 1 KB. The access is
   still blocked in `block` mode and allowed in `allow` mode.
 
-- MXC reads the reports with `log show` after the workload exits. This adds about a second to each run. Before the
-  workload starts, a short `log stream` confirms that reports are being
-  logged. macOS sometimes takes much longer to make the newest reports
-  available, so MXC keeps retrying for up to 60 seconds. `mxc-exec-mac`
-  prints a note on stderr when it starts collecting, and another if
-  collection takes over 5 seconds. If a single `log show` call takes over 20
-  seconds, or the output still doesn't cover the whole run after 60 seconds,
-  the report is marked truncated and the verbose file sets
-  `processedEventsTruncated` to `true`. If `log show` fails, the capture
-  fails. Accounts that can't run `log stream` or `log show` haven't been
-  tested.
+- MXC reads the reports with `log show` after the workload exits. This adds
+  about a second to each run. A `log stream` runs alongside the workload to
+  confirm that reports are being logged. macOS sometimes takes much longer to
+  make the newest reports available, so MXC keeps retrying for up to 60
+  seconds. After
+  60 seconds, the report is marked truncated.
+
+- Logging very large bursts of
+  denials, such as hundreds of thousands in a minute, can cause macOS to quarantine the kernel logs. When this
+  happens, MXC reads denials from the live `log stream` instead, marks the
+  report truncated, and prints a warning. The live log can drop denials when
+  many processes are denied at once, so the report may be incomplete. To
+  restore saving, restart the Mac or run `sudo killall logd`.
 
 ## Process environment
 

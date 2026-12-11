@@ -49,15 +49,78 @@ done
 chmod -R a+rX "$TESTDIR"
 SECRET="$TESTDIR/ungranted/secret.txt"
 
-# Report path from the pointer line mxc-exec-mac prints on stderr.
+# After a burst of logging, logd can stop saving the kernel's log messages
+# (including every Seatbelt report) until logd restarts. Prints the Unix time
+# of the newest such quarantine since logd started, or nothing. Exits 2 if
+# this can't be checked. The statistics files' format is undocumented.
+kernel_log_quarantine() {
+    /usr/bin/python3 - <<'EOF'
+import json, subprocess, sys, time
+try:
+    pid = subprocess.check_output(["pgrep", "-U", "root", "-x", "logd"], text=True).split()[0]
+    started = subprocess.check_output(["ps", "-o", "lstart=", "-p", pid], text=True).strip()
+    started = time.mktime(time.strptime(started, "%a %b %d %H:%M:%S %Y"))
+    times = []
+    for n in (1, 0):
+        with open(f"/private/var/db/diagnostics/logdata.statistics.{n}.jsonl", errors="replace") as f:
+            for line in f:
+                if '"logd quarantine"' not in line:
+                    continue
+                record = json.loads(line)
+                if record.get("client") == "/kernel" and record.get("unixTime", 0) >= started:
+                    times.append(record["unixTime"])
+except Exception as e:
+    print(e, file=sys.stderr)
+    sys.exit(2)
+if times:
+    print(max(times))
+EOF
+}
+
+QUARANTINED_SINCE="$(kernel_log_quarantine)"
+case $? in
+0)
+    if [ -n "$QUARANTINED_SINCE" ]; then
+        echo "NOTE: macOS stopped saving kernel log messages at $(date -r "$QUARANTINED_SINCE")." \
+            "Reports are expected to come from the live log and be marked possibly incomplete." \
+            "Run 'sudo killall logd' to restore saving."
+    else
+        echo "NOTE: macOS is saving kernel log messages normally."
+    fi
+    ;;
+*) echo "NOTE: could not check whether macOS is saving kernel log messages." ;;
+esac
+
+# Report path from the pointer line mxc-exec-mac prints on stderr. LIVE_LOG is
+# 1 when MXC read the run's denials from the live log, which the test confirms
+# against its own quarantine check.
 REPORT=""
 POINTER=""
+LIVE_LOG=0
 read_pointer() {
-    local label="$1"
+    local label="$1" now
     POINTER="$(grep -m1 '^{"type":"captureDenials"' <<<"$OUT")" ||
         fail "$label (no captureDenials pointer line)" "$OUT"
     REPORT="$(pointer_field outputPath)" || fail "$label (unreadable pointer line)" "$OUT"
     [ -f "$REPORT" ] || fail "$label (report $REPORT was not written)" "$OUT"
+
+    LIVE_LOG=0
+    grep -q 'read denials from the live macOS log' <<<"$OUT" && LIVE_LOG=1
+    now="$(kernel_log_quarantine 2>/dev/null)"
+    if [ -n "$QUARANTINED_SINCE" ]; then
+        [ "$LIVE_LOG" = 1 ] ||
+            fail "$label (macOS stopped saving kernel log messages, but MXC didn't read the live log)" "$OUT"
+    elif [ -z "$now" ]; then
+        [ "$LIVE_LOG" = 0 ] ||
+            fail "$label (MXC read the live log, but macOS is saving kernel log messages)" "$OUT"
+    fi
+    # A quarantine that started during this run may begin after MXC already
+    # read the whole run from the saved log, so either result is valid.
+    QUARANTINED_SINCE="$now"
+    if [ "$LIVE_LOG" = 1 ]; then
+        [ "$(pointer_field deniedResourcesTruncated)" = True ] ||
+            fail "$label (a report read from the live log is not marked truncated)" "$OUT"
+    fi
     pass "$label"
 }
 
@@ -96,14 +159,11 @@ open_gate() {
     for name in "$@"; do touch "$TESTDIR/gate/$name"; done
 }
 
-# Wait until background run MXC's sentinel workload NAME is running, and
-# check that MXC's `log stream` readiness check has stopped by then.
+# Wait until background run MXC's sentinel workload NAME is running.
 wait_for_workload() {
     local label="$1" mxc="$2" name="$3" output="$4"
     for _ in $(seq 1 150); do
         if pgrep -P "$mxc" -f "ungranted/$name" >/dev/null; then
-            ! pgrep -P "$mxc" -f '/usr/bin/log stream' >/dev/null ||
-                fail "$label (log stream is still running)" "$(cat "$output")"
             pass "$label"
             return
         fi
@@ -348,18 +408,24 @@ chmod -R a+rX "$TESTDIR/ungranted"
 run_config "$(render seatbelt_capture_denials_repeats.json LONGDIR "$LONGDIR" OUTPUT "$TESTDIR/out/repeats.json")"
 expect_ok "a run with heavy repeated denials completes" "CAPTURE_REPEAT_LOOP_DONE"
 read_pointer "a run with heavy repeated denials writes a report"
-[ "$(pointer_field deniedResourcesTruncated)" = False ] ||
-    fail "repeated denials marked the report truncated" "$POINTER"
-pass "repeated denials don't mark the report truncated"
-expect_listed "a repeated denial is listed" file "$LONGDIR/f9" read
-expect_listed "a denial after heavy repeats is still listed" file "$LONGDIR/late" read
-/usr/bin/python3 - "${REPORT%.json}.verbose.json" <<'EOF' || fail "repeated denials were not all counted" "$(head -c 2000 "${REPORT%.json}.verbose.json")"
+# The live log can drop denials under heavy load, so a report read from it
+# is only checked for being marked possibly incomplete.
+if [ "$LIVE_LOG" = 1 ]; then
+    pass "a heavy repeated-denial report read from the live log is marked possibly incomplete"
+else
+    [ "$(pointer_field deniedResourcesTruncated)" = False ] ||
+        fail "repeated denials marked the report truncated" "$POINTER"
+    pass "repeated denials don't mark the report truncated"
+    expect_listed "a repeated denial is listed" file "$LONGDIR/f9" read
+    expect_listed "a denial after heavy repeats is still listed" file "$LONGDIR/late" read
+    /usr/bin/python3 - "${REPORT%.json}.verbose.json" <<'EOF' || fail "repeated denials were not all counted" "$(head -c 2000 "${REPORT%.json}.verbose.json")"
 import json, sys
 summary = json.load(open(sys.argv[1]))["summary"]
 assert not summary["processedEventsTruncated"], summary
 assert summary["totalOccurrences"] > 10000, summary
 EOF
-pass "repeated denials are counted past the 10,000-denial limit"
+    pass "repeated denials are counted past the 10,000-denial limit"
+fi
 rm -f "$REPORT" "${REPORT%.json}.verbose.json"
 
 # --- different-denial limit ---------------------------------------------------
@@ -378,16 +444,20 @@ run_config "$(render seatbelt_capture_denials_unique_limit.json \
     MANYDIR "$MANYDIR" COUNT 15000 OUTPUT "$TESTDIR/out/limit.json")"
 expect_ok "a run past the different-denial limit completes" "CAPTURE_UNIQUE_LOOP_DONE"
 read_pointer "a run past the different-denial limit writes a report"
-[ "$(pointer_field deniedResourcesTruncated)" = True ] ||
-    fail "a report at the different-denial limit is not marked truncated" "$POINTER"
-pass "a report at the different-denial limit is marked truncated"
-/usr/bin/python3 - "$REPORT" "${REPORT%.json}.verbose.json" <<'EOF' || fail "the different-denial limit was not applied" "$POINTER"
+if [ "$LIVE_LOG" = 1 ]; then
+    pass "a different-denial-limit report read from the live log is marked possibly incomplete"
+else
+    [ "$(pointer_field deniedResourcesTruncated)" = True ] ||
+        fail "a report at the different-denial limit is not marked truncated" "$POINTER"
+    pass "a report at the different-denial limit is marked truncated"
+    /usr/bin/python3 - "$REPORT" "${REPORT%.json}.verbose.json" <<'EOF' || fail "the different-denial limit was not applied" "$POINTER"
 import json, sys
 report, verbose = (json.load(open(path)) for path in sys.argv[1:])
 assert len(report["denials"]) == 10000, len(report["denials"])
 assert verbose["summary"]["actionableLimitReached"], verbose["summary"]
 EOF
-pass "the report stops at 10,000 different denials"
+    pass "the report stops at 10,000 different denials"
+fi
 rm -rf "$MANYDIR" "$REPORT" "${REPORT%.json}.verbose.json"
 
 # --- overlapping runs with the same outputPath ---------------------------------
