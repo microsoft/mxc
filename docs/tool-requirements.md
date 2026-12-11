@@ -48,7 +48,7 @@ and `[ T ]` means a list. Unknown fields are rejected.
 ## Toolchain file (`<toolchain>.json`)
 
 ```yaml
-$schema: schema-location
+$schema: schema-location           # path or URL ending in tool-requirements.schema.0.5.0-alpha.json
 schemaVersion: 0                  # (required) schema major version, not the MXC version
 mxcSchemaVersion: "1.0.0"         # (required) MXC config schema for policy fragments
 toolchain: identifier             # (required) matches the file name
@@ -97,7 +97,7 @@ defining toolchain and requirement ID; order doesn't change the result.
 tool: identifier                  # (required) e.g. npx
 id: text                          # (required) <toolchain>.<tool>, e.g. node.npx
 executables: [ name ]             # (required) e.g. [mvn, mvnw]; each name selects one tool
-version: semver                   # (required) bump when effective requirements change
+version: semver                   # (required) SemVer 2.0; bump when effective requirements change
 toolVersions: range               # npm semver range, e.g. ">=1.21 <2"; absent: all versions
 description: text
 projectMarkers: [ filename-pattern ]  # e.g. [package.json] or ["*.csproj"]
@@ -131,7 +131,7 @@ command line.
 intent: identifier                # (required) e.g. fetch
 id: text                          # (required) <toolchain>.<tool>.<intent>,
                                   # or <toolchain>.<intent> for every tool
-tool: identifier                  # absent: every tool in the toolchain
+tool: identifier                  # absent: every tool in the toolchain; present: a tool policy in this file
 version: semver                   # (required)
 description: text
 requirements: [ requirement-id | set-name | "toolchain:set-name" ]
@@ -197,7 +197,7 @@ description: text                 # the need itself; required for credentials an
 rationale: text                   # why it is needed
 kind: credentials | hint          # absent: a permission requirement with a policy
 platforms: [ windows | linux | macos ]  # absent: all three
-onlyWhen: network-denied          # apply only when the composed policy denies the network
+onlyWhen: network-denied          # apply only when the composed policy denies the network; no policy.network
 policy:                           # (required without kind) MXC policy fragment
   filesystem:
     readonlyPaths: [ path-expression ]
@@ -206,14 +206,14 @@ policy:                           # (required without kind) MXC policy fragment
     env: [ "NAME=value" ]         # value may use ${parameters}; never overwrites a set variable
   network: MXC network policy     # egress and ingress, from mxcSchemaVersion
 file: true                        # the paths are single files
-replaces: requirement-id          # cache redirect: that requirement's writable paths become read-only
+replaces: requirement-id          # cache redirect: a local requirement with readwritePaths, which become read-only
 unlessSet: [ parameter-name | "${VARIABLE}" ]  # skip the redirect if the user chose a location
 ```
 
 | Requirement field | MXC equivalent |
 |---|---|
 | `policy.filesystem.readonlyPaths` / `readwritePaths` | `filesystem.readonlyPaths` / `readwritePaths` |
-| `policy.process.env` | `process.env`, layered over the launch environment |
+| `policy.process.env` | `process.env`; see **Environment** below |
 | `policy.network` | `network` egress and ingress policy |
 | `parameters`, `${name}` | None; the client resolves them before building the MXC request |
 | `kind`, `platforms`, `onlyWhen`, `file`, `replaces`, `unlessSet` | None |
@@ -222,6 +222,15 @@ The `policy` fragment is a subset of MXC policy, not a complete one: MXC's
 `process` also requires a `commandLine`, which the client supplies with the
 rest of the request. Credentials and hints need a nonempty description, can't
 carry `policy`, `file`, `replaces`, or `unlessSet`, and grant nothing.
+
+**Environment.** In an MXC request, a supplied `process.env` replaces the
+backend's default environment unless `process.inheritDefaultEnv` is `true`.
+The client adds requirement variables to the environment it intends to launch
+with, then either sets `inheritDefaultEnv: true` or supplies that complete
+environment. Some backends require `inheritDefaultEnv`; see the
+[containment policy](containment-policy/1.0.0/policy.md). A requirement whose
+`process.env` value uses `${LOCALAPPDATA}` or `${APPDATA}` must be limited to
+`platforms: [windows]`, as for paths.
 
 **Missing paths.** Missing read-only paths are skipped. Before granting a
 missing writable path, the client creates a folder, or with `file: true` an
@@ -439,8 +448,10 @@ Schema can't express. Each file must be named `<toolchain>.json`, after its
 `toolchain` value. Requirement IDs must be unique, and no set may share a
 requirement's name. Every `requirements` entry must resolve to exactly one
 local requirement or set, and a `toolchain:set-name` entry must name a set in
-another document in that set. Run it on the complete catalog; it doesn't
-check reachability or parameter use.
+another document in that set. A `replaces` value must name a local requirement
+with `readwritePaths`, and an intent's `tool` must name a tool policy in the
+same file. Run it on the complete catalog; it doesn't check reachability or
+parameter use.
 
 Before executing, a client must:
 
@@ -464,10 +475,10 @@ implementation or real tool behavior.
 ## Versioning and maintenance
 
 The schema version is independent of MXC config versions. `schemaVersion: 0`
-identifies the major line, and `$schema` selects the exact schema. Breaking
-pre-1.0 revisions advance the minor alpha version. Development artifacts live
-in `schemas/dev/`; publication on freeze belongs in `schemas/stable/`. No
-stable tool-requirements schema is published yet.
+identifies the major line, and `$schema`, when present, must name the exact
+schema file. Breaking pre-1.0 revisions advance the minor alpha version.
+Development artifacts live in `schemas/dev/`; publication on freeze belongs in
+`schemas/stable/`. No stable tool-requirements schema is published yet.
 
 `schemas/schema-version.json`, the Rust contract registry, and
 `mxc_schema_gen` apply only to MXC config. Don't register this schema there or

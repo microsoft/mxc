@@ -78,6 +78,23 @@ function checkToolRequirements(documents) {
       }
     }
 
+    for (const requirement of document.requirements) {
+      if (requirement.replaces === undefined) continue;
+      const target = document.requirements.find((candidate) => candidate.id === requirement.replaces);
+      if (!target) {
+        errors.push(`${name}: requirement '${requirement.id}' replaces unknown requirement '${requirement.replaces}'`);
+      } else if (!target.policy?.filesystem?.readwritePaths?.length) {
+        errors.push(`${name}: requirement '${requirement.id}' replaces '${requirement.replaces}', which has no readwritePaths to downgrade`);
+      }
+    }
+
+    const tools = new Set((document.tools ?? []).map((tool) => tool.tool));
+    for (const intent of document.intents ?? []) {
+      if (intent.tool !== undefined && !tools.has(intent.tool)) {
+        errors.push(`${name}: intent '${intent.id}' names tool '${intent.tool}', which no tool policy in this toolchain defines`);
+      }
+    }
+
     for (const collection of ["tools", "intents"]) {
       for (const policy of document[collection] ?? []) {
         for (const reference of policy.requirements ?? []) {

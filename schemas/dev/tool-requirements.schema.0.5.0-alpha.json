@@ -31,7 +31,7 @@
     "Version": {
       "description": "Semantic version; bump when effective requirements change.",
       "type": "string",
-      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$"
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
     },
     "VersionRange": {
       "description": "Semver range of tool versions a policy applies to, in npm range syntax (\">=1.21 <2\", \"^8.0.0\"). Absent means every version. Two policies for the same tool must not have overlapping ranges.",
@@ -323,7 +323,7 @@
           "$ref": "#/definitions/Platforms"
         },
         "onlyWhen": {
-          "description": "Apply only when the condition is true, such as a denied network for offline flags.",
+          "description": "Apply only when the condition is true, such as a denied network for offline flags. A conditional requirement can't carry network policy, because the condition is evaluated against the composed network policy.",
           "type": "string",
           "enum": [
             "network-denied"
@@ -441,6 +441,28 @@
           }
         },
         {
+          "description": "onlyWhen depends on the composed network policy, so the requirement can't change it.",
+          "if": {
+            "required": [
+              "onlyWhen"
+            ]
+          },
+          "then": {
+            "not": {
+              "properties": {
+                "policy": {
+                  "required": [
+                    "network"
+                  ]
+                }
+              },
+              "required": [
+                "policy"
+              ]
+            }
+          }
+        },
+        {
           "description": "file describes filesystem paths.",
           "if": {
             "required": [
@@ -515,6 +537,32 @@
                 "required": [
                   "policy"
                 ]
+              },
+              {
+                "properties": {
+                  "policy": {
+                    "properties": {
+                      "process": {
+                        "properties": {
+                          "env": {
+                            "contains": {
+                              "pattern": "\\$\\{(LOCALAPPDATA|APPDATA)\\}"
+                            }
+                          }
+                        },
+                        "required": [
+                          "env"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "process"
+                    ]
+                  }
+                },
+                "required": [
+                  "policy"
+                ]
               }
             ]
           },
@@ -578,7 +626,8 @@
           "description": "Executable names (path-stripped, lowercased, without .exe/.cmd/.bat/.ps1) that select this tool's policy.",
           "type": "array",
           "items": {
-            "$ref": "#/definitions/NonEmptyString"
+            "type": "string",
+            "pattern": "^(?!.*\\.(exe|cmd|bat|ps1)$)[a-z0-9][a-z0-9._+-]*$"
           },
           "minItems": 1,
           "uniqueItems": true
@@ -661,7 +710,9 @@
       "additionalProperties": false,
       "properties": {
         "$schema": {
-          "type": "string"
+          "description": "Path or URL of this exact schema file.",
+          "type": "string",
+          "pattern": "(^|/)tool-requirements\\.schema\\.0\\.5\\.0-alpha\\.json$"
         },
         "schemaVersion": {
           "$ref": "#/definitions/SchemaVersion"

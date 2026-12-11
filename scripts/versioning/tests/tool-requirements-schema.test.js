@@ -153,6 +153,86 @@ test("unresolved local references and set members are rejected", () => {
   assert.ok(errors.some((error) => /set 'settings' lists unknown requirement 'no-such-requirement'/.test(error)));
 });
 
+test("replaces must name a local read-write requirement and intent tools must exist", () => {
+  const redirect = {
+    id: "sample-cache-redirect",
+    policy: { process: { env: ["SAMPLE_CACHE=${HOST_CACHE}/sample"] } },
+  };
+  const valid = structuredClone(example);
+  valid.requirements.push({ ...redirect, replaces: "sample-cache" });
+  assert.deepEqual(checkToolRequirements({ sample: valid }), []);
+
+  for (const [replaces, expected] of [
+    ["no-such-cache", /replaces unknown requirement 'no-such-cache'/],
+    ["sample-settings", /replaces 'sample-settings', which has no readwritePaths/],
+  ]) {
+    const document = structuredClone(example);
+    document.requirements.push({ ...redirect, replaces });
+    const errors = checkToolRequirements({ sample: document });
+    assert.equal(errors.length, 1, JSON.stringify(errors));
+    assert.match(errors[0], expected);
+  }
+
+  const intent = structuredClone(example);
+  intent.intents[0].tool = "sample-missing";
+  const errors = checkToolRequirements({ sample: intent });
+  assert.equal(errors.length, 1, JSON.stringify(errors));
+  assert.match(errors[0], /names tool 'sample-missing', which no tool policy/);
+});
+
+test("versions follow SemVer 2.0", () => {
+  for (const [version, valid] of [
+    ["1.2.3", true], ["0.1.0-alpha.1", true], ["1.0.0+build.5", true], ["1.0.0-rc.1+sha.abc", true],
+    ["0.1.0-01", false], ["0.1.0-alpha..1", false], ["1.0", false], ["01.0.0", false],
+  ]) {
+    const document = structuredClone(example);
+    document.tools[0].version = version;
+    assert.equal(validate(document), valid, version);
+  }
+});
+
+test("conditional requirements can't change network policy", () => {
+  const document = structuredClone(example);
+  const offline = { id: "sample-offline", onlyWhen: "network-denied", policy: { process: { env: ["SAMPLE_OFFLINE=1"] } } };
+  document.requirements.push(offline);
+  assert.equal(validate(document), true, JSON.stringify(validate.errors));
+  offline.policy.network = { egress: { default: "deny" } };
+  assert.equal(validate(document), false);
+});
+
+test("Windows-only folders in environment values require a windows-only requirement", () => {
+  const document = structuredClone(example);
+  const requirement = { id: "sample-env", policy: { process: { env: ["SAMPLE_HOME=${APPDATA}/sample"] } } };
+  document.requirements.push(requirement);
+  assert.equal(validate(document), false);
+  requirement.platforms = ["windows"];
+  assert.equal(validate(document), true, JSON.stringify(validate.errors));
+});
+
+test("executables use their canonical lowercase, extension-free names", () => {
+  for (const [name, valid] of [
+    ["python3", true], ["7z", true], ["g++", true], ["dotnet-ef", true],
+    ["Python", false], ["node.exe", false], ["build.cmd", false], ["bin/tool", false], ["dir\\tool", false],
+  ]) {
+    const document = structuredClone(example);
+    document.tools[0].executables = [name];
+    assert.equal(validate(document), valid, name);
+  }
+});
+
+test("$schema names the exact schema version when present", () => {
+  for (const [value, valid] of [
+    ["https://example.com/schemas/dev/tool-requirements.schema.0.5.0-alpha.json", true],
+    ["tool-requirements.schema.0.5.0-alpha.json", true],
+    ["../../dev/tool-requirements.schema.0.4.0-alpha.json", false],
+    ["../../dev/other-tool-requirements.schema.0.5.0-alpha.json", false],
+  ]) {
+    const document = structuredClone(example);
+    document.$schema = value;
+    assert.equal(validate(document), valid, value);
+  }
+});
+
 test("tool requirements keep MXC 1.0.0 network definitions unchanged", () => {
   const mxc = readJson(join(root, "schemas", "stable", "mxc-config.schema.1.0.0.json"));
   const visited = new Set();
