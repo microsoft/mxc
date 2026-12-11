@@ -19,13 +19,24 @@ esac
 PYTHON="$(command -v python3)" || fail "python3 is required to drive mxc-exec-mac through a pseudo-terminal"
 
 TESTDIR="$(mktemp -d /private/tmp/mxc-seatbelt-stop-signals.XXXXXX)"
+WORKLOAD_PIDS=""
 LEAKED=""
 cleanup() {
     local pid
+    # Every process the workload leaves running ends up as this sleep; checking
+    # the command avoids killing an unrelated process that reused the PID.
+    for pid in $WORKLOAD_PIDS; do
+        [ "$(ps -o command= -p "$pid" 2>/dev/null)" = "/bin/sleep 300" ] && kill -KILL "$pid" 2>/dev/null
+    done
     for pid in $LEAKED; do kill -KILL "$pid" 2>/dev/null; done
     rm -rf "$TESTDIR" "$TESTDIR.secret" "$SEATBELT_TMP"
 }
 trap cleanup EXIT
+
+# Records the PIDs the workload printed, before any check can end the script.
+record_workload_pids() {
+    WORKLOAD_PIDS="$WORKLOAD_PIDS $(sed -En 's/^(MAIN|BACKGROUND|PGROUP|ORPHAN|DESCENDANT|GRANDCHILD)=([0-9]+)$/\2/p' <<<"$OUT" | tr '\n' ' ')"
+}
 
 cat >"$TESTDIR/detach.js" <<'EOF'
 const { spawn } = require('child_process');
@@ -77,13 +88,15 @@ EOF
 # interactive shell would. Once the workload is ready it either presses Ctrl-C,
 # so the terminal decides which processes receive SIGINT, or sends the given
 # signal to mxc-exec-mac alone. A "-BLOCKED" suffix starts mxc-exec-mac with
-# the stop signals blocked, as some launchers do.
+# the stop signals blocked, as some launchers do. A "-HELD" suffix pauses the
+# --audit log collector first, so stopping waits on it until its timeout.
 cat >"$TESTDIR/stop_signals.py" <<'EOF'
-import os, pty, select, signal, sys, termios, time
+import os, pty, select, signal, subprocess, sys, termios, time
 
-stop = sys.argv.pop(1)
-blocked = stop.endswith("-BLOCKED")
-stop = stop.split("-")[0]
+flags = sys.argv.pop(1).split("-")
+stop = flags[0]
+blocked = "BLOCKED" in flags
+held = "HELD" in flags
 pid, fd = pty.fork()
 if pid == 0:
     # Session leader standing in for the user's shell. It must outlive the job,
@@ -120,6 +133,7 @@ if pid == 0:
 
 buf = b""
 is_open = True
+done = False
 
 def pump(seconds):
     global buf, is_open
@@ -136,25 +150,51 @@ def pump(seconds):
         else:
             is_open = False
 
+def wait_for_exit(seconds):
+    global done
+    deadline = time.monotonic() + seconds
+    while not done and time.monotonic() < deadline:
+        done = os.waitpid(pid, os.WNOHANG)[0] != 0
+        if not done:
+            pump(0.1)
+
+def children(parent):
+    out = subprocess.run(["/usr/bin/pgrep", "-P", str(parent)], capture_output=True, text=True).stdout
+    return [int(p) for p in out.split()]
+
+# Stops the `log stream` process that mxc-exec-mac starts for --audit.
+def pause_log_stream(job):
+    for collector in children(job):
+        for p in children(collector):
+            command = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(p)],
+                                     capture_output=True, text=True).stdout
+            if command.startswith("/usr/bin/log stream"):
+                os.kill(p, signal.SIGSTOP)
+                return p
+    return None
+
 deadline = time.monotonic() + 30
 while b"SEATBELT_LIFETIME_READY" not in buf and is_open and time.monotonic() < deadline:
     pump(0.1)
 if b"SEATBELT_LIFETIME_READY" in buf:
+    job = int(buf.split(b"JOB=")[1].split()[0])
+    if held:
+        print(f"HELD={pause_log_stream(job) or 'none'}")
     if stop.startswith("INT"):
         os.write(fd, b"\x03")
         if stop == "INT2":
-            time.sleep(0.2)
-            os.write(fd, b"\x03")
+            wait_for_exit(1)
+            print(f"ALIVE_AFTER_FIRST={0 if done else 1}")
+            if not done:
+                os.write(fd, b"\x03")
+                second = time.monotonic()
+                wait_for_exit(15)
+                if done:
+                    print(f"SECOND_TO_EXIT={time.monotonic() - second:.2f}")
     else:
-        job = int(buf.split(b"JOB=")[1].split()[0])
         os.kill(job, getattr(signal, "SIG" + stop))
 
-done = False
-deadline = time.monotonic() + 15
-while not done and time.monotonic() < deadline:
-    done = os.waitpid(pid, os.WNOHANG)[0] != 0
-    if not done:
-        pump(0.1)
+wait_for_exit(15)
 pump(0.2)
 
 text = buf.decode(errors="replace").replace("\r", "")
@@ -183,20 +223,20 @@ expect_gone() {
         fi
         sleep 0.05
     done
-    LEAKED="$LEAKED $pid"
     fail_soft "[lifetime] $name outlived the run" "PID $pid was still running 5s after mxc-exec-mac returned"
 }
 
-# Stops a run with STOP (INT means pressing Ctrl-C and INT2 pressing it twice;
-# TERM or HUP are sent to mxc-exec-mac alone; a -BLOCKED suffix starts it with
-# them blocked) and checks that the run left
-# nothing behind. Any further arguments go to mxc-exec-mac.
+# Stops a run with STOP (INT means pressing Ctrl-C and INT2 pressing it twice,
+# 1s apart; TERM or HUP are sent to mxc-exec-mac alone; -BLOCKED and -HELD are
+# described above stop_signals.py) and checks that the run left nothing
+# behind. Any further arguments go to mxc-exec-mac.
 expect_stop_ends_run() {
     local name="$1" stop="$2" code="$3" config="$4" tag="$5"
     shift 5
     config="$(render "$config" TESTDIR "$TESTDIR" NODE "$NODE" NODE_ROOT "$NODE_ROOT" TAG "$tag")"
     [ -f "$config" ] || fail "config was not rendered: $config"
     OUT="$("$PYTHON" "$TESTDIR/stop_signals.py" "$stop" "$MXC_EXEC_MAC" "$@" "$config" 2>&1)"
+    record_workload_pids
     expect_marker "[setup] $name: workload started its descendants" "SEATBELT_LIFETIME_STARTED"
     expect_marker "[setup] $name: workload was ready to be stopped" "SEATBELT_LIFETIME_READY"
     if grep -qx "MXC_EXIT=$code" <<<"$OUT"; then
@@ -218,7 +258,6 @@ expect_stop_ends_run "Ctrl-C with timeout" INT 130 seatbelt_stop_signals_timeout
 expect_stop_ends_run "Ctrl-C, workload ignores it" INT 130 seatbelt_stop_signals.json int-ignores-ctrl-c
 expect_stop_ends_run "SIGTERM" TERM 143 seatbelt_stop_signals_timeout.json term
 expect_stop_ends_run "SIGHUP" HUP 129 seatbelt_stop_signals.json hup
-expect_stop_ends_run "Ctrl-C pressed twice" INT2 130 seatbelt_stop_signals.json int-twice
 expect_stop_ends_run "Ctrl-C, launcher blocked the signals" INT-BLOCKED 130 seatbelt_stop_signals.json int-blocked
 expect_stop_ends_run "SIGTERM, launcher blocked the signals" TERM-BLOCKED 143 seatbelt_stop_signals.json term-blocked
 
@@ -241,6 +280,31 @@ else
         "$(cat "$REPORT" 2>&1)"
 fi
 rm -f "$REPORT" "${REPORT%.json}.verbose.json"
+
+# With the log collector paused, the first Ctrl-C leaves mxc-exec-mac waiting
+# about 5s for it. A second Ctrl-C must exit at once, without the report.
+NAME="Ctrl-C pressed twice with --audit"
+expect_stop_ends_run "$NAME" INT2-HELD 130 seatbelt_stop_signals.json int-twice --audit
+if grep -q "^HELD=[0-9]" <<<"$OUT" && grep -qx "ALIVE_AFTER_FIRST=1" <<<"$OUT"; then
+    pass "[lifetime] $NAME: mxc-exec-mac was still finishing after the first Ctrl-C"
+else
+    fail_soft "[lifetime] $NAME: the log collector was not paused or mxc-exec-mac had already exited" \
+        "$(grep -E "^(HELD|ALIVE_AFTER_FIRST)=" <<<"$OUT")"
+fi
+SECOND="$(sed -n 's/^SECOND_TO_EXIT=//p' <<<"$OUT")"
+if [ -n "$SECOND" ] && awk -v s="$SECOND" 'BEGIN { exit !(s < 2) }'; then
+    pass "[lifetime] $NAME: mxc-exec-mac exited ${SECOND}s after the second Ctrl-C"
+else
+    fail_soft "[lifetime] $NAME: mxc-exec-mac did not exit within 2s of the second Ctrl-C" \
+        "SECOND_TO_EXIT=${SECOND:-none}"
+fi
+if POINTER="$(grep -m1 '^{"type":"captureDenials"' <<<"$OUT")"; then
+    REPORT="$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1])["outputPath"])' "$POINTER")"
+    rm -f "$REPORT" "${REPORT%.json}.verbose.json"
+    fail_soft "[capture] $NAME: the report was still written" "$POINTER"
+else
+    pass "[capture] $NAME: the report was skipped"
+fi
 
 # Stops mxc-exec-mac with SIGTERM before it starts the workload. "pending"
 # starts it with SIGTERM already pending but blocked, so the signal arrives as
@@ -285,6 +349,7 @@ expect_stopped_before_launch() {
     [ -f "$config" ] || fail "config was not rendered: $config"
     OUT="$("$PYTHON" "$TESTDIR/stop_before_launch.py" "$when" "$TESTDIR/stop-$tag.log" "$MXC_EXEC_MAC" "$@" "$config" 2>&1)
 $(cat "$TESTDIR/stop-$tag.log" 2>/dev/null)"
+    record_workload_pids
     if grep -qx "MXC_EXIT=143" <<<"$OUT"; then
         pass "[lifetime] $name: mxc-exec-mac exited with code 143"
     else
@@ -292,7 +357,6 @@ $(cat "$TESTDIR/stop-$tag.log" 2>/dev/null)"
     fi
     # The workload creates $tag.<name> files as it starts its processes.
     if compgen -G "$TESTDIR/$tag.*" >/dev/null; then
-        LEAKED="$LEAKED $(sed -En 's/^(MAIN|BACKGROUND|PGROUP|ORPHAN|DESCENDANT|GRANDCHILD)=([0-9]+)$/\2/p' <<<"$OUT" | tr '\n' ' ')"
         fail_soft "[lifetime] $name: the workload started" "$(ls "$TESTDIR/$tag".*)"
     else
         pass "[lifetime] $name: the workload never started"
