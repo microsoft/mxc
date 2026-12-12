@@ -294,6 +294,14 @@ test("the workspace consumer requires both its fixture DLL and PDB before the NV
   }
 });
 
+// Parse rather than run the example, so editing this document cannot run code in CI.
+function literalCommandWords(example) {
+  const words = example.replace(/`\r?\n/g, " ").trim().split(/[ \t]+/);
+  const unsafe = words.find(word => !/^[\w./=-]+$/.test(word));
+  assert.equal(unsafe, undefined, `expected one command of plain words: ${example}`);
+  return words;
+}
+
 test("the validation runbook dispatches the canonical workflow with a supported plan", () => {
   const document = readFileSync(join(root, "docs", "development", "build-and-test",
     "ci-validation-infrastructure.md"), "utf8");
@@ -302,14 +310,11 @@ test("the validation runbook dispatches the canonical workflow with a supported 
   assert.ok(section);
   const example = section[1].match(/```powershell\r?\n([\s\S]*?)```/);
   assert.ok(example, "dispatch the existing workflow rather than copying its job graph");
-  const result = spawnSync("pwsh", ["-NoLogo", "-NoProfile", "-Command", `
-$ErrorActionPreference = 'Stop'
-function gh { ConvertTo-Json -Compress -InputObject @($args) }
-${example[1]}
-`], { encoding: "utf8", timeout: 30_000 });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  const args = JSON.parse(result.stdout);
+  for (const ignored of ["gh workflow run X.yml # --ref b", 'gh workflow run X.yml --ref ""']) {
+    assert.throws(() => literalCommandWords(ignored));
+  }
+  const [program, ...args] = literalCommandWords(example[1]);
+  assert.equal(program, "gh");
   assert.deepEqual(args.slice(0, 3), ["workflow", "run", "Validation.Tests.Scheduled.yml"]);
   const value = flag => {
     const index = args.indexOf(flag);
