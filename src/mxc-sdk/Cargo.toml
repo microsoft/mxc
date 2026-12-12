@@ -98,6 +98,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 schannel = "0.1"
 serial_test.workspace = true
+windows = { workspace = true, features = ["Win32_System_Performance"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 flate2 = { version = "1", optional = true }
