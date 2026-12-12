@@ -154,6 +154,9 @@ which shows `runtimeConfig.networkProxy`,
 Use the installed Package Family Name for a packaged proxy, regardless of whether it has AppContainer isolation. Use
 the AppContainer profile name for an unpackaged AppContainer proxy.
 
+The [packaged desktop proxy sample](../../../samples/process-container-packaged-proxy/README.md)
+shows the package identity and proxy-policy setup with a local mock model.
+
 #### Unpackaged non-AppContainer proxy (development/testing compatibility)
 
 An unpackaged non-AppContainer proxy has no package family or AppContainer profile identity:

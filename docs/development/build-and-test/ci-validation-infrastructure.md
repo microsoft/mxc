@@ -13,6 +13,13 @@ the individual local test scripts are documented in
 Offline TLS fixture coverage in GitHub Actions and Azure build/SDK jobs is
 also noted below.
 
+The Windows x64 SDK bundle build checks the proxy sample's unpackaged
+forwarding, streaming, and destination rejection against a local mock model.
+Scheduled ProcessContainer validation also installs a signed test package and
+checks the configured and alternative package identities, direct egress
+denial, and proxy destination filtering. It removes its temporary certificate,
+package, and processes afterward.
+
 Linux CI covers Ubuntu 24.04 and 26.04: x64/ARM64 builds and x64 .NET, Node SDK,
 and LXC E2E tests. Shared binaries are published only from Ubuntu 24.04 to
 preserve compatibility with the older supported host.
@@ -114,6 +121,7 @@ source or Git inputs. Repository-consistency CI runs it as well.
 | `scripts/ci/cargo-build-snapshot.ps1` | Transfers tracked sources, native/host release outputs, and Cargo fingerprints in a compressed PAX archive with checksum-bound metadata. Validates before a single extraction and restores watched Git timestamps only when their contents match, without copying Git references or configuration. |
 | `.github/workflows/Package.WindowsSdk.TestBundle.Job.yml` | `workflow_call`-only. Builds the Windows SDK test bundle natively on x64 and arm64 and uploads it as `windows-sdk-test-bundle-<target>`. |
 | `scripts/ci/build-windows-sdk-test-bundle.ps1` | Builds the IsolationSession, ProcessContainer, and WSLC SDK test payloads and checks that each payload discovers its tests. |
+| `scripts/ci/stage-processcontainer-proxy-test.ps1` | Signs and stages the x64 packaged-proxy validation fixture without retaining the signing key. |
 | `scripts/ci/stage-isolation-session-test-helpers.ps1` | Inspects staged suites and copies the known helpers they dot-source; a required helper missing from the selected checkout fails packaging. |
 | `scripts/ci/stage-nvx-validation-tests.ps1` | Stages the compiled Windows x64 SDK MicroVM tests, checks required test discovery, and verifies Microsoft signatures and integrity of the staged runtime without starting a VM. |
 | `scripts/ci/Invoke-CratePackage.ps1 -VerifyMicrovmTests` | Extracts the `mxc-sdk` archive, requires its seven MicroVM fixtures, compiles `nvx_e2e`, and runs host-only signature and integrity validation with `microvm` on Windows x64. |
