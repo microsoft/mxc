@@ -467,7 +467,7 @@ function Invoke-WslcSuites {
             Invoke-XunitClasses -Bundle $bundle -Name 'wslc' -Classes 'MxcLifecycleWslcE2ETests', 'MxcContainerWslcE2ETests' -RequiredMethods $dotnetMethods
         }
         'Rust' = {
-            foreach ($case in 'streaming_wslc_spawn_forwards_stdin', 'streaming_wslc_run_reads_end_of_file', 'streaming_wslc_lifecycle_stdin') {
+            foreach ($case in 'streaming_wslc_spawn_forwards_stdin', 'streaming_wslc_run_reads_end_of_file', 'streaming_wslc_lifecycle_stdin', 'wslc_named_volume_persists_across_runs') {
                 $run = Invoke-LoggedNative -FilePath $rustTests -LogName "wslc-rust-$case.log" `
                     -ArgumentList @('--ignored', '--exact', $case, '--test-threads=1')
                 $failure = Get-LibtestFailure -Run $run -RequiredTests $case

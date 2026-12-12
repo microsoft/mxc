@@ -389,6 +389,9 @@ that can be executed independently.
         "storagePath": "C:\\wslc-storage", // Image store path
         "portMappings": [                  // Host<->container port forwarding. TCP only -- the WSLC SDK runtime returns E_NOTIMPL for UDP, so the parser hard-rejects "udp" entries with a clear message.
             { "windowsPort": 8080, "containerPort": 80, "protocol": "tcp" }
+        ],
+        "namedVolumes": [                  // 1.1.0-alpha: durable volumes in the storagePath store; requires storagePath. See the WSLC guide.
+            { "name": "cache", "containerPath": "/cache", "readOnly": false, "owner": { "uid": 1000, "gid": 1000 } }
         ]
     },
 
