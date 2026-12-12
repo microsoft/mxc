@@ -102,6 +102,14 @@ Zstandard. The regression requires Cargo to reuse a restored build and checks
 that a mismatched checkout or corrupt archive is rejected before overwriting
 source or Git inputs. Repository-consistency CI runs it as well.
 
+The PR-only x64 compilation experiment runs separately from the required
+Windows checks. It compares test-cache and snapshot variants, Cargo job counts,
+an isolated minimal-feature target, a local compiler cache, and filesystem
+probe feature sets. Each variant checks runtime signatures before compiling
+tests; its caches are scoped to the exact PR commit. A same-commit rerun is
+needed to measure warm caches. The experiment does not replace scheduled
+validation or the existing PR checks.
+
 ## Moving parts
 
 | File | Role |
