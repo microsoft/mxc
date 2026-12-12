@@ -41,6 +41,11 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Test Windows Sandbox availability gates
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: .\scripts\ci\test-windows-sandbox-availability.ps1
+
       - name: Expose OpenSSL for Windows TLS fixtures
         shell: pwsh
         run: |

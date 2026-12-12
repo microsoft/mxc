@@ -210,12 +210,36 @@ directory is `C:\MxcWorkload`. Tools installed only in the controller's profile
 are not inherited. Explicit supported work directories and ordinary mapped
 read/write data remain available.
 
-Both functional suites verify denied host/external TCP traffic and management
+This is a maintainer-approved security-servicing correction for every accepted
+Windows Sandbox request, including existing V1.Dev JSON entrypoints. JSON forms
+and SDK signatures are unchanged. Administrator-dependent workloads are intentionally
+unsupported, without an opt-out to restore elevated execution.
+
+Both functional suites verify denied host/external TCP and external UDP traffic and management
 exception containment. Each brackets its negative checks with fresh,
-unrestricted test guests that reach an owned host listener and `1.1.1.1:443`.
+unrestricted test guests that reach an owned host TCP listener, `1.1.1.1:443`,
+and the NTP service at `162.159.200.1:123` over UDP.
 The tests fail if either positive control is unreachable; DNS failure or an
 offline host cannot count as proof of isolation. These controls need direct
-TCP access and an idle Sandbox slot; they do not change the host firewall.
+TCP/UDP access and an idle Sandbox slot; they do not change the host firewall.
+When the unrestricted guest has an IPv6 default route, it must also reach
+`[2606:4700:4700::1111]:443` and the workload must be denied the same connection.
+No IPv6 default route is explicitly reported as unexercised coverage.
+
+The held-VM suite also checks mapped read-only/read-write data, a Unicode
+working directory, stdin EOF, large simultaneous stdout/stderr, and descendant
+cleanup after root exit, timeout, and stop during execution. The one-shot suite
+also checks mapped data and caller termination after a descendant has actually
+started. Upgrade the executor, guest, and daemon together. Older lifecycle
+sessions must be stopped and restarted; their execution compatibility is
+intentionally refused.
+
+Nightly validation schedules Windows 25H2 x64 and ARM64 candidate lanes.
+Disabled Sandbox features produce explicit skips, not execution evidence.
+An enabled image must execute both suites serially with paired artifacts;
+missing prerequisites or suite failures fail the lane. A Sandbox-enabled
+nightly runner remains a release prerequisite; scheduling a skipped lane does
+not satisfy it.
 
 ## Prerequisites
 

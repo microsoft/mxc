@@ -718,6 +718,22 @@ $BinaryDirectory = (Resolve-Path $BinaryDirectory).Path
 
 Write-Host "Preparing Windows host for backend '$Backend' using $BinaryDirectory"
 
+if ($Backend -eq 'windows-sandbox') {
+    . (Join-Path $PSScriptRoot 'lib\WindowsSandboxAvailability.ps1')
+    $availability = Get-WindowsSandboxAvailability
+    if (-not $availability.Enabled) {
+        Write-Host "::notice::Windows Sandbox preparation SKIPPED: $($availability.Reason)"
+        return
+    }
+    Assert-RequiredFile @('wxc-exec.exe', 'wxc-windows-sandbox-daemon.exe', 'wxc-windows-sandbox-guest.exe')
+    $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+    if (-not $computer.HypervisorPresent) {
+        Exit-WithError 'Windows Sandbox is enabled but the hypervisor is unavailable; prepare and reboot the runner image.'
+    }
+    Write-Host 'Windows Sandbox feature, hypervisor, and packaged binaries are available.'
+    return
+}
+
 Write-HostOsVersion
 
 # Run for every backend: this is host inventory, not a backend prerequisite.

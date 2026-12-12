@@ -16,6 +16,17 @@ storage. `PtyJsonOptions` carries
 like `SpawnExtendedOptions`, it is `#[non_exhaustive]`.
 Result and process types belong to `mxc_sdk::v1`.
 
+## Windows Sandbox servicing
+
+Authorized Windows Sandbox JSON requests run as the guest-local standard
+account `MxcWorkload`, with its own profile, `HKCU`, temp directory, and default
+working directory. Administrator-dependent commands are unsupported. Place
+mapped data outside reserved controller, Windows, work, and profile paths.
+Upgrade the executor, guest, and daemon together; stop older lifecycle sessions
+before restarting them, because new clients refuse their execution protocol.
+See the [backend security model](../../../backends/windows-sandbox/windows-sandbox.md#security-model)
+and [approved compatibility correction](../../../development/architecture/versioning.md#security-servicing-exception-windows-sandbox-workload-authority).
+
 ## Separate policy preparation
 
 On native Windows ProcessContainer, a creation refusal can carry structured

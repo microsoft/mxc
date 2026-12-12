@@ -26,6 +26,22 @@ pub(crate) async fn startup_error(directory: &Path) -> Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+pub(crate) async fn wait_for_startup_error(
+    directory: &Path,
+    budget: Duration,
+) -> Result<Option<String>> {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        if let Some(diagnostic) = startup_error(directory).await? {
+            return Ok(Some(diagnostic));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// Maximum time to wait for the guest agent's rendezvous file.
 pub const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(360);
 
@@ -104,6 +120,28 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("account creation denied"));
+    }
+
+    #[tokio::test]
+    async fn diagnostic_publication_after_connection_failure_is_observed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join(crate::windows_sandbox_common::guest_paths::STARTUP_ERROR);
+        let publisher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::fs::write(&path, "firewall verification failed")
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            wait_for_startup_error(directory.path(), Duration::from_secs(2))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("firewall verification failed")
+        );
+        publisher.await.unwrap();
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 
 //! Native standard-user launch with ownership established before execution.
 
-use std::io::Read;
+use std::io::{Read, Seek, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -27,15 +27,29 @@ use crate::job::Job;
 struct WorkloadCommand {
     script: String,
     directory: String,
+    status: PathBuf,
 }
 
-struct LaunchData(PathBuf);
+#[derive(serde::Serialize, serde::Deserialize)]
+enum LaunchStatus {
+    Pending,
+    Started,
+    Failed(String),
+}
+
+struct LaunchData {
+    command: PathBuf,
+    status: PathBuf,
+    status_file: std::fs::File,
+}
 
 impl Drop for LaunchData {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.0) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("[guest] remove workload launch data: {error}");
+        for path in [&self.command, &self.status] {
+            if let Err(error) = std::fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("[guest] remove workload launch data: {error}");
+                }
             }
         }
     }
@@ -53,19 +67,71 @@ pub(crate) fn run_workload(path: &std::path::Path) -> Result<i32> {
         "workload launch data exceeds limit"
     );
     let data: WorkloadCommand = serde_json::from_slice(&bytes)?;
-    std::fs::remove_file(path).context("consume workload launch data")?;
-    let mut command = std::process::Command::new(system_dir::system_directory().join("cmd.exe"));
-    command.arg("/C").raw_arg(data.script);
-    if !data.directory.is_empty() {
-        command.current_dir(data.directory);
+    let result = (|| {
+        std::fs::remove_file(path).context("consume workload launch data")?;
+        let mut command =
+            std::process::Command::new(system_dir::system_directory().join("cmd.exe"));
+        command.arg("/C").raw_arg(data.script);
+        if !data.directory.is_empty() {
+            command.current_dir(data.directory);
+        }
+        let mut child = command.spawn().context("start standard-user command")?;
+        std::fs::write(&data.status, serde_json::to_vec(&LaunchStatus::Started)?)
+            .context("report standard-user command launch")?;
+        let status = child.wait().context("wait for standard-user command")?;
+        Ok(status.code().unwrap_or(-1))
+    })();
+    if let Err(error) = &result {
+        std::fs::write(
+            &data.status,
+            serde_json::to_vec(&LaunchStatus::Failed(format!("{error:#}")))?,
+        )
+        .with_context(|| format!("report workload launcher failure: {error:#}"))?;
     }
-    let status = command.status().context("start standard-user command")?;
-    Ok(status.code().unwrap_or(-1))
+    result
+}
+
+fn check_launch_status(mut file: &std::fs::File) -> Result<()> {
+    let mut bytes = Vec::new();
+    file.rewind()
+        .context("rewind owned workload launch status")?;
+    file.take(8193).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 8192, "workload launch status exceeds 8 KiB");
+    match serde_json::from_slice(&bytes).context("decode workload launch status")? {
+        LaunchStatus::Started => Ok(()),
+        LaunchStatus::Pending => anyhow::bail!("workload launcher exited before command startup"),
+        LaunchStatus::Failed(message) => anyhow::bail!("workload launcher failed: {message}"),
+    }
 }
 
 struct Suspended {
     process: Option<OwnedHandle>,
     thread: OwnedHandle,
+}
+
+impl Suspended {
+    fn resume(
+        mut self,
+        establish_ownership: impl FnOnce(HANDLE) -> Result<()>,
+    ) -> Result<OwnedHandle> {
+        let process = self
+            .process
+            .as_ref()
+            .context("missing suspended process handle")?;
+        establish_ownership(HANDLE(process.as_raw_handle()))?;
+        // SAFETY: this is the original primary thread of the suspended, assigned child.
+        let previous = unsafe { ResumeThread(HANDLE(self.thread.as_raw_handle())) };
+        if previous == u32::MAX {
+            return Err(windows::core::Error::from_thread()).context("resume assigned workload");
+        }
+        ensure!(
+            previous == 1,
+            "unexpected workload suspend count {previous}"
+        );
+        self.process
+            .take()
+            .context("missing resumed process handle")
+    }
 }
 
 impl Drop for Suspended {
@@ -85,7 +151,7 @@ pub(crate) struct Child {
     pub(crate) stdin: Option<tokio::fs::File>,
     pub(crate) stdout: Option<tokio::fs::File>,
     pub(crate) stderr: Option<tokio::fs::File>,
-    _launch_data: LaunchData,
+    launch_data: LaunchData,
 }
 
 impl Child {
@@ -102,25 +168,39 @@ impl Child {
         );
         let application_path = std::path::Path::new(guest_paths::PAYLOAD).join(guest_paths::BINARY);
         let application = wide(&application_path.to_string_lossy())?;
-        let launch_data = LaunchData(
-            std::path::Path::new(guest_paths::WORK)
-                .join(format!(".mxc-{}.json", uuid::Uuid::new_v4())),
-        );
+        let path = std::path::Path::new(guest_paths::WORK)
+            .join(format!(".mxc-{}.json", uuid::Uuid::new_v4()));
+        let status = path.with_extension("status");
+        // Never reopen a workload-writable path with controller authority.
+        let status_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&status)
+            .context("create owned workload launch status")?;
+        let launch_data = LaunchData {
+            status,
+            command: path,
+            status_file,
+        };
+        (&launch_data.status_file)
+            .write_all(&serde_json::to_vec(&LaunchStatus::Pending)?)
+            .context("stage workload launch status")?;
         let data = serde_json::to_vec(&WorkloadCommand {
             script: script.to_owned(),
             directory: directory.to_owned(),
+            status: launch_data.status.clone(),
         })?;
-        use std::io::Write;
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&launch_data.0)?
+            .open(&launch_data.command)?
             .write_all(&data)
             .context("stage standard-user workload command")?;
         let mut command = wide(&format!(
             "\"{}\" --workload \"{}\"",
             application_path.display(),
-            launch_data.0.display()
+            launch_data.command.display()
         ))?;
         let directory = wide(guest_paths::WORK)?;
         let job = Job::new()?;
@@ -157,12 +237,10 @@ impl Child {
         }
         .context("create suspended standard-user workload")?;
         // SAFETY: successful creation returns uniquely owned process/thread handles.
-        let mut suspended = Suspended {
+        let suspended = Suspended {
             process: Some(unsafe { OwnedHandle::from_raw_handle(info.hProcess.0) }),
             thread: unsafe { OwnedHandle::from_raw_handle(info.hThread.0) },
         };
-        job.assign(info.hProcess)?;
-        identity.validate_process(info.hProcess)?;
         drop((input_read, output_write, error_write));
         let stdin = tokio::fs::File::from_std(std::fs::File::from(
             input_write.try_into_std_owned_handle()?,
@@ -172,22 +250,17 @@ impl Child {
         ));
         let stderr =
             tokio::fs::File::from_std(std::fs::File::from(error_read.try_into_std_owned_handle()?));
-        // SAFETY: this is the original primary thread of the suspended, assigned child.
-        let previous = unsafe { ResumeThread(HANDLE(suspended.thread.as_raw_handle())) };
-        ensure!(
-            previous == 1,
-            "resume assigned workload failed (suspend count {previous})"
-        );
+        let process = suspended.resume(|handle| {
+            job.assign(handle)?;
+            identity.validate_process(handle)
+        })?;
         Ok(Self {
-            process: suspended
-                .process
-                .take()
-                .context("missing suspended process handle")?,
+            process,
             job,
             stdin: Some(stdin),
             stdout: Some(stdout),
             stderr: Some(stderr),
-            _launch_data: launch_data,
+            launch_data,
         })
     }
 
@@ -199,6 +272,7 @@ impl Child {
                     let mut code = 0;
                     unsafe { GetExitCodeProcess(HANDLE(self.process.as_raw_handle()), &mut code) }
                         .context("read workload exit status")?;
+                    check_launch_status(&self.launch_data.status_file)?;
                     return Ok(code as i32);
                 }
                 WAIT_TIMEOUT => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -217,5 +291,119 @@ impl Drop for Child {
         if let Err(error) = self.job.terminate() {
             eprintln!("[guest] workload cleanup on drop: {error:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows::Win32::System::Threading::CreateProcessW;
+
+    fn suspended_marker(path: &std::path::Path) -> Suspended {
+        let application = wide(
+            &system_dir::system_directory()
+                .join("cmd.exe")
+                .to_string_lossy(),
+        )
+        .unwrap();
+        let mut command = wide(&format!(
+            "cmd.exe /D /C echo must-not-run>\"{}\"",
+            path.display()
+        ))
+        .unwrap();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: an owned test-only child; its guard always terminates it unless resumed.
+        unsafe {
+            CreateProcessW(
+                PCWSTR(application.as_ptr()),
+                Some(PWSTR(command.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                None,
+                PCWSTR::null(),
+                &startup,
+                &mut info,
+            )
+        }
+        .unwrap();
+        Suspended {
+            process: Some(unsafe { OwnedHandle::from_raw_handle(info.hProcess.0) }),
+            thread: unsafe { OwnedHandle::from_raw_handle(info.hThread.0) },
+        }
+    }
+
+    fn assert_terminated(process: &OwnedHandle, marker: &std::path::Path) {
+        assert_eq!(
+            unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 2000) },
+            WAIT_OBJECT_0
+        );
+        assert!(
+            !marker.exists(),
+            "workload ran before mandatory launch checks completed"
+        );
+    }
+
+    #[test]
+    fn incomplete_or_failed_launch_is_not_an_ordinary_command_exit() {
+        for status in [
+            LaunchStatus::Pending,
+            LaunchStatus::Failed("start standard-user command: access denied".to_owned()),
+        ] {
+            let file = tempfile::tempfile().unwrap();
+            serde_json::to_writer(&file, &status).unwrap();
+            assert!(check_launch_status(&file).is_err());
+        }
+    }
+
+    #[test]
+    fn launch_status_is_read_from_the_retained_file_not_a_replacement_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        serde_json::to_writer(&file, &LaunchStatus::Pending).unwrap();
+        std::fs::rename(&path, directory.path().join("original")).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&LaunchStatus::Started).unwrap()).unwrap();
+        assert!(check_launch_status(&file).is_err());
+    }
+
+    #[test]
+    fn native_job_assignment_failure_terminates_without_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("unexpected.txt");
+        let child = suspended_marker(&marker);
+        let process = child.process.as_ref().unwrap().try_clone().unwrap();
+        let result = child.resume(|handle| {
+            unsafe { AssignProcessToJobObject(HANDLE::default(), handle) }
+                .context("native job assignment failure")
+        });
+        assert!(result.is_err());
+        assert_terminated(&process, &marker);
+    }
+
+    #[test]
+    fn validation_failure_terminates_assigned_child_without_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("unexpected.txt");
+        let child = suspended_marker(&marker);
+        let process = child.process.as_ref().unwrap().try_clone().unwrap();
+        let job = Job::new().unwrap();
+        let result = child.resume(|handle| {
+            job.assign(handle)?;
+            anyhow::bail!("injected token validation failure")
+        });
+        assert!(result.is_err());
+        assert_terminated(&process, &marker);
     }
 }
