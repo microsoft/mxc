@@ -12,6 +12,31 @@ type Stream = schannel::tls_stream::TlsStream<std::net::TcpStream>;
 type Stream = native_tls::TlsStream<std::net::TcpStream>;
 type Script = Box<dyn FnOnce(&mut Stream) + Send>;
 
+pub(super) fn fresh_sdk_exec(env: &Environment, run: impl FnOnce() -> std::process::Output) {
+    let fixture = ExecFixture::new(env);
+    fixture.script(|stream| {
+        started(stream);
+        assert!(eof(stream).is_empty());
+        send(stream, 0x12, b"fresh-process-output");
+        send(stream, 0x13, b"fresh-process-error");
+        exit(stream, 7);
+    });
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["exitCode"], 7);
+    assert_eq!(value["stdout"], json!(b"fresh-process-output"));
+    assert_eq!(value["stderr"], json!(b"fresh-process-error"));
+    assert_eq!(fixture.fixture.count(), 1);
+    assert!(fixture.fixture.request(0).starts_with(&format!(
+        "GET /prefix/computers/{A}/microsoft.exec?route=blue%2Fgreen&api-version=1.1 "
+    )));
+}
+
 struct ExecFixture {
     fixture: Fixture,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -85,6 +110,8 @@ impl ExecFixture {
             }
         });
         let fixture = Fixture {
+            graph_requests: Default::default(),
+            graph_replies: Default::default(),
             port,
             ca,
             requests,
@@ -1202,6 +1229,76 @@ impl Write for FragmentedHandshake {
 }
 
 #[test]
+fn data_plane_credentials_fixture() {
+    let _lock = ENV.lock().unwrap();
+    let env = Environment::new();
+    let fixture = Fixture::new();
+    fixture.configure(&env);
+    for (dp, cp) in [
+        (Some("dp-explicit"), None),
+        (Some("dp-renewed"), Some("cp-not-selected")),
+        (None, Some("cp-fallback")),
+        (None, Some("cp-renewed")),
+    ] {
+        match dp {
+            Some(token) => env.set("W365A_DP_TOKEN", token),
+            None => std::env::remove_var("W365A_DP_TOKEN"),
+        }
+        match cp {
+            Some(token) => env.set("W365A_CP_TOKEN", token),
+            None => std::env::remove_var("W365A_CP_TOKEN"),
+        }
+        let token = dp.or(cp).unwrap();
+        fixture.reply(200, r#"{"status":"Ready"}"#);
+        invoke(&request("start", A), true).unwrap();
+        assert!(fixture
+            .request(fixture.count() - 1)
+            .contains(&format!("Bearer {token}\r\n")));
+        fixture.reply(401, "");
+        let error = spawn(&exec_request()).err().unwrap();
+        assert_eq!(error.details.unwrap()["httpStatus"], 401);
+        assert!(fixture
+            .request(fixture.count() - 1)
+            .contains(&format!("Bearer {token}\r\n")));
+    }
+    let calls = fixture.count();
+    env.set("W365A_CP_TOKEN", "cp-must-not-replace-invalid-dp");
+    for token in ["", " ", "invalid token"] {
+        env.set("W365A_DP_TOKEN", token);
+        assert_eq!(
+            invoke(&request("start", A), true).unwrap_err().code,
+            MxcErrorCode::PolicyValidation
+        );
+        assert_eq!(
+            spawn(&exec_request()).err().unwrap().code,
+            ErrorCode::PolicyValidation
+        );
+    }
+    std::env::remove_var("W365A_DP_TOKEN");
+    for token in ["", " ", "invalid token"] {
+        env.set("W365A_CP_TOKEN", token);
+        assert_eq!(
+            invoke(&request("start", A), true).unwrap_err().code,
+            MxcErrorCode::PolicyValidation
+        );
+        assert_eq!(
+            spawn(&exec_request()).err().unwrap().code,
+            ErrorCode::PolicyValidation
+        );
+    }
+    std::env::remove_var("W365A_CP_TOKEN");
+    assert_eq!(
+        invoke(&request("start", A), true).unwrap_err().code,
+        MxcErrorCode::PolicyValidation
+    );
+    assert_eq!(
+        spawn(&exec_request()).err().unwrap().code,
+        ErrorCode::PolicyValidation
+    );
+    assert_eq!(fixture.count(), calls, "invalid credentials must not dial");
+}
+
+#[test]
 fn execution_upgrade_validation_fixture() {
     let _lock = ENV.lock().unwrap();
     let env = Environment::new();
@@ -1256,15 +1353,12 @@ fn execution_upgrade_validation_fixture() {
     for n in 0..9 {
         assert_eq!(fixture.request(n).split_once("\r\n\r\n").unwrap().1, "");
     }
-    for key in ["W365A_DP_SUFFIX", "W365A_DP_TOKEN"] {
-        env.set(key, "");
-        assert_eq!(
-            spawn(&exec_request()).err().unwrap().code,
-            ErrorCode::PolicyValidation
-        );
-        env.set("W365A_DP_SUFFIX", "localhost");
-        env.set("W365A_DP_TOKEN", "synthetic-data-plane-token");
-    }
+    env.set("W365A_DP_TOKEN", "");
+    assert_eq!(
+        spawn(&exec_request()).err().unwrap().code,
+        ErrorCode::PolicyValidation
+    );
+    env.set("W365A_DP_TOKEN", "synthetic-data-plane-token");
     let mut value = exec_request();
     value["process"]["mode"] = json!("pty");
     assert!(
@@ -1356,7 +1450,58 @@ fn selected_exec_upgrade(env: &Environment) {
 fn execution_fresh_executor_fixture() {
     let _lock = ENV.lock().unwrap();
     let env = Environment::new();
+    let exe = std::env::var("MXC_W365_TEST_EXECUTOR").expect("fixture executor required");
+    let mut lifecycle_file = tempfile::NamedTempFile::new().unwrap();
+    lifecycle_file
+        .write_all(br#"{"version":"1.1.0-alpha"}"#)
+        .unwrap();
+    let mut provision_file = tempfile::NamedTempFile::new().unwrap();
+    let mut config = provision();
+    config.as_object_mut().unwrap().remove("phase");
+    provision_file
+        .write_all(config.to_string().as_bytes())
+        .unwrap();
+    let lifecycle = |operation: &str| {
+        let mut command = std::process::Command::new(&exe);
+        command
+            .args(["--operation", operation, "--experimental", "--config"])
+            .arg(lifecycle_file.path());
+        if operation != "provision" {
+            command.args(["--container-id", &format!("w365:{POOL}:{A}")]);
+        }
+        command.output().unwrap()
+    };
+    std::fs::remove_file(env.record(A)).unwrap();
+    {
+        let control = Fixture::new();
+        control.configure(&env);
+        control.reply(
+            200,
+            &json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)}).to_string(),
+        );
+        let result = std::process::Command::new(&exe)
+            .args(["--operation", "provision", "--experimental", "--config"])
+            .arg(provision_file.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        std::env::remove_var("W365A_DP_SUFFIX");
+        std::env::remove_var("W365A_GRAPH_TOKEN");
+        env.set("W365A_DP_TOKEN", "synthetic-data-plane-token");
+        control.reply(200, r#"{"status":"Ready"}"#);
+        let result = lifecycle("start");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+    }
     let fixture = ExecFixture::new(&env);
+    std::env::remove_var("W365A_DP_SUFFIX");
     fixture.script(|stream| {
         started(stream);
         assert_eq!(eof(stream), b"executor-stdin\0\xff");
@@ -1369,7 +1514,6 @@ fn execution_fresh_executor_fixture() {
     value.as_object_mut().unwrap().remove("phase");
     value.as_object_mut().unwrap().remove("sandboxId");
     file.write_all(value.to_string().as_bytes()).unwrap();
-    let exe = std::env::var("MXC_W365_TEST_EXECUTOR").expect("fixture executor required");
     let example = std::path::Path::new(&exe)
         .parent()
         .unwrap()
@@ -1639,6 +1783,16 @@ fn execution_fresh_executor_fixture() {
             " (w365_agents)\r\n"
         )));
     }
+    let control = Fixture::new();
+    control.configure(&env);
+    control.reply(204, "");
+    let result = lifecycle("deprovision");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(!env.record(A).exists());
 }
 
 #[test]

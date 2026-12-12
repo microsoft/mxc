@@ -5,10 +5,13 @@ use super::{CheckoutMetadata, ProvisionResult};
 use crate::mxc_common::models::W365AgentsProvisionConfig;
 use crate::mxc_common::mxc_error::MxcError;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::io::Read;
+use std::time::{Duration, Instant};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use url::{Position, Url};
 
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(45);
+const CHECKOUT_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE: u64 = 1024 * 1024;
 pub(super) const USER_AGENT: &str = concat!("mxc/", env!("CARGO_PKG_VERSION"), " (w365_agents)");
@@ -44,12 +47,12 @@ pub(super) fn with_transport_stack<T: Send>(
     })
 }
 
-fn guid(value: &str) -> bool {
+pub(super) fn guid(value: &str) -> bool {
     // UUID parsing also accepts simple, braced and URN forms; the contract does not.
     value.len() == uuid::fmt::Hyphenated::LENGTH && uuid::Uuid::try_parse(value).is_ok()
 }
 
-pub(super) struct Identity {
+pub(crate) struct Identity {
     pub(super) pool_id: String,
     pub(super) session_id: String,
 }
@@ -76,9 +79,13 @@ impl Identity {
 pub(super) fn validate_provision(
     config: Option<&W365AgentsProvisionConfig>,
 ) -> Result<&W365AgentsProvisionConfig, MxcError> {
-    let config = config
-        .ok_or_else(|| MxcError::policy_validation("w365Agents.provision.poolId is required"))?;
-    if !guid(&config.pool_id)
+    let config = config.ok_or_else(|| {
+        MxcError::policy_validation("w365Agents.provision.userObjectId is required")
+    })?;
+    if config
+        .pool_id
+        .as_deref()
+        .is_some_and(|id| !guid(id) || uuid::Uuid::try_parse(id).is_ok_and(|id| id.is_nil()))
         || config.user_object_id.as_deref().is_some_and(|id| !guid(id))
         || config
             .user_type
@@ -89,62 +96,87 @@ pub(super) fn validate_provision(
             "invalid W365 pool or user identity",
         ));
     }
+    if config
+        .user_object_id
+        .as_deref()
+        .is_none_or(|id| uuid::Uuid::try_parse(id).is_ok_and(|id| id.is_nil()))
+    {
+        return Err(MxcError::policy_validation(
+            "W365 API 3.0 checkout requires w365Agents.provision.userObjectId",
+        ));
+    }
+    if config.user_type.as_deref() == Some("Agentic") {
+        return Err(MxcError::policy_validation(
+            "W365 Agentic checkout requires auxiliary authentication that MXC does not support",
+        ));
+    }
     Ok(config)
+}
+
+pub(super) fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+pub(super) fn read_token(key: &str) -> Result<String, MxcError> {
+    let token = std::env::var(key).map_err(|_| {
+        MxcError::policy_validation(format!(
+            "w365_agents requires {key} in the caller environment"
+        ))
+    })?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(MxcError::policy_validation(format!(
+            "{key} must be nonempty ASCII without whitespace or control characters"
+        )));
+    }
+    Ok(token)
 }
 
 // Deliberately no Debug: the client owns the caller's bearer token.
 pub(super) struct Client {
-    pub(super) host: String,
+    pub(super) url: Url,
     pub(super) token: String,
 }
 
 impl Client {
-    pub(super) fn from_env() -> Result<Self, MxcError> {
-        Self::from_env_keys("W365A_CONTROLPLANE_URL", "W365A_CP_TOKEN")
+    pub(super) fn for_url(url: Url, token_key: &str) -> Result<Self, MxcError> {
+        super::routing::validate_url(url.as_str())?;
+        Ok(Self {
+            url,
+            token: read_token(token_key)?,
+        })
     }
 
-    pub(super) fn from_env_keys(host_key: &str, token_key: &str) -> Result<Self, MxcError> {
-        let read = |name: &str| {
-            std::env::var(name).map_err(|_| {
-                MxcError::policy_validation(format!(
-                    "w365_agents requires {name} in the caller environment"
-                ))
-            })
-        };
-        let host = read(host_key)?;
-        let token = read(token_key)?;
-        let valid_host = host.len() <= 253
-            && host.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            });
-        if !valid_host {
-            return Err(MxcError::policy_validation(format!(
-                "{host_key} must be a bare ASCII DNS hostname (no URL, port or path)"
-            )));
-        }
-        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(MxcError::policy_validation(format!(
-                "{token_key} must be nonempty ASCII without whitespace or control characters"
-            )));
-        }
-        Ok(Self { host, token })
+    pub(super) fn host(&self) -> &str {
+        &self.url[Position::BeforeHost..Position::AfterHost]
+    }
+
+    pub(super) fn operation_url(&self, operation: &str) -> Result<Url, MxcError> {
+        let mut url = self.url.clone();
+        url.path_segments_mut()
+            .map_err(|_| MxcError::policy_validation("W365 URL cannot contain operation paths"))?
+            .push(operation);
+        Ok(url)
     }
 
     pub(super) fn agent(&self, timeout: Duration) -> Result<(ureq::Agent, String), MxcError> {
-        let timeout = transport_budget(timeout)?;
+        let timeout = timeout.min(transport_budget(timeout)?);
         let tls = TlsConfig::builder()
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier);
         #[cfg(feature = "test-support")]
         let (tls, port) = test_tls(tls)?;
         #[cfg(feature = "test-support")]
-        if port != 443 && self.host != "localhost" {
+        if port != 443 && self.host() != "localhost" {
             return Err(MxcError::policy_validation(
                 "W365 fixture ports require localhost",
             ));
@@ -160,16 +192,31 @@ impl Client {
             // Never send caller credentials through an ambient HTTP proxy.
             .proxy(None)
             .build();
-        Ok((config.into(), format!("https://{}:{port}", self.host)))
+        Ok((config.into(), format!("https://{}:{port}", self.host())))
     }
 
     pub(super) fn checkout(
         &self,
+        pool_id: &str,
         config: &W365AgentsProvisionConfig,
+        source: &str,
+        deadline: Instant,
     ) -> Result<ProvisionResult<CheckoutMetadata>, MxcError> {
-        with_transport_stack(|| self.checkout_once(config)).map_err(|mut error| {
+        with_transport_stack(|| self.checkout_once(pool_id, config, source, deadline)).map_err(|mut error| {
             if let Some(details) = error.details.as_mut() {
-                details["poolId"] = json!(config.pool_id.to_ascii_lowercase());
+                details["poolId"] = json!(pool_id.to_ascii_lowercase());
+                details["controlPlaneHost"] = json!(self.host());
+                if let Some(id) = details.get("sandboxId").and_then(Value::as_str)
+                    .and_then(|id| Identity::parse(id).ok())
+                {
+                    if let Err(state_error) = super::routing::save(&id, &self.url, source, None) {
+                        details["routingError"] = json!(state_error.message);
+                        error.message.push_str(&format!(
+                            "; local routing could not be saved; controlPlaneHost={}; retain the ID and host for service-operator cleanup; do not retry provision",
+                            self.host(),
+                        ));
+                    }
+                }
             }
             error
         })
@@ -177,24 +224,63 @@ impl Client {
 
     fn checkout_once(
         &self,
+        pool_id: &str,
         config: &W365AgentsProvisionConfig,
+        source: &str,
+        selection_deadline: Instant,
     ) -> Result<ProvisionResult<CheckoutMetadata>, MxcError> {
-        let pool = config.pool_id.to_ascii_lowercase();
+        let pool = pool_id.to_ascii_lowercase();
+        let mut url = super::routing::control_plane_url(self.url.as_str())?;
+        super::routing::preflight_record(&pool, &self.url, source)?;
+        if !url
+            .query_pairs()
+            .any(|(name, _)| name.eq_ignore_ascii_case("api-version"))
+        {
+            url.query_pairs_mut().append_pair("api-version", "3.0");
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
-        let (agent, base) = self.agent(CHECKOUT_TIMEOUT)?;
-        let url = format!("{base}/api/pools/{pool}/sessions?api-version=3.0");
-        let mut request = agent
-            .post(&url)
+        let deadline = selection_deadline
+            .min(Instant::now() + CHECKOUT_TIMEOUT.min(transport_budget(CHECKOUT_TIMEOUT)?));
+        #[cfg(feature = "test-support")]
+        let deadline = if std::env::var("MXC_W365_TEST_CHECKOUT_EXPIRED").as_deref() == Ok("1") {
+            Instant::now()
+        } else {
+            deadline
+        };
+        let mut body = json!({"userObjectId":config.user_object_id});
+        if let Some(kind) = config.user_type.as_deref() {
+            body["sessionKind"] = json!(match kind {
+                "Local" => "local",
+                "HumanUser" => "human",
+                _ =>
+                    return Err(MxcError::policy_validation(
+                        "unsupported W365 checkout kind"
+                    )),
+            });
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(failure(
+                "checkout_timeout",
+                "checkout",
+                None,
+                &request_id,
+                None,
+                false,
+                None,
+            ));
+        }
+        let (agent, base) = self.agent(remaining)?;
+        let target = format!("{base}{}", &url[Position::BeforePath..]);
+        let request = agent
+            .post(&target)
+            .config()
+            .timeout_recv_body(Some(CHECKOUT_BODY_TIMEOUT))
+            .build()
             .header("Authorization", format!("Bearer {}", self.token))
-            .header("x-ms-client-request-id", &request_id);
-        if let Some(kind) = &config.user_type {
-            request = request.header("user-type", kind);
-        }
-        if let Some(oid) = &config.user_object_id {
-            request = request.header("user-object-id", oid);
-        }
-        // One allocation attempt. No polling, retry, redirect or compensating release.
-        let response = request.send_empty().map_err(|_| {
+            .header("x-ms-client-request-id", &request_id)
+            .header("Content-Type", "application/json");
+        let mut response = request.send(body.to_string()).map_err(|_| {
             failure(
                 "checkout_transport",
                 "checkout",
@@ -207,47 +293,34 @@ impl Client {
         })?;
         let status = response.status().as_u16();
         let server_id = safe_request_id(&response);
-        let mut response = response;
-        let value = response
+        let mut response_body = String::new();
+        let received = response
             .body_mut()
             .with_config()
             .limit(MAX_RESPONSE)
-            .read_to_string()
-            .map_err(|_| {
-                failure(
-                    "checkout_response",
-                    "checkout",
-                    Some(status),
-                    &request_id,
-                    server_id.as_deref(),
-                    true,
-                    None,
-                )
-            })
-            .and_then(|body| {
-                // Never include response bodies or ticket-bearing metadata in diagnostics.
-                serde_json::from_str::<Value>(&body).map_err(|_| {
-                    failure(
-                        "unparsable_response",
-                        "checkout",
-                        Some(status),
-                        &request_id,
-                        server_id.as_deref(),
-                        true,
-                        None,
-                    )
-                })
-            });
-        let session = value
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("sessionId"))
+            .reader()
+            .read_to_string(&mut response_body);
+        // A complete JSON prefix may retain a cleanup ID even when framing fails.
+        let value = serde_json::from_str::<Value>(&response_body);
+        let session_id = value.as_ref().ok().and_then(|value| value.get("sessionId"));
+        let identity = session_id
             .and_then(Value::as_str)
-            .filter(|id| guid(id));
-        let identity = session.map(|id| Identity {
-            pool_id: pool.clone(),
-            session_id: id.to_ascii_lowercase(),
-        });
+            .filter(|id| guid(id))
+            .map(|id| Identity {
+                pool_id: pool.clone(),
+                session_id: id.to_ascii_lowercase(),
+            });
+        let response_error = if received.is_err() {
+            Some("checkout_response")
+        } else if value.is_err() && !response_body.is_empty() {
+            Some("unparsable_response")
+        } else if value.as_ref().is_ok_and(|value| !value.is_object()) {
+            Some("invalid_response_shape")
+        } else if session_id.is_some() && identity.is_none() {
+            Some("malformed_session_id")
+        } else {
+            None
+        };
         if !(200..300).contains(&status) {
             let code = match status {
                 401 | 403 => "auth_denied",
@@ -256,18 +329,45 @@ impl Client {
                 500 => "provision_timeout",
                 _ => "checkout_failed",
             };
-            // Body failures must not replace the HTTP error; a valid ID still permits cleanup.
-            return Err(failure(
+            let mut error = failure(
                 code,
                 "checkout",
                 Some(status),
                 &request_id,
                 server_id.as_deref(),
-                status >= 500 || status == 408 || (200..400).contains(&status),
+                response_error.is_some()
+                    || identity.is_some()
+                    || status >= 500
+                    || status == 408
+                    || (200..400).contains(&status),
                 identity.as_ref(),
-            ));
+            );
+            if let Some(code) = response_error {
+                error.message.push_str(&format!("; responseError={code}"));
+                if let Some(details) = error.details.as_mut() {
+                    details["responseError"] = json!(code);
+                }
+            }
+            if status == 429 {
+                if let Some(retry_after) = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|value| {
+                        value.len() <= 128
+                            && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+                    })
+                {
+                    error
+                        .message
+                        .push_str(&format!("; retryAfter={retry_after}"));
+                    if let Some(details) = error.details.as_mut() {
+                        details["retryAfter"] = json!(retry_after);
+                    }
+                }
+            }
+            return Err(error);
         }
-        let value = value?;
         let reject = |code| {
             failure(
                 code,
@@ -279,29 +379,48 @@ impl Client {
                 identity.as_ref(),
             )
         };
-        let identity = identity
+        if let Some(code) = response_error {
+            return Err(reject(code));
+        }
+        let value = value.map_err(|_| reject("unparsable_response"))?;
+        let id = identity
             .as_ref()
             .ok_or_else(|| reject("malformed_session_id"))?;
-        if status != 200 {
+        if !matches!(status, 200..=202) {
             return Err(reject("checkout_failed"));
         }
+        if Instant::now() >= deadline {
+            return Err(reject("checkout_timeout"));
+        }
         if let Some(computer) = value.get("computerId") {
-            if !computer
-                .as_str()
-                .is_some_and(|id| guid(id) && id.eq_ignore_ascii_case(&identity.session_id))
-            {
+            if !computer.as_str().is_some_and(|computer| {
+                guid(computer) && computer.eq_ignore_ascii_case(&id.session_id)
+            }) {
                 return Err(reject("id_mismatch"));
             }
         }
         if value.get("status").and_then(Value::as_str) != Some("Succeeded") {
             return Err(reject("provision_failed"));
         }
+        let computer_url = value
+            .get("computerUrl")
+            .and_then(Value::as_str)
+            .ok_or_else(|| reject("missing_computer_url"))?;
+        let computer_url = super::routing::computer_url(computer_url, id)
+            .map_err(|_| reject("invalid_computer_url"))?;
+        super::routing::save(id, &self.url, source, Some(computer_url)).map_err(|state_error| {
+            let mut error = reject("routing_state_write");
+            if let Some(details) = error.details.as_mut() {
+                details["routingError"] = json!(state_error.message);
+            }
+            error
+        })?;
         Ok(ProvisionResult {
-            sandbox_id: identity.encode(),
+            sandbox_id: id.encode(),
             metadata: Some(CheckoutMetadata {
                 pool_id: pool,
-                session_id: identity.session_id.clone(),
-                computer_id: identity.session_id.clone(),
+                session_id: id.session_id.clone(),
+                computer_id: id.session_id.clone(),
             }),
             warnings: Vec::new(),
         })
@@ -353,6 +472,19 @@ impl Client {
             Some(identity),
         ))
     }
+}
+
+pub(super) fn can_try_next_pool(error: &MxcError) -> bool {
+    error.details.as_ref().is_some_and(|details| {
+        details.get("operation").and_then(Value::as_str) == Some("checkout")
+            && details.get("possiblySucceeded").and_then(Value::as_bool) == Some(false)
+            && details.get("sessionId").is_none()
+            && details.get("sandboxId").is_none()
+            && details
+                .get("httpStatus")
+                .and_then(Value::as_u64)
+                .is_some_and(|status| (400..500).contains(&status) && !matches!(status, 408 | 429))
+    })
 }
 
 pub(super) fn safe_request_id(response: &ureq::http::Response<ureq::Body>) -> Option<String> {

@@ -20,7 +20,7 @@ Callers should discover an assigned pool and reuse a checkout from another proce
 - **Fresh process:** pass that ID and current credentials to start, execute two
   commands sharing guest state, then deprovision; no Graph call or endpoint settings.
 
-No token fallback changes, authentication providers/caches, token persistence, import, implicit rediscovery, daemon, background pruning or hostname-record compatibility.
+No authentication providers/caches, token persistence, import, implicit rediscovery, daemon, background pruning or hostname-record compatibility.
 
 ## Proposed behavior
 
