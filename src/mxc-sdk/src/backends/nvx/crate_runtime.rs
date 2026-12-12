@@ -55,7 +55,6 @@ pub(super) struct ProvisionOutput {
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-pub(super) const CAPTURE_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const STARTUP_LOG_LIMIT: usize = 8 * 1024;
 const HOST_TIMEOUT_SLACK_MS: u64 = 30_000;
 const POLL: Duration = Duration::from_millis(100);
@@ -855,13 +854,12 @@ impl Drop for StreamingExecutionInner {
 struct Captured {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    overflow: bool,
+    failure: Option<String>,
 }
 
 struct CaptureSink {
     shared: Arc<Mutex<Captured>>,
     stderr: bool,
-    limit: usize,
 }
 
 impl OutputSink for CaptureSink {
@@ -870,14 +868,10 @@ impl OutputSink for CaptureSink {
             .shared
             .lock()
             .map_err(|_| io::Error::other("NVX capture lock poisoned"))?;
-        if data.len()
-            > self
-                .limit
-                .saturating_sub(captured.stdout.len() + captured.stderr.len())
-        {
-            captured.overflow = true;
-            return Err(io::Error::other("NVX capture limit exceeded"));
+        if let Some(error) = &captured.failure {
+            return Err(io::Error::other(error.clone()));
         }
+        reserve_capture(&mut captured, self.stderr, data.len())?;
         if self.stderr {
             captured.stderr.extend_from_slice(data);
         } else {
@@ -887,10 +881,18 @@ impl OutputSink for CaptureSink {
     }
 }
 
-pub(super) fn capture_limit_error(limit: usize) -> MxcError {
-    MxcError::backend_error(format!(
-        "NVX signed bundled agent: combined stdout/stderr capture limit of {limit} bytes exceeded"
-    ))
+fn reserve_capture(captured: &mut Captured, stderr: bool, additional: usize) -> io::Result<()> {
+    let result = if stderr {
+        captured.stderr.try_reserve(additional)
+    } else {
+        captured.stdout.try_reserve(additional)
+    };
+    if let Err(error) = result {
+        let message = format!("cannot buffer NVX captured output: {error}");
+        captured.failure = Some(message.clone());
+        return Err(io::Error::other(message));
+    }
+    Ok(())
 }
 
 fn execution_failure(primary: Option<MxcError>, cleanup: MxcError) -> MxcError {
@@ -910,7 +912,6 @@ fn collect_execution(
     captured: Arc<Mutex<Captured>>,
     deadline: Option<Instant>,
     cancellation: Option<&RunCancellation>,
-    limit: usize,
 ) -> Result<ExecOutput, MxcError> {
     let (sender, receiver) = mpsc::channel();
     let waiting = control.clone();
@@ -989,7 +990,9 @@ fn collect_execution(
         }
         if cancel_deadline.is_none() {
             match captured.lock() {
-                Ok(capture) if capture.overflow => failure = Some(capture_limit_error(limit)),
+                Ok(capture) if capture.failure.is_some() => {
+                    failure = capture.failure.as_ref().map(MxcError::backend_error);
+                }
                 Err(_) => failure = Some(MxcError::backend_error("NVX capture lock poisoned")),
                 _ => {}
             }
@@ -1026,8 +1029,8 @@ fn collect_execution(
     let mut captured = captured
         .lock()
         .map_err(|_| MxcError::backend_error("NVX capture lock poisoned"))?;
-    if captured.overflow && failure.is_none() {
-        failure = Some(capture_limit_error(limit));
+    if failure.is_none() {
+        failure = captured.failure.as_ref().map(MxcError::backend_error);
     }
     if let Some(mut error) = failure {
         if let Err(cleanup) = outcome {
@@ -1154,12 +1157,10 @@ impl SandboxClient for NvxClient {
             stdout: Box::new(CaptureSink {
                 shared: captured.clone(),
                 stderr: false,
-                limit: CAPTURE_LIMIT_BYTES,
             }),
             stderr: Box::new(CaptureSink {
                 shared: captured.clone(),
                 stderr: true,
-                limit: CAPTURE_LIMIT_BYTES,
             }),
             stdin: None,
         };
@@ -1178,13 +1179,7 @@ impl SandboxClient for NvxClient {
                 Instant::now()
                     .checked_add(v.saturating_add(Duration::from_millis(HOST_TIMEOUT_SLACK_MS)))
             });
-        collect_execution(
-            control,
-            captured,
-            deadline,
-            cancellation,
-            CAPTURE_LIMIT_BYTES,
-        )
+        collect_execution(control, captured, deadline, cancellation)
     }
 
     fn stop(&self, sandbox_id: &SandboxId) -> Result<(), MxcError> {
@@ -1622,48 +1617,53 @@ mod tests {
     }
 
     #[test]
-    fn capture_enforces_one_combined_binary_limit() {
-        for (stderr, overflow) in [(b"xy".as_slice(), false), (b"xyz".as_slice(), true)] {
-            let capture = Arc::new(Mutex::new(Captured::default()));
-            let mut stdout = CaptureSink {
-                shared: capture.clone(),
-                stderr: false,
-                limit: 5,
-            };
-            let mut error = CaptureSink {
-                shared: capture.clone(),
-                stderr: true,
-                limit: 5,
-            };
-            stdout.write(&[0xff, 0, 0x80]).unwrap();
-            assert_eq!(error.write(stderr).is_err(), overflow);
-            let control = Arc::new(FakeControl::new(!overflow, ExecOutcome::Exited(7)));
-            let result = collect_execution(control, capture, None, None, 5);
-            if overflow {
-                assert!(result.unwrap_err().message.contains("capture limit of 5"));
-            } else {
-                let output = result.unwrap();
-                assert_eq!(output.outcome, ExecOutcome::Exited(7));
-                assert_eq!(output.stdout, [0xff, 0, 0x80]);
-                assert_eq!(output.stderr, stderr);
-            }
-        }
+    fn capture_preserves_binary_chunks_from_both_streams() {
+        let captured = Arc::new(Mutex::new(Captured::default()));
+        let mut stdout = CaptureSink {
+            shared: captured.clone(),
+            stderr: false,
+        };
+        let mut stderr = CaptureSink {
+            shared: captured.clone(),
+            stderr: true,
+        };
+        stdout.write(&[0xff, 0, 0x80]).unwrap();
+        stderr.write(b"xyz").unwrap();
+        stdout.write(b"tail").unwrap();
+        let control = Arc::new(FakeControl::new(true, ExecOutcome::Exited(7)));
+        let output = collect_execution(control, captured, None, None).unwrap();
+        assert_eq!(output.outcome, ExecOutcome::Exited(7));
+        assert_eq!(output.stdout, b"\xff\0\x80tail");
+        assert_eq!(output.stderr, b"xyz");
     }
 
     #[test]
-    fn unbounded_output_without_a_deadline_hits_the_capture_limit() {
+    fn capture_failure_without_a_deadline_is_reported_and_cancels() {
         let captured = Arc::new(Mutex::new(Captured::default()));
+        let reservation = reserve_capture(&mut captured.lock().unwrap(), false, usize::MAX);
+        assert!(reservation
+            .unwrap_err()
+            .to_string()
+            .contains("cannot buffer NVX"));
         let mut sink = CaptureSink {
             shared: captured.clone(),
             stderr: false,
-            limit: 16,
         };
-        let writer = std::thread::spawn(move || while sink.write(&[0xff]).is_ok() {});
+        assert!(sink.write(b"more output").is_err());
         let control = Arc::new(FakeControl::new(false, ExecOutcome::Cancelled));
-        let error = collect_execution(control.clone(), captured, None, None, 16).unwrap_err();
-        writer.join().unwrap();
-        assert!(error.message.contains("capture limit of 16"));
+        let error = collect_execution(control.clone(), captured, None, None).unwrap_err();
+        assert!(error.message.contains("cannot buffer NVX captured output"));
         assert!(*control.state.lock().unwrap());
+    }
+
+    #[test]
+    fn completed_execution_still_reports_capture_failure() {
+        let captured = Arc::new(Mutex::new(Captured::default()));
+        reserve_capture(&mut captured.lock().unwrap(), true, usize::MAX).unwrap_err();
+        let control = Arc::new(FakeControl::new(true, ExecOutcome::Exited(0)));
+        let error = collect_execution(control, captured, None, None).unwrap_err();
+        assert_eq!(error.code, MxcErrorCode::BackendError);
+        assert!(error.message.contains("cannot buffer NVX captured output"));
     }
 
     #[test]
@@ -1676,7 +1676,6 @@ mod tests {
             Arc::new(Mutex::new(Captured::default())),
             None,
             Some(&cancelled),
-            5,
         )
         .unwrap_err();
         assert_eq!(error.message, "execution cancelled");
@@ -1688,7 +1687,7 @@ mod tests {
         }));
         let control = Arc::new(FakeControl::new(false, ExecOutcome::Cancelled));
         let output =
-            collect_execution(control.clone(), captured, Some(Instant::now()), None, 32).unwrap();
+            collect_execution(control.clone(), captured, Some(Instant::now()), None).unwrap();
         assert_eq!(output.outcome, ExecOutcome::TimedOut);
         assert_eq!(output.stdout, b"partial");
         assert!(*control.state.lock().unwrap());
@@ -1739,7 +1738,6 @@ mod tests {
             Arc::new(Mutex::new(Captured::default())),
             None,
             Some(&cancelled),
-            5,
         )
         .unwrap_err();
         assert!(observer.join().unwrap(), "cancellation was never requested");
@@ -1825,19 +1823,17 @@ mod tests {
             let (sender, receiver) = mpsc::channel();
             let caller = std::thread::spawn(move || {
                 let cancellation = RunCancellation::default();
-                if matches!(cancel, Cancel::Accept | Cancel::BlockWithOutcome) {
+                if matches!(
+                    cancel,
+                    Cancel::Accept | Cancel::Block | Cancel::BlockWithOutcome
+                ) {
                     cancellation.request();
                 }
-                let captured = Captured {
-                    overflow: matches!(cancel, Cancel::Block),
-                    ..Default::default()
-                };
                 let result = collect_execution(
                     worker_control,
-                    Arc::new(Mutex::new(captured)),
+                    Arc::new(Mutex::new(Captured::default())),
                     matches!(cancel, Cancel::Fail).then(Instant::now),
                     Some(&cancellation),
-                    5,
                 );
                 let _ = sender.send(result);
             });
@@ -1859,9 +1855,8 @@ mod tests {
                 assert!(error.message.starts_with(UNKNOWN_OUTCOME), "{error}");
             }
             let primary = match cancel {
-                Cancel::Accept | Cancel::BlockWithOutcome => "execution cancelled",
+                Cancel::Accept | Cancel::Block | Cancel::BlockWithOutcome => "execution cancelled",
                 Cancel::Fail => "cancel failed",
-                Cancel::Block => "capture limit of 5",
             };
             assert!(error.message.contains(primary), "{error}");
         }
@@ -1887,7 +1882,6 @@ mod tests {
             Arc::new(Mutex::new(Captured::default())),
             None,
             None,
-            5,
         )
         .unwrap_err();
         assert_eq!(error.code, MxcErrorCode::BackendError);
@@ -1928,7 +1922,6 @@ mod tests {
             Arc::new(Mutex::new(Captured::default())),
             None,
             Some(&cancelled),
-            5,
         )
         .unwrap_err();
         assert_eq!(error.code, MxcErrorCode::BackendError);

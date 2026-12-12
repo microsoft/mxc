@@ -685,7 +685,7 @@ function Invoke-MicroVmTests {
     }
     $scenarios = [ordered]@{
         'facade' = 'VM_EXECUTED facade sequential '
-        'SDK JSON capture' = 'VM_EXECUTED SDK JSON binary capture timeout limit and cleanup'
+        'SDK JSON capture' = 'VM_EXECUTED SDK JSON binary capture timeout large output and cleanup'
         'SDK JSON lifecycle' = 'VM_EXECUTED SDK JSON lifecycle clone start state reuse live-owner rejection and adoption'
         'SDK clone cleanup' = 'VM_EXECUTED SDK JSON lifecycle same-process clone cleanup lease release and reuse'
         'snapshot memory' = 'VM_EXECUTED snapshot memory explicit 256 clone and 512 resource cold boot guest sizing both modes'
@@ -723,7 +723,7 @@ function Invoke-MicroVmTests {
         } finally { Pop-Location }
         $nodeOutput = Get-Content -LiteralPath $nodeRun.Log -Raw
         if ($nodeRun.ExitCode -ne 0 -or
-            $nodeOutput -notmatch '(?m)^\s*✔ V1\.Dev NVX JSON lifecycle capture, live streams and overflow recovery \(' -or
+            $nodeOutput -notmatch '(?m)^\s*✔ V1\.Dev NVX JSON lifecycle capture, live streams and large output \(' -or
             $nodeOutput -notmatch '(?m)^\s*ℹ pass 1\s*$' -or
             $nodeOutput -notmatch '(?m)^\s*ℹ fail 0\s*$' -or
             $nodeOutput -notmatch '(?m)^\s*ℹ skipped 0\s*$') {
