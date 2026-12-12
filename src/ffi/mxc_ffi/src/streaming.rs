@@ -14,7 +14,7 @@
 //! - [`mxc_spawn_json`] and
 //!   [`mxc_exec_state_aware_json`](crate::mxc_exec_state_aware_json) return the
 //!   same opaque `*mut MxcSandbox`. Free it exactly once with
-//!   [`mxc_sandbox_free`] (which kills the child tree if still running).
+//!   [`mxc_sandbox_free`] (which kills the child tree where supported).
 //!   [`mxc_spawn_extended_json`] takes a stdio mode; with
 //!   [`MXC_SPAWN_STDIO_INHERIT`] the process uses the caller's own stdio and
 //!   has no streams to take. [`MXC_SPAWN_STDIO_MERGED_PIPES`] gives ProcessContainer
@@ -1316,8 +1316,10 @@ pub unsafe extern "C" fn mxc_sandbox_wait_with_error(
     }
 }
 
-/// Kill the child and its whole process tree. Reaping happens in a subsequent
-/// [`mxc_sandbox_wait`] / [`mxc_sandbox_try_wait`] or in [`mxc_sandbox_free`].
+/// Kill the child and its whole process tree where supported. In an existing
+/// IsolationSession, this targets only MXC's `cmd.exe` wrapper. The requested command
+/// and its children may continue running after the wrapper exits. Reaping happens
+/// in a subsequent [`mxc_sandbox_wait`] / [`mxc_sandbox_try_wait`] or in [`mxc_sandbox_free`].
 ///
 /// # Safety
 /// `handle` must be null or a live handle from [`mxc_spawn_json`] or
@@ -1342,7 +1344,8 @@ pub unsafe extern "C" fn mxc_sandbox_kill(handle: *mut MxcSandbox) -> i32 {
 }
 
 /// Kill the child and its whole process tree because the caller's deadline
-/// elapsed. Reaping happens in a subsequent [`mxc_sandbox_wait`] /
+/// elapsed, with the same backend limits as [`mxc_sandbox_kill`].
+/// Reaping happens in a subsequent [`mxc_sandbox_wait`] /
 /// [`mxc_sandbox_try_wait`] or in [`mxc_sandbox_free`].
 ///
 /// After this call, a later successful terminal observation is reported as
@@ -1376,8 +1379,10 @@ pub unsafe extern "C" fn mxc_sandbox_kill_for_timeout(handle: *mut MxcSandbox) -
 
 /// Free a sandbox handle from [`mxc_spawn_json`] or
 /// [`mxc_exec_state_aware_json`](crate::mxc_exec_state_aware_json), killing the
-/// child tree if it is still running. Safe to call with null (no-op). Must be
-/// called exactly once per handle.
+/// child tree if it is still running and the backend supports it. As with
+/// [`mxc_sandbox_kill`], a command in an existing IsolationSession may outlive
+/// MXC's `cmd.exe` wrapper. Safe to call with null (no-op). Must be called
+/// exactly once per handle.
 ///
 /// # Safety
 /// `handle` must be null or a live, not-yet-freed handle from

@@ -374,7 +374,12 @@ public enum ErrorCode
 
 ## `Microsoft.Mxc.Sdk.V1.ExecutionResult`
 
-The result of running a container to completion via MxcContainer.Run(ContainerRequest).
+The result of running a command to completion with `MxcContainer.Run` or
+`MxcLifecycle.RunInContainer`.
+
+When `RunInContainer` reports `TimedOut` in an existing IsolationSession,
+the requested command and its children may still be running after MXC's
+`cmd.exe` wrapper exits.
 
 ```csharp
 public sealed class ExecutionResult
@@ -692,7 +697,7 @@ public static class MxcPlatform
 
 ## `Microsoft.Mxc.Sdk.V1.MxcProcess`
 
-A live process spawned by MxcContainer.Spawn(ContainerRequest).
+A live process returned by `MxcContainer.Spawn` or `MxcLifecycle.SpawnInContainer`.
 
 ```csharp
 public class MxcProcess : IMxcProcess
@@ -721,6 +726,12 @@ public class MxcProcess : IMxcProcess
 }
 ```
 
+
+`Kill()` requests termination of the process and its tree where supported.
+In an existing IsolationSession, `Kill()` targets only MXC's `cmd.exe` wrapper.
+The requested command and its children may continue running after the wrapper exits.
+For a create-and-run IsolationSession, `Kill()` also stops the session MXC created
+for the command.
 
 `TryGetExitCode`, `Wait`, `WaitAsync`, and `WaitForExitWithOutputAsync` throw
 `MxcException` when MXC cannot obtain a terminal process result after
