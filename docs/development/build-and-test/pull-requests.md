@@ -193,6 +193,17 @@ checkout build output from hiding missing package imports.
 The Windows Node SDK integration jobs run Node.js 24.21.0 and 26.13.0 in
 both GitHub Actions and Azure Pipelines.
 
+### Python SDK validation
+
+The Python jobs consume the existing native artifacts, build platform wheels,
+and test installed consumers outside the checkout. Quality checks cover
+Python 3.12 and 3.14, request/ABI conformance, type checking and generated
+reference drift. Scheduled validation requires actual backend scenarios;
+missing or skipped required cases fail.
+
+See [Python SDK build and test commands](python-sdk.md) for staging native
+assets, platform repair, optional runtime packaging and local equivalents.
+
 ### Linux LXC dispatch coverage
 
 The primary Linux build runs pinned LXC discovery, engine dispatch, exact-JSON

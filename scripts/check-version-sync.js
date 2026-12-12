@@ -56,4 +56,16 @@ if (cargoVersion !== csharpVersion) {
   process.exit(1);
 }
 
+const pythonVersionSource = readFileSync(
+  join(repoRoot, "sdk", "python", "src", "mxc", "_version.py"),
+  "utf8"
+);
+const pythonProductVersion = pythonVersionSource.match(/^PRODUCT_VERSION = "([^"]+)"$/m)?.[1];
+if (pythonProductVersion !== cargoVersion) {
+  console.error(
+    `ERROR: Python native product version "${pythonProductVersion}" does not match Cargo "${cargoVersion}"`
+  );
+  process.exit(1);
+}
+
 console.log(`Version sync OK: ${cargoVersion}`);

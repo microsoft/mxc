@@ -80,6 +80,10 @@ jobs:
   sdk-dotnet-tests:
     uses: ./.github/workflows/SDK.Dotnet.Test.Job.yml
 
+  sdk-python:
+    needs: [windows, linux, macos]
+    uses: ./.github/workflows/SDK.Python.Test.Job.yml
+
   package-npm-sdk:
     needs: [package-lock-check, windows, linux, macos]
     uses: ./.github/workflows/Package.NpmSdk.Job.yml

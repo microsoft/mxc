@@ -2,8 +2,8 @@
 
 > **Audience:** MXC developers
 
-This is the feature workflow for executor binaries and the Rust, .NET, and
-Node SDKs. For general contribution, build, and PR guidance, see
+This is the feature workflow for executor binaries and the Rust, .NET, Node,
+and Python SDKs. For general contribution, build, and PR guidance, see
 [CONTRIBUTING.md](../../../CONTRIBUTING.md).
 Maintainer responsibilities are in [MAINTAINERS.md](../../../MAINTAINERS.md).
 
@@ -68,7 +68,7 @@ For public API changes:
 - Create `api.md` in the feature folder using the
   [API proposal template](../architecture/designs/api-spec-template.md).
   Keep it separate from the feature design spec in `README.md`.
-- Start with one proposal covering Rust, .NET, and Node. Split only for distinct
+- Start with one proposal covering Rust, .NET, Node, and Python. Split only for distinct
   API areas, not automatically per SDK.
 - Review both documents in the same documentation-only PR. Link the issue in
   each document and link `api.md` and supporting files from `README.md`.
@@ -134,7 +134,7 @@ implementation PRs to collaborate and run applicable CI as the work takes shape.
   generated from the contract types; do not edit generated files by hand.
 - **Policy:** the restrictions or permissions a caller requests, such as
   allowed network access. The backend must enforce them.
-- **Public SDK types:** the Rust, .NET, and Node types callers use to make
+- **Public SDK types:** the Rust, .NET, Node, and Python types callers use to make
   requests. They are distinct from generated contract types.
 
 For example, a new network restriction may need a request field, backend
@@ -160,7 +160,8 @@ SDKs' typed request types only when it is promoted to a published contract.
 For request format details, read [MXC request JSON](../../schema.md#mxc-request-json).
 For language-specific work, use the SDK READMEs:
 [Rust](../../../src/mxc-sdk/README.md), [.NET](../../../sdk/dotnet/README.md),
-and [Node](../../../sdk/node/README.md). Windows OS changes may also need the
+[Node](../../../sdk/node/README.md), and [Python](../../../sdk/python/README.md).
+Windows OS changes may also need the
 [ProcessContainer OS-work guide](process-container-adding-os-features.md).
 
 ### Plan the implementation PRs
@@ -195,6 +196,7 @@ not SDK implementations.
 | Rust SDK | `src/mxc-sdk/src/` |
 | .NET SDK | `sdk/dotnet/Microsoft.Mxc.Sdk/` |
 | Node SDK | `sdk/node/src/` |
+| Python SDK | `sdk/python/src/mxc/` |
 | Native C ABI | `src/ffi/mxc_ffi/` |
 | Executor binaries | `src/tools/` |
 
