@@ -595,48 +595,7 @@ impl TestConsole {
     }
 
     fn input(text: &str) {
-        use windows::Win32::System::Console::*;
-        let records: Vec<_> = text
-            .encode_utf16()
-            .map(|character| INPUT_RECORD {
-                EventType: KEY_EVENT as u16,
-                Event: INPUT_RECORD_0 {
-                    KeyEvent: KEY_EVENT_RECORD {
-                        bKeyDown: true.into(),
-                        wRepeatCount: 1,
-                        wVirtualKeyCode: match character {
-                            13 | 32 => character,
-                            26 => 0x5a,
-                            45 => 0xbd,
-                            48..=57 | 65..=90 | 97..=122 => {
-                                (character as u8).to_ascii_uppercase() as u16
-                            }
-                            _ => 0,
-                        },
-                        wVirtualScanCode: if character == 13 { 0x1c } else { 0 },
-                        uChar: KEY_EVENT_RECORD_0 {
-                            UnicodeChar: character,
-                        },
-                        dwControlKeyState: if character == 26 {
-                            LEFT_CTRL_PRESSED
-                        } else {
-                            0
-                        },
-                    },
-                },
-            })
-            .collect();
-        let mut written = 0;
-        // SAFETY: the allocated console owns the input handle; records remain live.
-        unsafe {
-            WriteConsoleInputW(
-                GetStdHandle(STD_INPUT_HANDLE).unwrap(),
-                &records,
-                &mut written,
-            )
-            .unwrap();
-        }
-        assert_eq!(written as usize, records.len());
+        crate::console_input::type_text(text);
     }
 }
 
