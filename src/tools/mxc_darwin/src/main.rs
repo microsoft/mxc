@@ -25,6 +25,8 @@ use std::time::Instant;
 
 #[cfg(target_os = "macos")]
 use mxc_sdk::mxc_common::script_runner::handle_dry_run_exit;
+#[cfg(target_os = "macos")]
+use mxc_sdk::seatbelt_common::stop_signals;
 
 #[derive(Parser)]
 #[command(name = "mxc-exec-mac", about = "macOS sandbox executor for MXC")]
@@ -181,6 +183,13 @@ fn run_seatbelt(request: &ExecutionRequest, logger: &mut Logger) -> ! {
     // Backend selection lives in `mxc_sdk::mxc_engine::run`, the single home for one-shot
     // dispatch. On macOS it always resolves to Seatbelt (logging a note if the
     // request asked for a different backend) and runs it to completion.
+    if !request.dry_run {
+        if let Err(error) = stop_signals::stop_run_on_signal() {
+            emit_mxc_error_exit(&MxcError::backend_error(format!(
+                "failed to set up stop signal handling: {error}"
+            )));
+        }
+    }
     let run_start = Instant::now();
     let response = match mxc_sdk::mxc_engine::run(request, logger) {
         Ok(response) => response,
@@ -231,6 +240,9 @@ fn run_seatbelt(request: &ExecutionRequest, logger: &mut Logger) -> ! {
     // with lxc-exec / wxc-exec (issue #564).
     mxc_sdk::mxc_common::script_runner::emit_backend_error_envelope(&response);
 
+    if let Some(code) = stop_signals::exit_code() {
+        std::process::exit(code);
+    }
     std::process::exit(response.exit_code);
 }
 

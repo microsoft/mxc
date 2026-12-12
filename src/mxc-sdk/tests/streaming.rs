@@ -10,6 +10,7 @@
 #![cfg(target_os = "macos")]
 
 mod inherited_stdio_contract;
+mod termination_signals_contract;
 mod unix_pty_contract;
 
 use mxc_sdk::v1::{
@@ -26,6 +27,45 @@ fn seatbelt_inherited_stdio_uses_caller_stdio() {
                 "IFS= read -r line; printf '{marker}_OUT:%s\\n' \"$line\"; printf '{marker}_ERR\\n' >&2; exit {exit_code}"
             )
         },
+    );
+}
+
+/// A library host can close stderr after startup. The workload must then see
+/// fd 2 closed (a write fails with EBADF), not an internal MXC descriptor
+/// that kills it with SIGPIPE.
+#[test]
+fn seatbelt_inherited_stdio_keeps_a_closed_stderr_closed() {
+    const HOST_ENV: &str = "MXC_CLOSED_STDERR_HOST";
+    if std::env::var_os(HOST_ENV).is_some() {
+        // SAFETY: closes this test host's own stderr; nothing else uses it.
+        unsafe { libc::close(libc::STDERR_FILENO) };
+        let mut options = mxc_sdk::v1::SpawnExtendedOptions::default();
+        options.stdio = mxc_sdk::v1::SpawnStdio::Inherit;
+        let mut process = mxc_sdk::v1::spawn_with_extended_options(
+            seatbelt_request("(echo x >&2); echo \"rc=$?\"", 30_000),
+            options,
+        )
+        .expect("spawn with inherited stdio");
+        assert_eq!(process.wait().expect("wait"), WaitResult::Exited(0));
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "seatbelt_inherited_stdio_keeps_a_closed_stderr_closed",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(HOST_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run closed-stderr host");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "host failed: {stdout}");
+    assert!(
+        stdout.split_whitespace().any(|word| word == "rc=1"),
+        "the workload's stderr write should fail with EBADF (rc=1), not SIGPIPE (rc=141):\n{stdout}"
     );
 }
 
@@ -1263,4 +1303,12 @@ i=0; while [ $(($(wc -l < "$LOG"))) -lt 200 ] && [ $i -lt 200 ]; do sleep 0.05; 
         "the process chain kept running after wait() returned ({before} -> {after} hops)"
     );
     drop(proc);
+}
+
+#[test]
+fn streaming_seatbelt_delivers_termination_signals_despite_host_mask() {
+    termination_signals_contract::assert_delivered_despite_host_mask(
+        "streaming_seatbelt_delivers_termination_signals_despite_host_mask",
+        || seatbelt_request(termination_signals_contract::COMMAND, 30_000),
+    );
 }

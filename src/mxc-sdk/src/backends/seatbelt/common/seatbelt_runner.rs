@@ -18,12 +18,14 @@
 
 use std::ffi::{CStr, CString};
 use std::fmt::Write as FmtWrite;
-use std::io::IsTerminal;
-use std::os::fd::AsFd;
+use std::io::{IsTerminal, Read};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::learning_mode_core::capture_output::{
@@ -43,6 +45,7 @@ use crate::mxc_common::sandbox_process::{
     take_boxed_read, take_boxed_write, wait_with_timeout, NativeStdio, PtySize, SandboxBackend,
     SandboxProcess, StdioMode, StreamCloser, WaitError,
 };
+use crate::mxc_common::termination_signals;
 use crate::mxc_common::validator::{
     validate_common, validate_network_policy_support, NetworkPolicySupport,
 };
@@ -61,6 +64,7 @@ use crate::seatbelt_common::profile_preparation::{
     prepare_profile, resolve_policy_path,
 };
 use crate::seatbelt_common::run_marker::RunMarker;
+use crate::seatbelt_common::stop_signals;
 
 /// How long cleanup may keep finding new processes in a run before it gives up.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -268,8 +272,9 @@ fn spawn_exec(
     // terminal so the child sees a TTY exactly when the binary does.
     let new_session = stdio == StdioMode::Pipes;
     let capture_plan = plan_denial_capture(request).map_err(profile_error_response)?;
-    let marker = RunMarker::new().map_err(|error| launch_failed_response(error.to_string()))?;
-    let (mut command, pty) = build_sandbox_command(
+    let marker =
+        Arc::new(RunMarker::new().map_err(|error| launch_failed_response(error.to_string()))?);
+    let (mut command, pty, sandbox_init_error) = build_sandbox_command(
         request,
         proxy_address,
         new_session,
@@ -334,15 +339,24 @@ fn spawn_exec(
         StdioMode::MergedPipes => unreachable!("merged stdio is rejected before launch"),
     }
 
-    let mut child = match command.spawn() {
+    // From here on, a stop signal kills the run's processes instead of just
+    // ending the executor.
+    let Some(launch) = stop_signals::begin_launch(&marker) else {
+        return Err(discard_capture(
+            capture,
+            launch_failed_response("Seatbelt: interrupted before the workload started".into()),
+        ));
+    };
+    let mut child = match termination_signals::spawn_with_signals_blocked(&mut command) {
         Ok(child) => child,
         Err(error) => {
             return Err(discard_capture(
                 capture,
-                launch_failed_response(spawn_error(&error)),
+                launch_failed_response(spawn_error(&error, sandbox_init_error.reason())),
             ))
         }
     };
+    drop(launch);
 
     let (stdin, stdout, stderr) = match stdio {
         StdioMode::Pipes => (child.stdin.take(), child.stdout.take(), child.stderr.take()),
@@ -576,7 +590,7 @@ struct SeatbeltSandboxProcess {
     termination_error: Option<String>,
     /// Identifies every process in this run, including ones that left its
     /// session or process group.
-    marker: RunMarker,
+    marker: Arc<RunMarker>,
     /// The run's remaining processes were killed after the child exited.
     members_cleaned: bool,
     /// Reported through `warnings()`, so the exit code is kept.
@@ -999,9 +1013,12 @@ fn build_sandbox_command(
     pty_size: Option<PtySize>,
     capture_tag: Option<&str>,
     logger: &mut Logger,
-) -> Result<(Command, Option<LivePty>), ScriptResponse> {
+) -> Result<(Command, Option<LivePty>, SandboxInitError), ScriptResponse> {
     let mut command = Command::new(DEFAULT_SHELL);
     command.arg("-c").arg(&request.script_code);
+    // Undo `mxc-exec-mac`'s Ctrl-C handler and any blocking by a library host,
+    // so the workload gets SIGINT, SIGTERM and SIGHUP with their default effect.
+    termination_signals::unblock_in_child(&mut command);
 
     // When requested (streaming path), put the child in its own session via
     // `setsid()`, away from the host's terminal. This runs before
@@ -1062,38 +1079,105 @@ fn build_sandbox_command(
     })?;
     let _ = writeln!(logger, "Seatbelt: applying sandbox via sandbox_init");
 
-    apply_profile_before_exec(&mut command, profile_cstr);
+    let sandbox_init_error = apply_profile_before_exec(&mut command, profile_cstr)
+        .map_err(|error| launch_failed_response(format!("Seatbelt: {error}")))?;
 
-    Ok((command, pty))
+    Ok((command, pty, sandbox_init_error))
 }
 
 /// Applies `profile` with `sandbox_init` in the child, after any earlier
-/// `pre_exec` hooks and before `exec`.
-pub(crate) fn apply_profile_before_exec(command: &mut Command, profile_cstr: CString) {
-    // SAFETY: The closure runs after fork(), before exec(). We only call
-    // sandbox_init with a pre-allocated CString — no Rust allocations
-    // happen inside the closure. sandbox_init is used in this fork+exec
-    // pattern by Chromium and other production macOS software.
+/// `pre_exec` hooks and before `exec`. If `sandbox_init` fails, the child
+/// reports why through the returned [`SandboxInitError`], not stderr: a write
+/// there blocks forever when stderr is a full pipe nobody reads.
+pub(crate) fn apply_profile_before_exec(
+    command: &mut Command,
+    profile_cstr: CString,
+) -> std::io::Result<SandboxInitError> {
+    let (reader, writer) = UnixStream::pair()?;
+    writer.set_nonblocking(true)?;
+    reader.set_nonblocking(true)?;
+    // A reader dropped too early then fails the write with EPIPE instead of
+    // killing the child with SIGPIPE, which `spawn` would report as success.
+    let no_sigpipe: libc::c_int = 1;
+    // SAFETY: `writer` is an open socket and the option value is a c_int.
+    if unsafe {
+        libc::setsockopt(
+            writer.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            std::ptr::from_ref(&no_sigpipe).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    // SAFETY: The closure runs after fork(), before exec(). It only makes
+    // async-signal-safe fd calls and sandbox_init with a pre-allocated
+    // CString — no Rust allocations happen inside the closure. sandbox_init
+    // is used in this fork+exec pattern by Chromium and other production
+    // macOS software.
     unsafe {
         command.pre_exec(move || {
+            // sandbox_init also prints its failure to stderr, so point stderr
+            // elsewhere while it runs, then restore fd 2 exactly as it was:
+            // closed, or open with its original close-on-exec flag.
+            let stderr_flags = libc::fcntl(libc::STDERR_FILENO, libc::F_GETFD);
+            let saved_stderr = if stderr_flags < 0 {
+                None
+            } else {
+                let fd = libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Some(fd)
+            };
+            if libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             let mut errorbuf: *mut libc::c_char = std::ptr::null_mut();
             let rc = sandbox_init(profile_cstr.as_ptr(), 0, &mut errorbuf);
+            match saved_stderr {
+                None => {
+                    libc::close(libc::STDERR_FILENO);
+                }
+                Some(fd) => {
+                    if libc::dup2(fd, libc::STDERR_FILENO) < 0
+                        || libc::fcntl(libc::STDERR_FILENO, libc::F_SETFD, stderr_flags) < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::close(fd);
+                }
+            }
             if rc != 0 {
-                // Extract error message using only libc calls (no allocation).
                 if !errorbuf.is_null() {
-                    let msg = CStr::from_ptr(errorbuf);
-                    let bytes = msg.to_bytes();
-                    // Write directly to stderr fd — no Rust allocation.
-                    let prefix = b"Seatbelt: sandbox_init failed: ";
-                    libc::write(2, prefix.as_ptr().cast(), prefix.len());
-                    libc::write(2, bytes.as_ptr().cast(), bytes.len());
-                    libc::write(2, b"\n".as_ptr().cast(), 1);
+                    let bytes = CStr::from_ptr(errorbuf).to_bytes();
+                    // Non-blocking, so a long message is cut short rather
+                    // than stalling the child.
+                    libc::write(writer.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
                     sandbox_free_error(errorbuf);
                 }
                 return Err(std::io::Error::from_raw_os_error(libc::EPERM));
             }
             Ok(())
         });
+    }
+    Ok(SandboxInitError(reader))
+}
+
+/// Why `sandbox_init` rejected a profile, as reported by the child.
+pub(crate) struct SandboxInitError(UnixStream);
+
+impl SandboxInitError {
+    /// The reported reason, if any. Read it after `spawn` fails: by then the
+    /// child has exited, so everything it wrote is available.
+    pub(crate) fn reason(&self) -> Option<String> {
+        let mut bytes = Vec::new();
+        let _ = (&self.0).read_to_end(&mut bytes);
+        let reason = String::from_utf8_lossy(&bytes).trim().to_string();
+        (!reason.is_empty()).then_some(reason)
     }
 }
 
@@ -1163,17 +1247,12 @@ fn timeout_from(request: &ExecutionRequest) -> Option<Duration> {
     }
 }
 
-/// Message for a `Command::spawn` failure, calling out the likely cause
-/// (`sandbox_init` rejecting the profile) when the OS reports a permission
-/// error.
-fn spawn_error(error: &std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::PermissionDenied {
-        format!(
-            "failed to spawn sandboxed process (sandbox_init likely rejected \
-             the profile — check stderr for details): {error}"
-        )
-    } else {
-        format!("failed to spawn sandboxed process: {error}")
+/// Message for a `Command::spawn` failure, using the reason `sandbox_init`
+/// reported when it rejected the profile.
+fn spawn_error(error: &std::io::Error, sandbox_init_error: Option<String>) -> String {
+    match sandbox_init_error {
+        Some(reason) => format!("sandbox_init rejected the profile: {reason}"),
+        None => format!("failed to spawn sandboxed process: {error}"),
     }
 }
 
@@ -1330,7 +1409,7 @@ mod tests {
         let mut request = request.clone();
         request.script_code = r#"exec /usr/bin/python3 -I -c "$@""#.to_string();
         let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
-        let (mut command, _pty) = build_sandbox_command(
+        let (mut command, _pty, _sandbox_init_error) = build_sandbox_command(
             &request,
             None,
             !with_pty,
@@ -2109,7 +2188,7 @@ os.close(fd)
             started: Instant::now(),
             timed_out: false,
             termination_error: None,
-            marker: RunMarker::new().unwrap(),
+            marker: Arc::new(RunMarker::new().unwrap()),
             members_cleaned: false,
             cleanup_failures: Vec::new(),
             capture: Some(capture),
@@ -2332,5 +2411,24 @@ os.close(fd)
             .expect_err("a later wait must not report success");
         assert_eq!(first.to_string(), second.to_string());
         assert!(process.output_metadata().is_none());
+    }
+
+    #[test]
+    fn rejected_profile_fails_spawn_even_if_its_reason_is_unread() {
+        let profile = CString::new("(version 1)(not-a-rule)").unwrap();
+        for keep_reason in [true, false] {
+            let mut command = Command::new("/usr/bin/true");
+            let sandbox_init_error =
+                apply_profile_before_exec(&mut command, profile.clone()).expect("apply profile");
+            let sandbox_init_error = keep_reason.then_some(sandbox_init_error);
+            let error = command
+                .spawn()
+                .map(|mut child| child.wait())
+                .expect_err("spawn must fail when sandbox_init rejects the profile");
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
+            if let Some(sandbox_init_error) = sandbox_init_error {
+                assert!(sandbox_init_error.reason().is_some());
+            }
+        }
     }
 }
