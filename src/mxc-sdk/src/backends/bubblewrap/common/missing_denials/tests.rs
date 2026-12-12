@@ -137,6 +137,40 @@ fn mountinfo_decodes_nested_mountpoints() {
 }
 
 #[test]
+fn namespace_mounts_still_count_as_nested_mountpoints() {
+    let mountinfo = concat!(
+        "1 0 8:1 / / rw - ext4 /dev/root rw\n",
+        "2 1 0:4 net:[4026531840] /mnt/source/namespace rw - nsfs nsfs rw\n"
+    );
+    let entries = parse_mountinfo(mountinfo).unwrap();
+
+    assert_eq!(
+        nested_mountpoint(Path::new("/mnt/source"), &entries),
+        Some(Path::new("/mnt/source/namespace"))
+    );
+}
+
+#[test]
+fn unrelated_namespace_mounts_preserve_writable_storage_alias_masks() {
+    let mountinfo = concat!(
+        "1 0 8:1 / / rw - ext4 /dev/root rw\n",
+        "2 1 8:1 /tmp /tmp-alias rw - ext4 /dev/root rw\n",
+        "3 1 0:4 net:[4026531840] /run/netns/example rw - nsfs nsfs rw\n"
+    );
+    let entries = parse_mountinfo(mountinfo).unwrap();
+    let mut mounts = vec![mount(Path::new("/tmp-alias"), FsIntent::ReadWrite)];
+
+    add_alias_masks(Path::new("/tmp/private-storage"), &entries, &mut mounts).unwrap();
+
+    assert!(mounts.iter().any(|mount| {
+        mount.destination == "/tmp-alias/private-storage" && mount.intent == FsIntent::Denied
+    }));
+    assert!(mounts
+        .iter()
+        .all(|mount| !mount.destination.starts_with("/run/netns/")));
+}
+
+#[test]
 fn malformed_or_oversized_mountinfo_is_rejected() {
     assert!(parse_mountinfo("not mount information").is_err());
     assert!(parse_mountinfo("1 0 8:1 /bad\\999 / rw - ext4 /dev/root rw").is_err());

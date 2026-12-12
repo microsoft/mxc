@@ -40,7 +40,8 @@ fi
 
 # Check nested restrictions and reject parent segments through the executor.
 POLICY_DIR=$(mktemp -d /tmp/mxc-bwrap-policy-paths.XXXXXX)
-trap 'rm -rf -- "$POLICY_DIR"' EXIT
+ROOT_HOME=$(mktemp -d "$HOME/.mxc-bwrap-root.XXXXXX")
+trap 'rm -rf -- "$POLICY_DIR" "$ROOT_HOME"; sudo rm -rf -- "$RW_DIR" "$RO_DIR" "$DENIED_DIR"' EXIT
 mkdir -p "$POLICY_DIR/work/secret" "$POLICY_DIR/work/a" "$POLICY_DIR/work/b"
 CANARY="$POLICY_DIR/work/secret/canary.txt"
 echo HOST_ORIGINAL > "$CANARY"
@@ -128,5 +129,39 @@ for field in readwritePaths readonlyPaths deniedPaths; do
 done
 echo "PASS: parent segments rejected; canonical nested policies preserved."
 
-# Clean up
-sudo rm -rf "$RW_DIR" "$RO_DIR" "$DENIED_DIR"
+mkdir "$ROOT_HOME/workspace"
+ROOT_PATH="/mxc-root-control-$(basename "$ROOT_HOME")"
+for NETWORK_CONFIG in \
+    '"network": {"egress": {"default": "deny"}},' \
+    '"network": {"egress": {"default": "allow"}},' \
+    '"runtimeConfig": {"networkProxy": "http://127.0.0.1:9"},'; do
+    if ! OUTPUT=$(cat <<EOF | "$LXC_EXEC" --experimental --config /dev/stdin 2>&1
+{
+  "version": "1.0.0",
+  "containment": "bubblewrap",
+  $NETWORK_CONFIG
+  "process": {
+    "cwd": "$ROOT_HOME/workspace",
+    "commandLine": "set -eu; test -d '$ROOT_HOME'; echo GRANTED > output.txt; if touch '$ROOT_HOME/outside.txt' 2>/dev/null; then echo HOME_WRITE_SUCCEEDED; else echo HOME_WRITE_REJECTED; fi; if mkdir '$ROOT_PATH' 2>/dev/null; then echo ROOT_WRITE_SUCCEEDED; else echo ROOT_WRITE_REJECTED; fi; echo PRIVATE > /tmp/mxc-root-control; grep -qx PRIVATE /tmp/mxc-root-control; rm /tmp/mxc-root-control; echo DEVICE_CONTROL > /dev/null; test -r /proc/self/status; echo ROOT_CONTROLS_READY",
+    "timeout": 30000
+  },
+  "filesystem": {
+    "readwritePaths": ["$ROOT_HOME/workspace"]
+  }
+}
+EOF
+    ); then
+        echo "$OUTPUT"
+        echo "FAIL: filesystem workload did not run with $NETWORK_CONFIG"
+        exit 1
+    fi
+    if ! grep -qFx HOME_WRITE_REJECTED <<< "$OUTPUT" ||
+        ! grep -qFx ROOT_WRITE_REJECTED <<< "$OUTPUT" ||
+        ! grep -qFx ROOT_CONTROLS_READY <<< "$OUTPUT" ||
+        ! grep -qFx GRANTED "$ROOT_HOME/workspace/output.txt"; then
+        echo "$OUTPUT"
+        echo "FAIL: uncovered sandbox directories must reject writes while grants and private temporary storage stay writable with $NETWORK_CONFIG"
+        exit 1
+    fi
+    echo "PASS: uncovered root and home reject writes; grants, private /tmp, /dev, and /proc remain usable with $NETWORK_CONFIG"
+done

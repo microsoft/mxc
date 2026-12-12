@@ -19,6 +19,7 @@ use crate::mxc_common::filesystem_resolve::{resolve_mount_order, FsIntent};
 use crate::mxc_common::filesystem_symlink::resolve_through_symlinks;
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::models::{ContainerPolicy, ProxyAddress, ProxyHostPin};
+use crate::mxc_common::proxy_env;
 use crate::mxc_common::sandbox_process::group_kill;
 use crate::mxc_common::termination_signals;
 use nix::errno::Errno;
@@ -1149,7 +1150,7 @@ fn rewrite_to_gateway(address: &ProxyAddress) -> Result<ProxyAddress, String> {
             "Bubblewrap: failed to translate proxy URL host for private networking".to_string()
         })?;
         return Ok(ProxyAddress::from_url(
-            url.as_str(),
+            &proxy_env::format_proxy_url_with_explicit_port(&url, address.port()),
             SLIRP_HOST_GATEWAY.to_string(),
             address.port(),
         ));

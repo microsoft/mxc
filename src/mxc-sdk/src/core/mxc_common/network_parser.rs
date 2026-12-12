@@ -56,11 +56,14 @@ fn convert_wire_proxy_at(url_str: &str, path: &str) -> Result<ProxyConfig, WxcEr
             ))
         })?
         .to_string();
-    let port = parsed.port().ok_or_else(|| {
-        WxcError::ConfigParse(format!(
-            "{path} must include a port (e.g., http://localhost:8080), got: {redacted}"
-        ))
-    })?;
+    let port = parsed
+        .port_or_known_default()
+        .filter(|_| crate::mxc_common::proxy_env::proxy_url_has_explicit_port(url_str))
+        .ok_or_else(|| {
+            WxcError::ConfigParse(format!(
+                "{path} must include a port (e.g., http://localhost:8080), got: {redacted}"
+            ))
+        })?;
     Ok(ProxyConfig {
         address: Some(ProxyAddress::from_url(url_str, host, port)),
     })

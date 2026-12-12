@@ -466,7 +466,10 @@ fn workload_proxy_url(custom: Option<&CustomProxy>, subnets: Subnets) -> Result<
     url.set_host(Some(&gateway.to_string())).map_err(|e| {
         format!("could not point runtimeConfig.networkProxy at the built-in proxy: {e}")
     })?;
-    Ok(url.into())
+    Ok(proxy_env::format_proxy_url_with_explicit_port(
+        &url,
+        custom.port,
+    ))
 }
 
 /// Resolves a custom proxy hostname on Windows and checks the address it

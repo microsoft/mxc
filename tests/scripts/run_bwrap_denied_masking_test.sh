@@ -35,6 +35,7 @@ fi
 BASE="/mnt/masktest"
 PRIVATE_TMP="${BASE}-private"
 PRIVATE_ALIAS="${BASE}-private-alias"
+NAMESPACE_FILE="${BASE}-namespace"
 VISIBLE="$BASE/visible.txt"
 FILE="$BASE/secret_file.txt"
 DIR="$BASE/secret_dir"
@@ -44,9 +45,12 @@ SYMBASE="/mnt/symmask"
 
 PRIVATE_ALIAS_MOUNTED=0
 NESTED_MOUNTED=0
+NAMESPACE_MOUNTED=0
 cleanup() {
     if [ "$NESTED_MOUNTED" -eq 1 ]; then sudo umount "$BASE/nested-mount"; fi
+    if [ "$NAMESPACE_MOUNTED" -eq 1 ]; then sudo umount "$NAMESPACE_FILE"; fi
     if [ "$PRIVATE_ALIAS_MOUNTED" -eq 1 ]; then sudo umount "$PRIVATE_ALIAS"; fi
+    sudo rm -f "$NAMESPACE_FILE"
     sudo rm -rf "$BASE" "$SYMBASE" "$PRIVATE_TMP" "$PRIVATE_ALIAS"
 }
 trap cleanup EXIT
@@ -136,6 +140,12 @@ sudo chown "$(id -u):$(id -g)" "$PRIVATE_TMP"
 sudo mkdir -p "$PRIVATE_ALIAS"
 sudo mount --bind "$PRIVATE_TMP" "$PRIVATE_ALIAS"
 PRIVATE_ALIAS_MOUNTED=1
+
+# A namespace-file bind mount gives mountinfo a valid root that is not a path.
+sudo touch "$NAMESPACE_FILE"
+sudo mount --bind /proc/self/ns/net "$NAMESPACE_FILE"
+NAMESPACE_MOUNTED=1
+
 printf '%s\n' "$PRIVATE_TMP" > "$TOOLS/private-tmp"
 printf '%s\n' "$PRIVATE_ALIAS" > "$TOOLS/private-alias"
 # The overlay root is in both layers; the sandbox must show the host's mode.
@@ -234,6 +244,38 @@ else
 fi
 sudo umount "$NESTED"
 NESTED_MOUNTED=0
+
+sudo umount "$NAMESPACE_FILE"
+NAMESPACE_MOUNTED=0
+sudo rm "$NAMESPACE_FILE"
+NAMESPACE_FILE="$BASE/namespace-mount"
+sudo touch "$NAMESPACE_FILE"
+sudo mount --bind /proc/self/ns/net "$NAMESPACE_FILE"
+NAMESPACE_MOUNTED=1
+namespace_config='{
+  "version": "1.0.0",
+  "containment": "bubblewrap",
+  "process": {"commandLine": "echo NAMESPACE_MOUNT_POLICY_SHOULD_NOT_RUN"},
+  "filesystem": {
+    "readonlyPaths": ["/mnt/masktest"],
+    "deniedPaths": ["/mnt/masktest/namespace-missing"]
+  }
+}'
+NAMESPACE_STATUS=0
+NAMESPACE_OUT=$(TMPDIR="$PRIVATE_TMP" timeout 60 "$LXC_EXEC" --experimental \
+    --config-base64 "$(printf '%s' "$namespace_config" | base64 -w0)" 2>&1) \
+    || NAMESPACE_STATUS=$?
+if [ "$NAMESPACE_STATUS" -ne 0 ] \
+    && grep -qF "nested host mount" <<<"$NAMESPACE_OUT" \
+    && ! grep -qF "NAMESPACE_MOUNT_POLICY_SHOULD_NOT_RUN" <<<"$NAMESPACE_OUT"; then
+    echo "PASS: namespace mounts beneath an overlay-backed read-only grant are rejected before execution."
+else
+    echo "$NAMESPACE_OUT"
+    echo "FAIL: a nested namespace mount was not rejected before execution (sandbox $NAMESPACE_STATUS)."
+    FAIL=1
+fi
+sudo umount "$NAMESPACE_FILE"
+NAMESPACE_MOUNTED=0
 
 # --- Denied-symlink masking ----------------------------------------------------
 # Denying a symlink masks the object it points to: the runner rewrites a denied

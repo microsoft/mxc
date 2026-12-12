@@ -4698,6 +4698,78 @@ mod tests {
     }
 
     #[test]
+    fn runtime_proxy_preserves_explicit_default_ports() {
+        for version in supported_versions() {
+            for (proxy, port) in [
+                ("http://127.0.0.1:80", 80),
+                ("https://localhost:443", 443),
+                ("http://[::1]:80", 80),
+                ("https://[::1]:443", 443),
+                ("http://localhost:080", 80),
+                ("http://localhost:443", 443),
+                ("https://localhost:80", 80),
+                ("http://localhost:8080", 8080),
+                ("http://user:password@localhost:80", 80),
+                ("http:localhost:80", 80),
+                (r"http:\\localhost:80", 80),
+            ] {
+                let json = serde_json::json!({
+                    "version": version.as_str(),
+                    "containment": "bubblewrap",
+                    "process": {"commandLine": "echo hi"},
+                    "runtimeConfig": {"networkProxy": proxy}
+                })
+                .to_string();
+                let request = match load_mxc(&json) {
+                    Ok(MxcRequest::OneShot(request)) => request,
+                    other => panic!(
+                        "{version:?} rejected the explicit proxy port in {proxy:?}: {other:?}"
+                    ),
+                };
+                let address = request
+                    .policy
+                    .network_proxy
+                    .address
+                    .expect("an accepted runtime proxy must have an address");
+
+                assert_eq!(address.port(), port, "{version:?}: {proxy:?}");
+                assert_eq!(address.to_url(), proxy, "{version:?}: {proxy:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_proxy_requires_a_nonempty_authority_port() {
+        for proxy in [
+            "http://localhost",
+            "http://localhost:",
+            "http://user:80@localhost",
+            "http://localhost/path:80",
+            "http://localhost?port=:80",
+            "http://localhost#:80",
+            "http://[::1]",
+            "http://[::1]:",
+        ] {
+            let json = serde_json::json!({
+                "version": "1.0.0",
+                "containment": "bubblewrap",
+                "process": {"commandLine": "echo hi"},
+                "runtimeConfig": {"networkProxy": proxy}
+            })
+            .to_string();
+            let error = match load_mxc(&json) {
+                Err(ParseError::OneShot(error)) => error.to_string(),
+                other => panic!("accepted a proxy without an explicit port, {proxy:?}: {other:?}"),
+            };
+
+            assert!(
+                error.contains("runtimeConfig.networkProxy must include a port"),
+                "{proxy:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn schema_v09_rejects_invalid_cidr_and_port_range() {
         for network in [
             r#"{"egress": {"allow": [{"to": [{"cidr": "example.com"}]}]}}"#,

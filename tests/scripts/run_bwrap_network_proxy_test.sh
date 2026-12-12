@@ -164,6 +164,35 @@ run_one() {
 
 run_one "runtime proxy" "bubblewrap_network_proxy_builtin.json" "PROXY_OK"
 
+# Check default proxy ports without contacting a privileged listener.
+for proxy in http://127.0.0.1:80 https://127.0.0.1:443; do
+    echo "Running Bubblewrap explicit default proxy port test ($proxy)..."
+    cat >"$CONTROL_DIR/proxy-default-port.json" <<CONFIG
+{
+  "version": "0.9.0-alpha",
+  "containment": "bubblewrap",
+  "process": { "commandLine": "env" },
+  "network": { "egress": { "default": "deny" } },
+  "runtimeConfig": { "networkProxy": "$proxy" }
+}
+CONFIG
+    if ! DEFAULT_PORT_OUT=$("$LXC_EXEC" --experimental "$CONTROL_DIR/proxy-default-port.json" 2>&1); then
+        echo "$DEFAULT_PORT_OUT"
+        echo "FAIL: explicit default proxy port ($proxy): workload did not run"
+        exit 1
+    fi
+    for variable in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; do
+        if ! grep -Fxq \
+            -e "$variable=${proxy/127.0.0.1/10.0.2.2}" \
+            -e "$variable=${proxy/127.0.0.1/10.0.2.2}/" <<<"$DEFAULT_PORT_OUT"; then
+            echo "$DEFAULT_PORT_OUT"
+            echo "FAIL: explicit default proxy port ($proxy): $variable must retain the numeric port after gateway translation"
+            exit 1
+        fi
+    done
+    echo "PASS: explicit default proxy port ($proxy): PROXY_DEFAULT_PORT_OK"
+done
+
 # A hostname in a CIDR rule cannot express a legacy host allow/block list.
 # Refuse it before launching rather than broadening proxy-only confinement.
 run_rejected() {

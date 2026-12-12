@@ -278,6 +278,26 @@ pub fn proxy_url_has_credentials(url: &str) -> bool {
     credential_userinfo(split_proxy_authority(&normalized).authority).is_some()
 }
 
+pub(crate) fn proxy_url_has_explicit_port(url: &str) -> bool {
+    let normalized = normalize_as_the_url_parser_does(url);
+    let authority = split_proxy_authority(&normalized).authority;
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    host_port
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.is_empty() && !port.ends_with(']'))
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "windows", feature = "wslc")))]
+pub(crate) fn format_proxy_url_with_explicit_port(url: &url::Url, port: u16) -> String {
+    format!(
+        "{}:{port}{}",
+        &url[..url::Position::AfterHost],
+        &url[url::Position::AfterPort..]
+    )
+}
+
 /// Build the effective environment for a sandbox whose egress is routed
 /// through a cooperative proxy at `proxy_url`.
 ///

@@ -1007,6 +1007,17 @@ pub(crate) fn build_args_classified_with_mode(
     args
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn seal_synthetic_root(args: &mut Vec<String>, mounts: &[PolicyMount]) {
+    if !mounts.iter().any(|mount| mount.destination == "/") {
+        let command_index = args.len() - COMMAND_TAIL.len() - 1;
+        args.splice(
+            command_index..command_index,
+            ["--remount-ro".into(), "/".into()],
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2929,7 +2940,7 @@ mod tests {
             "../../data/repos/app".into(),
             "/home/alice/app".into(),
         ];
-        let args = build_args_classified_with_mode(
+        let mut args = build_args_classified_with_mode(
             &request,
             None,
             &HashSet::new(),
@@ -2946,6 +2957,7 @@ mod tests {
                 link_args.to_vec()
             },
         );
+        seal_synthetic_root(&mut args, &policy_mounts(&request.policy));
 
         let position = |expected: &[&str]| {
             args.windows(expected.len())
@@ -2956,5 +2968,74 @@ mod tests {
         assert!(position(&["--bind", "/data/repos/app", "/data/repos/app"]) < link);
         assert!(position(&["--tmpfs", "/home/alice"]) < link);
         assert!(link < position(&["--remount-ro", "/home/alice"]));
+        let root_remount = position(&["--remount-ro", "/"]);
+        assert!(
+            link < root_remount,
+            "the root must stay writable until grants, masks, and links are created: {args:?}"
+        );
+        assert!(
+            position(&["--tmpfs", "/tmp"]) < root_remount,
+            "private /tmp must be mounted before the root is sealed: {args:?}"
+        );
+        assert!(
+            root_remount < position(&["--", "sh"]),
+            "the root must be read-only before the workload starts: {args:?}"
+        );
+        for path in ["/tmp", "/data/repos/app"] {
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|window| window == ["--remount-ro", path]),
+                "sealing the root must not seal writable submount {path}: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_readwrite_root_grant_stays_writable() {
+        let mut request = base_request();
+        request.policy.readwrite_paths = vec!["/".into()];
+        let mut args = build_args(&request, None);
+        seal_synthetic_root(&mut args, &policy_mounts(&request.policy));
+
+        policy_mount_pos(&args, "--bind", "/");
+        assert!(
+            !args
+                .windows(2)
+                .any(|window| window == ["--remount-ro", "/"]),
+            "an explicit readwritePaths root grant must not be sealed: {args:?}"
+        );
+    }
+
+    #[test]
+    fn an_explicit_readonly_root_grant_stays_read_only() {
+        let mut request = base_request();
+        request.policy.readonly_paths = vec!["/".into()];
+        let mut args = build_args(&request, None);
+        seal_synthetic_root(&mut args, &policy_mounts(&request.policy));
+
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--ro-bind", "/", "/"]),
+            "an explicit readonlyPaths root grant must remain read-only: {args:?}"
+        );
+    }
+
+    #[test]
+    fn an_explicit_denied_root_stays_masked_and_sealed() {
+        let mut request = base_request();
+        request.policy.denied_paths = vec!["/".into()];
+        let mut args = build_args(&request, None);
+        seal_synthetic_root(&mut args, &policy_mounts(&request.policy));
+
+        let mask = policy_mount_pos(&args, "--tmpfs", "/");
+        let remount = args
+            .windows(2)
+            .position(|window| window == ["--remount-ro", "/"])
+            .unwrap_or_else(|| panic!("an explicit deniedPaths root must be sealed: {args:?}"));
+        assert!(
+            mask < remount,
+            "an explicit deniedPaths root must be masked before it is sealed: {args:?}"
+        );
     }
 }
