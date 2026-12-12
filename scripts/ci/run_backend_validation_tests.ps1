@@ -136,11 +136,11 @@ function Invoke-ProcessContainerTests {
 # stderr is read apart from stdout: wxc-exec can report host cleanup there
 # before the probe's JSON.
 function Get-IsolationSessionProbe {
-    param([string[]]$IsoSessionArgs)
+    param([string[]]$IsoSessionArgs, [string]$WxcExePath = $wxc)
     $errFile = [System.IO.Path]::GetTempFileName()
     $ErrorActionPreference = 'Continue'
     try {
-        $stdout = (& $wxc @IsoSessionArgs --probe 2>$errFile) | Out-String
+        $stdout = (& $WxcExePath @IsoSessionArgs --probe 2>$errFile) | Out-String
         $exitCode = $LASTEXITCODE
         $stderr = Get-Content -LiteralPath $errFile -Raw
     }
@@ -177,11 +177,15 @@ function Invoke-LoggedNative {
 }
 
 function Invoke-ScriptSuite {
-    param([Parameter(Mandatory)][string]$Name, [hashtable]$Arguments = @{})
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [hashtable]$Arguments = @{},
+        [string]$WxcExePath = $wxc
+    )
 
     $skipped = $null
     $global:LASTEXITCODE = 0
-    & (Join-Path $testScriptRoot $Name) -WxcExePath $wxc @Arguments 6>&1 | ForEach-Object {
+    & (Join-Path $testScriptRoot $Name) -WxcExePath $WxcExePath @Arguments 6>&1 | ForEach-Object {
         if ($_.MessageData -is [System.Management.Automation.HostInformationMessage]) {
             if ($_.MessageData.Message -match '^SKIPPED:') { $skipped = $_.MessageData.Message }
             Write-Host $_.MessageData.Message -NoNewline:$_.MessageData.NoNewLine
@@ -499,7 +503,9 @@ function Invoke-IsolationSessionSuites {
     }
 
     $isoSessionArgs = @(if ($useNew) { '--experimental', '--use-new-isosession' })
-    $probe = Get-IsolationSessionProbe -IsoSessionArgs $isoSessionArgs
+    $executor = if ($useNew) { Join-Path $binaryDirectoryPath 'telemetry-test\wxc-exec.exe' } else { $wxc }
+    Assert-File -Path $executor
+    $probe = Get-IsolationSessionProbe -IsoSessionArgs $isoSessionArgs -WxcExePath $executor
     if ($probe.Status -eq 'unavailable') {
         throw 'wxc-exec --probe reports isolationSessionAvailable=false.'
     }
@@ -508,8 +514,8 @@ function Invoke-IsolationSessionSuites {
     }
 
     $suites = [ordered]@{
-        'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
-        'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
+        'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' -WxcExePath $executor -Arguments @{ UseNewIsoSession = $useNew } }
+        'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' -WxcExePath $executor -Arguments @{ UseNewIsoSession = $useNew } }
         'probe implementation selection' = {
             $testExecutor = Join-Path $binaryDirectoryPath 'telemetry-test\wxc-exec.exe'
             $run = Invoke-LoggedNative -FilePath $testExecutor -ArgumentList (@('--probe') + $isoSessionArgs) -LogName 'isolation-session-probe.log'
@@ -621,6 +627,18 @@ function Invoke-IsolationSessionTests {
         $env:MXC_ISO_TESTS_REQUIRED = '1'
         Remove-Item Env:MXC_SKIP_OS_BUILD_DEPENDENT_TESTS, Env:MXC_FFI_DIR,
             Env:MXC_TEST_USE_NEW_ISOSESSION, Env:MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL -ErrorAction SilentlyContinue
+        $null = New-Item -ItemType Directory -Force -Path $root
+        $gateLog = Join-Path $root 'build-feature-rejection.log'
+        try {
+            Invoke-TestScript -Path (Join-Path $testScriptRoot 'test_isolation_session_build_gate.ps1') `
+                -Arguments @{ WxcExePath = $wxc } *>&1 |
+                Tee-Object -FilePath $gateLog | Out-Host
+        }
+        catch {
+            $failure = "build feature rejection: $($_.Exception.Message)"
+            $failure | Tee-Object -FilePath $gateLog -Append | Out-Host
+            $failures += $failure
+        }
         foreach ($implementation in 'legacy', 'new') {
             $env:MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL = $implementation
             # The executor must honor the command line even when the library default disagrees.

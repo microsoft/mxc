@@ -52,7 +52,8 @@ struct Cli {
     experimental: bool,
 
     /// Use the new IsolationSession implementation for this invocation (default: legacy).
-    /// Requires --experimental. With --probe, checks availability of the new implementation.
+    /// Requires --experimental and a build with the isosession-new Cargo feature.
+    /// With --probe, checks availability of the new implementation.
     #[arg(long, requires = "experimental")]
     use_new_isosession: bool,
 

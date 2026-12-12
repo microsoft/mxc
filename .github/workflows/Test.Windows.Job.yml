@@ -90,6 +90,16 @@ jobs:
              --no-default-features
              --features "${{ matrix.features }}"
 
+      - name: Test IsolationSession probe with backend excluded from build
+        run: cargo test --locked --release --target ${{ matrix.target }}
+             -p mxc-sdk --no-default-features --lib -- request_probe
+
+      - name: Test IsolationSession implementation selection with isosession-new enabled
+        run: cargo test --locked --release --target ${{ matrix.target }}
+             -p mxc-sdk --no-default-features
+             --features isosession-test-support,isosession-new
+             --lib -- isolation_session request_probe
+
       - name: Require the fixture library and debug symbols
         shell: pwsh
         run: |

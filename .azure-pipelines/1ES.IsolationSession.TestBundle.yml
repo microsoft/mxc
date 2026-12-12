@@ -29,10 +29,12 @@ parameters:
         artifactName: mxc-iso-test-bundle-main-x64
         checkoutRepo: mxc_main
         packageName: main
+        enableNewIsoSession: true
       FeatureInternal:
         artifactName: mxc-iso-test-bundle-feature-x64
         checkoutRepo: mxc_iso_session_feature
         packageName: feature
+        enableNewIsoSession: false
 
 resources:
   repositories:
@@ -90,6 +92,7 @@ extends:
             packageName: ${{ item.value.packageName }}
             checkoutRepo: ${{ item.value.checkoutRepo }}
             artifactName: ${{ item.value.artifactName }}
+            enableNewIsoSession: ${{ item.value.enableNewIsoSession }}
             ESRPInfo:
               serviceName: $(serviceName)
               tenantId: $(tenantId)
