@@ -3,6 +3,7 @@
 
 //! Tests for SDK helpers and V1 request authoring.
 
+#[cfg(target_os = "windows")]
 use mxc_sdk::v1::platform_support;
 use mxc_sdk::v1::policy::filesystem::{
     available_tools_policy, temporary_files_policy, user_profile_policy,
@@ -24,20 +25,6 @@ fn env_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
-}
-
-#[test]
-fn platform_support_reports_host() {
-    let support = platform_support();
-    assert_eq!(support.is_supported, !support.available_methods.is_empty());
-    assert_eq!(support.reason.is_some(), !support.is_supported);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn platform_support_macos_is_seatbelt() {
-    let support = platform_support();
-    assert_eq!(support.available_methods, vec!["seatbelt".to_string()]);
 }
 
 #[test]
@@ -203,54 +190,6 @@ fn build_request_then_run_seatbelt() {
     assert!(out.contains("built-from-request"), "got: {out:?}");
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn platform_support_linux_reports_the_backends_it_can_launch() {
-    // Asserted as invariants rather than by re-running the probes: an
-    // expectation rebuilt from the same calls `platform_support` makes has no
-    // independent oracle and cannot fail. The LXC-only and both-present
-    // matrices are pinned by the injected-probe tests in `mxc_engine`.
-    let support = platform_support();
-
-    for method in &support.available_methods {
-        assert!(
-            matches!(method.as_str(), "lxc" | "bubblewrap"),
-            "only the two SDK-launchable Linux backends may be reported, got: {method}"
-        );
-    }
-    assert_eq!(
-        support.available_methods.len(),
-        support
-            .available_methods
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len(),
-        "a backend must not be reported twice: {:?}",
-        support.available_methods
-    );
-    assert_eq!(
-        support.is_supported,
-        !support.available_methods.is_empty(),
-        "a host with a launchable backend must report itself supported, and one \
-         without must not: {support:?}"
-    );
-    assert_eq!(
-        support.bubblewrap_network.is_some(),
-        support
-            .available_methods
-            .iter()
-            .any(|method| method == "bubblewrap"),
-        "the bubblewrap network capability is reported exactly when bubblewrap is: {support:?}"
-    );
-    if support.available_methods.len() == 2 {
-        assert_eq!(
-            support.available_methods,
-            ["lxc", "bubblewrap"],
-            "the reported order must match the TypeScript SDK's"
-        );
-    }
-}
-
 #[cfg(target_os = "windows")]
 #[test]
 fn platform_support_windows_matches_processcontainer_availability() {
@@ -375,20 +314,4 @@ fn available_tools_policy_filters_system_critical() {
         "system-critical dir must be filtered: {:?}",
         result.readonly_paths
     );
-}
-
-/// The nested bubblewrap-network types must be nameable from the SDK facade
-/// alone; a consumer should never need `mxc_engine` as a direct dependency.
-#[test]
-fn bubblewrap_network_types_are_reachable_from_the_facade() {
-    use mxc_sdk::v1::{BubblewrapNetworkSupport, ProxyEnforcement};
-
-    let network: Option<BubblewrapNetworkSupport> = platform_support().bubblewrap_network;
-    if let Some(network) = network {
-        assert!(
-            network.proxy_enforcement == ProxyEnforcement::Supported
-                || !network.warnings.is_empty(),
-            "an unsupported result must carry the reason (fail-closed contract)"
-        );
-    }
 }

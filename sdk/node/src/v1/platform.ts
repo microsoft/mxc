@@ -16,7 +16,7 @@ import {
   UiCapabilitySupport,
 } from './types.js';
 import { diagLog } from '../diagnostic.js';
-import { readAvailableBackendsJson } from '../bindings/probe.js';
+import { readAvailableBackendsJson, readPlatformSupportJson } from '../bindings/probe.js';
 import { MxcError } from './errors.js';
 
 const discoveryBackends: readonly ContainmentBackend[] = [
@@ -148,28 +148,6 @@ function isWindowsSandboxAvailable(): boolean {
   return windowsSandboxAvailableCache;
 }
 
-/**
- * Get platform support information.
- *
- * On Windows, this also invokes `wxc-exec --probe` to populate
- * `isolationTier`, the `isolationWarnings` array (if any), and portable UI
- * capability facts. On Linux, `unavailableReasons` contains per-backend
- * diagnostics for unavailable LXC or Bubblewrap backends, and — when
- * bubblewrap is available — `lxc-exec --available-backends` is invoked to
- * populate `bubblewrapNetwork`. macOS currently does not expose native probe
- * data. `uiCapabilities` is omitted outside Windows.
- *
- * **Synchronous.** Successful platform probes are cached, but Windows native
- * backend discovery is refreshed on each call. Failed Windows probes are
- * reported in `unavailableReasons` and retried.
- *
- * `bubblewrapNetwork` is the one field whose subject can change under a
- * running process, so a cached `proxyEnforcement: 'supported'` can go stale.
- * The runner re-probes at launch, so acting on a stale value costs a clear
- * error rather than a silently weaker sandbox.
- *
- * @returns Platform support details including available sandboxing methods
- */
 export function getPlatformSupport(): PlatformSupport {
   if (cachedSupport !== null) {
     if (os.platform() === 'win32') {
@@ -457,40 +435,22 @@ function computeSupport(windowsProbe: ProbeRunner = probeRunner): { support: Pla
     return { support, transientFailure: false };
   }
 
-  if (platform === 'linux') {
-    // LXC and Bubblewrap are both supported on Linux. Report whichever
-    // are installed; callers pick via the containment field.
-    const methods: ContainmentBackend[] = [];
-    if (lxcAvailabilityProbe()) {
-      methods.push('lxc');
-    } else {
-      support.unavailableReasons = {
-        lxc: 'LXC is not installed or not available on this system.',
-      };
+  if (platform === 'linux')
+  {
+    const { isSupported, reason, availableMethods } = JSON.parse(readPlatformSupportJson()) as {
+      isSupported: boolean;
+      reason: string | null;
+      availableMethods: ContainmentBackend[];
+    };
+    const linuxSupport: PlatformSupport = { isSupported, availableMethods };
+    if (!isSupported && reason !== null)
+    {
+      linuxSupport.reason = reason;
     }
-    const bubblewrap = _probeBubblewrap();
-    if (bubblewrap.available) {
-      methods.push('bubblewrap');
-      support.bubblewrapNetwork = _probeBubblewrapNetwork();
-    } else {
-      support.unavailableReasons = {
-        ...support.unavailableReasons,
-        bubblewrap: bubblewrap.reason,
-      };
-      // Always surface why bwrap is unavailable. When LXC is present the
-      // platform is still supported, so `reason` — documented as why the
-      // platform is *not* supported — must stay unset, and the detail would
-      // otherwise be dropped without the per-backend reason above.
-      platformDiagnosticLogger(`getPlatformSupport: bubblewrap unavailable — ${bubblewrap.reason}`);
-      if (methods.length === 0) {
-        support.reason = `Neither LXC nor Bubblewrap is available on this system (${bubblewrap.reason})`;
-      }
-    }
-    if (methods.length > 0) {
-      support.isSupported = true;
-      support.availableMethods = methods;
-    }
-    return { support, transientFailure: false };
+    return {
+      support: linuxSupport,
+      transientFailure: !availableMethods.includes('bubblewrap') || !availableMethods.includes('lxc'),
+    };
   }
 
   if (platform !== 'win32') {

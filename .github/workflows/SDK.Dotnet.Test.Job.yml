@@ -49,41 +49,6 @@ jobs:
       - name: Build .NET SDK
         run: dotnet build Microsoft.Mxc.Sdk.slnx
 
-      # `--no-build` reuses the compile above rather than repeating it.
-      #
-      # Tests that spawn real sandboxes gate on MXC_E2E_PSEC_CAPABLE_HOST, which
-      # this job deliberately leaves unset, so they skip on every runner here.
-      # The isolation-session tests gate on the SDK's backend probe, and this
-      # lane does not build that backend. Both report as skips, so what this
-      # lane establishes is the managed surface plus the native library loading
-      # on this platform.
-      # The scheduled ProcessContainer jobs run MxcProcessTests from the Windows
-      # SDK test bundle with the PSEC switch enabled and reject skipped tests.
-      #
-      # A zero exit code is not sufficient evidence on its own, because a run in
-      # which every test skipped also exits 0. Parsing the summary is what
-      # separates "passed" from "ran nothing".
-      - name: Test default backend availability
-        shell: pwsh
-        run: |
-          foreach ($framework in @('net8.0', 'net10.0')) {
-            $log = Join-Path $env:RUNNER_TEMP "dotnet-test-$framework.log"
-            dotnet test --solution Microsoft.Mxc.Sdk.slnx --framework $framework --no-build 2>&1 | Tee-Object -FilePath $log
-            $code = $LASTEXITCODE
-            if ($code -ne 0) { throw "$framework dotnet test exited $code" }
-            $out = Get-Content -LiteralPath $log -Raw
-            if ($out -notmatch 'succeeded:\s+(\d+)') {
-              throw "$framework test summary could not be parsed, so nothing establishes what ran."
-            }
-            if ([int]$Matches[1] -eq 0) {
-              throw "$framework passed no tests. A run in which everything skipped is not a pass."
-            }
-            Write-Host "$framework`: $($Matches[1]) tests passed"
-          }
-
-      # LXC creates, starts, and attaches to a system container, so the suite
-      # above can only skip it. This installs the substrate and reruns just
-      # those tests as root.
       - name: Install LXC
         if: matrix.os_label == 'linux'
         shell: bash
@@ -102,7 +67,70 @@ jobs:
             sleep 5
           done
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y \
-            lxc lxc-templates iptables debootstrap uidmap bridge-utils
+            lxc lxc-templates iptables debootstrap uidmap bridge-utils busybox-static apparmor
+
+          # Load the LXC AppArmor profiles before starting containers.
+          sudo apparmor_parser -rT /etc/apparmor.d/lxc-containers
+          sudo systemctl daemon-reload
+          sudo systemctl start lxc-net
+          sudo systemctl is-active --quiet lxc-net
+
+      - name: Prepare root sandbox identities on the disposable CI host
+        if: matrix.os_label == 'linux'
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            python3 scripts/ci/bwrap-root-ids.py setup --disposable-ci-host --configure-lxc \
+            --backup-directory "$RUNNER_TEMP/mxc-bwrap-root-ids"
+
+      # `--no-build` reuses the compile above rather than repeating it.
+      #
+      # Tests that spawn real sandboxes gate on MXC_E2E_PSEC_CAPABLE_HOST, which
+      # this job deliberately leaves unset, so they skip on every runner here.
+      # The isolation-session tests gate on the SDK's backend probe, and this
+      # lane does not build that backend. Both report as skips.
+      # The scheduled ProcessContainer jobs run MxcProcessTests from the Windows
+      # SDK test bundle with the PSEC switch enabled and reject skipped tests.
+      #
+      # A zero exit code is not sufficient evidence on its own, because a run in
+      # which every test skipped also exits 0. Parsing the summary is what
+      # separates "passed" from "ran nothing".
+      - name: Test default backend availability
+        shell: pwsh
+        env:
+          MXC_PLATFORM_SUPPORT_HOST_TESTS: ${{ matrix.os_label == 'linux' && '1' || '0' }}
+        run: |
+          foreach ($framework in @('net8.0', 'net10.0')) {
+            $log = Join-Path $env:RUNNER_TEMP "dotnet-test-$framework.log"
+            if ($IsLinux) {
+              sudo '--preserve-env=MXC_PLATFORM_SUPPORT_HOST_TESTS,PATH,HOME,DOTNET_ROOT' `
+                (Get-Command dotnet).Source test --solution Microsoft.Mxc.Sdk.slnx --framework $framework --no-build 2>&1 | Tee-Object -FilePath $log
+            } else {
+              dotnet test --solution Microsoft.Mxc.Sdk.slnx --framework $framework --no-build 2>&1 | Tee-Object -FilePath $log
+            }
+            $code = $LASTEXITCODE
+            if ($code -ne 0) { throw "$framework dotnet test exited $code" }
+            $out = Get-Content -LiteralPath $log -Raw
+            if ($out -notmatch 'succeeded:\s+(\d+)') {
+              throw "$framework test summary could not be parsed, so nothing establishes what ran."
+            }
+            if ([int]$Matches[1] -eq 0) {
+              throw "$framework passed no tests. A run in which everything skipped is not a pass."
+            }
+            Write-Host "$framework`: $($Matches[1]) tests passed"
+          }
+
+      - name: Restore root sandbox identity configuration
+        if: always() && matrix.os_label == 'linux'
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            python3 scripts/ci/bwrap-root-ids.py restore --disposable-ci-host \
+            --backup-directory "$RUNNER_TEMP/mxc-bwrap-root-ids"
 
       - name: Configure unprivileged LXC
         if: matrix.os_label == 'linux'

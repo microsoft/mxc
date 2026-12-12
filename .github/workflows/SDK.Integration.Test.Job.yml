@@ -315,7 +315,7 @@ jobs:
             sudo env "PATH=$PATH" \
               "MXC_SKIP_OS_BUILD_DEPENDENT_TESTS=$MXC_SKIP_OS_BUILD_DEPENDENT_TESTS" \
               "MXC_SKIP_LXC_NETWORK_TESTS=$MXC_SKIP_LXC_NETWORK_TESTS" \
-              MXC_LXC_TESTS_REQUIRE_EXECUTION=1 npm test
+              MXC_LXC_TESTS_REQUIRE_EXECUTION=1 MXC_PLATFORM_SUPPORT_HOST_TESTS=1 npm test
           else
             npm test
           fi

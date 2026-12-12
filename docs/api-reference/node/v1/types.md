@@ -573,10 +573,6 @@ export interface NetworkRuleConfig {
 
 ## `@microsoft/mxc-sdk/v1::PlatformSupport`
 
-Platform support information. `unavailableReasons` includes individual Linux
-backend diagnostics and Windows discovery failures, even when another backend
-keeps the platform supported. Transient Windows failures are retried.
-
 ```typescript
 export interface PlatformSupport {
   isSupported: boolean;

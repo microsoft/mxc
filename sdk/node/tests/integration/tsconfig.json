@@ -12,6 +12,6 @@
     "moduleResolution": "NodeNext",
     "types": ["node"]
   },
-  "include": ["*.ts"],
+  "include": ["*.ts", "host/*.ts"],
   "exclude": ["node_modules", "dist"]
 }

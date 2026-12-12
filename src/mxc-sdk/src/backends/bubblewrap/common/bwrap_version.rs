@@ -156,8 +156,10 @@ impl fmt::Display for BwrapVersion {
 pub enum BwrapUnavailable {
     /// This build cannot generate a seccomp program for the host architecture.
     UnsupportedArchitecture(String),
+
     /// No `bwrap` was found on `PATH` or in the standard system directories.
     NotFound,
+
     /// The `bwrap --version` probe failed to start or did not complete
     /// successfully (e.g. a permissions problem or a non-zero exit). Distinct
     /// from [`Self::NotFound`] so observed failures preserve their underlying
@@ -169,9 +171,11 @@ pub enum BwrapUnavailable {
         /// Captured stderr, or the OS error when the process could not start.
         detail: String,
     },
+
     /// `bwrap --version` ran but printed something we could not parse. We fail
     /// closed here: without a version we cannot assert the required flags exist.
     UnrecognizedVersion(String),
+
     /// `bwrap` is present but predates [`MIN_BWRAP_VERSION`].
     TooOld { found: BwrapVersion, path: PathBuf },
 }
@@ -237,10 +241,9 @@ pub(crate) struct ProbedBwrap {
     pub(crate) is_setuid: bool,
 }
 
-/// Probe the host for a usable `bwrap`.
-///
-/// Runs `bwrap --version` and validates the reported version against
-/// [`MIN_BWRAP_VERSION`]. Successful advisory probes are cached.
+// Make sure the host can support bwrap (DOes not include network check)
+// On success, OK(<BwrapVersion, >) is returned
+// On failure, ERR(< , BwrapUNavalible>) is returned
 pub fn probe_bwrap() -> Result<BwrapVersion, BwrapUnavailable> {
     ensure_filter_architecture()?;
     probe_bwrap_cached(
@@ -253,6 +256,7 @@ pub fn probe_bwrap() -> Result<BwrapVersion, BwrapUnavailable> {
     )
 }
 
+// Loks for the bubblewrap version with a timeout.
 fn probe_bwrap_cached<F>(
     cache: &OnceLock<BwrapVersion>,
     gate: &ProbeGate,
@@ -262,14 +266,18 @@ fn probe_bwrap_cached<F>(
 where
     F: FnOnce(Instant, Duration) -> Result<BwrapVersion, BwrapUnavailable>,
 {
+    // return cached value, if any
     if let Some(version) = cache.get() {
         return Ok(*version);
     }
 
+    // acquire lock
     let deadline = Instant::now() + timeout;
     let Some(_permit) = gate.acquire_permit_until(deadline) else {
         return Err(probe_timeout(timeout));
     };
+
+    // return cached value, if any
     if let Some(version) = cache.get() {
         return Ok(*version);
     }
@@ -347,6 +355,8 @@ fn run_bwrap_version_until(
         return Err(probe_timeout(timeout));
     };
 
+    crate::mxc_common::module_lifetime::pin_current_module()
+        .map_err(|detail| probe_internal_error(&detail))?;
     let (sender, receiver) = mpsc::sync_channel(1);
     let worker = thread::Builder::new()
         .name("bwrap-probe".to_string())

@@ -98,6 +98,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="..\..\..\tests\support\linux-platform-support-host.sh"
+          Link="linux-platform-support-host.sh"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="..\..\..\tests\policy\sdk-v1\**\*.json" Link="policy\sdk-v1\%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 

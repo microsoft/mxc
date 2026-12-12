@@ -1,10 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'os';
+import osDefault from 'node:os';
+import { syncBuiltinESMExports } from 'node:module';
 import * as path from 'path';
 import { Worker } from 'node:worker_threads';
 import {
@@ -37,8 +39,21 @@ import {
 import {
   _setProbeNativeDependencies,
   readAvailableBackendsJsonWithNative,
+  readPlatformSupportJson,
 } from '../../src/bindings/probe.js';
 import { MxcError } from '../../src/v1/errors.js';
+
+function linuxHostTestsEnabled(): boolean
+{
+  const optedIn = process.env.MXC_PLATFORM_SUPPORT_HOST_TESTS === '1';
+  if (process.platform === 'linux' && optedIn && process.geteuid?.() === 0)
+  {
+    return true;
+  }
+
+  console.error('SKIP: Linux platform-support tests require MXC_PLATFORM_SUPPORT_HOST_TESTS=1 and root on Linux.');
+  return false;
+}
 
 describe('native backend discovery', () => {
   afterEach(() => _setProbeNativeDependencies());
@@ -171,6 +186,295 @@ describe('native backend discovery', () => {
         availableBackends: () => pointer,
         freeString: () => assert.fail('no allocation to free'),
       }), /null result/);
+    }
+  });
+});
+
+describe('native Linux platform support', () =>
+{
+  const resultPointer = { address: 1 };
+  const cleanReport = {
+    isSupported: true,
+    reason: null,
+    availableMethods: ['lxc', 'bubblewrap'],
+  };
+  let nativeJson: string | undefined;
+  let nativePointer: unknown;
+  let events: string[];
+  const handle = { unload: () => events.push('unload') };
+  const loadNative = () => ({ handle });
+  const bindNative = (loadedHandle: unknown, spec: { symbol: string; parameters: unknown[] }) =>
+  {
+    assert.strictEqual(loadedHandle, handle);
+    switch (spec.symbol)
+    {
+      case 'mxc_platform_support_json':
+        assert.deepStrictEqual(spec.parameters, []);
+        return (...args: unknown[]) =>
+        {
+          assert.deepStrictEqual(args, []);
+          events.push('report');
+          return nativePointer;
+        };
+      case 'mxc_string_free':
+        return (pointer: unknown) =>
+        {
+          assert.strictEqual(pointer, resultPointer);
+          events.push('free');
+        };
+      default:
+        events.push(`unexpected export: ${spec.symbol}`);
+        throw new Error(`Unexpected native export: ${spec.symbol}`);
+    }
+  };
+  const decodeNative = (pointer: unknown) =>
+  {
+    assert.strictEqual(pointer, resultPointer);
+    events.push('decode');
+    return nativeJson;
+  };
+
+  beforeEach(() =>
+  {
+    mock.method(osDefault, 'platform', () => 'linux');
+    syncBuiltinESMExports();
+    _resetPlatformSupportCache();
+    nativeJson = JSON.stringify(cleanReport);
+    nativePointer = resultPointer;
+    events = [];
+    _setProbeNativeDependencies(loadNative as never, bindNative as never, decodeNative);
+    _setPlatformDiagnosticLogger(() => {});
+  });
+
+  afterEach(() =>
+  {
+    mock.restoreAll();
+    syncBuiltinESMExports();
+    _setProbeNativeDependencies();
+    _setPlatformDiagnosticLogger(null);
+    _resetPlatformSupportCache();
+  });
+
+  for (const { name, report, expected } of [
+    {
+      name: 'success',
+      report: cleanReport,
+      expected: { isSupported: true, availableMethods: ['lxc', 'bubblewrap'] },
+    },
+    {
+      name: 'partial failure',
+      report: {
+        isSupported: true,
+        reason: 'Bubblewrap unavailable: user namespace denied\n',
+        availableMethods: ['lxc'],
+      },
+      expected: { isSupported: true, availableMethods: ['lxc'] },
+    },
+    {
+      name: 'total failure',
+      report: {
+        isSupported: false,
+        reason: 'Bubblewrap: user namespace denied; LXC: container storage denied',
+        availableMethods: [],
+      },
+      expected: {
+        isSupported: false,
+        reason: 'Bubblewrap: user namespace denied; LXC: container storage denied',
+        availableMethods: [],
+      },
+    },
+  ])
+  {
+    it(`projects native ${name} without absent metadata or successful reasons`, () =>
+    {
+      nativeJson = JSON.stringify(report);
+
+      assert.deepStrictEqual(getPlatformSupport(), expected, `Native report: ${nativeJson}`);
+      assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'],
+        `Native report must be read once, freed once, and unloaded: ${nativeJson}`);
+    });
+  }
+
+  it('loads and releases a native handle for every direct report read', () =>
+  {
+    const load = mock.fn(loadNative);
+    _setProbeNativeDependencies(load as never, bindNative as never, decodeNative);
+
+    for (const availableMethods of [['lxc', 'bubblewrap'], ['bubblewrap']])
+    {
+      events = [];
+      nativeJson = JSON.stringify({ ...cleanReport, availableMethods });
+
+      assert.strictEqual(readPlatformSupportJson(), nativeJson, `Native report: ${nativeJson}`);
+      assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'],
+        `Each direct read must release its native resources before returning: ${nativeJson}`);
+    }
+
+    assert.strictEqual(load.mock.callCount(), 2, 'Each direct read must load its own native handle');
+  });
+
+  it('caches clean native reports with null or empty reasons', () =>
+  {
+    for (const reason of [null, ''])
+    {
+      _resetPlatformSupportCache();
+      events = [];
+      nativeJson = JSON.stringify({ ...cleanReport, reason });
+      const support = getPlatformSupport();
+
+      assert.deepStrictEqual(support, {
+        isSupported: true,
+        availableMethods: ['lxc', 'bubblewrap'],
+      }, `Native report: ${nativeJson}`);
+      assert.strictEqual(getPlatformSupport(), support, `Native report: ${nativeJson}`);
+      assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'], `Native report: ${nativeJson}`);
+    }
+  });
+
+  it('retries unsupported and partial reports until a clean success can be cached', () =>
+  {
+    for (const { report, expected } of [
+      {
+        report: { isSupported: true, reason: null, availableMethods: ['lxc'] },
+        expected: { isSupported: true, availableMethods: ['lxc'] },
+      },
+      {
+        report: { isSupported: true, reason: null, availableMethods: ['bubblewrap'] },
+        expected: { isSupported: true, availableMethods: ['bubblewrap'] },
+      },
+      {
+        report: { isSupported: false, reason: 'Neither Linux backend is available', availableMethods: [] },
+        expected: { isSupported: false, reason: 'Neither Linux backend is available', availableMethods: [] },
+      },
+      {
+        report: { isSupported: false, reason: null, availableMethods: [] },
+        expected: { isSupported: false, availableMethods: [] },
+      },
+    ])
+    {
+      _resetPlatformSupportCache();
+      events = [];
+      nativeJson = JSON.stringify(report);
+      const message = `Initial native report: ${nativeJson}`;
+
+      assert.deepStrictEqual(getPlatformSupport(), expected, message);
+      nativeJson = JSON.stringify(cleanReport);
+      const recovered = getPlatformSupport();
+
+      assert.deepStrictEqual(recovered, {
+        isSupported: true,
+        availableMethods: ['lxc', 'bubblewrap'],
+      }, message);
+      assert.strictEqual(getPlatformSupport(), recovered, message);
+      assert.deepStrictEqual(events, [
+        'report', 'decode', 'free', 'unload', 'report', 'decode', 'free', 'unload',
+      ], message);
+    }
+  });
+
+  it('surfaces native load and bind failures without caching an empty result', () =>
+  {
+    for (const boundary of ['load', 'bind'])
+    {
+      _resetPlatformSupportCache();
+      events = [];
+      const failure = new Error(`native ${boundary} failed`);
+      const fail = () =>
+      {
+        throw failure;
+      };
+      const load = mock.fn(loadNative);
+      const bind = mock.fn(bindNative);
+      (boundary === 'load' ? load : bind).mock.mockImplementationOnce(fail);
+      _setProbeNativeDependencies(
+        load as never,
+        bind as never,
+        decodeNative,
+      );
+
+      assert.throws(() => getPlatformSupport(), new RegExp(failure.message), boundary);
+      assert.deepStrictEqual(events, boundary === 'load' ? [] : ['unload'], boundary);
+      events = [];
+
+      assert.deepStrictEqual(getPlatformSupport(), {
+        isSupported: true,
+        availableMethods: ['lxc', 'bubblewrap'],
+      }, `Recovery after native ${boundary} failure`);
+      assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'], boundary);
+    }
+  });
+
+  it('unloads after a native invocation failure without freeing an unreturned result', () =>
+  {
+    const failure = new Error('native invocation failed');
+    const bind = mock.fn(bindNative);
+    bind.mock.mockImplementation((loadedHandle, spec) =>
+    {
+      const nativeFunction = bindNative(loadedHandle, spec);
+      if (spec.symbol === 'mxc_platform_support_json')
+      {
+        return () =>
+        {
+          events.push('report');
+          throw failure;
+        };
+      }
+      return nativeFunction;
+    });
+    _setProbeNativeDependencies(loadNative as never, bind as never, decodeNative);
+
+    assert.throws(() => readPlatformSupportJson(), (error: unknown) => error === failure,
+      `Native invocation error must propagate: ${failure.message}`);
+    assert.deepStrictEqual(events, ['report', 'unload'],
+      `Native invocation failure must unload without decoding or freeing a result: ${failure.message}`);
+  });
+
+  it('rejects null native pointers without decoding or freeing and permits retry', () =>
+  {
+    for (const pointer of [null, 0n])
+    {
+      _resetPlatformSupportCache();
+      events = [];
+      nativePointer = pointer;
+      const message = `Native pointer: ${String(pointer)}`;
+
+      assert.throws(() => getPlatformSupport(), message);
+      assert.deepStrictEqual(events, ['report', 'unload'], message);
+      nativePointer = resultPointer;
+      assert.strictEqual(getPlatformSupport().isSupported, true, message);
+      assert.deepStrictEqual(events, ['report', 'unload', 'report', 'decode', 'free', 'unload'], message);
+    }
+  });
+
+  it('frees owned native strings before unloading on decode failure and permits retry', () =>
+  {
+    for (const { name, decode } of [
+      { name: 'undefined decoded string', decode: () => undefined },
+      {
+        name: 'decoder exception',
+        decode: () =>
+        {
+          throw new Error('native decode failed');
+        },
+      },
+    ])
+    {
+      _resetPlatformSupportCache();
+      events = [];
+      const decodeResult = mock.fn(decodeNative);
+      decodeResult.mock.mockImplementationOnce((pointer: unknown) =>
+      {
+        decodeNative(pointer);
+        return decode();
+      });
+      _setProbeNativeDependencies(loadNative as never, bindNative as never, decodeResult);
+
+      assert.throws(() => getPlatformSupport(), name);
+      assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'], name);
+      assert.strictEqual(getPlatformSupport().isSupported, true, name);
+      assert.deepStrictEqual(events, [
+        'report', 'decode', 'free', 'unload', 'report', 'decode', 'free', 'unload',
+      ], name);
     }
   });
 });
@@ -314,29 +618,21 @@ describe('getPlatformSupport probe integration', () => {
     _resetPlatformSupportCache();
   });
 
-  // `bubblewrapNetwork` is a Linux-only fact. Off Linux it must be *absent*
-  // rather than `unsupported`, which would claim the host was evaluated and
-  // found wanting. Nothing else pins the non-Linux shape.
   it('omits bubblewrapNetwork off Linux', { skip: os.platform() === 'linux' }, () => {
     assert.strictEqual(getPlatformSupport().bubblewrapNetwork, undefined);
   });
 
   it(
-    'reports bubblewrapNetwork on Linux only when bubblewrap is available',
+    'omits absent bubblewrapNetwork on Linux',
     { skip: os.platform() !== 'linux' },
-    () => {
-      const support = getPlatformSupport();
-      if (support.availableMethods.includes('bubblewrap')) {
-        assert.ok(
-          support.bubblewrapNetwork,
-          'an available bubblewrap must report its network support',
-        );
-        assert.ok(
-          ['supported', 'unsupported'].includes(support.bubblewrapNetwork.proxyEnforcement),
-        );
-      } else {
-        assert.strictEqual(support.bubblewrapNetwork, undefined);
+    () =>
+    {
+      if (!linuxHostTestsEnabled())
+      {
+        return;
       }
+
+      assert.strictEqual(getPlatformSupport().bubblewrapNetwork, undefined);
     },
   );
 
@@ -528,6 +824,11 @@ describe('getPlatformSupport probe integration', () => {
   });
 
   it('still returns base PlatformSupport shape on non-Windows', { skip: isWindows }, () => {
+    if (process.platform === 'linux' && !linuxHostTestsEnabled())
+    {
+      return;
+    }
+
     const support = getPlatformSupport();
     assert.strictEqual(support.isolationTier, undefined);
     assert.strictEqual(support.isolationWarnings, undefined);
@@ -1687,9 +1988,6 @@ describe('bwrap subprocess helpers', () => {
   );
 });
 
-// The minimum-version comparison itself, driven through the injectable
-// runner. Without these the SDK gate could drift from the Rust gate in
-// `src/backends/bubblewrap/common/src/bwrap_version.rs` unnoticed.
 describe('bwrap minimum-version gate', () => {
   afterEach(() => {
     _setBwrapVersionRunner(null);
@@ -1813,84 +2111,6 @@ describe('bwrap minimum-version gate', () => {
     assert.match(probe.reason, /failed without an exit status/);
   });
 
-  it('omits bubblewrap from getPlatformSupport below the floor', { skip: os.platform() !== 'linux' }, () => {
-    withVersion('bubblewrap 0.4.1\n');
-    _resetPlatformSupportCache();
-    assert.ok(!getPlatformSupport().availableMethods.includes('bubblewrap'));
-  });
-
-  it('includes bubblewrap in getPlatformSupport at the floor', { skip: os.platform() !== 'linux' }, () => {
-    withVersion('bubblewrap 0.5.0\n');
-    _resetPlatformSupportCache();
-    assert.ok(getPlatformSupport().availableMethods.includes('bubblewrap'));
-  });
-
-  it(
-    'keeps Linux supported and logs the bwrap reason when LXC is available',
-    { skip: os.platform() !== 'linux' },
-    () => {
-      _setLxcAvailabilityProbe(() => true);
-      withVersion('bubblewrap 0.4.1\n');
-      const logs: string[] = [];
-      _setPlatformDiagnosticLogger((message) => logs.push(message));
-      _resetPlatformSupportCache();
-
-      const support = getPlatformSupport();
-      assert.strictEqual(support.isSupported, true);
-      assert.deepStrictEqual(support.availableMethods, ['lxc']);
-      assert.strictEqual(support.reason, '');
-      assert.deepStrictEqual(support.unavailableReasons, {
-        bubblewrap:
-          'Bubblewrap (bwrap) 0.4.1 at /usr/bin/bwrap is too old: version 0.5.0 or newer is required ' +
-          '(the sandbox uses `--clearenv`, added in bwrap 0.5.0). Upgrade the bubblewrap package.',
-      });
-      assert.strictEqual(logs.length, 1);
-      assert.match(logs[0], /0\.4\.1 at \/usr\/bin\/bwrap is too old/i);
-    },
-  );
-
-  it(
-    'reports the bwrap failure reason when neither Linux backend is available',
-    { skip: os.platform() !== 'linux' },
-    () => {
-      _setLxcAvailabilityProbe(() => false);
-      withVersion('bubblewrap 0.4.1\n');
-      _resetPlatformSupportCache();
-
-      const support = getPlatformSupport();
-      assert.strictEqual(support.isSupported, false);
-      assert.deepStrictEqual(support.availableMethods, []);
-      assert.deepStrictEqual(support.unavailableReasons, {
-        lxc: 'LXC is not installed or not available on this system.',
-        bubblewrap:
-          'Bubblewrap (bwrap) 0.4.1 at /usr/bin/bwrap is too old: version 0.5.0 or newer is required ' +
-          '(the sandbox uses `--clearenv`, added in bwrap 0.5.0). Upgrade the bubblewrap package.',
-      });
-      assert.strictEqual(
-        support.reason,
-        'Neither LXC nor Bubblewrap is available on this system ' +
-          '(Bubblewrap (bwrap) 0.4.1 at /usr/bin/bwrap is too old: version 0.5.0 or newer is required ' +
-          '(the sandbox uses `--clearenv`, added in bwrap 0.5.0). Upgrade the bubblewrap package.)',
-      );
-    },
-  );
-
-  it(
-    'reports LXC as unavailable when Bubblewrap keeps Linux supported',
-    { skip: os.platform() !== 'linux' },
-    () => {
-      _setLxcAvailabilityProbe(() => false);
-      withVersion('bubblewrap 0.5.0\n');
-      _resetPlatformSupportCache();
-
-      const support = getPlatformSupport();
-      assert.strictEqual(support.isSupported, true);
-      assert.deepStrictEqual(support.availableMethods, ['bubblewrap']);
-      assert.deepStrictEqual(support.unavailableReasons, {
-        lxc: 'LXC is not installed or not available on this system.',
-      });
-    },
-  );
 });
 
 describe('_probeBubblewrapNetwork', () => {

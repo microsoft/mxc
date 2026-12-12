@@ -112,9 +112,15 @@ const PROXY_INJECT_KEYS: &[&str] = &[
 // ---------------------------------------------------------------------------
 
 /// Whether `sandbox_init` resolves in this process, as the exec path needs.
+#[cfg(target_os = "macos")]
 pub(crate) fn sandbox_init_available() -> bool {
     // SAFETY: `dlsym` only reads the NUL-terminated symbol name.
     !unsafe { libc::dlsym(libc::RTLD_SELF, c"sandbox_init".as_ptr()) }.is_null()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sandbox_init_available() -> bool {
+    false
 }
 
 #[link(name = "sandbox")]

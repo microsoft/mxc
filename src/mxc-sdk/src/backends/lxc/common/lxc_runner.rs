@@ -463,7 +463,7 @@ impl LxcScriptRunner {
             return Err(ScriptResponse::error(&msg));
         }
 
-        match crate::lxc_common::availability::lxc_tooling_for_execution() {
+        match crate::lxc_common::availability::is_lxc_available_with_reason() {
             LxcTooling::Available => {}
             LxcTooling::Unavailable => {
                 // SDK v2: unavailable (backend_unavailable). See docs/development/plans/sdk-v2-error-codes.md.

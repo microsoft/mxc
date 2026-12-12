@@ -6,6 +6,8 @@ pub mod availability;
 mod connection;
 pub mod filesystem_mounts;
 pub(crate) mod loopback_relay;
+#[cfg(target_os = "linux")]
+pub(crate) mod lxc_backend;
 pub mod lxc_bindings;
 pub mod lxc_runner;
 pub(crate) mod network_address;
