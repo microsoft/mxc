@@ -12,6 +12,10 @@ includes experimental features and may change without notice.
 For self-contained references to what each supported version accepts, see
 [containment policy language](containment-policy/README.md).
 
+For the separate development format describing tools' functional needs, see
+[Toolchain and Intent Requirements](tool-requirements.md). Those documents
+are not MXC execution requests and use an independently versioned schema.
+
 See the [consumer glossary](glossary.md) for terminology. This guide describes
 ["MXC request JSON"](#mxc-request-json); typed SDK callers use the types in the
 [SDK reference](api-reference/README.md) instead.

@@ -19,6 +19,12 @@ identities.
 
 ## Sources of truth
 
+The independently versioned, hand-authored
+[tool-requirements schema](../../tool-requirements.md) also lives in
+`schemas/dev/`. It is not an MXC config contract, is not registered with
+`mxc_schema_gen`, and does not change `schemas/schema-version.json`.
+Its schema and example checks run with `npm test` in `scripts/versioning/`.
+
 `src/mxc-sdk/src/core/mxc_contract/dev/` defines the exact mutable
 `1.1.0-alpha` contract. Its one-shot and eleven state-aware request roots are
 independent closed Rust types. Constrained primitives and the `string_enum!`
