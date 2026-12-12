@@ -181,7 +181,12 @@ network lockdown.
   per-launch 32-byte nonce and a channel-role byte.
 - **Role-based pairing:** sockets are paired by declared role, not TCP accept
   order.
-- **Network isolation:** only the established host connection is permitted.
+- **Network isolation:** all firewall profiles must be enabled with inbound and
+  outbound default-block policy. Before readiness, the controller verifies the
+  running firewall services, effective profiles, interface coverage, and the two
+  exact management rules. Those rules bind the host address and exclusive
+  listener port to the protected controller image. Workloads cannot execute that
+  image, reuse the listener port, or change firewall policy.
 - **Secured records:** nonce, rendezvous, marker, and lifecycle record directories
   use owner-only ACLs and reject roots owned by another user.
 - **Ownership-scoped teardown:** PID-plus-creation-time proof prevents PID reuse
@@ -191,15 +196,26 @@ network lockdown.
 
 Same-user processes remain within the backend's trust boundary.
 This refers to host processes running as the same host user, not workload
-authority over the elevated guest controller. The controller starts directly
-from the read-only payload mapping; writable mappings contain no privileged
-bootstrap code. Failure to remove the launch nonce prevents readiness.
+authority over the elevated guest controller. Startup originates from the
+read-only payload mapping and stages a fresh controller image under
+`C:\MxcController`, protected by guest-local owner/SYSTEM ACLs. The unprivileged
+workload bootstrap uses the read-only payload, not the management-authorized
+private image. Writable host mappings contain no privileged bootstrap code.
+Failure to remove the launch nonce or verify effective firewall policy prevents
+readiness.
 
 Workloads that require guest administrator rights are unsupported. The workload
 has its own profile, `HKCU`, and temporary directory; its default working
 directory is `C:\MxcWorkload`. Tools installed only in the controller's profile
 are not inherited. Explicit supported work directories and ordinary mapped
 read/write data remain available.
+
+Both functional suites verify denied host/external TCP traffic and management
+exception containment. Each brackets its negative checks with fresh,
+unrestricted test guests that reach an owned host listener and `1.1.1.1:443`.
+The tests fail if either positive control is unreachable; DNS failure or an
+offline host cannot count as proof of isolation. These controls need direct
+TCP access and an idle Sandbox slot; they do not change the host firewall.
 
 ## Prerequisites
 
