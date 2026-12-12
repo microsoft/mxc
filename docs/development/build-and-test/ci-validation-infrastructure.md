@@ -91,6 +91,13 @@ these before the production snapshot to retain test-only and minimal-feature
 dependency variants. Packaged-crate verification extracts source separately
 while retaining Cargo's workspace output directory.
 
+Explicit Rust caches use `.github/actions/rust-cache`. It fingerprints the
+toolchains selected by the configured Cargo workspaces rather than unrelated
+toolchains preinstalled on a runner image. The upstream action still owns
+compiler/environment and dependency-file hashing, fallback keys, and cache
+cleanup. Toolchain installers disable their automatic cache when this explicit
+cache is configured.
+
 Snapshots live one day. The Zstandard-compressed PAX archive preserves source
 and build-output timestamps; its JSON metadata binds it to a SHA-256 checksum.
 Restore validates the checksum and matching Git inputs before extracting.

@@ -65,7 +65,7 @@ jobs:
       - name: Point cargo at the MxcDependencies feed
         uses: ./.github/actions/setup-cargo-feed
 
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: ./.github/actions/rust-cache
         with:
           workspaces: src -> target
           key: windows-validation-${{ matrix.target }}-v1
@@ -230,11 +230,12 @@ jobs:
         with:
           override: false
           rustflags: ''
+          cache: false
 
       - name: Point cargo at the MxcDependencies feed
         uses: ./.github/actions/setup-cargo-feed
 
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: ./.github/actions/rust-cache
         with:
           workspaces: src -> target/telemetry-component-check
           key: telemetry-component-${{ matrix.arch }}
