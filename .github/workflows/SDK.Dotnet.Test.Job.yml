@@ -284,6 +284,23 @@ jobs:
             Write-Host "$framework optional backend switches verified against native availability."
           }
 
+      # NativeLibraryResolver compiles its override and checkout search only in
+      # Debug, so run its tests in Release too.
+      - name: Test Release native library resolution
+        if: matrix.os_label == 'windows'
+        shell: pwsh
+        run: |
+          foreach ($framework in @('net8.0', 'net10.0')) {
+            $log = Join-Path $env:RUNNER_TEMP "dotnet-test-release-resolver-$framework.log"
+            dotnet test --project Microsoft.Mxc.Sdk.Tests/Microsoft.Mxc.Sdk.Tests.csproj -c Release --framework $framework -- --filter-class '*NativeLibraryResolverTests' 2>&1 | Tee-Object -FilePath $log
+            $code = $LASTEXITCODE
+            if ($code -ne 0) { throw "$framework Release resolver tests exited $code" }
+            $out = Get-Content -LiteralPath $log -Raw
+            if ($out -notmatch 'succeeded:\s+2' -or $out -notmatch 'skipped:\s+0') {
+              throw "$framework must run and pass both Release resolver tests with none skipped."
+            }
+          }
+
       # Native AOT publish gate for the SDK's JSON layer, on every OS matrix job.
       - name: AOT publish gate (SDK JSON layer)
         shell: pwsh
