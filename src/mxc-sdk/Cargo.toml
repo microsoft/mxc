@@ -79,7 +79,6 @@ uuid.workspace = true
 widestring.workspace = true
 
 [build-dependencies]
-semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -109,31 +108,14 @@ aci_edge_sandboxes = { version = "=0.1.2", default-features = false, features = 
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tracelogging.workspace = true
-windows = { workspace = true, features = [
-    "Foundation",
-    "UI",
-    "Win32_Globalization",
-    "Win32_Security_Cryptography",
-    "Win32_Security_Cryptography_Catalog",
-    "Win32_Security_Cryptography_Sip",
-    "Win32_Security_WinTrust",
-    "Win32_System_EventLog",
-] }
-windows-collections = { version = "0.3", optional = true }
+windows-collections = { workspace = true, optional = true }
 windows-core.workspace = true
-windows-future = { version = "0.3", optional = true }
+windows-future = { workspace = true, optional = true }
 winreg.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 cc = "1"
-windows = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Security_Cryptography",
-    "Win32_Security_Cryptography_Catalog",
-    "Win32_Security_Cryptography_Sip",
-    "Win32_Security_WinTrust",
-    "Win32_System_LibraryLoader",
-] }
+windows-core.workspace = true
 winresource = { version = "0.1.31", default-features = false }
 
 [[example]]

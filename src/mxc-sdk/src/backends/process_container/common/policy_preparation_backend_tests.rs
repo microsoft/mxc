@@ -421,7 +421,7 @@ fn policy_preparation_rejects_aliases_before_treating_a_ceiling_as_satisfied() {
         .args(["/d", "/c", "mklink", "/J"])
         .arg(&alias)
         .arg(&real)
-        .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
+        .creation_flags(crate::windows::CREATE_NO_WINDOW as u32)
         .output()
         .unwrap();
     assert!(

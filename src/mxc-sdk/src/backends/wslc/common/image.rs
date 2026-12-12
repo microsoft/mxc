@@ -371,10 +371,10 @@ struct PullApartment;
 
 impl PullApartment {
     fn enter() -> Result<Self, WslcStepError> {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        use crate::windows::*;
 
         // SAFETY: called once on a freshly spawned thread; `Drop` below pairs it.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
         if hr.is_err() {
             return Err(sdk_step_error_with_context(
                 "CoInitializeEx",
@@ -389,7 +389,7 @@ impl PullApartment {
 
 impl Drop for PullApartment {
     fn drop(&mut self) {
-        use windows::Win32::System::Com::CoUninitialize;
+        use crate::windows::*;
 
         // SAFETY: pairs the `CoInitializeEx` that produced this guard.
         unsafe { CoUninitialize() };

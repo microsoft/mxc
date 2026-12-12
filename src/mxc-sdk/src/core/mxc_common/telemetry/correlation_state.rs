@@ -231,26 +231,22 @@ fn try_lock_file(file: &fs::File) -> bool {
 
 #[cfg(windows)]
 fn try_lock_file(file: &fs::File) -> bool {
+    use crate::windows::*;
     use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
-    };
-    use windows::Win32::System::IO::OVERLAPPED;
 
     // SAFETY: the handle remains valid for the lock's lifetime because the
     // returned guard owns `file`; the zeroed OVERLAPPED selects byte offset 0.
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
     unsafe {
         LockFileEx(
-            HANDLE(file.as_raw_handle()),
-            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-            None,
+            file.as_raw_handle(),
+            (LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY) as u32,
+            0,
             u32::MAX,
             u32::MAX,
             &mut overlapped,
         )
-        .is_ok()
+        .as_bool()
     }
 }
 

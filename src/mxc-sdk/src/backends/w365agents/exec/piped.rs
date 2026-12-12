@@ -37,11 +37,10 @@ struct PipeRef<T>(Arc<T>);
 #[cfg(windows)]
 impl<T: std::os::windows::io::AsRawHandle + Send + Sync> CancelPipe for PipeRef<T> {
     fn cancel(&self) {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::IO::CancelIoEx;
+        use crate::windows::*;
         // SAFETY: this Arc owns the exact handle used for the pending I/O.
         unsafe {
-            let _ = CancelIoEx(HANDLE(self.0.as_raw_handle()), None);
+            let _ = CancelIoEx(self.0.as_raw_handle(), std::ptr::null_mut());
         }
     }
 }
@@ -188,7 +187,7 @@ impl Drop for Control {
 
 #[cfg(windows)]
 fn raw(pipe: &impl std::os::windows::io::AsRawHandle) -> PipeHandle {
-    windows::Win32::Foundation::HANDLE(pipe.as_raw_handle())
+    pipe.as_raw_handle()
 }
 
 #[cfg(unix)]

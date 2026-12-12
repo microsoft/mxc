@@ -10,10 +10,6 @@ use std::env;
 
 use crate::mxc_common::models::ExecutionRequest;
 
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
 const ENV_CONSOLE: &str = "MXC_DIAG_CONSOLE";
 const ENV_PIPE_TOKEN: &str = "MXC_DIAG_PIPE_TOKEN";
 const PIPE_NAME_PREFIX: &str = r"\\.\pipe\mxc-diagnostics";
@@ -82,13 +78,15 @@ fn has_sufficient_entropy(token: &str) -> bool {
 /// Retrieve the SID string for the current process token's user.
 pub fn current_user_sid() -> Option<String> {
     use crate::mxc_common::string_util::sid_to_string;
-    use windows::Win32::Foundation::HANDLE;
+    use crate::windows::*;
 
     let mut token = HANDLE::default();
     // SAFETY: GetCurrentProcess returns a pseudo-handle always valid.
     // OpenProcessToken with TOKEN_QUERY is safe on a valid process handle.
     unsafe {
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY as u32, &mut token)
+            .ok()
+            .ok()?;
     }
 
     let mut buf = vec![0u8; 256];
@@ -98,13 +96,13 @@ pub fn current_user_sid() -> Option<String> {
         GetTokenInformation(
             token,
             TokenUser,
-            Some(buf.as_mut_ptr().cast()),
+            buf.as_mut_ptr().cast(),
             buf.len() as u32,
             &mut returned,
         )
     };
 
-    if ok.is_err() {
+    if !ok.as_bool() {
         unsafe {
             let _ = CloseHandle(token);
         }
@@ -113,7 +111,7 @@ pub fn current_user_sid() -> Option<String> {
 
     // SAFETY: GetTokenInformation succeeded with TokenUser, so buf contains a valid TOKEN_USER.
     let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-    let sid_str = unsafe { sid_to_string(token_user.User.Sid.0) };
+    let sid_str = unsafe { sid_to_string(token_user.User.Sid) };
 
     unsafe {
         let _ = CloseHandle(token);
@@ -299,7 +297,7 @@ fn redact_environment_values(value: &mut serde_json::Value) {
 /// `"?:<pid>"` if the parent process name cannot be resolved.
 pub fn get_parent_process_info() -> String {
     use crate::mxc_common::process_util::{parent_process_id, process_image_path, OwnedHandle};
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use crate::windows::*;
 
     let ppid = match parent_process_id() {
         Ok(pid) => pid,
@@ -307,7 +305,13 @@ pub fn get_parent_process_info() -> String {
     };
 
     // SAFETY: The returned handle is checked and immediately wrapped for owned cleanup.
-    let exe_name = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, ppid) } {
+    let exe_name = match unsafe {
+        check_handle(OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION as u32,
+            false.into(),
+            ppid,
+        ))
+    } {
         Ok(handle) => {
             let handle = OwnedHandle::new(handle);
             process_image_path(handle.get())

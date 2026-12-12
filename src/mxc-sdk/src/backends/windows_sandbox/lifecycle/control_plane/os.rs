@@ -84,10 +84,7 @@ pub(crate) fn set_owner_only_file(_path: &Path) -> Result<()> {
 /// gets a new creation time, so comparing it defeats PID reuse.
 #[cfg(windows)]
 pub fn process_creation_time(pid: u32) -> Option<u64> {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use crate::windows::*;
 
     if pid == 0 {
         return None;
@@ -95,12 +92,18 @@ pub fn process_creation_time(pid: u32) -> Option<u64> {
     // SAFETY: `pid` is a plain integer; the handle is closed on every path and
     // the FILETIME out-params are fully initialised before use.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let handle = check_handle(OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION as u32,
+            false.into(),
+            pid,
+        ))
+        .ok()?;
         let mut creation = FILETIME::default();
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let ok =
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).as_bool();
         let _ = CloseHandle(handle);
         if !ok {
             return None;
@@ -120,11 +123,7 @@ pub fn process_creation_time(_pid: u32) -> Option<u64> {
 /// handle's signalled state.
 #[cfg(windows)]
 pub fn running_process_creation_time(pid: u32) -> Option<u64> {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE,
-    };
+    use crate::windows::*;
 
     if pid == 0 {
         return None;
@@ -132,19 +131,20 @@ pub fn running_process_creation_time(pid: u32) -> Option<u64> {
     // SAFETY: `pid` is a plain integer; the handle is closed on every path and
     // the FILETIME out-params are fully initialised before use.
     unsafe {
-        let handle = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            false,
+        let handle = check_handle(OpenProcess(
+            (PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) as u32,
+            false.into(),
             pid,
-        )
+        ))
         .ok()?;
         // Process handles become signalled on exit.
-        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0.0 as u32;
         let mut creation = FILETIME::default();
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let ok =
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).as_bool();
         let _ = CloseHandle(handle);
         if !ok || exited {
             return None;
@@ -172,11 +172,7 @@ pub fn running_process_creation_time(_pid: u32) -> Option<u64> {
 /// destructive decision can treat `Err` as "unknown" and fail safe.
 #[cfg(windows)]
 pub fn enumerate_pids_with_prefix(name_prefix: &str) -> Result<Vec<u32>> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
+    use crate::windows::*;
 
     fn wide_to_string(wide: &[u16]) -> String {
         let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
@@ -190,21 +186,21 @@ pub fn enumerate_pids_with_prefix(name_prefix: &str) -> Result<Vec<u32>> {
     // PROCESSENTRY32W is fully initialised (dwSize set) before the first/next
     // calls, and the szExeFile out-param is a fixed-size array.
     unsafe {
-        let snapshot =
-            CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).context("CreateToolhelp32Snapshot")?;
+        let snapshot = check_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0))
+            .context("CreateToolhelp32Snapshot")?;
 
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
 
-        let mut ok = Process32FirstW(snapshot, &mut entry).is_ok();
+        let mut ok = Process32FirstW(snapshot, &mut entry).as_bool();
         while ok {
             let name = wide_to_string(&entry.szExeFile);
             if name.to_lowercase().starts_with(&prefix_lower) {
                 pids.push(entry.th32ProcessID);
             }
-            ok = Process32NextW(snapshot, &mut entry).is_ok();
+            ok = Process32NextW(snapshot, &mut entry).as_bool();
         }
 
         let _ = CloseHandle(snapshot);
@@ -243,11 +239,7 @@ pub fn enumerate_processes_with_prefix(name_prefix: &str) -> Result<Vec<VmProcId
 /// launch. It is the scoped replacement for `taskkill /F /IM WindowsSandbox*`.
 #[cfg(windows)]
 pub fn terminate_processes(targets: &[VmProcId]) -> usize {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_TERMINATE,
-    };
+    use crate::windows::*;
 
     let mut killed = 0usize;
     for target in targets {
@@ -264,11 +256,11 @@ pub fn terminate_processes(targets: &[VmProcId]) -> usize {
             // and then re-opening by PID would leave a TOCTOU window: a recycled
             // PID could resolve `OpenProcess` to a foreign process that
             // `TerminateProcess` would then kill.
-            let Ok(handle) = OpenProcess(
-                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
+            let Ok(handle) = check_handle(OpenProcess(
+                (PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION) as u32,
+                false.into(),
                 target.pid,
-            ) else {
+            )) else {
                 continue;
             };
             let mut creation = FILETIME::default();
@@ -276,9 +268,9 @@ pub fn terminate_processes(targets: &[VmProcId]) -> usize {
             let mut kernel = FILETIME::default();
             let mut user = FILETIME::default();
             let times_ok =
-                GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+                GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).as_bool();
             let ct = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
-            if times_ok && ct == target.creation_time && TerminateProcess(handle, 1).is_ok() {
+            if times_ok && ct == target.creation_time && TerminateProcess(handle, 1).as_bool() {
                 killed += 1;
             }
             let _ = CloseHandle(handle);
@@ -304,38 +296,43 @@ pub fn terminate_processes(_targets: &[VmProcId]) -> usize {
 fn named_mutex_try_acquire(
     name: &str,
     timeout: std::time::Duration,
-) -> Result<Option<windows::Win32::Foundation::HANDLE>> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+) -> Result<Option<crate::windows::HANDLE>> {
+    use crate::windows::*;
+    use windows_core::PCWSTR;
 
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
 
     // SAFETY: `wide` is a valid null-terminated UTF-16 buffer that outlives the
     // call; the returned handle is owned by the caller and closed on drop.
-    let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
-        .context("create named mutex")?;
+    let handle = unsafe {
+        check_handle(CreateMutexW(
+            std::ptr::null_mut(),
+            false.into(),
+            PCWSTR(wide.as_ptr()),
+        ))
+    }
+    .context("create named mutex")?;
 
     let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
     // SAFETY: `handle` is a valid mutex handle from `CreateMutexW`.
     let wait = unsafe { WaitForSingleObject(handle, ms) };
-    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+    if wait == WAIT_OBJECT_0.0 as u32 || wait == WAIT_ABANDONED.0 as u32 {
         // WAIT_ABANDONED: a previous holder died without releasing. We now own
         // the mutex; the protected state is reconciled separately via records /
         // process-identity proof, so taking ownership here is correct.
         Ok(Some(handle))
-    } else if wait == WAIT_TIMEOUT {
+    } else if wait == WAIT_TIMEOUT as u32 {
         // Contention: another owner holds the mutex. Not an error.
         // SAFETY: closing the handle we just created; we do not own the mutex.
         unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            let _ = crate::windows::CloseHandle(handle);
         }
         Ok(None)
     } else {
         // WAIT_FAILED or any other unexpected result is a real failure.
         // SAFETY: closing the handle we just created; we do not own the mutex.
         unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            let _ = crate::windows::CloseHandle(handle);
         }
         anyhow::bail!("waiting on named mutex {name:?} failed (wait result {wait:?})");
     }
@@ -345,10 +342,7 @@ fn named_mutex_try_acquire(
 /// real failure. Callers that need to distinguish the two use
 /// [`named_mutex_try_acquire`].
 #[cfg(windows)]
-fn named_mutex_acquire(
-    name: &str,
-    timeout: std::time::Duration,
-) -> Result<windows::Win32::Foundation::HANDLE> {
+fn named_mutex_acquire(name: &str, timeout: std::time::Duration) -> Result<crate::windows::HANDLE> {
     match named_mutex_try_acquire(name, timeout)? {
         Some(handle) => Ok(handle),
         None => anyhow::bail!("timed out acquiring named mutex {name:?} after {timeout:?}"),
@@ -357,9 +351,8 @@ fn named_mutex_acquire(
 
 /// Release (if owned) and close a named-mutex handle. Shared drop helper.
 #[cfg(windows)]
-fn named_mutex_release(handle: windows::Win32::Foundation::HANDLE, owned: bool) {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::ReleaseMutex;
+fn named_mutex_release(handle: crate::windows::HANDLE, owned: bool) {
+    use crate::windows::*;
     // SAFETY: `handle` is a valid mutex handle owned by the caller.
     unsafe {
         if owned {
@@ -375,7 +368,7 @@ fn named_mutex_release(handle: windows::Win32::Foundation::HANDLE, owned: bool) 
 /// writes). Released on drop.
 #[cfg(windows)]
 pub struct TransitionLock {
-    handle: windows::Win32::Foundation::HANDLE,
+    handle: crate::windows::HANDLE,
     /// Whether we actually own the mutex (vs. failed to acquire). Only an owned
     /// mutex is released on drop.
     owned: bool,
@@ -406,7 +399,7 @@ impl Drop for TransitionLock {
 /// never both launch / own the singleton VM concurrently. Released on drop.
 #[cfg(windows)]
 pub struct HostVmLock {
-    handle: windows::Win32::Foundation::HANDLE,
+    handle: crate::windows::HANDLE,
     owned: bool,
 }
 

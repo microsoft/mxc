@@ -12,9 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::learning_mode_core::{AccessType, ResourceType};
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
-use windows::Win32::Security::{DeriveCapabilitySidsFromName, GetLengthSid, PSID};
+use crate::windows::*;
 
 use crate::learning_mode_windows::extractors::{
     DecodedEventParts, RawDenial, ACCESS_CHECK_EVENT_ID, KERNEL_GENERAL_PROVIDER,
@@ -577,14 +575,14 @@ fn build_capability_index() -> CapabilityIndex {
 
         let result = unsafe {
             DeriveCapabilitySidsFromName(
-                PWSTR(wide.as_ptr().cast_mut()),
+                windows_core::PCWSTR(wide.as_ptr()),
                 &mut group_sids,
                 &mut group_count,
                 &mut capability_sids,
                 &mut capability_count,
             )
         };
-        if result.is_ok() {
+        if result.as_bool() {
             if let Some(sid) = unsafe { first_sid(capability_sids, capability_count) } {
                 index.insert(sid, name, true);
             }
@@ -611,14 +609,14 @@ unsafe fn first_sid(array: *const PSID, count: u32) -> Option<Vec<u8>> {
         return None;
     }
     let sid = unsafe { *array };
-    if sid.0.is_null() {
+    if sid.is_null() {
         return None;
     }
     let length = unsafe { GetLengthSid(sid) };
     if length == 0 {
         return None;
     }
-    let bytes = unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), length as usize) };
+    let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), length as usize) };
     Some(bytes.to_vec())
 }
 
@@ -628,17 +626,17 @@ unsafe fn free_sid_array(array: *mut PSID, count: u32) {
     }
     for index in 0..count as isize {
         let sid = unsafe { *array.offset(index) };
-        if !sid.0.is_null() {
-            let _ = unsafe { LocalFree(Some(HLOCAL(sid.0))) };
+        if !sid.is_null() {
+            let _ = unsafe { LocalFree(sid) };
         }
     }
-    let _ = unsafe { LocalFree(Some(HLOCAL(array.cast()))) };
+    let _ = unsafe { LocalFree(array.cast()) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::core::GUID;
+    use windows_core::GUID;
 
     fn sid() -> Vec<u8> {
         vec![1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]

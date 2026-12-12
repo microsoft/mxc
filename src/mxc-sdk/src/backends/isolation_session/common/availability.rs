@@ -75,7 +75,7 @@ fn probe_feature_level_new() -> Result<i32, HRESULT> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, REGDB_E_CLASSNOTREG};
+    use crate::windows::*;
 
     #[test]
     fn availability_and_request_probe_use_the_selected_cache() {

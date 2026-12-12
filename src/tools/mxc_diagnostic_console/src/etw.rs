@@ -15,15 +15,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
-use windows::core::GUID;
-use windows::Win32::Foundation::WIN32_ERROR;
-use windows::Win32::System::Diagnostics::Etw::{
-    CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
-    TdhGetEventInformation, CONTROLTRACE_HANDLE, EVENT_PROPERTY_INFO, EVENT_RECORD,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
-    TRACE_EVENT_INFO, TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
-};
+use mxc_sdk::windows::*;
+use windows_core::GUID;
 
 use super::{collect_mode, display_mode, DisplayEvent, DisplayMode};
 
@@ -151,70 +144,66 @@ fn start_trace_session() -> Result<u64, String> {
     let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
 
     unsafe {
-        (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID as u32;
         (*props).Wnode.ClientContext = 1; // QPC timestamps
-        (*props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        (*props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE as u32;
     }
 
-    let mut handle = CONTROLTRACE_HANDLE::default();
+    let mut handle = u64::default();
 
     let status = unsafe { StartTraceW(&mut handle, windows_core::PCWSTR(name.as_ptr()), props) };
 
-    if status != WIN32_ERROR(0) {
+    if status != 0 {
         return Err(format!(
             "StartTraceW failed: error {} (are you running as administrator?)",
-            status.0
+            status
         ));
     }
 
-    Ok(handle.Value)
+    Ok(handle)
 }
 
 fn enable_provider(session_handle: u64) -> Result<(), String> {
-    let h = CONTROLTRACE_HANDLE {
-        Value: session_handle,
-    };
-
     // Enable the MXC OS-side TraceLogging provider (all keywords, Verbose).
     let status = unsafe {
         EnableTraceEx2(
-            h,
+            session_handle,
             &MXC_OS_PROVIDER,
             1, // EVENT_CONTROL_CODE_ENABLE_PROVIDER
             TRACE_LEVEL_VERBOSE as u8,
             0xFFFF_FFFF_FFFF_FFFF, // all keywords
             0,
             0,
-            None,
+            std::ptr::null_mut(),
         )
     };
 
-    if status != WIN32_ERROR(0) {
+    if status != 0 {
         return Err(format!(
             "EnableTraceEx2 (MXC OS provider) failed: error {}",
-            status.0
+            status
         ));
     }
 
     // Enable the Kernel-General provider for learning-mode diagnostic events.
     let status = unsafe {
         EnableTraceEx2(
-            h,
+            session_handle,
             &KERNEL_GENERAL_PROVIDER,
             1, // EVENT_CONTROL_CODE_ENABLE_PROVIDER
             TRACE_LEVEL_VERBOSE as u8,
             0xFFFF_FFFF_FFFF_FFFF, // all keywords
             0,
             0,
-            None,
+            std::ptr::null_mut(),
         )
     };
 
-    if status != WIN32_ERROR(0) {
+    if status != 0 {
         // Non-fatal: warn but continue (MXC OS-side provider is already enabled).
         eprintln!(
             "[ETW] Warning: EnableTraceEx2 (Kernel-General) failed: error {}",
-            status.0
+            status
         );
     }
 
@@ -225,14 +214,12 @@ fn stop_session(handle: u64) {
     let name = session_name_wide();
     let mut buf = alloc_properties_buf();
     let props = buf.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>();
-    let h = CONTROLTRACE_HANDLE { Value: handle };
-
     unsafe {
         let _ = ControlTraceW(
-            h,
+            handle,
             windows_core::PCWSTR(name.as_ptr()),
             props,
-            EVENT_TRACE_CONTROL_STOP,
+            EVENT_TRACE_CONTROL_STOP as u32,
         );
     }
 }
@@ -244,10 +231,10 @@ fn cleanup_stale_session() {
 
     unsafe {
         let _ = ControlTraceW(
-            CONTROLTRACE_HANDLE::default(),
+            u64::default(),
             windows_core::PCWSTR(name.as_ptr()),
             props,
-            EVENT_TRACE_CONTROL_STOP,
+            EVENT_TRACE_CONTROL_STOP as u32,
         );
     }
 }
@@ -264,14 +251,14 @@ fn process_trace_loop(send_ptr: SendPtr) {
     let mut logfile = EVENT_TRACE_LOGFILEW::default();
     logfile.LoggerName = windows_core::PWSTR(name.as_mut_ptr());
 
-    logfile.Anonymous1.ProcessTraceMode =
-        PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    logfile.Anonymous.ProcessTraceMode =
+        (PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD) as u32;
     logfile.Anonymous2.EventRecordCallback = Some(event_record_callback);
     logfile.Context = tx_ptr.cast::<c_void>();
 
     let trace_handle = unsafe { OpenTraceW(&mut logfile) };
 
-    if trace_handle.Value == u64::MAX {
+    if trace_handle == u64::MAX {
         eprintln!(
             "[ETW] OpenTraceW failed: {}",
             std::io::Error::last_os_error()
@@ -279,7 +266,7 @@ fn process_trace_loop(send_ptr: SendPtr) {
         return;
     }
 
-    let _ = unsafe { ProcessTrace(&[trace_handle], None, None) };
+    let _ = unsafe { ProcessTrace(&trace_handle, 1, std::ptr::null_mut(), std::ptr::null_mut()) };
 
     unsafe {
         let _ = CloseTrace(trace_handle);
@@ -365,7 +352,15 @@ struct DecodedEventParts {
 /// Returns `None` only when TDH decoding fails entirely.
 fn decode_event_parts(event_record: *mut EVENT_RECORD) -> Option<DecodedEventParts> {
     let mut buf_size: u32 = 0;
-    let status = unsafe { TdhGetEventInformation(event_record, None, None, &mut buf_size) };
+    let status = unsafe {
+        TdhGetEventInformation(
+            event_record,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut buf_size,
+        )
+    };
 
     // ERROR_INSUFFICIENT_BUFFER = 122
     if status != 122 {
@@ -374,8 +369,15 @@ fn decode_event_parts(event_record: *mut EVENT_RECORD) -> Option<DecodedEventPar
 
     let mut buffer = vec![0u8; buf_size as usize];
     let info_ptr = buffer.as_mut_ptr().cast::<TRACE_EVENT_INFO>();
-    let status =
-        unsafe { TdhGetEventInformation(event_record, None, Some(info_ptr), &mut buf_size) };
+    let status = unsafe {
+        TdhGetEventInformation(
+            event_record,
+            0,
+            std::ptr::null_mut(),
+            info_ptr,
+            &mut buf_size,
+        )
+    };
 
     if status != 0 {
         return None;
@@ -383,7 +385,7 @@ fn decode_event_parts(event_record: *mut EVENT_RECORD) -> Option<DecodedEventPar
 
     let info = unsafe { &*info_ptr };
 
-    let event_name_offset = unsafe { info.Anonymous1.EventNameOffset };
+    let event_name_offset = unsafe { info.Anonymous.EventNameOffset };
     let event_name = wide_str_at(&buffer, event_name_offset)
         .or_else(|| wide_str_at(&buffer, info.TaskNameOffset))
         .unwrap_or_default();
@@ -584,10 +586,9 @@ fn decode_properties(
         // PropertyStruct = PROPERTY_FLAGS(1) -- the struct header itself holds no
         // data, but its N child members do occupy space in the user data buffer.
         // We must decode (and skip) each child member to keep `offset` in sync.
-        if prop_info.Flags.0 & 1 != 0 {
-            let num_members =
-                unsafe { prop_info.Anonymous1.structType.NumOfStructMembers } as usize;
-            let start_index = unsafe { prop_info.Anonymous1.structType.StructStartIndex } as usize;
+        if prop_info.Flags & 1 != 0 {
+            let num_members = unsafe { prop_info.Anonymous.structType.NumOfStructMembers } as usize;
+            let start_index = unsafe { prop_info.Anonymous.structType.StructStartIndex } as usize;
 
             for j in 0..num_members {
                 let child_prop = unsafe {
@@ -595,7 +596,7 @@ fn decode_properties(
                         as *const EVENT_PROPERTY_INFO;
                     &*base.add(start_index + j)
                 };
-                let child_in_type = unsafe { child_prop.Anonymous1.nonStructType.InType };
+                let child_in_type = unsafe { child_prop.Anonymous.nonStructType.InType };
                 let child_length = unsafe { child_prop.Anonymous3.length } as usize;
                 let remaining = user_data_len.saturating_sub(offset);
                 let data_ptr = if remaining > 0 {
@@ -612,7 +613,7 @@ fn decode_properties(
             continue;
         }
 
-        let in_type = unsafe { prop_info.Anonymous1.nonStructType.InType };
+        let in_type = unsafe { prop_info.Anonymous.nonStructType.InType };
         let prop_length = unsafe { prop_info.Anonymous3.length } as usize;
 
         let remaining = user_data_len.saturating_sub(offset);

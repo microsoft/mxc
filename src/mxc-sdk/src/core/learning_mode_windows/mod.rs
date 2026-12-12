@@ -135,13 +135,13 @@ impl LearningModeError {
     /// Whether the failure means the underlying Windows API is unavailable.
     #[must_use]
     pub fn is_api_unavailable(&self) -> bool {
-        use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, E_NOTIMPL};
+        use crate::windows::*;
 
         match self {
             Self::ApiSetUnavailable { .. } | Self::DllLoad(_) | Self::ExportMissing { .. } => true,
             Self::HResultCall { code, .. } => *code == E_NOTIMPL.0,
             Self::ApiCall { code, .. } => {
-                *code == ERROR_CALL_NOT_IMPLEMENTED.0 || *code == E_NOTIMPL.0 as u32
+                *code == ERROR_CALL_NOT_IMPLEMENTED as u32 || *code == E_NOTIMPL.0 as u32
             }
             _ => false,
         }
@@ -198,7 +198,7 @@ mod error_tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn api_unavailable_classifies_platform_failures() {
-        use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL};
+        use crate::windows::*;
 
         assert!(LearningModeError::HResultCall {
             function: "StartLearningModeTrace",

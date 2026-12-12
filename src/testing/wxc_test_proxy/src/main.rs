@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use clap::Parser;
 
 mod proxy;
+mod windows;
 
 #[derive(Parser)]
 #[command(
@@ -60,11 +61,7 @@ async fn main() {
 
 /// Block until the cleanup event is signaled or the parent process exits.
 fn wait_for_shutdown(event_name: &str, parent_pid: u32) {
-    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{
-        OpenEventW, OpenProcess, WaitForMultipleObjects, PROCESS_SYNCHRONIZE,
-        SYNCHRONIZATION_SYNCHRONIZE,
-    };
+    use crate::windows::*;
 
     let event_name_wide: Vec<u16> = event_name
         .encode_utf16()
@@ -73,32 +70,36 @@ fn wait_for_shutdown(event_name: &str, parent_pid: u32) {
 
     let event_handle = unsafe {
         OpenEventW(
-            SYNCHRONIZATION_SYNCHRONIZE,
-            false,
-            windows::core::PCWSTR(event_name_wide.as_ptr()),
+            SYNCHRONIZE as u32,
+            false.into(),
+            windows_core::PCWSTR(event_name_wide.as_ptr()),
         )
     };
 
-    let parent_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) };
+    let event_error = event_handle
+        .is_null()
+        .then(windows_core::Error::from_thread);
+    let parent_handle = unsafe { OpenProcess(SYNCHRONIZE as u32, false.into(), parent_pid) };
+    let parent_error = parent_handle
+        .is_null()
+        .then(windows_core::Error::from_thread);
 
     let mut handles: Vec<HANDLE> = Vec::new();
     let mut cleanup_event_index: Option<usize> = None;
     let mut parent_process_index: Option<usize> = None;
 
-    match event_handle {
-        Ok(handle) => {
-            cleanup_event_index = Some(handles.len());
-            handles.push(handle);
-        }
-        Err(err) => eprintln!("[wxc-test-proxy] Could not open cleanup event: {}", err),
+    if let Some(error) = event_error {
+        eprintln!("[wxc-test-proxy] Could not open cleanup event: {}", error);
+    } else {
+        cleanup_event_index = Some(handles.len());
+        handles.push(event_handle);
     }
 
-    match parent_handle {
-        Ok(handle) => {
-            parent_process_index = Some(handles.len());
-            handles.push(handle);
-        }
-        Err(err) => eprintln!("[wxc-test-proxy] Could not open parent process: {}", err),
+    if let Some(error) = parent_error {
+        eprintln!("[wxc-test-proxy] Could not open parent process: {}", error);
+    } else {
+        parent_process_index = Some(handles.len());
+        handles.push(parent_handle);
     }
 
     if handles.is_empty() {
@@ -108,8 +109,15 @@ fn wait_for_shutdown(event_name: &str, parent_pid: u32) {
         return;
     }
 
-    let result = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
-    let signaled_index = result.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+    let result = unsafe {
+        WaitForMultipleObjects(
+            handles.len() as u32,
+            handles.as_ptr(),
+            false.into(),
+            u32::MAX,
+        )
+    };
+    let signaled_index = result.wrapping_sub(WAIT_OBJECT_0.0 as u32) as usize;
 
     if cleanup_event_index == Some(signaled_index) {
         eprintln!("[wxc-test-proxy] Cleanup event signaled.");
@@ -118,11 +126,11 @@ fn wait_for_shutdown(event_name: &str, parent_pid: u32) {
     } else {
         eprintln!(
             "[wxc-test-proxy] WaitForMultipleObjects returned unexpected value: {}",
-            result.0
+            result
         );
     }
 
     for handle in handles {
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+        let _ = unsafe { crate::windows::CloseHandle(handle) };
     }
 }

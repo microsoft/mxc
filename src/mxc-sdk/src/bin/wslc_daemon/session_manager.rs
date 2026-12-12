@@ -3914,11 +3914,11 @@ struct ComApartment;
 #[cfg(windows)]
 impl ComApartment {
     fn enter() -> Result<Self> {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        use mxc_sdk::windows::*;
         // SAFETY: called once at worker-thread startup. On success the matching
         // `CoUninitialize` runs in `Drop`; on failure no guard is produced, so
         // `CoUninitialize` is never called for an apartment we did not enter.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
         if hr.is_err() {
             anyhow::bail!("CoInitializeEx(MTA) failed: {hr:?}");
         }
@@ -3929,7 +3929,7 @@ impl ComApartment {
 #[cfg(windows)]
 impl Drop for ComApartment {
     fn drop(&mut self) {
-        use windows::Win32::System::Com::CoUninitialize;
+        use mxc_sdk::windows::*;
         // SAFETY: balances the CoInitializeEx in `enter`, on the same thread.
         unsafe {
             CoUninitialize();
@@ -8181,7 +8181,7 @@ mod tests {
     /// whether an oversized request is legitimate.
     #[cfg(windows)]
     fn available_memory_mb() -> u64 {
-        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        use mxc_sdk::windows::*;
 
         let mut status = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -8317,8 +8317,7 @@ mod tests {
     /// The host's installed memory and processor count.
     #[cfg(windows)]
     fn host_specs() -> container_steps::HostCapacity {
-        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
+        use mxc_sdk::windows::*;
 
         let mut status = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -8330,7 +8329,7 @@ mod tests {
 
         // The same count the production check reads, so a test cannot pass on a
         // host whose processors it measures differently.
-        let logical_cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+        let logical_cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS as u16) };
 
         container_steps::HostCapacity {
             total_memory_mb: status.ullTotalPhys / (1024 * 1024),

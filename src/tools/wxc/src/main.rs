@@ -911,8 +911,8 @@ impl Drop for ConsoleRunGuard {
 
 #[cfg(target_os = "windows")]
 fn request_console_cancellation(ctrl_type: u32, cancellation: Option<&RunCancellation>) -> bool {
-    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
-    if matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+    use mxc_sdk::windows::*;
+    if matches!(ctrl_type as i32, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
         if let Some(cancellation) = cancellation {
             return cancellation.request();
         }
@@ -922,15 +922,15 @@ fn request_console_cancellation(ctrl_type: u32, cancellation: Option<&RunCancell
 
 /// Claim cooperative interrupts; otherwise emit telemetry before default termination.
 #[cfg(target_os = "windows")]
-unsafe extern "system" fn executor_ctrl_handler(ctrl_type: u32) -> windows::core::BOOL {
+unsafe extern "system" fn executor_ctrl_handler(ctrl_type: u32) -> windows_core::BOOL {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handle_console_control(ctrl_type)
     }))
-    .unwrap_or(windows::core::BOOL(0))
+    .unwrap_or(windows_core::BOOL(0))
 }
 
 #[cfg(target_os = "windows")]
-fn handle_console_control(ctrl_type: u32) -> windows::core::BOOL {
+fn handle_console_control(ctrl_type: u32) -> windows_core::BOOL {
     {
         let cancellation = RUN_CANCELLATION_SLOT
             .lock()
@@ -938,19 +938,19 @@ fn handle_console_control(ctrl_type: u32) -> windows::core::BOOL {
         if request_console_cancellation(ctrl_type, cancellation.as_ref()) {
             // The execution owner wakes its bounded native wait and runs teardown.
             // Never call native lifecycle APIs on this handler thread.
-            return windows::core::BOOL(1);
+            return windows_core::BOOL(1);
         }
     }
     telemetry::emit_cancellation();
-    windows::core::BOOL(0)
+    windows_core::BOOL(0)
 }
 
 #[cfg(target_os = "windows")]
-fn install_executor_ctrl_handler() -> windows::core::Result<()> {
-    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+fn install_executor_ctrl_handler() -> windows_core::Result<()> {
+    use mxc_sdk::windows::*;
     // SAFETY: `executor_ctrl_handler` has the correct ABI; the `Add=TRUE`
     // call merely appends to the OS handler chain.
-    unsafe { SetConsoleCtrlHandler(Some(executor_ctrl_handler), true) }
+    unsafe { SetConsoleCtrlHandler(Some(executor_ctrl_handler), true.into()).ok() }
 }
 
 fn main() {
@@ -2991,11 +2991,11 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn console_handler_claims_only_cooperatively_cancellable_interrupts() {
-        use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT};
+        use mxc_sdk::windows::*;
         for event in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
             let cancellation = RunCancellation::default();
             let guard = ConsoleRunGuard::new(Some(cancellation.clone()));
-            assert!(unsafe { executor_ctrl_handler(event) }.as_bool());
+            assert!(unsafe { executor_ctrl_handler(event as u32) }.as_bool());
             assert!(
                 !cancellation.was_cancelled(),
                 "requesting must not pretend cleanup completed"
@@ -3007,14 +3007,14 @@ mod tests {
         }
         let cancellation = RunCancellation::default();
         assert!(!request_console_cancellation(
-            CTRL_CLOSE_EVENT,
+            CTRL_CLOSE_EVENT as u32,
             Some(&cancellation)
         ));
-        assert!(!request_console_cancellation(CTRL_C_EVENT, None));
-        assert!(!request_console_cancellation(CTRL_BREAK_EVENT, None));
+        assert!(!request_console_cancellation(CTRL_C_EVENT as u32, None));
+        assert!(!request_console_cancellation(CTRL_BREAK_EVENT as u32, None));
         cancellation.complete();
         assert!(!request_console_cancellation(
-            CTRL_C_EVENT,
+            CTRL_C_EVENT as u32,
             Some(&cancellation)
         ));
         assert!(RUN_CANCELLATION_SLOT.lock().unwrap().is_none());

@@ -329,26 +329,23 @@ mod platform {
 
     #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
     fn direct_parent_process_id() -> Option<u32> {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
-        };
+        use crate::windows::*;
 
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+        let snapshot =
+            unsafe { check_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0)) }.ok()?;
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
         let mut parent = None;
         unsafe {
-            if Process32FirstW(snapshot, &mut entry).is_ok() {
+            if Process32FirstW(snapshot, &mut entry).as_bool() {
                 loop {
                     if entry.th32ProcessID == std::process::id() {
                         parent = Some(entry.th32ParentProcessID);
                         break;
                     }
-                    if Process32NextW(snapshot, &mut entry).is_err() {
+                    if !Process32NextW(snapshot, &mut entry).as_bool() {
                         break;
                     }
                 }

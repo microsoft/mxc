@@ -22,8 +22,6 @@ use crate::mxc_common::validator::{
     validate_state_aware_network_policy_support, NetworkPolicySupport,
 };
 
-use windows::Win32::Foundation::HANDLE;
-
 use super::error::map_lifecycle_error;
 use super::manager::{self, log_sandbox_torn_down, TeardownOutcome};
 use super::policy::{
@@ -327,7 +325,7 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
                 // The output relay completed inside `create_process`. The
                 // dispatcher sees zero pipe handles, skips its own relay setup,
                 // and gets the exit code from the waiter closure.
-                let null = HANDLE(std::ptr::null_mut());
+                let null = std::ptr::null_mut();
                 Ok(ExecHandle {
                     stdout: null,
                     stderr: null,

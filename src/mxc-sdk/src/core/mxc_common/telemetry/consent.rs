@@ -638,7 +638,7 @@ mod platform {
 
     /// Opens the current **process** token with `TOKEN_QUERY | TOKEN_IMPERSONATE`.
     ///
-    /// Passing `None` to `SHGetKnownFolderPath` would resolve against the
+    /// Passing a null token to `SHGetKnownFolderPath` would resolve against the
     /// calling *thread's* token — the impersonated one, if the host has
     /// impersonated another user. That would both invalidate the memoization
     /// above and let an embedding host redirect the consent store simply by
@@ -653,9 +653,7 @@ mod platform {
     /// fail, so consent would always read as `Undetermined` and every
     /// grant/revoke would fail closed.
     fn process_token() -> Option<crate::mxc_common::process_util::OwnedHandle> {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Security::{TOKEN_IMPERSONATE, TOKEN_QUERY};
-        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use crate::windows::*;
 
         let mut token = HANDLE::default();
         // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
@@ -665,9 +663,10 @@ mod platform {
         unsafe {
             OpenProcessToken(
                 GetCurrentProcess(),
-                TOKEN_QUERY | TOKEN_IMPERSONATE,
+                (TOKEN_QUERY | TOKEN_IMPERSONATE) as u32,
                 &mut token,
             )
+            .ok()
         }
         .ok()?;
         Some(crate::mxc_common::process_util::OwnedHandle::new(token))
@@ -675,15 +674,20 @@ mod platform {
 
     fn resolve_known_folder_local_app_data() -> Option<PathBuf> {
         use crate::mxc_common::string_util::CoTaskMemPWSTR;
-        use windows::Win32::UI::Shell::{
-            FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
-        };
+        use crate::windows::*;
 
         resolve_known_folder_local_app_data_with(|token| {
             // SAFETY: the folder ID is valid and `token` remains live for this
             // call. The returned COM allocation is immediately wrapped below.
-            let pwstr = unsafe {
-                SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, Some(token))
+            let mut pwstr = windows_core::PWSTR::null();
+            unsafe {
+                SHGetKnownFolderPath(
+                    &FOLDERID_LocalAppData,
+                    KF_FLAG_DEFAULT as u32,
+                    token,
+                    &mut pwstr,
+                )
+                .ok()
             }
             .ok()?;
             let owned = CoTaskMemPWSTR::new(pwstr.0);
@@ -697,7 +701,7 @@ mod platform {
     }
 
     fn resolve_known_folder_local_app_data_with(
-        lookup: impl FnOnce(windows::Win32::Foundation::HANDLE) -> Option<PathBuf>,
+        lookup: impl FnOnce(crate::windows::HANDLE) -> Option<PathBuf>,
     ) -> Option<PathBuf> {
         let token = process_token()?;
         let _com = match crate::mxc_common::com_apartment::ComApartment::enter() {
@@ -716,19 +720,13 @@ mod platform {
     mod known_folder_tests {
         use super::*;
         use crate::mxc_common::string_util::CoTaskMemPWSTR;
-        use windows::Win32::System::Com::{
-            CoGetApartmentType, CoInitializeEx, CoUninitialize, APTTYPE, APTTYPEQUALIFIER,
-            APTTYPEQUALIFIER_NONE, APTTYPE_MTA, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
-        };
-        use windows::Win32::UI::Shell::{
-            FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
-        };
+        use crate::windows::*;
 
         fn apartment() -> (APTTYPE, APTTYPEQUALIFIER) {
             let mut apartment = APTTYPE::default();
             let mut qualifier = APTTYPEQUALIFIER::default();
             // SAFETY: both out-parameters point to writable locals.
-            unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) }
+            unsafe { CoGetApartmentType(&mut apartment, &mut qualifier).ok() }
                 .expect("known-folder lookup must have an apartment");
             (apartment, qualifier)
         }
@@ -738,8 +736,15 @@ mod platform {
                 assert_eq!(apartment(), expected);
                 // SAFETY: the folder ID is valid, `token` is live, and the
                 // returned allocation is owned by `CoTaskMemPWSTR`.
-                let path = unsafe {
-                    SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, Some(token))
+                let mut path = windows_core::PWSTR::null();
+                unsafe {
+                    SHGetKnownFolderPath(
+                        &FOLDERID_LocalAppData,
+                        KF_FLAG_DEFAULT as u32,
+                        token,
+                        &mut path,
+                    )
+                    .ok()
                 }
                 .ok()?;
                 let path = CoTaskMemPWSTR::new(path.0).to_string_lossy();
@@ -754,7 +759,8 @@ mod platform {
                 lookup_in((APTTYPE_MTA, APTTYPEQUALIFIER_NONE));
                 // A fresh explicit initialization must succeed, not return
                 // S_FALSE, after the lookup has released its own reference.
-                let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let hr =
+                    unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
                 assert_eq!(hr.0, 0, "COM initialization was not balanced: {hr:?}");
                 unsafe { CoUninitialize() };
             })
@@ -765,7 +771,9 @@ mod platform {
         #[test]
         fn known_folder_lookup_preserves_an_existing_sta() {
             std::thread::spawn(|| {
-                let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                let hr = unsafe {
+                    CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED as u32)
+                };
                 assert!(hr.is_ok(), "initialize STA: {hr:?}");
                 let expected = apartment();
                 lookup_in(expected);
@@ -779,7 +787,8 @@ mod platform {
         #[test]
         fn known_folder_lookup_preserves_an_existing_mta() {
             std::thread::spawn(|| {
-                let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let hr =
+                    unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
                 assert!(hr.is_ok(), "initialize MTA: {hr:?}");
                 let expected = (APTTYPE_MTA, APTTYPEQUALIFIER_NONE);
                 lookup_in(expected);
@@ -827,13 +836,9 @@ mod platform {
     pub(super) fn with_store_lock<T>(
         operation: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
+        use crate::windows::*;
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Storage::FileSystem::{
-            LockFileEx, FILE_SHARE_READ, FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK,
-        };
-        use windows::Win32::System::IO::OVERLAPPED;
 
         let path = consent_file_path().ok_or_else(|| {
             "could not resolve %LocalAppData%; cannot lock telemetry consent".to_string()
@@ -848,7 +853,7 @@ mod platform {
             .read(true)
             .write(true)
             .create(true)
-            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE) as u32);
         let file = with_io_retry(|| options.open(&lock_path))
             .map_err(|error| format!("failed to open telemetry consent lock: {error}"))?;
 
@@ -863,13 +868,14 @@ mod platform {
         // mutable `overlapped` pointer remains valid until LockFileEx returns.
         unsafe {
             LockFileEx(
-                HANDLE(file.as_raw_handle()),
-                LOCKFILE_EXCLUSIVE_LOCK,
-                None,
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK as u32,
+                0,
                 u32::MAX,
                 u32::MAX,
                 &mut overlapped,
             )
+            .ok()
         }
         .map_err(|error| format!("failed to lock telemetry consent: {error}"))?;
         let _lock = file;
@@ -1333,10 +1339,8 @@ mod platform {
         source: &Path,
         destination: &Path,
     ) -> std::io::Result<()> {
-        use windows::core::PCWSTR;
-        use windows::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
+        use crate::windows::*;
+        use windows_core::PCWSTR;
 
         let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
         let destination: Vec<u16> = destination
@@ -1351,13 +1355,14 @@ mod platform {
             MoveFileExW(
                 PCWSTR(source.as_ptr()),
                 PCWSTR(destination.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) as u32,
             )
+            .ok()
         }
         .map_err(windows_error_to_io)
     }
 
-    fn windows_error_to_io(error: windows::core::Error) -> std::io::Error {
+    fn windows_error_to_io(error: windows_core::Error) -> std::io::Error {
         let hresult = error.code().0 as u32;
         let raw_error = if hresult & 0xffff_0000 == 0x8007_0000 {
             (hresult & 0xffff) as i32
@@ -1551,26 +1556,23 @@ pub mod test_support {
         any(test, all(feature = "test-support", debug_assertions))
     ))]
     fn direct_parent_process_id() -> Option<u32> {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
-        };
+        use crate::windows::*;
 
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+        let snapshot =
+            unsafe { check_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0)) }.ok()?;
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
         let mut parent = None;
         unsafe {
-            if Process32FirstW(snapshot, &mut entry).is_ok() {
+            if Process32FirstW(snapshot, &mut entry).as_bool() {
                 loop {
                     if entry.th32ProcessID == std::process::id() {
                         parent = Some(entry.th32ParentProcessID);
                         break;
                     }
-                    if Process32NextW(snapshot, &mut entry).is_err() {
+                    if !Process32NextW(snapshot, &mut entry).as_bool() {
                         break;
                     }
                 }
