@@ -93,13 +93,14 @@ pub async fn lockdown(host_ip: IpAddr, listen_port: u16) -> Result<()> {
 
 /// Run a `netsh` command, returning an error if it exits non-zero.
 async fn run_netsh(args: &[&str]) -> Result<()> {
-    let status = Command::new("netsh")
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .status()
-        .await
-        .with_context(|| format!("spawn netsh {:?}", args))?;
+    let status =
+        Command::new(mxc_sdk::mxc_common::system_dir::system_directory().join("netsh.exe"))
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .status()
+            .await
+            .with_context(|| format!("spawn netsh {:?}", args))?;
 
     if !status.success() {
         anyhow::bail!(

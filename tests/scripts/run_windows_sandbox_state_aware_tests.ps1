@@ -44,6 +44,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+. (Join-Path $PSScriptRoot 'windows_sandbox_test_helpers.ps1')
 
 # ---------------- Locate wxc-exec.exe ----------------
 
@@ -90,33 +91,15 @@ if (-not (Test-Path 'C:\Windows\System32\WindowsSandbox.exe')) {
     exit 0
 }
 
-# Pre-flight: reap stale state from a prior failed run, and wait for vmmem
-# residue to release before we try to start a new VM. The state-aware path
-# only ever holds ONE VM (vs the one-shot script's 10), so memory pressure
-# is normally fine, but vmmem from a recent prior run can transiently reserve
-# 2+ GB; starting before it releases risks OOM on a small host.
-Write-Host "Pre-flight: reaping any stale wxc-windows-sandbox-daemon / WindowsSandbox processes..." -ForegroundColor Yellow
-Get-Process -Name 'wxc-windows-sandbox-daemon', 'WindowsSandbox*' -ErrorAction SilentlyContinue |
-    ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
-# Also nuke any stale state-aware records so a prior crashed daemon does not
-# trip start with "another sandbox is already active" diagnostics.
-Remove-Item -Recurse -Force (Join-Path $env:TEMP 'wxc-wsb\state-aware') -ErrorAction SilentlyContinue
-
-$preflightDeadline = (Get-Date).AddSeconds(120)
-while ((Get-Date) -lt $preflightDeadline) {
-    $vmmem = @(Get-Process -Name 'vmmem*' -ErrorAction SilentlyContinue)
-    # vmmemCmZygote is always present on hosts with the Containers feature;
-    # we only wait for any *additional* vmmem from a prior sandbox to release.
-    if ($vmmem.Count -le 1) { break }
-    Start-Sleep -Seconds 5
-}
+# Pre-flight: preserve other owners' state and require an idle Sandbox slot.
+Assert-WindowsSandboxTestHostIdle
 $os = Get-CimInstance Win32_OperatingSystem
 $freeMb = [int]($os.FreePhysicalMemory / 1024)
 if ($freeMb -lt 2048) {
     Write-Host "SKIPPED: insufficient free memory before start ($freeMb MB free, need >=2048 MB). Close other workloads and retry." -ForegroundColor Yellow
     exit 0
 }
-Write-Host "Pre-flight OK: $freeMb MB free, no orphan vmmem`n" -ForegroundColor DarkGray
+Write-Host "Pre-flight OK: $freeMb MB free, Sandbox slot idle`n" -ForegroundColor DarkGray
 
 # ---------------- Helpers ----------------
 
@@ -311,21 +294,17 @@ try {
                 Assert-True ($r.Stdout -match 'second-exec') "reuse exec stdout contains the marker (got '[$($r.Stdout.Trim())]')"
             } | Out-Null
 
-            # Python and PowerShell on the held VM: parity with the one-shot
-            # suite's `basic_windows_sandbox.json` + `windows_sandbox_powershell.json`
-            # configs. The point of running these against the SAME held VM
+            # Standard-user identity and PowerShell against the SAME held VM
             # (instead of cold-booting a fresh VM each time, as one-shot
             # does) is to exercise interpreter spin-up after multiple
             # bridge reconnects. -NoProfile keeps PowerShell from loading
             # the user profile inside the sandbox (which can take seconds
             # and isn't part of the test's behavioural contract).
-            Run-StateAwareTest 'python exec on held VM prints expected markers' {
-                $cmd = 'python -S -B -c "import sys; print(''Hello from Windows Sandbox!''); print(''pyver:''+sys.version.split()[0]); print(''Script executed successfully in sandbox isolation'')"'
+            Run-StateAwareTest 'standard workload identity on the held VM' {
+                $cmd = Get-WindowsSandboxIdentityCommand
                 $r = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid; process = @{ commandLine = $cmd } } -TimeoutSec 120
-                Assert-True ($r.ExitCode -eq 0) "python exec exit 0 (got $($r.ExitCode))"
-                Assert-True ($r.Stdout -match 'Hello from Windows Sandbox!') "python stdout greets (got '[$($r.Stdout.Trim())]')"
-                Assert-True ($r.Stdout -match 'executed successfully') "python stdout reports success (got '[$($r.Stdout.Trim())]')"
-                Assert-True ($r.Stdout -match 'pyver:\d+\.\d+') "python stdout reports interpreter version (got '[$($r.Stdout.Trim())]')"
+                Assert-True ($r.ExitCode -eq 0) "standard identity exit 0 (got $($r.ExitCode)); stderr=$($r.Stderr)"
+                Assert-True ($r.Stdout -match 'standard-workload-ok') "standard identity and protected controller"
             } | Out-Null
 
             Run-StateAwareTest 'powershell exec on held VM prints expected markers' {
@@ -372,7 +351,7 @@ try {
                 # outer timeout or come back with empty stdout. The
                 # assertion catches both.
                 $r = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid; process = @{ commandLine = 'echo post-timeout-still-alive' } } -TimeoutSec 120
-                Assert-True ($r.ExitCode -eq 0) "post-timeout exec exit 0 (got $($r.ExitCode))"
+                Assert-True ($r.ExitCode -eq 0) "post-timeout exec exit 0 (got $($r.ExitCode); stderr=$($r.Stderr.Trim()))"
                 Assert-True ($r.Stdout -match 'post-timeout-still-alive') "post-timeout exec stdout (got '[$($r.Stdout.Trim())]')"
             } | Out-Null
         }
@@ -411,12 +390,5 @@ foreach ($t in $script:TestResults) {
     }
 }
 Write-Host ("PASS: {0}   FAIL: {1}" -f $pass, $fail) -ForegroundColor $(if ($fail -eq 0) { 'Green' } else { 'Red' })
-
-# Final reap so a failed run does not strand a daemon or VM that would block
-# the next attempt's pre-flight memory check.
-Write-Host ""
-Write-Host "Final reap of any lingering daemon / VM processes..." -ForegroundColor Yellow
-Get-Process -Name 'wxc-windows-sandbox-daemon', 'WindowsSandbox*' -ErrorAction SilentlyContinue |
-    ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
 
 exit $(if ($fail -eq 0) { 0 } else { 1 })

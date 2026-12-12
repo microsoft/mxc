@@ -192,10 +192,18 @@ pub async fn read_and_consume_nonce_file(dir: &Path, timeout: Duration) -> std::
                     )
                 })?;
                 if let Some(e) = delete_err {
-                    // Best-effort: the nonce has already been read into memory.
-                    eprintln!(
-                        "[guest][auth] WARNING: nonce file {path:?} delete after read failed: {e}"
-                    );
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "remove consumed nonce file {path:?} before workload readiness: {e}"
+                        ),
+                    ));
+                }
+                if tokio::fs::try_exists(&path).await? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "consumed nonce file remains accessible before workload readiness",
+                    ));
                 }
                 return Ok(nonce);
             }
@@ -219,6 +227,29 @@ pub async fn read_and_consume_nonce_file(dir: &Path, timeout: Duration) -> std::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn readable_nonce_that_cannot_be_deleted_prevents_readiness() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let directory = tempfile::tempdir().unwrap();
+        let nonce = generate_nonce().unwrap();
+        write_nonce_file(directory.path(), &nonce).unwrap();
+        let path = directory.path().join(NONCE_FILENAME);
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path)
+            .unwrap();
+        let error = read_and_consume_nonce_file(directory.path(), Duration::from_secs(1))
+            .await
+            .err()
+            .expect("a workload-readable nonce must not survive readiness");
+        assert!(error.to_string().contains("remove consumed nonce"));
+        assert!(path.exists());
+    }
 
     #[test]
     fn from_bytes_requires_exact_length() {

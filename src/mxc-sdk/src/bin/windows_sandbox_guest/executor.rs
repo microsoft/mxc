@@ -9,17 +9,26 @@
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
 
 use mxc_sdk::windows_sandbox_common::sandbox_protocol::{
     decode_message, encode_message, encode_preamble, ControlMessage, DecodeResult, ExecRequest,
     ExitNotification,
 };
 
-use crate::job::Job;
+use crate::identity::WorkloadIdentity;
 
 /// Backstop budget for stdio bridge drain after child exit.
 const BRIDGE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+struct Bridges([tokio::task::JoinHandle<()>; 3]);
+
+impl Drop for Bridges {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
 
 /// Main command loop.
 pub async fn run_command_loop(
@@ -29,6 +38,7 @@ pub async fn run_command_loop(
     stderr_stream: TcpStream,
     listener: &TcpListener,
     expected_nonce: &mxc_sdk::windows_sandbox_common::auth::Nonce,
+    identity: &WorkloadIdentity,
 ) -> Result<()> {
     // Announce the protocol magic + version so the host can fail fast on a
     // version/identity mismatch before any framed messages are exchanged.
@@ -78,11 +88,13 @@ pub async fn run_command_loop(
                                 current_stdin,
                                 current_stdout,
                                 current_stderr,
+                                identity,
                             )
                             .await?;
 
                             let (new_stdin, new_stdout, new_stderr) =
-                                reconnect_streams(&mut control, listener, expected_nonce).await?;
+                                reconnect_streams(&mut control, listener, expected_nonce, &mut buf)
+                                    .await?;
                             current_stdin = new_stdin;
                             current_stdout = new_stdout;
                             current_stderr = new_stderr;
@@ -109,16 +121,29 @@ async fn handle_exec(
     stdin_stream: TcpStream,
     stdout_stream: TcpStream,
     stderr_stream: TcpStream,
+    identity: &WorkloadIdentity,
 ) -> Result<()> {
-    let result = execute_script(
+    let execution = execute_script(
         &req.script_code,
         &req.working_directory,
         req.timeout_ms,
         stdin_stream,
         stdout_stream,
         stderr_stream,
-    )
-    .await;
+        identity,
+    );
+    tokio::pin!(execution);
+    let mut byte = [0u8; 1];
+    let result = tokio::select! {
+        result = &mut execution => result,
+        received = control.peek(&mut byte) => {
+            match received {
+                Ok(0) => anyhow::bail!("controller disconnected during execution"),
+                Ok(_) => anyhow::bail!("unexpected control input during execution"),
+                Err(error) => return Err(error).context("execution control connection"),
+            }
+        }
+    };
 
     let (exit_code, error_message) = match result {
         Ok(code) => (code, String::new()),
@@ -145,6 +170,7 @@ async fn reconnect_streams(
     control: &mut TcpStream,
     listener: &TcpListener,
     expected_nonce: &mxc_sdk::windows_sandbox_common::auth::Nonce,
+    pending_control: &mut Vec<u8>,
 ) -> Result<(TcpStream, TcpStream, TcpStream)> {
     let ready_frame =
         encode_message(&ControlMessage::StreamsReady).context("encode StreamsReady")?;
@@ -154,38 +180,25 @@ async fn reconnect_streams(
         .context("send StreamsReady")?;
     eprintln!("[guest] StreamsReady sent, accepting new data connections");
 
-    let streams = crate::listener::accept_data_connections(listener, expected_nonce)
-        .await
-        .context("re-accept data connections")?;
+    let accept = crate::listener::accept_data_connections(listener, expected_nonce);
+    tokio::pin!(accept);
+    let mut bytes = [0u8; 4096];
+    let streams = loop {
+        tokio::select! {
+            streams = &mut accept => {
+                break streams.context("re-accept data connections")?;
+            }
+            received = control.read(&mut bytes) => {
+                let count = received.context("data reconnect control connection")?;
+                anyhow::ensure!(count != 0, "controller disconnected during data reconnect");
+                pending_control.extend_from_slice(&bytes[..count]);
+                anyhow::ensure!(pending_control.len() <= 16 * 1024 * 1024 + 4,
+                    "pending control data exceeds protocol frame limit");
+            }
+        }
+    };
     eprintln!("[guest] new data connections accepted, ready for next exec");
     Ok(streams)
-}
-
-/// Forcibly terminate a process and descendants.
-async fn kill_process_tree(pid: Option<u32>) {
-    let Some(pid) = pid else {
-        eprintln!("[guest] cannot tree-kill: child pid unavailable");
-        return;
-    };
-    let killed = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    match killed {
-        Ok(Ok(out)) if out.status.success() => {}
-        Ok(Ok(out)) => eprintln!(
-            "[guest] taskkill tree-kill of pid {} returned {}: {}",
-            pid,
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Ok(Err(err)) => eprintln!("[guest] failed to run taskkill for pid {}: {}", pid, err),
-        Err(_) => eprintln!("[guest] taskkill for pid {} timed out after 5s", pid),
-    }
 }
 
 /// Spawn a child process and bridge its stdio over the TCP streams.
@@ -196,38 +209,9 @@ async fn execute_script(
     stdin_stream: TcpStream,
     stdout_stream: TcpStream,
     stderr_stream: TcpStream,
+    identity: &WorkloadIdentity,
 ) -> Result<i32> {
-    // raw_arg preserves cmd.exe quoting.
-    let mut cmd = Command::new("cmd.exe");
-    cmd.arg("/C");
-    cmd.raw_arg(script_code);
-
-    if !working_directory.is_empty() {
-        cmd.current_dir(working_directory);
-    }
-
-    cmd.stdin(std::process::Stdio::piped());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-
-    let mut child = cmd.spawn().context("spawn child process")?;
-    let child_pid = child.id();
-
-    // Best-effort job object cleanup for child descendants.
-    let job = match Job::new() {
-        Ok(j) => {
-            if let Some(pid) = child_pid {
-                if let Err(err) = j.assign(pid) {
-                    eprintln!("[guest] could not assign child to job (continuing): {err:#}");
-                }
-            }
-            Some(j)
-        }
-        Err(err) => {
-            eprintln!("[guest] could not create job object (continuing): {err:#}");
-            None
-        }
-    };
+    let mut child = crate::process::Child::spawn(identity, script_code, working_directory)?;
 
     // Take child stdio handles.
     let child_stdin = child.stdin.take();
@@ -235,7 +219,7 @@ async fn execute_script(
     let child_stderr = child.stderr.take();
 
     // Bridge stdin: TCP → child
-    let mut stdin_task = tokio::spawn(async move {
+    let stdin_task = tokio::spawn(async move {
         if let (mut tcp, Some(mut child_in)) = (stdin_stream, child_stdin) {
             let _ = tcp.set_nodelay(true);
             if let Err(err) = tokio::io::copy(&mut tcp, &mut child_in).await {
@@ -245,7 +229,7 @@ async fn execute_script(
     });
 
     // Bridge stdout: child → TCP
-    let mut stdout_task = tokio::spawn(async move {
+    let stdout_task = tokio::spawn(async move {
         if let (mut tcp, Some(mut child_out)) = (stdout_stream, child_stdout) {
             let _ = tcp.set_nodelay(true);
             if let Err(err) = tokio::io::copy(&mut child_out, &mut tcp).await {
@@ -258,7 +242,7 @@ async fn execute_script(
     });
 
     // Bridge stderr: child → TCP
-    let mut stderr_task = tokio::spawn(async move {
+    let stderr_task = tokio::spawn(async move {
         if let (mut tcp, Some(mut child_err)) = (stderr_stream, child_stderr) {
             let _ = tcp.set_nodelay(true);
             if let Err(err) = tokio::io::copy(&mut child_err, &mut tcp).await {
@@ -270,40 +254,38 @@ async fn execute_script(
         }
     });
 
+    let mut bridges = Bridges([stdin_task, stdout_task, stderr_task]);
+
     // Wait for the child with an optional timeout.
-    let exit_status = if timeout_ms == 0 {
-        child.wait().await.context("wait for child")?
+    let exit_status = if timeout_ms == 0 || timeout_ms == u32::MAX {
+        child.wait().await
     } else {
         let duration = std::time::Duration::from_millis(timeout_ms as u64);
         match tokio::time::timeout(duration, child.wait()).await {
-            Ok(Ok(status)) => status,
-            Ok(Err(err)) => anyhow::bail!("wait failed: {}", err),
-            Err(_) => {
-                match &job {
-                    Some(j) => j.terminate(),
-                    None => kill_process_tree(child_pid).await,
-                }
-                if let Err(err) = child.kill().await {
-                    eprintln!("[guest] failed to kill timed-out process: {}", err);
-                }
-                anyhow::bail!("process timed out after {}ms", timeout_ms);
-            }
+            Ok(status) => status,
+            Err(_) => Err(anyhow::anyhow!("process timed out after {}ms", timeout_ms)),
         }
     };
 
-    if let Some(j) = &job {
-        j.terminate();
-    }
+    child.terminate()?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        .await
+        .context("timed out waiting for workload termination")??;
+    // stdin may remain open on the host after an early workload exit.
+    bridges.0[0].abort();
 
     // Bound the drain so a pipe-holding descendant cannot wedge the guest.
     let drain = tokio::time::timeout(BRIDGE_DRAIN_GRACE, async {
-        tokio::join!(&mut stdin_task, &mut stdout_task, &mut stderr_task)
+        let [stdin_task, stdout_task, stderr_task] = &mut bridges.0;
+        tokio::join!(stdin_task, stdout_task, stderr_task)
     })
     .await;
     match drain {
         Ok((stdin_result, stdout_result, stderr_result)) => {
             if let Err(err) = stdin_result {
-                eprintln!("[guest] stdin bridge task failed: {}", err);
+                if !err.is_cancelled() {
+                    eprintln!("[guest] stdin bridge task failed: {}", err);
+                }
             }
             if let Err(err) = stdout_result {
                 eprintln!("[guest] stdout bridge task failed: {}", err);
@@ -317,13 +299,39 @@ async fn execute_script(
                 "[guest] bridge drain timed out after {:?}; aborting stdio relay (possible leaked descendant holding the pipes)",
                 BRIDGE_DRAIN_GRACE
             );
-            stdin_task.abort();
-            stdout_task.abort();
-            stderr_task.abort();
+            anyhow::bail!(
+                "workload stdio did not close within {:?}",
+                BRIDGE_DRAIN_GRACE
+            );
         }
     }
 
-    Ok(exit_status.code().unwrap_or(-1))
+    exit_status
 }
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT License.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn data_reconnect_stops_when_controller_disconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut host = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut control, _) = listener.accept().await.unwrap();
+        let nonce = mxc_sdk::windows_sandbox_common::auth::generate_nonce().unwrap();
+        let reconnect = tokio::spawn(async move {
+            reconnect_streams(&mut control, &listener, &nonce, &mut Vec::new()).await
+        });
+        let mut ready = vec![0; encode_message(&ControlMessage::StreamsReady).unwrap().len()];
+        host.read_exact(&mut ready).await.unwrap();
+        drop(host);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), reconnect)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("disconnect"));
+    }
+}
