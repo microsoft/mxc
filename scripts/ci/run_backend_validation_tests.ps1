@@ -536,14 +536,22 @@ function Invoke-IsolationSessionSuites {
         'Node' = {
             Invoke-NodeIntegrationSuite -Bundle $bundle -Name 'isolation-session' -TestFile 'isolation-session-state-aware.test.js' `
                 -RequiredTests @('V1.Dev preserves lifecycle responses, captured exec, pipes, PTY, and caller ownership',
-                    'V1.Dev captured timeout returns partial output despite descendant-held pipes')
+                    'V1.Dev captured timeout returns partial output despite descendant-held pipes',
+                    'spawnInContainerWithPty behaves as a terminal',
+                    'spawnWithPty supports interactive input',
+                    'spawnWithPty reports a timeout',
+                    'V1.Dev spawnWithPtyJson supports interactive input')
         }
         'Rust' = {
             Get-LibtestFailure -Run (Invoke-LoggedNative -FilePath $inProcTests -ArgumentList @('--test-threads=1', '--show-output') -LogName 'isolation-session-rust.log') `
                 -RequiredTests @('dev_json_one_shot_pty_supports_interactive_input',
                     'dev_json_lifecycle_preserves_execution_and_caller_ownership',
                     'relayed_pipe_and_file_stdin_reach_eof_with_redirected_stdout',
-                    'a_workload_reading_stdin_to_eof_terminates_when_the_writer_drops')
+                    'a_workload_reading_stdin_to_eof_terminates_when_the_writer_drops',
+                    'typed_pty_in_an_existing_container_behaves_as_a_terminal',
+                    'typed_one_shot_pty_supports_interactive_input',
+                    'typed_one_shot_pty_reports_a_timeout',
+                    'typed_one_shot_pty_killed_for_timeout_reports_a_timeout')
         }
         'Rust SDK helpers' = {
             Get-LibtestFailure (Invoke-LoggedNative -FilePath $helperTests -ArgumentList '--test-threads=1' -LogName 'isolation-session-rust-helpers.log')
@@ -551,7 +559,10 @@ function Invoke-IsolationSessionSuites {
         'C#' = {
             Invoke-XunitClasses -Bundle $bundle -Name 'isolation-session' -Classes 'MxcContainerIsolationSessionE2ETests', 'MxcLifecycleE2ETests' `
                 -RequiredMethods @('DevJson_PtySupportsInteractiveInputAndExitStatus',
-                    'DevJson_LifecyclePreservesResponsesExecutionAndCallerOwnership')
+                    'DevJson_LifecyclePreservesResponsesExecutionAndCallerOwnership',
+                    'SpawnInContainerWithPty_BehavesAsATerminal',
+                    'SpawnWithPty_SupportsInteractiveInput',
+                    'SpawnWithPty_ReportsATimeout')
         }
         'apartment probe' = {
             $modes = [ordered]@{
