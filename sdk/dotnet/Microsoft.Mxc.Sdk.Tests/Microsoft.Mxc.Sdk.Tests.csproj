@@ -98,6 +98,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="..\..\..\src\mxc-sdk\tests\fixtures\diagnostics\*.json" LogicalName="diagnostics.%(Filename)%(Extension)" />
     <EmbeddedResource Include="..\..\..\tests\policy\sdk-v1\**\*.json" Link="policy\sdk-v1\%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 

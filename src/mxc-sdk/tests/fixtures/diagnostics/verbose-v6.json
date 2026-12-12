@@ -1,0 +1,31 @@
+{
+  "version": 6,
+  "signatures": [
+    {"signature":{"provider":"seatbelt","providerGuid":"com.apple.security.sandbox","eventId":0,"reason":"actionable","pid":42,"accessType":"read","resourceType":"file","properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"unsupportedEventSchema","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"schemaUnavailable","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"eventPayloadMalformed","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"decoderLimitReached","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"unsupportedPropertyEncoding","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"missingObjectType","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"missingObjectName","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"unsupportedObjectType","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"unusableResourcePath","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"unresolvedCapability","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"privacyAuditingPermissiveLearningMode","providerGuid":"provider","eventId":14,"reason":"comActivation","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"comInterfaceCall","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"kernelGeneral","providerGuid":"provider","eventId":14,"reason":"notActionable","pid":42,"properties":[]},"count":1},
+    {"signature":{"provider":"learningModeNetworkDecision","providerGuid":"provider","eventId":1,"reason":"intentionalNetworkPolicyDeny","pid":0,"networkDecisionReason":"authoredExplicitDeny","configurationRecommendation":"reviewEgressDeny","properties":[]},"count":1},
+    {"signature":{"provider":"learningModeNetworkDecision","providerGuid":"provider","eventId":1,"reason":"proxyContainment","pid":0,"networkDecisionReason":"proxyContainment","configurationRecommendation":"useConfiguredProxy","properties":[]},"count":1},
+    {"signature":{"provider":"learningModeNetworkDecision","providerGuid":"provider","eventId":1,"reason":"unknownNetworkReason","pid":0,"properties":[]},"count":1},
+    {"signature":{"provider":"learningModeNetworkDecision","providerGuid":"provider","eventId":1,"reason":"incompleteNetworkEndpoint","pid":0,"networkDecisionReason":"directDefaultDeny","properties":[]},"count":1}
+  ],
+  "summary": {
+    "totalOccurrences": 18,
+    "overflowOccurrences": 0,
+    "actionableOverflowOccurrences": 0,
+    "aggregateGroupsTruncated": false,
+    "processedEventsTruncated": false,
+    "actionableLimitReached": false
+  }
+}

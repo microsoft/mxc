@@ -35,6 +35,52 @@ static void CheckRoundTrip<T>(T value, Func<T, bool> check, string name)
     Check(restored is not null && check(restored), name);
 }
 
+var diagnostics = new VerboseLoggingDocumentJson
+{
+    Version = 6,
+    Signatures =
+    [
+        new()
+        {
+            Count = 9_007_199_254_740_993,
+            Signature = new()
+            {
+                Provider = VerboseLoggingProvider.LearningModeNetworkDecision,
+                ProviderGuid = "provider",
+                EventId = 1,
+                EventName = "NetworkDecisionV1",
+                Reason = VerboseLoggingOutcomeReason.IntentionalNetworkPolicyDeny,
+                Pid = 0,
+                AccessType = AccessType.Unknown,
+                ResourceType = VerboseLoggingResourceType.Network,
+                NetworkDecisionReason = NetworkDecisionReason.AuthoredExplicitDeny,
+                ConfigurationRecommendation = ConfigurationRecommendation.ReviewEgressDeny,
+                NetworkEndpoint = new() { Protocol = "tcp", RemoteAddress = "203.0.113.10", RemotePort = 443 },
+                Properties = [["Name", "first"], ["Name", "second\0value"]],
+            },
+        },
+    ],
+    Summary = new()
+    {
+        TotalOccurrences = ulong.MaxValue,
+        OverflowOccurrences = 9_007_199_254_740_993,
+        ActionableOverflowOccurrences = ulong.MaxValue,
+        AggregateGroupsTruncated = true,
+        ProcessedEventsTruncated = true,
+        ActionableLimitReached = true,
+    },
+};
+var diagnosticsJson = MxcJson.Serialize(diagnostics, DiagnosticsJson.Options);
+Check(diagnosticsJson.Contains("\"intentionalNetworkPolicyDeny\"", StringComparison.Ordinal),
+    "diagnostics enums use artifact spellings");
+var diagnosticsResult = DiagnosticsJson.Parse(System.Text.Encoding.UTF8.GetBytes(diagnosticsJson));
+Check(diagnosticsResult.Signatures[0].Count == 9_007_199_254_740_993 &&
+    diagnosticsResult.Summary.TotalOccurrences == ulong.MaxValue &&
+    diagnosticsResult.Signatures[0].Signature.Reason == VerboseLoggingOutcomeReason.IntentionalNetworkPolicyDeny &&
+    diagnosticsResult.Signatures[0].Signature.NetworkEndpoint?.RemotePort == 443 &&
+    diagnosticsResult.Signatures[0].Signature.Properties[1].Value == "second\0value",
+    "diagnostics transport uses source-generated JSON and preserves exact counts and property pairs");
+
 var initialPtySize = new MxcPtySize(40, 120);
 CheckRoundTrip(new Dev.JsonOptions { Experimental = true },
     x => x.Experimental, "dev JSON execution options");

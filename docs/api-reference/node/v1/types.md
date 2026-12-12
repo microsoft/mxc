@@ -6,6 +6,122 @@ Public entrypoint: `@microsoft/mxc-sdk/v1`. [Operations](api.md) | [Overview](RE
 
 Declarations include public fields, variants, constructors, and members. Inherited SDK members remain defined on their base type; implementation-only helpers and external framework APIs are not expanded.
 
+## Capture diagnostics
+
+These runtime constants and readonly result interfaces are exported from
+`@microsoft/mxc-sdk/v1`. Each constant object also has a same-named string-union
+type derived from its values. Constants do not load the native library.
+
+```typescript
+export const VerboseLoggingOutcomeReason = {
+  Actionable: 'actionable',
+  UnsupportedEventSchema: 'unsupportedEventSchema',
+  SchemaUnavailable: 'schemaUnavailable',
+  EventPayloadMalformed: 'eventPayloadMalformed',
+  DecoderLimitReached: 'decoderLimitReached',
+  UnsupportedPropertyEncoding: 'unsupportedPropertyEncoding',
+  MissingObjectType: 'missingObjectType',
+  MissingObjectName: 'missingObjectName',
+  UnsupportedObjectType: 'unsupportedObjectType',
+  UnusableResourcePath: 'unusableResourcePath',
+  UnresolvedCapability: 'unresolvedCapability',
+  ComActivation: 'comActivation',
+  ComInterfaceCall: 'comInterfaceCall',
+  NotActionable: 'notActionable',
+  IntentionalNetworkPolicyDeny: 'intentionalNetworkPolicyDeny',
+  ProxyContainment: 'proxyContainment',
+  UnknownNetworkReason: 'unknownNetworkReason',
+  IncompleteNetworkEndpoint: 'incompleteNetworkEndpoint',
+} as const;
+export type VerboseLoggingOutcomeReason =
+  (typeof VerboseLoggingOutcomeReason)[keyof typeof VerboseLoggingOutcomeReason];
+
+export const VerboseLoggingProvider = {
+  KernelGeneral: 'kernelGeneral',
+  PrivacyAuditingPermissiveLearningMode: 'privacyAuditingPermissiveLearningMode',
+  LearningModeNetworkDecision: 'learningModeNetworkDecision',
+  Seatbelt: 'seatbelt',
+} as const;
+export type VerboseLoggingProvider =
+  (typeof VerboseLoggingProvider)[keyof typeof VerboseLoggingProvider];
+
+export const AccessType = {
+  Read: 'read', Write: 'write', Execute: 'execute', Unknown: 'unknown',
+} as const;
+export type AccessType = (typeof AccessType)[keyof typeof AccessType];
+export const ResourceType = {
+  File: 'file', Ui: 'ui', Network: 'network', Capability: 'capability', Other: 'other',
+} as const;
+export type ResourceType = (typeof ResourceType)[keyof typeof ResourceType];
+export const NetworkDecisionReason = {
+  AppIsolationMissingCapability: 'appIsolationMissingCapability',
+  DirectDefaultDeny: 'directDefaultDeny',
+  AuthoredExplicitDeny: 'authoredExplicitDeny',
+  AllowExclusion: 'allowExclusion',
+  ProxyContainment: 'proxyContainment',
+} as const;
+export type NetworkDecisionReason =
+  (typeof NetworkDecisionReason)[keyof typeof NetworkDecisionReason];
+export const ConfigurationRecommendation = {
+  AddCapability: 'addCapability',
+  AddEgressAllow: 'addEgressAllow',
+  ReviewEgressDeny: 'reviewEgressDeny',
+  ReviewAllowExclusion: 'reviewAllowExclusion',
+  UseConfiguredProxy: 'useConfiguredProxy',
+} as const;
+export type ConfigurationRecommendation =
+  (typeof ConfigurationRecommendation)[keyof typeof ConfigurationRecommendation];
+
+export interface VerboseLoggingDocument {
+  readonly version: number;
+  readonly signatures: readonly VerboseLoggingAggregate[];
+  readonly summary: VerboseLoggingDocumentSummary;
+}
+export interface VerboseLoggingAggregate {
+  readonly signature: VerboseLoggingSignature;
+  readonly count: bigint;
+}
+export interface VerboseLoggingSignature {
+  readonly provider: VerboseLoggingProvider;
+  readonly providerGuid: string;
+  readonly eventId: number;
+  readonly eventName?: string;
+  readonly reason: VerboseLoggingOutcomeReason;
+  readonly pid: number;
+  readonly accessType?: AccessType;
+  readonly resourceType?: ResourceType;
+  readonly networkDecisionReason?: NetworkDecisionReason;
+  readonly configurationRecommendation?: ConfigurationRecommendation;
+  readonly networkEndpoint?: NetworkEndpoint;
+  readonly properties: readonly (readonly [string, string])[];
+}
+export interface NetworkEndpoint {
+  readonly protocol: string;
+  readonly remoteAddress: string;
+  readonly remotePort?: number;
+}
+export interface VerboseLoggingDocumentSummary {
+  readonly totalOccurrences: bigint;
+  readonly overflowOccurrences: bigint;
+  readonly actionableOverflowOccurrences: bigint;
+  readonly aggregateGroupsTruncated: boolean;
+  readonly processedEventsTruncated: boolean;
+  readonly actionableLimitReached: boolean;
+}
+```
+
+Results own their data and need no disposal; readonly typing does not freeze
+JavaScript objects. `version` retains the artifact version. Optional values are
+not inferred; omitted and JSON-null fields normalize to omitted properties.
+Properties retain order and duplicate names. Counts are occurrences, not unique
+denials; summary accounting and flags are not recomputed. `providerGuid` may be
+a Seatbelt bundle identifier. Endpoint protocol/address strings are retained
+without additional normalization. Recommendations are existing capture advice,
+not applied policy. See the
+[capture guide](../../../learning-mode.md#verbose-logging-event-signatures) for
+classification meanings and limits. Results contain `bigint` values and cannot
+be passed directly to ordinary `JSON.stringify`; no public serializer is provided.
+
 ## `@microsoft/mxc-sdk/v1::AvailableBackend`
 
 One native host-available backend. Absent capability/warning lists become

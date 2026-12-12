@@ -25,6 +25,76 @@ public class MxcProcessTests
     private static bool HostCanSpawn =>
         Environment.GetEnvironmentVariable("MXC_E2E_PSEC_CAPABLE_HOST") == "1";
 
+    [Fact]
+    public async Task CaptureDenials_ReturnsTypedVerboseDiagnosticsWhileReadStaysDenied()
+    {
+        Assert.SkipUnless(HostCanSpawn, "requires a ProcessContainer capture host");
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Skip("requires Windows ProcessContainer capture");
+            return;
+        }
+        Assert.True(MxcContainer.Probe().Probes.NativeCaptureAvailable,
+            "native ProcessContainer capture is required");
+        var workspace = new DirectoryInfo(Path.Combine(AppContext.BaseDirectory,
+            $"capture-diagnostics-{Guid.NewGuid():N}"));
+        try
+        {
+            using var caller = WindowsIdentity.GetCurrent();
+            var owner = caller.User ?? throw new InvalidOperationException("The caller has no Windows user SID.");
+            var access = new DirectorySecurity();
+            access.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            access.AddAccessRule(new FileSystemAccessRule(
+                owner, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            workspace.Create(access);
+            var secret = Path.Combine(workspace.FullName, "private.txt");
+            File.WriteAllText(secret, "MXC_CAPTURE_PRIVATE_CONTENT");
+            var enumeratePaths = new List<string>();
+            for (DirectoryInfo? ancestor = workspace; ancestor is not null; ancestor = ancestor.Parent)
+                enumeratePaths.Add(ancestor.FullName);
+            var result = await MxcContainer.RunAsync(new ContainerRequest("cmd.exe /d /c type private.txt")
+            {
+                Containment = new Containment.ProcessContainer
+                {
+                    CaptureDenials = new() { OutputPath = Path.Combine(workspace.FullName, "denials.json") },
+                    Filesystem = new() { EnumeratePaths = enumeratePaths },
+                },
+                WorkingDirectory = workspace.FullName,
+                TimeoutMs = 30_000,
+            }, cancellationToken: TestContext.Current.CancellationToken);
+            Assert.False(result.TimedOut);
+            Assert.Equal(1, result.ExitCode);
+            Assert.DoesNotContain("MXC_CAPTURE_PRIVATE_CONTENT", result.Stdout);
+            Assert.Null(result.OutputMetadata?.CaptureDenialsError);
+            var capture = Assert.IsType<CaptureDenialsResult>(result.OutputMetadata?.CaptureDenials);
+            using var actionable = JsonDocument.Parse(
+                await File.ReadAllTextAsync(capture.OutputPath, TestContext.Current.CancellationToken));
+            var deniedPids = actionable.RootElement.GetProperty("denials").EnumerateArray()
+                .Where(denial => string.Equals(denial.GetProperty("resource").GetString(), secret,
+                        StringComparison.OrdinalIgnoreCase) &&
+                    denial.GetProperty("accessType").GetString() == "read" &&
+                    denial.GetProperty("resourceType").GetString() == "file")
+                .Select(denial => denial.GetProperty("pid").GetUInt32()).ToArray();
+            Assert.NotEmpty(deniedPids);
+            Assert.All(deniedPids, pid => Assert.NotEqual(0u, pid));
+            var verbose = Path.ChangeExtension(capture.OutputPath, ".verbose.json");
+            var document = MxcDiagnostics.ParseVerboseLoggingDocument(
+                await File.ReadAllTextAsync(verbose, TestContext.Current.CancellationToken));
+            Assert.Contains(document.Signatures, group => group.Count > 0 &&
+                deniedPids.Contains(group.Signature.Pid) &&
+                group.Signature.Reason == VerboseLoggingOutcomeReason.Actionable &&
+                group.Signature.AccessType == AccessType.Read &&
+                group.Signature.ResourceType == VerboseLoggingResourceType.File);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace.FullName))
+                Directory.Delete(workspace.FullName, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData("1.0.0", false)]
     [InlineData("1.1.0-alpha", false)]
