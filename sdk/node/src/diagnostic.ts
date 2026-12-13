@@ -12,32 +12,27 @@
  * Enabled by environment variable `MXC_DIAG_CONSOLE=1`.
  */
 
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import * as net from 'net';
 import * as os from 'os';
+import * as path from 'path';
 
 /**
  * Compute the per-user pipe name (includes current user's SID).
  * Falls back to the base name if the SID cannot be determined.
  *
- * Windows-only — the diagnostic console only runs on Windows. On other
- * platforms this returns the base name (which is never used because
- * `ensurePipe` short-circuits below) without spawning `whoami`. The
- * `whoami /user /fo csv /nh` invocation uses Windows-only flags that
- * cause GNU/BSD `whoami` to print "usage: whoami" on stderr — visible
- * to any caller that inherits our stdio (e.g. mxc-exec-mac under a pty).
+ * Windows-only. Runs when the first diagnostic message is sent.
  */
 function getDiagnosticPipeName(): string {
     const baseName = '\\\\.\\pipe\\mxc-diagnostics';
-    if (os.platform() !== 'win32') {
-        return baseName;
-    }
     try {
-        const output = execSync('whoami /user /fo csv /nh', {
-            encoding: 'utf8',
-            timeout: 3000,
-            windowsHide: true,
-        }).trim();
+        // Absolute path and no shell: a `whoami` earlier in PATH (e.g. Git
+        // for Windows' usr\bin) must not run instead.
+        const output = execFileSync(
+            path.join(process.env['SystemRoot'] || 'C:\\Windows', 'System32', 'whoami.exe'),
+            ['/user', '/fo', 'csv', '/nh'],
+            { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+        ).trim();
         // Output is like: "DOMAIN\\user","S-1-5-21-..."
         const match = output.match(/"(S-[\d-]+)"/);
         if (match) {
@@ -48,8 +43,6 @@ function getDiagnosticPipeName(): string {
     }
     return baseName;
 }
-
-const PIPE_NAME = getDiagnosticPipeName();
 
 /** Cached pipe connection (lazy, best-effort). */
 let pipeSocket: net.Socket | null = null;
@@ -91,7 +84,7 @@ function ensurePipe(): net.Socket | null {
     pipeAttempted = true;
 
     try {
-        const socket = net.createConnection(PIPE_NAME);
+        const socket = net.createConnection(getDiagnosticPipeName());
         // Track connection state.
         socket.on('connect', () => {
             pipeConnected = true;
