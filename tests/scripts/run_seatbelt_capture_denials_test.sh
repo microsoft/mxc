@@ -105,7 +105,7 @@ read_pointer() {
     [ -f "$REPORT" ] || fail "$label (report $REPORT was not written)" "$OUT"
 
     LIVE_LOG=0
-    grep -q 'read denials from the live macOS log' <<<"$OUT" && LIVE_LOG=1
+    grep -q 'denials captured live from the macOS log buffer' <<<"$OUT" && LIVE_LOG=1
     now="$(kernel_log_quarantine 2>/dev/null)"
     if [ -n "$QUARANTINED_SINCE" ]; then
         [ "$LIVE_LOG" = 1 ] ||

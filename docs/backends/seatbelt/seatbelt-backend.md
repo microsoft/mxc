@@ -432,7 +432,7 @@ the V1.Dev JSON API for [Rust](../../api-reference/rust/v1/dev.md),
 |---|---|---|
 | `mode` | `"block"` | `"block"`: blocked accesses stay blocked and are recorded. `"allow"`: accesses the policy would block by default are allowed and recorded, and MXC prints a warning. This includes a written `egress` or `ingress` `default: "deny"` and custom list defaults. Settings left out of the config, such as `keychainAccess` or `ui.clipboard`, also don't block. Still enforced: `deniedPaths`, `ingress.hostLoopback: "deny"`, `nestedPty`, customMach/IoKit/POSIX `deny` entries, `customPosixShm` list levels, and explicit `keychainAccess` and `ui` settings.|
 | `outputPath` | a temp file | Absolute path, or one starting with `~/`. The parent directory must exist. |
-| `retainEtl` | `false` | Keeps the raw `log show` output next to the report as `.seatbelt.log`, readable only by you. The pointer line's `etlPath` names it. The field shares its name with Windows; the file isn't an ETL. |
+| `retainEtl` | `false` | Keeps the raw macOS log lines next to the report as `.seatbelt.log`, readable only by you. The pointer line's `etlPath` names it. The field shares its name with Windows; the file isn't an ETL. |
 
 MXC adds a per-run ID to the file name (`denials.json` becomes
 `denials.<pid>_<id>.json`). Names without an extension get `.json` first.
@@ -492,6 +492,10 @@ adds a warning; the report and verbose file are not affected.
 - Paths longer than about 900 bytes aren't reported, and the report isn't
   marked truncated. macOS limits each report to about 1 KB. The access is
   still blocked in `block` mode and allowed in `allow` mode.
+
+- macOS occasionally drops a few reports, usually from the start of a
+  workload, without any sign of the loss. The report isn't marked truncated,
+  so a denials report isn't guaranteed to be complete.
 
 - MXC reads the reports with `log show` after the workload exits. This adds
   about a second to each run. A `log stream` runs alongside the workload to
