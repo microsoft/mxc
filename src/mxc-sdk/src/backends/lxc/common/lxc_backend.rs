@@ -20,26 +20,24 @@ impl BackendContainer for LxcBackend {
             }
         }
 
-        let request = serde_json::from_str(
-            r#"{
-                "version": "1.0.0",
-                "containerId": "lxc-hello-world-test",
-                "containment": "lxc",
-                "lifecycle": {
-                    "destroyOnExit": true,
-                    "preservePolicy": false
-                },
-                "process": {
-                    "commandLine": "true",
-                    "timeout": 10000,
-                    "cwd": "/"
-                },
-                "lxc": {
-                    "distribution": "ubuntu",
-                    "release": "jammy"
-                }
-            }"#,
-        )
+        let request = serde_json::from_value(serde_json::json!({
+            "version": "1.0.0",
+            "containerId": format!("lxc-hello-world-test-{}", uuid::Uuid::new_v4()),
+            "containment": "lxc",
+            "lifecycle": {
+                "destroyOnExit": true,
+                "preservePolicy": false
+            },
+            "process": {
+                "commandLine": "true",
+                "timeout": 10000,
+                "cwd": "/"
+            },
+            "lxc": {
+                "distribution": "ubuntu",
+                "release": "jammy"
+            }
+        }))
         .map_err(|error| error.to_string())?;
 
         if !nix::unistd::geteuid().is_root() {

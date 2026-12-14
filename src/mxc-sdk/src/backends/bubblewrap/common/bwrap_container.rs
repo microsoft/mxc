@@ -22,18 +22,16 @@ impl BackendContainer for BwrapContainer {
         proxy_network::probe_proxy_enforcement()?;
 
         // set up to launch a simple container.
-        let request = serde_json::from_str(
-            r#"{
-                "version": "1.0.0",
-                "containerId": "bwrap-hello-world-test",
-                "containment": "bubblewrap",
-                "process": {
-                    "commandLine": "true",
-                    "timeout": 10000,
-                    "cwd": "/"
-                }
-            }"#,
-        )
+        let request = serde_json::from_value(serde_json::json!({
+            "version": "1.0.0",
+            "containerId": format!("bwrap-hello-world-test-{}", uuid::Uuid::new_v4()),
+            "containment": "bubblewrap",
+            "process": {
+                "commandLine": "true",
+                "timeout": 10000,
+                "cwd": "/"
+            }
+        }))
         .map_err(|error| error.to_string())?;
         let request = load_one_shot_request_from_contract(
             ExactOneShotContract::V1_0(Box::new(request)),
