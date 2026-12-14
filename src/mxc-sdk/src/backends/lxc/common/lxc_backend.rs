@@ -30,7 +30,7 @@ impl BackendContainer for LxcBackend {
                     "preservePolicy": false
                 },
                 "process": {
-                    "commandLine": "Inside an lxc container!",
+                    "commandLine": "true",
                     "timeout": 10000,
                     "cwd": "/"
                 },

@@ -28,7 +28,7 @@ impl BackendContainer for BwrapContainer {
                 "containerId": "bwrap-hello-world-test",
                 "containment": "bubblewrap",
                 "process": {
-                    "commandLine": "Inside a bubblewrap container!",
+                    "commandLine": "true",
                     "timeout": 10000,
                     "cwd": "/"
                 }
