@@ -47,7 +47,9 @@ pub fn probe_execution_request(request: Option<&ExecutionRequest>) -> Result<Pro
     let output = {
         let mut output = output;
         output.probes.isolation_session_available =
-            crate::mxc_engine::isolation_session_available();
+            crate::isolation_session_common::availability::is_isolation_session_available_for(
+                request.use_new_isosession,
+            );
         output
     };
 

@@ -99,7 +99,7 @@ impl ScriptRunner for IsolationSessionRunner {
         // `appId`. Passing `None` selects the default registration, which the
         // in-proc client resolves to the calling process's PFN when packaged
         // (or leaves empty when unpackaged).
-        let manager = match manager::add_user(false, None) {
+        let manager = match manager::add_user(request.use_new_isosession, None) {
             Ok((_provisioned, manager)) => {
                 let _ = writeln!(logger, "Isolation Session: agent user provisioned");
                 manager

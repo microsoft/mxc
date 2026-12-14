@@ -170,6 +170,31 @@ using var process = MxcContainer.SpawnWithExtendedOptions(
 WaitResult result = process.Wait();
 ```
 
+## Spawn with merged output
+
+On Windows ProcessContainer, `SpawnStdio.MergedPipes` combines stdout and
+stderr into one pipe read through `StandardOutput`; `StandardError` is null.
+Output follows the order of writes to the pipe, not application calls that
+may buffer output. Stdin and process ownership are unchanged.
+`WaitForExitWithOutputAsync` returns the combined bytes as stdout and an empty
+stderr array. Other backends reject this mode before creating a container.
+
+```csharp
+using System.Text;
+using Microsoft.Mxc.Sdk.V1;
+
+using var process = MxcContainer.SpawnWithExtendedOptions(
+    new ContainerRequest("cmd.exe /d /c \"echo out& echo err 1>&2\"") { TimeoutMs = 30_000 },
+    new SpawnExtendedOptions { Stdio = SpawnStdio.MergedPipes });
+var (result, output, _) = await process.WaitForExitWithOutputAsync();
+Console.Write(Encoding.UTF8.GetString(output));
+Console.WriteLine($"Exit code: {result.ExitCode}");
+```
+
+`Microsoft.Mxc.Sdk.V1.Dev.MxcContainer.SpawnWithExtendedOptionsJson` accepts
+the same mode through `SpawnExtendedJsonOptions.Stdio`. Undefined stdio enum
+values throw `MxcException` with `ErrorCode.MalformedRequest`.
+
 ## Lifecycle API
 
 `ProvisionResult.Metadata` is an optional `ProvisionMetadata` value. For

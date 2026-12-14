@@ -42,6 +42,10 @@ mod policy;
 #[cfg(target_os = "windows")]
 mod process;
 #[cfg(target_os = "windows")]
+mod process_legacy;
+#[cfg(target_os = "windows")]
+mod process_new;
+#[cfg(target_os = "windows")]
 mod process_options;
 #[cfg(target_os = "windows")]
 mod sandbox;
@@ -51,6 +55,16 @@ pub use sandbox::{spawn_one_shot, spawn_one_shot_pty, OneShotSpawnFailure};
 mod sandbox_id;
 #[cfg(target_os = "windows")]
 mod state_aware;
+
+#[cfg(target_os = "windows")]
+fn use_new_implementation(selection: Option<bool>) -> bool {
+    #[cfg(feature = "isosession-test-support")]
+    if selection.is_none() {
+        return std::env::var_os("MXC_TEST_USE_NEW_ISOSESSION").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+    }
+    selection.unwrap_or(false)
+}
 
 /// Stateless marker type. Trait impls live in `one_shot` (`ScriptRunner`)
 /// and `state_aware` (`StatefulSandboxBackend`).

@@ -15,6 +15,9 @@
     The executor must be a local-only debug build with test-support and
     isolation_session features.
 
+.PARAMETER UseNewIsoSession
+    Run workload and lifecycle commands with --experimental --use-new-isosession.
+
 .PARAMETER CheckKeywords
     Requires a local-only debug test-support executor built with
     MXC_TELEMETRY_TEST_KEYWORDS=1. Checks actual Critical Data/Performance and
@@ -26,9 +29,11 @@ param(
     [string]$BinDir,
     [switch]$SkipClean,
     [switch]$IsolationSessionLifecycle,
-    [switch]$CheckKeywords
+    [switch]$CheckKeywords,
+    [switch]$UseNewIsoSession
 )
 
+$isoSessionArgs = @(if ($UseNewIsoSession) { '--experimental', '--use-new-isosession' })
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\TelemetryEtwAssertions.ps1')
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -172,9 +177,10 @@ $executors = [Collections.Generic.List[Diagnostics.Process]]::new()
 # return without one, and an executor that exits before a handle is opened
 # frees its process ID.
 function Start-Executor {
-    param([string]$Arguments)
+    param([string]$RequestFile)
 
-    $start = [Diagnostics.ProcessStartInfo]::new($wxcExe, $Arguments)
+    $arguments = ($isoSessionArgs + @('--debug', "`"$RequestFile`"")) -join ' '
+    $start = [Diagnostics.ProcessStartInfo]::new($wxcExe, $arguments)
     $start.UseShellExecute = $false
     $process = [Diagnostics.Process]::Start($start)
     $executors.Add($process)
@@ -186,7 +192,7 @@ function Invoke-TraceRequest {
 
     $requestFile = Join-Path $tempDir ("request-" + [guid]::NewGuid().ToString('N') + '.json')
     $Request | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $requestFile
-    $proc = Start-Executor ('--debug "{0}"' -f $requestFile)
+    $proc = Start-Executor $requestFile
     if (-not $proc.WaitForExit(60000)) {
         Stop-Process -Id $proc.Id -Force
         $proc.WaitForExit()
@@ -249,7 +255,7 @@ try {
         $global:LASTEXITCODE = 0
         & (Join-Path $PSScriptRoot 'run_isolation_session_state_aware_tests.ps1') `
             -WxcExePath $wxcExe -TelemetryResultsPath $manifestFile -TelemetryKeywords:$CheckKeywords `
-            -TelemetryExecutors $executors
+            -TelemetryExecutors $executors -UseNewIsoSession:$UseNewIsoSession
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $manifestFile)) {
             throw 'IsolationSession lifecycle telemetry scenario did not complete.'
         }
@@ -268,7 +274,7 @@ try {
         )
     } else {
         $executionTimeoutSeconds = 60
-        $proc = Start-Executor ('--debug "{0}"' -f $configFile)
+        $proc = Start-Executor $configFile
         if (-not $proc.WaitForExit($executionTimeoutSeconds * 1000)) {
             Stop-Process -Id $proc.Id -Force
             $proc.WaitForExit()

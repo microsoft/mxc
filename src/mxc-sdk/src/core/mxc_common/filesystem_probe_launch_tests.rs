@@ -20,7 +20,11 @@ pub(crate) fn stall(stage: &str, path: impl AsRef<Path>) {
     }
 }
 
-#[cfg(any(target_os = "linux", all(windows, feature = "wslc")))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "wslc")
+))]
 mod scenarios {
     use super::*;
     use crate::v1::{self, ContainerRequest, Containment, FilesystemPolicy};
@@ -34,6 +38,9 @@ mod scenarios {
     const LXC_FIXTURE: &str = "mxc-probe-deadline";
 
     fn exercise_request(backend: &str, provision: bool, stage: String, directory: &Path) {
+        // Seatbelt probes resolved paths, and the macOS temp directory is under /var -> /private/var.
+        #[cfg(target_os = "macos")]
+        let directory = &directory.canonicalize().unwrap();
         let allowed = directory.join("allowed");
         std::fs::create_dir(&allowed).unwrap();
         let readable = allowed.join("readable");
@@ -84,6 +91,7 @@ mod scenarios {
                 "bubblewrap" => Containment::Bubblewrap,
                 "lxc" => Containment::Lxc(Default::default()),
                 "wslc" => Containment::Wslc(Default::default()),
+                "seatbelt" => Containment::Seatbelt(Default::default()),
                 _ => panic!("unexpected backend: {backend}"),
             };
             let marker_path = if cfg!(windows) {
@@ -245,6 +253,18 @@ mod scenarios {
             false,
             "lxc_launch_rejects_stalled_paths",
             &["parser", "object", "delegation"],
+        );
+    }
+
+    #[test]
+    #[ignore = "runs in backend validation with an external watchdog"]
+    #[cfg(target_os = "macos")]
+    fn seatbelt_launch_rejects_stalled_paths() {
+        run_cases(
+            "seatbelt",
+            false,
+            "seatbelt_launch_rejects_stalled_paths",
+            &["parser", "object"],
         );
     }
 

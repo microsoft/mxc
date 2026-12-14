@@ -1668,6 +1668,12 @@ fn normalize_common_request_ir(
         }
 
         process_container_network = ac.network;
+        policy.services =
+            ac.services.map(
+                |services| crate::mxc_common::models::ProcessContainerServicesPolicy {
+                    enumerate_visible: services.enumerate_visible,
+                },
+            );
     }
 
     // Filesystem section
@@ -1807,6 +1813,7 @@ fn normalize_common_request_ir(
         microvm_image: cfg.microvm.map(|config| config.image),
         microvm_memory_mib,
         experimental_enabled: false,
+        use_new_isosession: None,
         dry_run: false,
     })
 }
@@ -4878,6 +4885,70 @@ mod tests {
         assert!(!message.contains('\u{1b}'), "got: {message}");
         assert!(!message.contains('\n'), "got: {message}");
         assert!(message.contains("Unsupported contract version"));
+    }
+
+    #[test]
+    fn services_policy_normalizes_without_exposing_capability() {
+        for (section, expected) in [
+            ("{}", None),
+            (r#"{"services":{}}"#, Some(None)),
+            (
+                r#"{"services":{"enumerateVisible":false}}"#,
+                Some(Some(false)),
+            ),
+            (
+                r#"{"services":{"enumerateVisible":true}}"#,
+                Some(Some(true)),
+            ),
+        ] {
+            let json = format!(
+                r#"{{"version":"1.1.0-alpha","process":{{"commandLine":"echo hi"}},"containment":"processcontainer","processContainer":{section}}}"#
+            );
+            let MxcRequest::OneShot(request) =
+                load_mxc_request_from_json(&json, &mut test_logger()).unwrap()
+            else {
+                panic!("expected one-shot request");
+            };
+            assert_eq!(
+                request
+                    .policy
+                    .services
+                    .as_ref()
+                    .map(|services| services.enumerate_visible),
+                expected
+            );
+            assert!(request.policy.capabilities.is_empty());
+        }
+    }
+
+    #[test]
+    fn services_omission_is_preserved_in_all_contracts() {
+        for (version, containment) in [
+            ("1.1.0-alpha", "processcontainer"),
+            ("1.0.0", "processcontainer"),
+            ("0.9.0-alpha", "processcontainer"),
+            ("1.0.0", "process"),
+        ] {
+            let json = format!(
+                r#"{{"version":"{version}","process":{{"commandLine":"echo hi"}},"containment":"{containment}"}}"#
+            );
+            let MxcRequest::OneShot(request) =
+                load_mxc_request_from_json(&json, &mut test_logger()).unwrap()
+            else {
+                panic!("expected one-shot request");
+            };
+            assert!(request.policy.services.is_none(), "{version} {containment}");
+        }
+    }
+
+    #[test]
+    fn services_policy_is_not_accepted_in_published_contracts() {
+        for version in ["0.9.0-alpha", "1.0.0"] {
+            let json = format!(
+                r#"{{"version":"{version}","process":{{"commandLine":"echo hi"}},"containment":"processcontainer","processContainer":{{"services":{{"enumerateVisible":true}}}}}}"#
+            );
+            assert!(load_mxc_request_from_json(&json, &mut test_logger()).is_err());
+        }
     }
 
     #[test]

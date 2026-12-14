@@ -225,6 +225,55 @@ fn launch_fixed_fixture(
     }
 }
 
+#[test]
+fn merged_output_uses_independent_inheritable_handles_at_launch() {
+    use crate::mxc_common::logger::{Logger, Mode};
+    use crate::mxc_common::sandbox_process::{SandboxBackend, StdioMode};
+    use crate::process_container_common::base_container_runner::{
+        BaseContainerRunner, BaseProcessLaunch,
+    };
+    use crate::process_container_common::test_env::CaptureCapabilityGuard;
+    use std::sync::Arc;
+    use windows::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+
+    fn launch(launch: BaseProcessLaunch<'_>) -> windows_core::Result<()> {
+        let startup = &launch.startup.startup_info().StartupInfo;
+        assert_ne!(startup.hStdOutput, startup.hStdError);
+        for handle in [startup.hStdOutput, startup.hStdError] {
+            let mut flags = 0;
+            // SAFETY: The runner owns both output handles throughout launch.
+            unsafe { GetHandleInformation(handle, &mut flags) }?;
+            assert_ne!(flags & HANDLE_FLAG_INHERIT.0, 0);
+        }
+        launch_fixed_fixture(launch)
+    }
+
+    let _host = CaptureCapabilityGuard::set(true, true);
+    let mut api = reset();
+    api.version_support = Some(version);
+    let _scope = ApiScope(INJECTED_API.with(|slot| slot.replace(Some(api))));
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.status = S_OK;
+        state.handle = true;
+    });
+    let request = parsed_request(
+        r#"{"version":"1.0.0","containment":"processcontainer",
+            "process":{"commandLine":"cmd.exe /d /c echo mxc-policy-child","timeout":5000}}"#,
+    );
+    let mut runner = BaseContainerRunner::with_capture_factory(Arc::new(UnusedCapture))
+        .with_process_launcher(launch);
+    let mut process = runner
+        .spawn(
+            &request,
+            &mut Logger::new(Mode::Buffer),
+            StdioMode::MergedPipes,
+        )
+        .expect("spawn merged output fixture");
+    assert!(process.take_stderr().is_none());
+    assert_eq!(process.wait().expect("wait for fixture"), 0);
+}
+
 fn parsed_request(json: &str) -> crate::mxc_common::models::ExecutionRequest {
     use crate::mxc_common::logger::{Logger, Mode};
     use crate::mxc_common::state_aware_request::MxcRequest;

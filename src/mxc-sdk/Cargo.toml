@@ -40,6 +40,7 @@ default = []
 wslc = ["link-wslcsdk", "dep:libloading", "dep:tar"]
 link-wslcsdk = ["dep:zip"]
 isolation_session = ["dep:windows-collections", "dep:windows-future"]
+isosession-test-support = ["isolation_session"]
 test-support = []
 microvm = ["dep:aci_edge_sandboxes", "dep:libloading"]
 hyperlight = [

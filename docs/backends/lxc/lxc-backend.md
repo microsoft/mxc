@@ -122,6 +122,9 @@ If reservation support is not enabled, MXC enables it and restarts the shared
 `lxc-net` service.  Later reservations reload dnsmasq without restarting
 the bridge.
 
+Temporary DHCP interfaces receive the container's MAC address when they are
+created, avoiding a race with host-generated persistent MAC addresses.
+
 MXC retries reservation reload and verification for up to 30 seconds. Startup
 fails if DHCP does not confirm both the reserved address and its lease
 duration, or if dnsmasq restarts during verification. Failure diagnostics

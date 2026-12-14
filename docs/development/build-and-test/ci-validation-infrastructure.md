@@ -26,7 +26,7 @@ preserve compatibility with the older supported host.
   in the same workflow run, so what gets tested is exactly what got built.
 
 - IsolationSession also downloads `telemetry-test-executor-<target>`, a separate
-  local-only debug executor with `test-support` and `isolation_session`. Shipping
+  local-only debug executor with `test-support` and `isosession-test-support`. Shipping
   release binaries never enable the consent/policy test overrides.
 
 - The matrix is **declarative**. `scripts/ci/validation-test-matrix.json` is the
@@ -202,7 +202,8 @@ stopped container.
 
 Per-job display name: `<platform id>, <architecture>, <backend>` (macOS omits
 the architecture). Job timeout 180 min; host prep 15 min (20 on Windows); the
-test step 45 min on Linux and 60 on Windows and macOS, so a hung backend fails
+test step 45 min on Linux, 120 for Windows IsolationSession, and 60 on other
+Windows jobs and macOS, so a hung backend fails
 while the log is still useful. Logs are
 uploaded either way — see [Log collection](#log-collection).
 
@@ -262,6 +263,11 @@ acceptance, strict creation with read-only enforcement, an unrelated writable
 control, and changed-request reuse with the original inferred working directory.
 The test supplies its own observations; injected native outcomes in the backend
 tests cover refusal capture and native-attempt counts.
+The Rust merged-pipes scenario covers typed and JSON extended spawning,
+alternating stdout/stderr write order, stdin EOF, caller-owned native pipe
+transfer, and output EOF while the process handle remains live. The bundle
+builder requires discovery and the ProcessContainer dispatcher requires execution.
+Unsupported-backend rejection runs in the same suite before any workload launch.
 The network and policy suites delegate their focused loopback and enumeration
 checks to standalone native runners. These retain the host controls and
 enforcement assertions; enumeration also checks live request-probe agreement
@@ -285,6 +291,35 @@ injection, system parameters, display-settings validation, and desktop control,
 alongside the existing handle and atom isolation cases. Inconclusive host
 operations are reported as skips, not passing policy assertions.
 
+Service-enumeration cases check published-contract preservation and omitted,
+empty, false, and true development policies. PSEC 1.3 hosts must allow listing
+only for explicit true and deny management in every sandbox; older hosts must
+reject any present services section before execution. Request-aware CLI probes
+check each explicit shape's PSEC 1.3 gate, preserve host facts on rejection,
+and launch no workload; they do not prove feature enablement or creation approval.
+
+The published native access probe opens enumeration and management handles
+without changing services. Management denial requires successful unsandboxed
+SCM create and BITS configuration/start/stop access controls under the same
+elevated identity, then `ERROR_ACCESS_DENIED` (5) inside. Missing tools or BITS,
+other errors, and failed controls are not passing denial evidence.
+
+Separate library regressions inject creation failure after accepting a services
+PSEC 1.3 request and require HRESULT propagation without workload or retry.
+They also check unchanged JSON for empty-observation preparation without host
+serviceability, separately from nonempty candidate validation. Scheduled Node
+V1.Dev tests cover executor-backed PTY refusal via output and exit status after
+startup.
+
+Record each real-host build, version-query result, and enforcement result.
+Pre-1.3 hosts cannot establish positive enforcement; delivery requires a
+services-enabled PSEC 1.3 run on an OS-team image. Feature-disabled coverage
+remains unverified until the OS team supplies an image or supported provisioning
+procedure. On that host, `-ServicesFeatureDisabled` requires explicit true to
+fail creation despite advertised 1.3 support; it does not configure the host.
+Neither skips nor injected failures prove OS enforcement. Use `-ServicesOnly`
+for local services-only validation.
+
 `tests/scripts/run_processcontainer_workload_tests.ps1` restores the application
 workloads for manual native-PSEC use only. It is not included in this matrix or
 called by the native policy suite.
@@ -301,6 +336,31 @@ Before the Node lifecycle and .NET suites, the dispatcher stops every
 `wslcsession.exe` on the host, including WSLC sessions MXC did not start, so a
 session left by an earlier suite cannot hold its store. CI passes
 `-AllowMachineMutation` to allow this; without it, both suites are skipped.
+
+Every scheduled `isolation-session` job runs the same binaries and suites twice:
+first with the legacy implementation, then with the new implementation.
+Both passes run even if a suite fails in the first pass. Each pass
+checks the set of local accounts before and after the suites. The uploaded
+`mxc-test-temp/legacy` and `mxc-test-temp/new` directories contain separate
+validation logs, SDK test results, and lifecycle telemetry traces.
+
+The second pass adds `--experimental --use-new-isosession` to workload,
+lifecycle, and probe commands, but not telemetry consent commands. The in-process Rust, .NET,
+Node, and apartment tests use native payloads built with `isosession-test-support`.
+This feature enables the IsolationSession backend and its test controls without
+enabling shared `test-support`. The combined native test library and telemetry
+test executor enable both features.
+In those tests and the telemetry test executor, each concrete manager checks
+`MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL` (`legacy` or `new`) when it activates.
+Direct library tests set `MXC_TEST_USE_NEW_ISOSESSION=1` only in the new pass.
+The command-line tests do the opposite: the legacy pass sets the variable but omits
+the flag, and the new pass supplies the flag with the variable unset. This checks
+that the executable's choice wins for `--probe`, create-and-run, and lifecycle operations.
+The production executor's `--probe` check confirms that isolation sessions are
+available. It cannot show which probe ran because both probes currently give
+the same answer. Each pass therefore also runs `--probe` with the test executor
+and requires exactly one line naming the expected probe.
+The create-and-run workload must also return its expected exit code, 42.
 
 The IsolationSession command-line suite also checks that piped and file stdin
 reach the workload when stdout is a console. A workload reads one line and
@@ -328,7 +388,7 @@ for about 30 seconds. The test requires every line, both final markers, and
 workload exit code 42. The streaming smoke test, by contrast, checks output
 while the workload is still running.
 
-Bubblewrap, LXC, and WSLC also run the prebuilt
+Bubblewrap, LXC, Seatbelt, and WSLC also run the prebuilt
 `mxc-filesystem-probe-tests` executable from their build artifact. These public
 SDK regressions block each policy probe in a subprocess, require a bounded
 path-specific rejection, and check that no workload ran. They cover both shared
@@ -351,6 +411,10 @@ upload the recent `lxc-net` and dnsmasq journals. While one reservation keeps
 receiving a wrong lease duration, the regression requires another container to
 reserve an address, run its workload, and release its reservation without
 waiting for the first reservation's activation deadline.
+
+A network-manager fixture models a pending MAC rewrite for DHCP acquisition
+interfaces created without an explicit MAC address. The reservation must
+activate and the workload must run despite that host initialization behavior.
 
 The PR LXC workflow captures DHCP/ARP packets and samples published reservations,
 dnsmasq arguments and leases, container MAC/address settings, and host networking
@@ -473,8 +537,8 @@ process they leave behind ends with them.
 ProcessContainer's required V1.Dev cases cover capture and bidirectional
 pipes in Rust, .NET, and Node, plus Node's executor-backed PTY. The Node
 public PTY case also checks that `wxc-exec`'s command line carries no request
-and that the workload cannot see `MXC_CONFIG_BASE64`. Rust and .NET
-direct PTY cases run in IsolationSession. Node's `dev.test.js` also runs
+and that the workload cannot see `MXC_CONFIG_BASE64`. Rust, .NET, and
+Node direct PTY cases run in IsolationSession. Node's `dev.test.js` also runs
 against Bubblewrap and Seatbelt in Linux and macOS PR integration jobs.
 
 Inherited-stdio cases run the SDK in a child process and check that the
@@ -486,7 +550,10 @@ case in their streaming suites and the Node case in `dev.test.js`.
 IsolationSession and WSLC require V1.Dev lifecycle, captured/piped exec,
 validation, and cleanup cases. IsolationSession also covers existing-container
 PTYs; its Rust and Node cases check partial capture on timeout with
-descendant-held pipes. WSLC also requires its stdin cases in Rust, .NET, and
+descendant-held pipes. Its typed PTY cases in Rust, .NET, and Node check that
+a shell in an existing container behaves as a terminal, and that a
+create-and-run PTY takes input and reports its exit code and timeout.
+WSLC also requires its stdin cases in Rust, .NET, and
 Node: spawn gives the command a writable stdin pipe, and run gives it
 end-of-file, for new and existing containers. Bundle discovery and runtime
 result gates require the named scenarios to pass. A skipped Node suite lists no
@@ -642,7 +709,11 @@ tests, and the Node SDK with its Node 24.21.0 runtime; validation hosts do not
 compile or restore SDK dependencies.
 
 The dispatcher explicitly runs the ignored Rust bidirectional-stdio and
-V1.Dev creation/preparation tests. The preparation case
+V1.Dev creation/preparation tests. It also requires
+`merged_pipes_processcontainer_keeps_other_output_handle_open`, which runs
+the existing test executable as the sandbox workload, closes stdout or stderr,
+and verifies that the other handle still writes to the combined pipe and reaches
+EOF before sandbox cleanup. The preparation case
 `dev_json_processcontainer_policy_feedback_restricts_current_request`
 must pass and emit `MXC_POLICY_PREPARATION_STRICT_CREATE_OK:<version>` for
 `0.9.0-alpha`, `1.0.0` and `1.1.0-alpha`. `--show-output` exposes those captured
@@ -661,6 +732,19 @@ writes. The original read-only scenarios remain required on every PSEC host.
 The dispatcher enables `MXC_E2E_PSEC_CAPABLE_HOST` for the .NET
 `MxcProcessTests` and `DevEntryPointTests` and runs the Node public `run`,
 `spawn`, and tool-discovery filesystem integration cases.
+Bundle discovery and scheduled results require
+`NativeMergedPipes_PreservesOrderAndStdinEof` in the existing .NET suite.
+It calls the C ABI with merged stdio, transfers native pipe handles, checks
+that stderr has no separate handle, verifies alternating stdout/stderr order
+and stdin EOF, reads output EOF before waiting or freeing the sandbox, and
+checks the exit code. Missing, skipped or failed execution fails validation;
+the ignored Rust C ABI case is supplemental.
+The same gates require
+`SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof` to exercise
+the public .NET typed API and both supported JSON contracts with
+`SpawnStdio.MergedPipes`. The managed test checks combined output, absent
+stderr, stdin/output EOF, and exit status; undefined enum values and
+unsupported backends are also rejected through both public entry points.
 The .NET prepared-filesystem scenario creates an owner-only workspace beneath
 a parent with inheritable AppContainer write access, so ambient grants cannot
 bypass its read-only assertions during strict `run` and `spawn`.
@@ -799,11 +883,23 @@ denial capture verify enforcement when advertised and fail-closed rejection
 otherwise. Deterministic Rust tests also force each unsupported-capability
 decision through selection, dispatch, and probing under the shared test lock.
 
-The two native suites use Windows PowerShell 5.1 from
+`run_processcontainer_filesystem_matrix_test.ps1` runs last and covers filesystem
+policy combinations: single-file grants, nested and duplicate read-only,
+read-write, denied, and enumerate grants, Unicode/trailing-separator/case/long
+path forms, absent grant targets, junctions and symbolic links to unlisted
+targets, moves and deletes across grants, volume-root metadata, and a read-only
+working directory. Every case runs before the suite reports its failures. CI
+passes `-RequireSymlink`, so the host must be able to create symbolic links
+(elevated or Developer Mode); local runs skip that check otherwise. CI also
+passes `-RequireDeniedPaths` and `-RequireEnumeratePaths`, so a host whose PSEC
+lacks denied-path or enumeration-only support fails those cases; local runs
+skip them and list them in the summary.
+
+The native network, policy, and filesystem matrix suites use Windows PowerShell 5.1 from
 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` for their contained
 workloads, always with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`.
 They share `tests/scripts/lib/processcontainer_policy_probe.ps1`; Python and
-Node are not prerequisites for either suite. The timeout grandchild is a
+Node are not prerequisites for any of them. The timeout grandchild is a
 uniquely named copy of Windows PowerShell with its matching configuration.
 Global-atom calls use the shipped `wxc-ui-probe` rather than compiling C# inside
 the container. Win32k-disabled cases launch that native probe directly, without

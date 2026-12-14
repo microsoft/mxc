@@ -788,9 +788,17 @@ impl LearningModeCapability {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
+pub struct ProcessContainerServicesPolicy {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enumerate_visible: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ContainerPolicy {
     pub least_privilege_mode: bool,
     pub capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<ProcessContainerServicesPolicy>,
     pub readwrite_paths: Vec<String>,
     pub readonly_paths: Vec<String>,
     pub enumerate_paths: Vec<String>,
@@ -1130,6 +1138,9 @@ pub struct ExecutionRequest {
     pub microvm_memory_mib: Option<u32>,
     /// Whether the --experimental flag was passed.
     pub experimental_enabled: bool,
+    /// Explicit IsolationSession implementation choice, or `None` for the backend default.
+    #[serde(skip)]
+    pub use_new_isosession: Option<bool>,
     /// Dry-run mode: validate config and runner setup then return success
     /// without executing the sandboxed process.
     pub dry_run: bool,

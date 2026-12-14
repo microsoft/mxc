@@ -1157,6 +1157,11 @@ impl LxcScriptRunner {
                 // SDK v2: rejected (policy_validation). See docs/development/plans/sdk-v2-error-codes.md.
                 return Err(ScriptResponse::error(LXC_INHERIT_STDIO_UNSUPPORTED));
             }
+            StdioMode::MergedPipes => {
+                return Err(ScriptResponse::rejected(
+                    "LXC does not support merged-stdio spawning",
+                ));
+            }
             StdioMode::Pty(_) | StdioMode::Pipes => {}
         }
         validate_common(request)?;
@@ -1204,7 +1209,9 @@ impl LxcScriptRunner {
                     },
                 )
                 .map(|(child, pty)| (child, Some(pty))),
-            StdioMode::Inherit => unreachable!("inherited stdio was rejected before launch"),
+            StdioMode::Inherit | StdioMode::MergedPipes => {
+                unreachable!("inherited and merged stdio are rejected before launch")
+            }
         };
 
         let (mut child, pty) = match launched {
@@ -1221,7 +1228,9 @@ impl LxcScriptRunner {
         let (stdin, child_stdout, child_stderr) = match stdio {
             StdioMode::Pipes => (child.stdin.take(), child.stdout.take(), child.stderr.take()),
             StdioMode::Pty(_) => (None, None, None),
-            StdioMode::Inherit => unreachable!("inherited stdio was rejected before launch"),
+            StdioMode::Inherit | StdioMode::MergedPipes => {
+                unreachable!("inherited and merged stdio are rejected before launch")
+            }
         };
 
         // Wrap the pipe reads so the caller can abandon a stream a backgrounded

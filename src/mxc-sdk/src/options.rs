@@ -39,6 +39,20 @@ pub enum SpawnStdio {
     Pipes,
     /// The calling process's own stdin, stdout, and stderr.
     Inherit,
+    /// As [`Pipes`](Self::Pipes), but stdout and stderr share one pipe so
+    /// interleaved output keeps its order; `take_stderr` returns `None`.
+    /// Supported by the ProcessContainer backend only.
+    MergedPipes,
+}
+
+impl From<SpawnStdio> for crate::mxc_common::sandbox_process::StdioMode {
+    fn from(value: SpawnStdio) -> Self {
+        match value {
+            SpawnStdio::Pipes => Self::Pipes,
+            SpawnStdio::Inherit => Self::Inherit,
+            SpawnStdio::MergedPipes => Self::MergedPipes,
+        }
+    }
 }
 
 /// Invocation controls for spawn_with_extended_options.

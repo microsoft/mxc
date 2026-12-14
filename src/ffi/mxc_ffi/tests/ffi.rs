@@ -375,6 +375,145 @@ fn extern_spawn_json_failure_returns_no_handle_and_an_owned_error() {
     assert!(error.message_utf8.is_null());
 }
 
+#[test]
+fn extern_merged_pipes_rejects_unsupported_backend() {
+    let request = CString::new(
+        r#"{"version":"1.0.0","containment":"lxc","process":{"commandLine":"must-not-run"}}"#,
+    )
+    .unwrap();
+    let mut handle = ptr::dangling_mut();
+    // SAFETY: all-null pointers are an empty error detail.
+    let mut error: MxcErrorDetail = unsafe { std::mem::zeroed() };
+    // SAFETY: valid request and writable output storage.
+    let status = unsafe {
+        mxc_ffi::mxc_spawn_extended_json(
+            request.as_ptr(),
+            0,
+            mxc_ffi::MXC_SPAWN_STDIO_MERGED_PIPES,
+            &mut handle,
+            &mut error,
+        )
+    };
+    assert!(handle.is_null());
+    // SAFETY: the refused spawn returned an owned error string.
+    let message = unsafe { CStr::from_ptr(error.message_utf8) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: the error was initialized by the entry point and is no longer borrowed.
+    unsafe { mxc_error_detail_free(&mut error) };
+    assert_eq!(
+        status,
+        mxc_ffi::MXC_STATUS_UNSUPPORTED_CONTAINMENT,
+        "{message}"
+    );
+    assert!(
+        message.contains("merged-stdio") && message.contains("lxc"),
+        "{message}"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires a PSEC-capable Windows host"]
+fn extern_merged_pipes_transfers_native_stdio() {
+    use std::io::{Read, Write};
+    use std::os::windows::io::FromRawHandle;
+
+    struct Sandbox(*mut MxcSandbox);
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            // SAFETY: this guard exclusively owns the successful spawn's handle.
+            unsafe { mxc_ffi::mxc_sandbox_free(self.0) };
+        }
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let request = CString::new(serde_json::json!({
+        "version": "1.0.0",
+        "containment": "processcontainer",
+        "process": {
+            "commandLine": "cmd.exe /d /c \"more & echo out-1& echo err-1 1>&2& echo out-2& echo err-2 1>&2& exit /b 7\"",
+            "cwd": workspace.path(),
+            "timeout": 30000,
+        },
+        "filesystem": {
+            "readwritePaths": [workspace.path()],
+            "readonlyPaths": [std::env::var("SystemRoot").unwrap()],
+        },
+    }).to_string()).unwrap();
+    let mut handle = ptr::null_mut();
+    // SAFETY: all-null pointers are an empty error detail.
+    let mut error: MxcErrorDetail = unsafe { std::mem::zeroed() };
+    // SAFETY: valid request and writable output storage.
+    let status = unsafe {
+        mxc_ffi::mxc_spawn_extended_json(
+            request.as_ptr(),
+            0,
+            mxc_ffi::MXC_SPAWN_STDIO_MERGED_PIPES,
+            &mut handle,
+            &mut error,
+        )
+    };
+    let sandbox = Sandbox(handle);
+    let message = if error.message_utf8.is_null() {
+        String::new()
+    } else {
+        // SAFETY: the entry point initialized this owned error string.
+        unsafe { CStr::from_ptr(error.message_utf8) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    // SAFETY: the entry point initialized the error detail.
+    unsafe { mxc_error_detail_free(&mut error) };
+    assert_eq!(status, mxc_ffi::MXC_STATUS_SUCCESS, "{message}");
+    assert!(!sandbox.0.is_null());
+    let mut stdio = mxc_ffi::MxcNativeStdio {
+        stdin_handle: 0,
+        stdout_handle: 0,
+        stderr_handle: 0,
+    };
+    // SAFETY: exclusively borrowed live sandbox and writable stdio output.
+    assert_eq!(
+        unsafe { mxc_ffi::mxc_sandbox_take_native_stdio(sandbox.0, &mut stdio) },
+        mxc_ffi::MXC_STATUS_SUCCESS
+    );
+    assert_ne!(stdio.stdin_handle, 0);
+    assert_ne!(stdio.stdout_handle, 0);
+    // SAFETY: these are distinct owned pipe handles transferred once by the FFI.
+    let mut stdin = unsafe { std::fs::File::from_raw_handle(stdio.stdin_handle as _) };
+    // SAFETY: stdout ownership is transferred to this File, independently of stdin.
+    let mut stdout = unsafe { std::fs::File::from_raw_handle(stdio.stdout_handle as _) };
+    assert_eq!(stdio.stderr_handle, 0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = String::new();
+        let result = stdout.read_to_string(&mut output).map(|_| output);
+        let _ = sender.send(result);
+    });
+    stdin.write_all(b"ping-pong\r\n").unwrap();
+    drop(stdin);
+    let output = receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("native merged pipe must reach EOF while the sandbox handle is live")
+        .unwrap();
+    assert_eq!(
+        output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>(),
+        ["ping-pong", "out-1", "err-1", "out-2", "err-2"]
+    );
+    let mut exit = 0;
+    let mut timed_out = 0;
+    // SAFETY: exclusively borrowed live sandbox and writable result storage.
+    assert_eq!(
+        unsafe { mxc_ffi::mxc_sandbox_wait(sandbox.0, &mut exit, &mut timed_out) },
+        mxc_ffi::MXC_STATUS_SUCCESS
+    );
+    assert_eq!((exit, timed_out), (7, 0));
+}
+
 /// A real run requires a host backend; on Windows that means an elevated,
 /// PSEC-capable Windows host, so this is `#[ignore]`d.
 #[cfg(target_os = "windows")]

@@ -358,7 +358,8 @@ test ! -e "/sys/class/net/mxh$$" && test ! -e "/sys/class/net/$veth_peer" ||
     fail "LXC acquisition interface name is already in use"
 veth_host=mxh$$
 marking=true
-ip link add name "$veth_host" type veth peer name "$veth_peer"
+# Set the peer MAC before its initial udev event can queue a persistent-MAC update.
+ip link add name "$veth_host" type veth peer name "$veth_peer" address "$mac"
 ip link set dev "$veth_host" alias "$owner"
 test "$(cat "/sys/class/net/$veth_host/ifalias")" = "$owner" ||
     fail "Cannot verify ownership of the LXC acquisition interface"
@@ -369,7 +370,6 @@ for device in "$veth_host" "$veth_peer"; do
     fi
 done
 ip link set dev "$veth_host" master "$bridge"
-ip link set dev "$veth_peer" address "$mac"
 ip link set dev "$veth_host" up
 ip link set dev "$veth_peer" up
 

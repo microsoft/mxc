@@ -262,14 +262,10 @@ fn wslc_available() -> bool {
 /// Read-only activation probe of the in-process IsolationSession service.
 ///
 /// Reports whether the isolation-session backend's OS-side service is
-/// available on this host. Exposed from the engine so `wxc` reaches the
-/// isolation-session backend through `mxc_engine` rather than depending on
-/// `isolation_session_common` directly.
+/// available on this host for the default implementation.
 ///
 /// Delegates to the backend's own availability probe — the same one
-/// [`available_backends`](crate::mxc_engine::available_backends) consults — so the CLI
-/// `--probe` surface and the Rust SDK surface can never disagree about this
-/// host.
+/// [`available_backends`](crate::mxc_engine::available_backends) consults.
 #[cfg(all(target_os = "windows", feature = "isolation_session"))]
 pub fn isolation_session_available() -> bool {
     crate::isolation_session_common::availability::is_isolation_session_available()

@@ -392,7 +392,9 @@ fn exec_state_aware_with_buffered_mode(
                 bound,
             )?;
             Ok(Box::new(
-                crate::mxc_common::exec_stream::ExecSandboxProcess::from_exec_handle(handle)?,
+                crate::mxc_common::exec_stream::ExecSandboxProcess::from_unkillable_exec_handle(
+                    handle,
+                )?,
             ))
         }
         #[cfg(target_os = "windows")]
