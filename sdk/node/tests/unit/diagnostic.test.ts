@@ -9,29 +9,41 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 it('diagnostics never run a whoami found on PATH', { skip: process.platform !== 'win32' }, () => {
+  const system32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
   // Stands in for e.g. Git for Windows' usr\bin\whoami.exe ahead of System32.
+  // It can't run, so picking it breaks the pipe name below.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mxc-diag-'));
   try {
-    const marker = path.join(dir, 'ran.txt');
-    fs.writeFileSync(path.join(dir, 'whoami.cmd'), `@echo ran> "${marker}"\r\n@echo whoami from PATH 1>&2\r\n`);
+    fs.writeFileSync(path.join(dir, 'whoami.exe'), '');
     const env: NodeJS.ProcessEnv = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (key.toUpperCase() !== 'PATH' && key !== 'MXC_DIAG_CONSOLE') env[key] = value;
     }
     env.PATH = `${dir};${process.env.PATH}`;
 
+    // Importing the SDK must not start any process.
     const v1Url = new URL('../../src/v1/index.js', import.meta.url).href;
     const imported = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import childProcess from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      const calls = [];
+      for (const name of ['exec', 'execFile', 'execFileSync', 'execSync', 'fork', 'spawn', 'spawnSync']) {
+        const original = childProcess[name];
+        childProcess[name] = function (...args) {
+          calls.push(name + ' ' + String(args[0]));
+          return original.apply(this, args);
+        };
+      }
+      syncBuiltinESMExports();
       await import(${JSON.stringify(v1Url)});
+      if (calls.length) throw new Error('importing the SDK started: ' + calls.join('; '));
     `], { encoding: 'utf8', env, timeout: 30_000 });
     assert.ifError(imported.error);
     assert.strictEqual(imported.status, 0, imported.stderr);
     assert.strictEqual(imported.stderr, '');
-    assert.ok(!fs.existsSync(marker), 'importing the SDK ran whoami from PATH');
 
     // With diagnostics on, the SDK must still find the user's SID for the pipe name.
-    const whoami = execFileSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'whoami.exe'),
-      ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' });
+    const whoami = execFileSync(path.join(system32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' });
     const sid = /"(S-[\d-]+)"/.exec(whoami)?.[1];
     assert.ok(sid, whoami);
     const diagnosticUrl = new URL('../../src/diagnostic.js', import.meta.url).href;
@@ -53,7 +65,6 @@ it('diagnostics never run a whoami found on PATH', { skip: process.platform !== 
     assert.ifError(logged.error);
     assert.strictEqual(logged.status, 0, logged.stderr);
     assert.strictEqual(logged.stderr, '');
-    assert.ok(!fs.existsSync(marker), 'logging ran whoami from PATH');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
