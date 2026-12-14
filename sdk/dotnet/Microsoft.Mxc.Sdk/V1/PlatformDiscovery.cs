@@ -128,7 +128,7 @@ public sealed class PlatformSupport
     /// <summary>Whether the public SDK can launch a sandbox on this host.</summary>
     public bool IsSupported { get; init; }
 
-    /// <summary>Why the host is unsupported, when <see cref="IsSupported"/> is false.</summary>
+    /// <summary>Why the host is unsupported or, on Linux, why individual backends are unavailable.</summary>
     public string? Reason { get; init; }
 
     /// <summary>Available backends; MicroVM requires the development JSON APIs.</summary>

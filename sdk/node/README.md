@@ -65,6 +65,10 @@ console.log(output.stdout, output.exitCode);
 `run` returns a `Promise<ExecutionResult>` containing captured stdout, stderr,
 the workload exit code, timeout state, warnings, and optional output metadata.
 
+On Linux, `getPlatformSupport().reason` returns the native diagnostic, including
+any backend failure reported on a supported host.  Use `getAvailableBackends()`
+for Bubblewrap network capabilities and warnings.
+
 On Windows, `getPlatformSupport` reports ProcessContainer only when native PSEC
 is available; other backends are detected independently. It reports available
 MicroVM support for the development JSON APIs, not typed V1 requests. Windows

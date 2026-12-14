@@ -469,6 +469,8 @@ touches other workloads that share that UID. Each case is repeated without
 The root lanes use `bwrap-root-ids.py` only on their disposable CI hosts. The
 Linux SDK integration jobs in GitHub Actions and Azure Pipelines also use it,
 because they run the Node SDK suite, including its Bubblewrap tests, as root.
+The Node integration command sets `MXC_PLATFORM_SUPPORT_HOST_TESTS=1` on these
+disposable hosts to check the packaged SDK with different backend packages installed.
 Those jobs also configure LXC, mapping its containers to the range the helper
 reserved for root, which is the range MXC selects, so no second root range can
 overlap it. They reserve the range before configuring LXC and restore it after

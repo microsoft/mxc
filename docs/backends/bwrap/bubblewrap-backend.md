@@ -59,9 +59,8 @@ requiring root privileges or a container runtime.
   lifetime; Rust failures are not cached, and execution validation probes again
   before launch so a changed PATH target cannot reuse an advisory result. The
   launch then runs the same `bwrap` file that validation checked. The
-  Node SDK caches the complete `getPlatformSupport()` result, including
-  failures, for the module lifetime; restart the Node process after remediating
-  the host.
+  Node SDK caches the Linux `getPlatformSupport()` result only when both
+  backends are available.  Otherwise, the next call checks again.
 - **Network-enabled private-namespace modes (v0.9+):** `slirp4netns` installed,
   plus iproute2 `ip`, util-linux `unshare` (with `--map-current-user` and
   `--keep-caps`), `nsenter`, `iptables`, `ip6tables`, `iptables-restore`, and
@@ -1118,20 +1117,16 @@ proxy-only egress, and a `warnings` entry explaining why when it cannot:
 ]
 ```
 
-From the TypeScript SDK, `getPlatformSupport()` surfaces the same fact as
-`bubblewrapNetwork`; from Rust, `mxc_engine::platform_support()` surfaces it as
-`bubblewrap_network`. Both are reported **fail closed** — if the probe cannot
-run, the result is `unsupported`, never "unknown".
+From the TypeScript SDK, `getAvailableBackends()` exposes the same capabilities
+and warnings.
 
-This check is advisory, not a gate. The runner still probes the dependencies at
-launch: the probe runs in a different process and at an earlier time, so a
-package can be removed in between.
+Capability discovery is advisory, not a launch gate.  The runner checks the
+dependencies again at launch, after host configuration may have changed.
 
-The pre-flight walk is bounded to a few seconds in total, tighter than the
-per-tool timeout the launch path allows itself, so `getPlatformSupport()`
-answers promptly. A host slow enough to exhaust that budget is reported
-`unsupported` with a warning naming the timeout — the run itself is not
-subject to that budget, so such a host may still launch successfully.
+The capability pre-flight walk is bounded to a few seconds in total, tighter
+than the per-tool timeout the launch path allows itself.  If that budget
+expires, proxy enforcement is not advertised, and the warnings include the
+timeout.  Launch uses its own budget and may still succeed.
 
 It is also not exhaustive. It confirms `slirp4netns`, the `iptables` tooling and
 a usable backend, and that the kernel actually grants the unprivileged user and
@@ -1142,8 +1137,8 @@ launch with a targeted error message rather than here.
 Each call re-walks the dependencies, so removing a package is reflected by the
 next call and the pre-flight answer never stands in for the runner's own check
 at launch. This applies to direct Rust and CLI invocations; the TypeScript
-`getPlatformSupport()` memoizes its result for the lifetime of the SDK module,
-so a Node caller keeps the first answer it received.
+`getPlatformSupport()` repeats discovery until both Linux backends are
+available, then caches that result for the lifetime of the SDK module.
 
 ### Caveats
 

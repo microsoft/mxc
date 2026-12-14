@@ -573,9 +573,10 @@ export interface NetworkRuleConfig {
 
 ## `@microsoft/mxc-sdk/v1::PlatformSupport`
 
-Platform support information. `unavailableReasons` includes individual Linux
-backend diagnostics and Windows discovery failures, even when another backend
-keeps the platform supported. Transient Windows failures are retried.
+On Linux, `reason` contains the native diagnostic, even when another backend
+works.  It is an empty string when native discovery reports no diagnostic.
+`unavailableReasons` reports Windows discovery failures.  Use `getAvailableBackends()`
+for Bubblewrap network capabilities and warnings.
 
 ```typescript
 export interface PlatformSupport {

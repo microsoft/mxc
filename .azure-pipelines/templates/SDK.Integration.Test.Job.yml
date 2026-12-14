@@ -167,6 +167,7 @@ jobs:
             set -euo pipefail
             sudo env "PATH=$PATH" \
               MXC_SKIP_LXC_NETWORK_TESTS=1 \
+              MXC_PLATFORM_SUPPORT_HOST_TESTS=1 \
               MXC_DEBUG=${{ parameters.debug }} npm test
           workingDirectory: $(integrationDirectory)
           displayName: npm test (sudo, with LXC)
