@@ -195,7 +195,7 @@ describe('native Linux platform support', () =>
   const resultPointer = { address: 1 };
   const cleanReport = {
     isSupported: true,
-    reason: null,
+    reason: '',
     availableMethods: ['lxc', 'bubblewrap'],
   };
   let nativeJson: string | undefined;
@@ -255,11 +255,10 @@ describe('native Linux platform support', () =>
     _resetPlatformSupportCache();
   });
 
-  for (const { name, report, expected } of [
+  for (const { name, report } of [
     {
       name: 'success',
       report: cleanReport,
-      expected: { isSupported: true, availableMethods: ['lxc', 'bubblewrap'] },
     },
     {
       name: 'partial failure',
@@ -268,7 +267,6 @@ describe('native Linux platform support', () =>
         reason: 'Bubblewrap unavailable: user namespace denied\n',
         availableMethods: ['lxc'],
       },
-      expected: { isSupported: true, availableMethods: ['lxc'] },
     },
     {
       name: 'total failure',
@@ -277,19 +275,14 @@ describe('native Linux platform support', () =>
         reason: 'Bubblewrap: user namespace denied; LXC: container storage denied',
         availableMethods: [],
       },
-      expected: {
-        isSupported: false,
-        reason: 'Bubblewrap: user namespace denied; LXC: container storage denied',
-        availableMethods: [],
-      },
     },
   ])
   {
-    it(`projects native ${name} without absent metadata or successful reasons`, () =>
+    it(`preserves the native ${name} report, including its reason`, () =>
     {
       nativeJson = JSON.stringify(report);
 
-      assert.deepStrictEqual(getPlatformSupport(), expected, `Native report: ${nativeJson}`);
+      assert.deepStrictEqual(getPlatformSupport(), report, `Native report: ${nativeJson}`);
       assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'],
         `Native report must be read once, freed once, and unloaded: ${nativeJson}`);
     });
@@ -322,10 +315,7 @@ describe('native Linux platform support', () =>
       nativeJson = JSON.stringify({ ...cleanReport, reason });
       const support = getPlatformSupport();
 
-      assert.deepStrictEqual(support, {
-        isSupported: true,
-        availableMethods: ['lxc', 'bubblewrap'],
-      }, `Native report: ${nativeJson}`);
+      assert.deepStrictEqual(support, cleanReport, `Native report: ${nativeJson}`);
       assert.strictEqual(getPlatformSupport(), support, `Native report: ${nativeJson}`);
       assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'], `Native report: ${nativeJson}`);
     }
@@ -336,11 +326,11 @@ describe('native Linux platform support', () =>
     for (const { report, expected } of [
       {
         report: { isSupported: true, reason: null, availableMethods: ['lxc'] },
-        expected: { isSupported: true, availableMethods: ['lxc'] },
+        expected: { isSupported: true, reason: '', availableMethods: ['lxc'] },
       },
       {
-        report: { isSupported: true, reason: null, availableMethods: ['bubblewrap'] },
-        expected: { isSupported: true, availableMethods: ['bubblewrap'] },
+        report: { isSupported: true, reason: 'LXC: container storage denied', availableMethods: ['bubblewrap'] },
+        expected: { isSupported: true, reason: 'LXC: container storage denied', availableMethods: ['bubblewrap'] },
       },
       {
         report: { isSupported: false, reason: 'Neither Linux backend is available', availableMethods: [] },
@@ -348,7 +338,7 @@ describe('native Linux platform support', () =>
       },
       {
         report: { isSupported: false, reason: null, availableMethods: [] },
-        expected: { isSupported: false, availableMethods: [] },
+        expected: { isSupported: false, reason: '', availableMethods: [] },
       },
     ])
     {
@@ -361,10 +351,7 @@ describe('native Linux platform support', () =>
       nativeJson = JSON.stringify(cleanReport);
       const recovered = getPlatformSupport();
 
-      assert.deepStrictEqual(recovered, {
-        isSupported: true,
-        availableMethods: ['lxc', 'bubblewrap'],
-      }, message);
+      assert.deepStrictEqual(recovered, cleanReport, message);
       assert.strictEqual(getPlatformSupport(), recovered, message);
       assert.deepStrictEqual(events, [
         'report', 'decode', 'free', 'unload', 'report', 'decode', 'free', 'unload',
@@ -396,10 +383,7 @@ describe('native Linux platform support', () =>
       assert.deepStrictEqual(events, boundary === 'load' ? [] : ['unload'], boundary);
       events = [];
 
-      assert.deepStrictEqual(getPlatformSupport(), {
-        isSupported: true,
-        availableMethods: ['lxc', 'bubblewrap'],
-      }, `Recovery after native ${boundary} failure`);
+      assert.deepStrictEqual(getPlatformSupport(), cleanReport, `Recovery after native ${boundary} failure`);
       assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'], boundary);
     }
   });

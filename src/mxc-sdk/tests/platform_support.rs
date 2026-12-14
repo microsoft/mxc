@@ -16,20 +16,31 @@ fn platform_support_reports_host() {
 
     let support = platform_support();
     assert_eq!(support.is_supported, !support.available_methods.is_empty());
+    #[cfg(not(target_os = "linux"))]
     assert_eq!(
         support.reason.is_some(),
         !support.is_supported,
         "{support:?}"
     );
     #[cfg(target_os = "linux")]
-    if !support.is_supported {
-        assert!(
+    {
+        let both_available = ["bubblewrap", "lxc"].into_iter().all(|backend| {
             support
-                .reason
-                .as_deref()
-                .is_some_and(|reason| !reason.trim().is_empty()),
-            "an unsupported Linux host must explain why no backend can launch: {support:?}"
-        );
+                .available_methods
+                .iter()
+                .any(|method| method == backend)
+        });
+        if both_available {
+            assert_eq!(support.reason.as_deref(), Some(""), "{support:?}");
+        } else {
+            assert!(
+                support
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| !reason.trim().is_empty()),
+                "a Linux host must explain why a backend is unavailable: {support:?}"
+            );
+        }
     }
 }
 

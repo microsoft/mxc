@@ -54,26 +54,27 @@ fn platform_support_reports_installed_linux_backends() {
         !expected.is_empty(),
         "Incorrect support flag for {scenario}: {support:?}"
     );
-    if expected.is_empty() {
-        assert!(
-            support
-                .reason
-                .as_deref()
-                .is_some_and(|reason| !reason.trim().is_empty()),
-            "An unsupported host must explain why: {scenario}: {support:?}"
-        );
-    } else {
-        assert!(
-            support.reason.is_none(),
-            "A supported host must not report a failure reason: {scenario}: {support:?}"
-        );
+    let reason = support
+        .reason
+        .as_deref()
+        .unwrap_or_else(|| panic!("Missing Linux discovery reason for {scenario}: {support:?}"))
+        .to_ascii_lowercase();
+    if scenario == "both" {
+        assert_eq!(reason, "", "{support:?}");
     }
+    assert_eq!(
+        reason.contains("(bwrap) is not installed"),
+        !expected.contains(&"bubblewrap") && scenario != "missing-proxy-tools",
+        "Incorrect missing-Bubblewrap diagnostic for {scenario}: {support:?}"
+    );
+    assert_eq!(
+        reason.contains("lxc-ls"),
+        !expected.contains(&"lxc"),
+        "Incorrect missing-LXC diagnostic for {scenario}: {support:?}"
+    );
     if scenario == "missing-proxy-tools" {
         assert!(
-            support
-                .reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("slirp4netns")),
+            reason.contains("slirp4netns"),
             "Missing proxy tooling must be observable: {support:?}"
         );
     }

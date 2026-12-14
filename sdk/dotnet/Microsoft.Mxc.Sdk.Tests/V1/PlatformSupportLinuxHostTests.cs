@@ -46,15 +46,21 @@ public class PlatformSupportLinuxHostTests
 
         Assert.Equal(expectedMethods.OrderBy(method => method), support.AvailableMethods.OrderBy(method => method));
         Assert.Equal(expectedMethods.Length > 0, support.IsSupported);
-        if (expectedMethods.Length == 0)
+        var reason = support.Reason;
+        Assert.NotNull(reason);
+        if (scenario == "both")
         {
-            Assert.False(
-                string.IsNullOrWhiteSpace(support.Reason),
-                $"An unsupported Linux host must explain its lack of backends: {scenario}.");
+            Assert.Equal(string.Empty, reason);
         }
+        Assert.Equal(
+            !expectedMethods.Contains(ContainmentBackend.Bubblewrap) && scenario != "missing-proxy-tools",
+            reason.Contains("(bwrap) is not installed", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(
+            !expectedMethods.Contains(ContainmentBackend.Lxc),
+            reason.Contains("lxc-ls", StringComparison.OrdinalIgnoreCase));
         if (scenario == "missing-proxy-tools")
         {
-            Assert.Contains("slirp4netns", support.Reason);
+            Assert.Contains("slirp4netns", reason);
         }
     }
 }

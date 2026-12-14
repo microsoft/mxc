@@ -50,14 +50,21 @@ it('reports exactly the available Linux containment backends through the SDK', (
     expectedMethods.length > 0,
     'The SDK must report support exactly when a backend is available',
   );
-  if (expectedMethods.length === 0)
+  if (scenario === 'both')
   {
-    assert.ok(support.reason?.trim(), 'An unsupported Linux host must explain why no backend is available');
+    assert.strictEqual(support.reason, '', 'Both Linux backends are available');
   }
-  else
-  {
-    assert.ok(!Object.hasOwn(support, 'reason'), 'A supported report must not supply an error reason');
-  }
+  const reason = support.reason?.toLowerCase();
+  assert.strictEqual(
+    reason?.includes('(bwrap) is not installed'),
+    !expectedMethods.includes('bubblewrap') && scenario !== 'missing-proxy-tools',
+    `Incorrect missing-Bubblewrap diagnostic for ${scenario}: ${support.reason}`,
+  );
+  assert.strictEqual(
+    reason?.includes('lxc-ls'),
+    !expectedMethods.includes('lxc'),
+    `Incorrect missing-LXC diagnostic for ${scenario}: ${support.reason}`,
+  );
   if (scenario === 'missing-proxy-tools')
   {
     assert.match(support.reason ?? '', /slirp4netns/, 'Missing proxy tooling must be observable');

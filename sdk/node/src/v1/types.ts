@@ -742,7 +742,7 @@ export interface BubblewrapNetworkSupport {
 export interface PlatformSupport {
   /** Whether WXC is supported on the current platform */
   isSupported: boolean;
-  /** Why the platform is unsupported. */
+  /** Why the host is unsupported or, on Linux, why individual backends are unavailable. */
   reason?: string;
   /** Available sandboxing methods on this platform */
   availableMethods: ContainmentBackend[];

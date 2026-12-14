@@ -442,13 +442,8 @@ function computeSupport(windowsProbe: ProbeRunner = probeRunner): { support: Pla
       reason: string | null;
       availableMethods: ContainmentBackend[];
     };
-    const linuxSupport: PlatformSupport = { isSupported, availableMethods };
-    if (!isSupported && reason !== null)
-    {
-      linuxSupport.reason = reason;
-    }
     return {
-      support: linuxSupport,
+      support: { isSupported, reason: reason ?? '', availableMethods },
       transientFailure: !availableMethods.includes('bubblewrap') || !availableMethods.includes('lxc'),
     };
   }

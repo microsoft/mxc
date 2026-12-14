@@ -47,7 +47,7 @@ pub struct PlatformSupport {
     /// Whether MXC is supported on the current host.
     pub is_supported: bool,
 
-    /// Why the platform is unsupported, when `is_supported` is false.
+    /// Why the host is unsupported or, on Linux, why individual backends are unavailable.
     pub reason: Option<String>,
 
     /// Backends the host supports.
@@ -162,7 +162,7 @@ pub fn platform_support() -> PlatformSupport {
 
         PlatformSupport {
             is_supported,
-            reason: (!is_supported).then_some(unavalible_reason),
+            reason: Some(unavalible_reason),
             available_methods: avalible_methods,
             bubblewrap_network: None,
         }
