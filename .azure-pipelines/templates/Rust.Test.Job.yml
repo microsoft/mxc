@@ -96,8 +96,7 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           systemd-run --user --scope --quiet -p Delegate=yes \
             bash ../scripts/ci/run-lxc-user-tests.sh \
-            cargo test --locked --release --target "$(targetTriple)" $(testArgs) \
-              -p lxc -p mxc-sdk -p mxc_ffi
+            cargo test --workspace --locked --release --target "$(targetTriple)" $(testArgs)
         displayName: Test native packages
         workingDirectory: $(Build.SourcesDirectory)/src
         env:
