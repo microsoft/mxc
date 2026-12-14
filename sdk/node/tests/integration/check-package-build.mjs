@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,6 +46,7 @@ try {
       copyFileSync(path.join(integrationRoot, name), path.join(fixtureRoot, name));
     }
   }
+  cpSync(path.join(integrationRoot, 'host'), path.join(fixtureRoot, 'host'), { recursive: true });
   const manifest = JSON.parse(readFileSync(path.join(integrationRoot, 'package.json'), 'utf8'));
   manifest.dependencies['@microsoft/mxc-sdk'] = path.join(temporaryRoot, packed[0].filename);
   writeFileSync(path.join(fixtureRoot, 'package.json'), JSON.stringify(manifest, null, 2));

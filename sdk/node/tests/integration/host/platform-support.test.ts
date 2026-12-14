@@ -1,0 +1,51 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { getPlatformSupport } from '@microsoft/mxc-sdk/v1';
+import { linuxHostTestsEnabled } from '../linux-host-tests.js';
+
+it('reports native Linux backend availability and diagnostics through the SDK', async (test) =>
+{
+  if (!linuxHostTestsEnabled())
+  {
+    test.skip('requires the explicit host-changing test opt-in and root on Linux');
+    return;
+  }
+
+  const scenario = process.env.MXC_PLATFORM_SUPPORT_TEST_SCENARIO;
+  if (scenario === undefined)
+  {
+    execFileSync('bash', [
+      fileURLToPath(new URL('../../../../../../tests/support/linux-platform-support-host.sh', import.meta.url)),
+      process.execPath, '--test', fileURLToPath(import.meta.url),
+    ], {
+      stdio: 'inherit',
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    });
+    return;
+  }
+
+  const nativeBinding = new URL('../bindings/probe.js', import.meta.resolve('@microsoft/mxc-sdk/v1'));
+  const { readPlatformSupportJson } = await import(nativeBinding.href) as
+    typeof import('../node_modules/@microsoft/mxc-sdk/dist/bindings/probe.js');
+  const { isSupported, reason, availableMethods } = JSON.parse(readPlatformSupportJson());
+  const support = getPlatformSupport();
+  assert.deepStrictEqual(support, { isSupported, reason: reason ?? '', availableMethods },
+    `The SDK must return the native Linux report for ${scenario}`);
+
+  const installedBackends: Record<string, string[]> = {
+    neither: [],
+    bubblewrap: ['bubblewrap'],
+    lxc: ['lxc'],
+    both: ['bubblewrap', 'lxc'],
+  };
+  if (scenario !== 'missing-proxy-tools')
+  {
+    assert.deepStrictEqual([...support.availableMethods].sort(), installedBackends[scenario],
+      `Unexpected installed backends for ${scenario}`);
+  }
+});

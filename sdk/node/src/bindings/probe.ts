@@ -38,6 +38,42 @@ type FreeStringFunction = (value: Pointer) => void;
 type FreeErrorFunction = (error: AbiErrorDetail) => void;
 type AvailableBackendsFunction = () => Pointer;
 
+export function readPlatformSupportJson(): string
+{
+  const native = loadProbeLibrary();
+  try
+  {
+    const platformSupport = bindProbeFunction<AvailableBackendsFunction>(native.handle, {
+      symbol: 'mxc_platform_support_json', result: 'void *', parameters: [],
+    });
+    const free = bindProbeFunction<FreeStringFunction>(native.handle, {
+      symbol: 'mxc_string_free', result: 'void', parameters: ['void *'],
+    });
+    const pointer = platformSupport();
+    if (pointer === null || pointer === undefined || pointer === 0 || pointer === 0n)
+    {
+      throw new MxcError('backend_error', 'native platform support returned a null result');
+    }
+    try
+    {
+      const json = decodeProbeString(pointer);
+      if (json === undefined)
+      {
+        throw new MxcError('backend_error', 'native platform support returned an undecodable result');
+      }
+      return json;
+    }
+    finally
+    {
+      free(pointer);
+    }
+  }
+  finally
+  {
+    native.handle.unload();
+  }
+}
+
 export interface DiscoveryNativeFacade {
   availableBackends(): Pointer;
   freeString(value: Pointer): void;
