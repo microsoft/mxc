@@ -61,14 +61,23 @@ try:
     started = subprocess.check_output(["ps", "-o", "lstart=", "-p", pid], text=True).strip()
     started = time.mktime(time.strptime(started, "%a %b %d %H:%M:%S %Y"))
     times = []
+    read = 0
+    # logd rotates .0 into .1 at about 5 MiB, so .1 is missing until then.
     for n in (1, 0):
-        with open(f"/private/var/db/diagnostics/logdata.statistics.{n}.jsonl", errors="replace") as f:
+        try:
+            f = open(f"/private/var/db/diagnostics/logdata.statistics.{n}.jsonl", errors="replace")
+        except FileNotFoundError:
+            continue
+        read += 1
+        with f:
             for line in f:
                 if '"logd quarantine"' not in line:
                     continue
                 record = json.loads(line)
                 if record.get("client") == "/kernel" and record.get("unixTime", 0) >= started:
                     times.append(record["unixTime"])
+    if not read:
+        raise FileNotFoundError("no logd statistics file found")
 except Exception as e:
     print(e, file=sys.stderr)
     sys.exit(2)

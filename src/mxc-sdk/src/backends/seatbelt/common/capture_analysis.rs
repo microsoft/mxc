@@ -52,7 +52,12 @@ pub(crate) struct SandboxLogEvent {
     pub(crate) message: String,
     /// Unified-log timestamp, e.g. `2026-01-02 03:04:05.123456-0700`.
     pub(crate) timestamp: Option<String>,
+    /// Identifies this log entry in both `log stream` and `log show` output.
+    pub(crate) entry: Option<LogEntryId>,
 }
+
+/// A log entry's `machTimestamp` and `threadID`.
+pub(crate) type LogEntryId = (u64, u64);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StreamLine {
@@ -66,6 +71,10 @@ struct NdjsonEvent {
     #[serde(rename = "eventMessage")]
     event_message: Option<String>,
     timestamp: Option<String>,
+    #[serde(rename = "machTimestamp")]
+    mach_timestamp: Option<u64>,
+    #[serde(rename = "threadID")]
+    thread_id: Option<u64>,
 }
 
 /// Classifies one `log` ndjson output line for the run tagged `tag`.
@@ -95,6 +104,7 @@ pub(crate) fn parse_stream_line(line: &str, tag: &str) -> StreamLine {
             StreamLine::Event(SandboxLogEvent {
                 message,
                 timestamp: event.timestamp,
+                entry: event.mach_timestamp.zip(event.thread_id),
             })
         }
         _ => StreamLine::Ignored,
@@ -411,6 +421,8 @@ mod tests {
         serde_json::json!({
             "eventMessage": message,
             "timestamp": "2026-01-02 03:04:05.123456-0700",
+            "machTimestamp": 10173415568522u64,
+            "threadID": 2151468,
             "processID": 0,
         })
         .to_string()
@@ -449,6 +461,7 @@ mod tests {
                 StreamLine::Event(SandboxLogEvent {
                     message,
                     timestamp: Some("2026-01-02 03:04:05.123456-0700".to_string()),
+                    entry: Some((10173415568522, 2151468)),
                 })
             );
         }
@@ -466,6 +479,7 @@ mod tests {
         SandboxLogEvent {
             message: format!("{message}\n{TAG}"),
             timestamp: Some("2026-01-02 03:04:05.123456-0700".to_string()),
+            entry: None,
         }
     }
 

@@ -493,19 +493,20 @@ adds a warning; the report and verbose file are not affected.
   marked truncated. macOS limits each report to about 1 KB. The access is
   still blocked in `block` mode and allowed in `allow` mode.
 
-- macOS occasionally drops a few reports, usually from the start of a
-  workload, without any sign of the loss. The report isn't marked truncated,
-  so a denials report isn't guaranteed to be complete.
+- A denials report isn't guaranteed to be complete. macOS can drop a few
+  reports without any sign, usually at the start of a workload. If the saved
+  log misses reports that `log stream` saw, MXC adds them, marks the report
+  truncated, and prints a warning.
 
 - MXC reads the reports with `log show` after the workload exits. This adds
   about a second to each run. A `log stream` runs alongside the workload to
-  confirm that reports are being logged. macOS sometimes takes much longer to
-  make the newest reports available, so MXC keeps retrying for up to 60
-  seconds. After
-  60 seconds, the report is marked truncated.
+  confirm that reports are being logged and to catch any that the saved log
+  misses. macOS sometimes takes much longer to make the newest reports
+  available, so MXC keeps retrying for up to 60 seconds. After 60 seconds,
+  the report is marked truncated.
 
-- Logging very large bursts of
-  denials, such as hundreds of thousands in a minute, can cause macOS to quarantine the kernel logs. When this
+- Logging very large bursts of denials, such as hundreds of thousands in a
+  minute, can cause macOS to quarantine the kernel logs. When this
   happens, MXC reads denials from the live `log stream` instead, marks the
   report truncated, and prints a warning. The live log can drop denials when
   many processes are denied at once, so the report may be incomplete. To

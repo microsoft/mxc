@@ -671,12 +671,22 @@ impl SeatbeltSandboxProcess {
                  incomplete. To restore saving, restart the Mac or run 'sudo killall logd'",
                 time_since(since)
             ));
-        } else if !collected.drained() {
-            self.capture_warnings.push(format!(
-                "Seatbelt captureDenials could not confirm that all sandbox log events were \
-                 received; the denials report {} may be incomplete",
-                output_path.display()
-            ));
+        } else {
+            if collected.missed_by_log_store > 0 {
+                self.capture_warnings.push(format!(
+                    "macOS did not save {} of this run's denials to its log store. They were \
+                     captured live and added to the denials report, which may still be \
+                     incomplete",
+                    collected.missed_by_log_store
+                ));
+            }
+            if !collected.drained() {
+                self.capture_warnings.push(format!(
+                    "Seatbelt captureDenials could not confirm that all sandbox log events were \
+                     received; the denials report {} may be incomplete",
+                    output_path.display()
+                ));
+            }
         }
         if let (true, Some(path)) = (collected.trace_truncated, trace_path) {
             self.capture_warnings.push(format!(
