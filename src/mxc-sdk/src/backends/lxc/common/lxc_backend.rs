@@ -4,6 +4,7 @@ use crate::lxc_common::lxc_runner::LxcScriptRunner;
 use crate::mxc_common::config_parser::{load_one_shot_request_from_contract, ExactOneShotContract};
 use crate::mxc_common::logger::{Logger, Mode};
 use crate::mxc_common::sandbox_process::{SandboxBackend, StdioMode};
+use std::io::Write;
 
 pub struct LxcBackend {}
 
@@ -62,17 +63,28 @@ impl BackendContainer for LxcBackend {
 
         let mut process = runner
             .spawn(&request, &mut logger, StdioMode::Pipes)
-            .map_err(|response| response.error_message)?;
+            .map_err(|response| {
+                log_cleanup_warnings(response.warnings());
+                response.error_message
+            })?;
         let mut failures = match process.wait() {
             Ok(0) => Vec::new(),
             Ok(exit_code) => vec![format!("test container exited with code {exit_code}")],
             Err(error) => vec![error.to_string()],
         };
-        failures.extend(process.warnings());
+        let warnings = process.warnings();
+        log_cleanup_warnings(&warnings);
+        failures.extend(warnings);
         if failures.is_empty() {
             Ok(())
         } else {
             Err(failures.join("; "))
         }
+    }
+}
+
+fn log_cleanup_warnings(warnings: &[String]) {
+    for warning in warnings {
+        let _ = writeln!(std::io::stderr().lock(), "Warning: {warning}");
     }
 }
