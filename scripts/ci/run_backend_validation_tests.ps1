@@ -496,7 +496,7 @@ function Invoke-IsolationSessionSuites {
     }
 
     $isoSessionArgs = @(if ($useNew) { '--experimental', '--use-new-isosession' })
-    $executor = if ($useNew) { Join-Path $binaryDirectoryPath 'telemetry-test\wxc-exec.exe' } else { $wxc }
+    $executor = if ($useNew) { Join-Path $binaryDirectoryPath 'isolation-session-new\wxc-exec.exe' } else { $wxc }
     Assert-File -Path $executor
     $probe = Get-IsolationSessionProbe -IsoSessionArgs $isoSessionArgs -WxcExePath $executor
     if ($probe.Status -eq 'unavailable') {

@@ -25,11 +25,6 @@ preserve compatibility with the older supported host.
   and MicroVM the Windows SDK bundle from `Package.WindowsSdk.TestBundle.Job.yml`,
   in the same workflow run, so what gets tested is exactly what got built.
 
-- IsolationSession also downloads `telemetry-test-executor-<target>`, a separate
-  local-only debug executor with `test-support`, `isosession-test-support`, and
-  `isosession-new`. Shipping release binaries never enable the consent/policy test
-  overrides.
-
 - The matrix is **declarative**. `scripts/ci/validation-test-matrix.json` is the
   only file you edit to change *what runs where*;
   `scripts/ci/resolve-validation-test-matrix.mjs` validates it and expands a
@@ -156,7 +151,7 @@ test jobs only ever `download-artifact`.
 |-----|--------------|
 | `dependency-feed-check` | Resolves the locked crate graph through the public `MxcDependencies` feed. Gates the builds. |
 | `windows-build` | `Build.Windows.Shared.Job.yml` — x64 + arm64 production builds and same-run Cargo snapshots. Downstream jobs restore tracked source timestamps and release outputs before invoking Cargo. |
-| `windows` | `Build.Windows.Job.yml` — restores shared builds, runs filesystem-probe tests and telemetry smoke tests, uploads `wxc-binaries-<target>` and the separate `telemetry-test-executor-<target>`. Parallel telemetry-component jobs run default-feature release consent/policy tests. The `Windows validation` aggregate requires both groups to pass. The x64 release artifact also includes SDK MicroVM tests and the complete signed NVX bundle staged by `aci_edge_sandboxes`. |
+| `windows` | `Build.Windows.Job.yml` — restores shared builds, runs filesystem-probe tests and telemetry smoke tests, uploads `wxc-binaries-<target>` and the separate `telemetry-test-executor-<target>`. Then builds and checks the release `isolation-session-new-executor-<target>` for new-implementation command suites. Parallel telemetry-component jobs run default-feature release consent/policy tests. The `Windows validation` aggregate requires both groups to pass. The x64 release artifact also includes SDK MicroVM tests and the complete signed NVX bundle staged by `aci_edge_sandboxes`. |
 | `windows-workspace-tests` | `Test.Windows.Job.yml` — requires the production build, then runs parallel x64 + arm64 unfiltered release workspace suites that build the module-lifetime fixture, with the required minimal-feature NVX module-lifetime scenario afterward. |
 | `linux` | `Build.Linux.Job.yml` — x64 + arm64 release build, unit tests including Bubblewrap seccomp, argument generation, host tool lookup, version checks, and probe subprocess cleanup, native Bubblewrap filesystem-policy and denied-path masking suites, Bubblewrap SDK streaming/PTY tests, `wxc_e2e_tests`, Bubblewrap proxy-networking, workload-capability, and user-namespace-denial CLI tests, uploads `lxc-binaries-<target>`. |
 | `macos` | `Build.MacOS.Job.yml` — arm64 release build, unit tests, Seatbelt SDK streaming/PTY tests, `wxc_e2e_tests`, uploads `mxc-binaries-aarch64-apple-darwin`. |
@@ -312,8 +307,12 @@ session left by an earlier suite cannot hold its store. CI passes
 Every scheduled `isolation-session` job runs the same suites twice:
 first with the legacy implementation, then with the new implementation.
 The legacy command suites use the production executor; the new command suites
-and their initial probe use the test-only `wxc-exec.exe` under `telemetry-test`,
-built with `isosession-new`.
+and their initial probe use the release `wxc-exec.exe` under `isolation-session-new`,
+built with the production features plus `isosession-new` and no test controls.
+A build-time `--experimental --use-new-isosession --probe` check verifies that
+the feature is present. Telemetry and explicit implementation-selection checks
+use the separate debug executor under `telemetry-test`; it prints extra warnings,
+so the command suites do not use it.
 Both passes run even if a suite fails in the first pass. Each pass
 checks the set of local accounts before and after the suites. The uploaded
 `mxc-test-temp/legacy` and `mxc-test-temp/new` directories contain separate
@@ -327,6 +326,7 @@ Node, and apartment tests use native payloads built with
 enabling shared `test-support`. The combined native test library and telemetry
 test executor also enable `test-support`. `isosession-new` separately permits
 selection of the new implementation; test support alone does not permit it.
+Production release builds do not enable the test-only consent and policy overrides.
 In those tests and the telemetry test executor, each concrete manager checks
 `MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL` (`legacy` or `new`) when it activates.
 Direct library tests set `MXC_TEST_USE_NEW_ISOSESSION=1` only in the new pass.

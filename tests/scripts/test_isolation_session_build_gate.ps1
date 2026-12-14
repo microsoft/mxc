@@ -66,15 +66,7 @@ Write-Host '[PASS] create-and-run rejects the missing build feature'
 
 $encodedProvision = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(
     ($provision | ConvertTo-Json -Depth 5 -Compress)))
-$result = Invoke-GatedCommand -Arguments @('--operation', 'provision', '--config-base64', $encodedProvision)
-$errorEnvelope = ($result.Stdout | ConvertFrom-Json).error
-if ($errorEnvelope.code -ne 'backend_error' -or
-    $errorEnvelope.operation -or $errorEnvelope.nativeCode -or
-    $errorEnvelope.remediation -notmatch '--features isosession-new') {
-    throw "Expected a backend_error refusal with rebuild guidance and no Windows call: $($result.Stdout)"
-}
-Write-Host '[PASS] provision reports the missing build feature without a Windows error'
-
+# Run the dry-run checks first so a selection bug fails before creating a real account.
 $null = Invoke-GatedCommand -Arguments @('--dry-run', '--config-base64', $encodedRun)
 Write-Host '[PASS] create-and-run dry-run rejects the missing build feature'
 
@@ -101,4 +93,13 @@ foreach ($phase in @('provision', 'start', 'exec', 'stop', 'deprovision')) {
     }
     Write-Host "[PASS] $phase dry-run rejects the missing build feature"
 }
+
+$result = Invoke-GatedCommand -Arguments @('--operation', 'provision', '--config-base64', $encodedProvision)
+$errorEnvelope = ($result.Stdout | ConvertFrom-Json).error
+if ($errorEnvelope.code -ne 'backend_error' -or
+    $errorEnvelope.operation -or $errorEnvelope.nativeCode -or
+    $errorEnvelope.remediation -notmatch '--features isosession-new') {
+    throw "Expected a backend_error refusal with rebuild guidance and no Windows call: $($result.Stdout)"
+}
+Write-Host '[PASS] provision reports the missing build feature without a Windows error'
 $global:LASTEXITCODE = 0

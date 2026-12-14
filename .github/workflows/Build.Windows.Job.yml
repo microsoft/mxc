@@ -210,6 +210,23 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # Publish the default binaries before rebuilding wxc-exec with the opt-in feature.
+      - name: Build release executor for new IsolationSession command tests
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }} -p wxc --no-default-features --features "${{ matrix.features }} isosession-new"
+          if ($LASTEXITCODE -ne 0) { throw 'Building the new IsolationSession executor failed.' }
+          & target\${{ matrix.target }}\release\wxc-exec.exe --experimental --use-new-isosession --probe | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'The new IsolationSession executor failed its build-feature probe.' }
+
+      - name: Upload new IsolationSession command executor
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: isolation-session-new-executor-${{ matrix.target }}
+          path: src/target/${{ matrix.target }}/release/wxc-exec.exe
+          if-no-files-found: error
+          retention-days: 1
+
   telemetry-component-check:
     name: Telemetry component (${{ matrix.arch }})
     strategy:

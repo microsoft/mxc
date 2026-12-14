@@ -59,8 +59,6 @@ From `src`, build an executable with this selection enabled:
 cargo build -p wxc --features isosession-new
 ```
 
-`isosession-new` enables `isolation_session` but does not enable test controls.
-It is off by default and is also available on `mxc-sdk` and `mxc_ffi`.
 Both implementations currently call IsoSession Preview APIs.
 
 `wxc-exec --probe --experimental --use-new-isosession` reports the new
