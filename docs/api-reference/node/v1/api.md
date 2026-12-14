@@ -84,8 +84,7 @@ export function getAvailableToolsPolicy(environment?: {
 
 ## `@microsoft/mxc-sdk/v1::getPlatformSupport`
 
-Get platform support information.  The returned
-[`PlatformSupport`](types.md#microsoftmxc-sdkv1platformsupport) includes diagnostics for unavailable Linux backends.
+Get platform support information.
 
 On Windows, ProcessContainer requires native PSEC support. Other supported
 backends are detected independently; the host is unsupported when none are available.

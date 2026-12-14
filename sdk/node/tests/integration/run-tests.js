@@ -2,7 +2,7 @@ import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-const files = readdirSync('dist', { recursive: true })
+const files = readdirSync('dist')
   .filter(f => f.endsWith('.test.js'))
   .map(f => join('dist', f));
 
@@ -12,5 +12,5 @@ if (!files.length) {
 }
 
 execFileSync(process.execPath, [
-  '--test', '--test-reporter', 'spec', '--test-force-exit', '--test-concurrency=1', ...files
+  '--test', '--test-reporter', 'spec', '--test-force-exit', ...files
 ], { stdio: 'inherit' });

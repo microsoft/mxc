@@ -59,8 +59,9 @@ requiring root privileges or a container runtime.
   lifetime; Rust failures are not cached, and execution validation probes again
   before launch so a changed PATH target cannot reuse an advisory result. The
   launch then runs the same `bwrap` file that validation checked. The
-  Node SDK caches the Linux `getPlatformSupport()` result only when both
-  backends are available.  Otherwise, the next call checks again.
+  Node SDK caches the complete `getPlatformSupport()` result, including
+  failures, for the module lifetime; restart the Node process after remediating
+  the host.
 - **Network-enabled private-namespace modes (v0.9+):** `slirp4netns` installed,
   plus iproute2 `ip`, util-linux `unshare` (with `--map-current-user` and
   `--keep-caps`), `nsenter`, `iptables`, `ip6tables`, `iptables-restore`, and
@@ -1137,8 +1138,8 @@ launch with a targeted error message rather than here.
 Each call re-walks the dependencies, so removing a package is reflected by the
 next call and the pre-flight answer never stands in for the runner's own check
 at launch. This applies to direct Rust and CLI invocations; the TypeScript
-`getPlatformSupport()` repeats discovery until both Linux backends are
-available, then caches that result for the lifetime of the SDK module.
+`getPlatformSupport()` memoizes its result for the lifetime of the SDK module,
+so a Node caller keeps the first answer it received.
 
 ### Caveats
 

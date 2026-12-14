@@ -573,8 +573,9 @@ export interface NetworkRuleConfig {
 
 ## `@microsoft/mxc-sdk/v1::PlatformSupport`
 
-On Linux, `reason` explains why each unavailable backend failed its check,
-even when another backend works.  It is an empty string when both checks pass.
+Platform support information. `unavailableReasons` includes individual Linux
+backend diagnostics and Windows discovery failures, even when another backend
+keeps the platform supported. Transient Windows failures are retried.
 
 ```typescript
 export interface PlatformSupport {

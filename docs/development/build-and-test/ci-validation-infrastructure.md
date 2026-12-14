@@ -219,8 +219,8 @@ System-LXC networking fixtures remain in the privileged LXC E2E jobs.
 The package fixture elevates itself to run scenarios that install and remove
 backend packages and proxy tools.  Test builds remain separate from published
 binary outputs.
-The Node and .NET Linux SDK test jobs also enable those package scenarios
-through their existing test commands.
+The .NET Linux SDK test job also enables those package scenarios through its
+existing test command.
 
 Do not enable these tests on a development host.
 
