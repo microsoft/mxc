@@ -28,9 +28,9 @@ which listed non-loopback addresses as a non-goal.
   Windows Firewall. `127.0.0.1:8080` isn't mapped. Workload egress stays denied.
 
 - **Example 2, every address:** lifecycle `provision` with
-  `windowsAddress: "0.0.0.0"` and all-allow networking. After `start`, the
+  `windowsAddress: "0.0.0.0"` and all-allow networking. While started, the
   sandbox is reachable on `127.0.0.1`, every Windows IPv4 address and the
-  Hyper-V switch address until deprovision, which releases the port.
+  Hyper-V switch address. `stop` and deprovision release the port.
 
 - **Non-goals:**
   - Filtering by client address. The address picks the network the port is
@@ -82,7 +82,8 @@ overlap when they have the same `windowsPort` and either the same address or
 one is `0.0.0.0` and the other is IPv4 (omitted counts as `127.0.0.1`;
 addresses are compared after normalization). Overlapping mappings are
 rejected. Mappings on different addresses may share a `windowsPort`, and
-several mappings may share a `containerPort`.
+several mappings may share a `containerPort`. Across sandboxes, see
+[shadowing](#design-and-security).
 
 ### Network modes
 
@@ -100,9 +101,9 @@ The two warnings that `ingress.default: "allow"` has no effect are removed.
 
 - Requests without `windowsAddress`, including all published contracts.
 - `hostLoopback`, egress rules and `runtimeConfig.networkProxy`.
-- Lifecycle policy identity for loopback IPv4 mappings. Identity hashes the
-  normalized address and omits `127.0.0.1`, so omitted, `127.0.0.1` and
-  `::ffff:127.0.0.1` match.
+- Policy identity of requests without an address, for create-and-run and
+  lifecycle. Both hash the normalized address and omit `127.0.0.1`, so
+  omitted, `127.0.0.1` and `::ffff:127.0.0.1` match.
 
 ## Execution and container lifecycle support
 
@@ -114,9 +115,9 @@ process in it.
 | Run-to-completion, buffered output | Yes |
 | Live stdio streaming | Yes |
 | Interactive PTY | Not applicable; WSLC doesn't support PTY |
-| Lifecycle `provision` | Yes, through `wslc.provision.portMappings`. Proxied sandboxes bind here. |
-| Lifecycle `start` | Bridged sandboxes bind here. |
-| Lifecycle `exec`, `stop`, `deprovision` | Unchanged; the listener stays until deprovision |
+| Lifecycle `provision` | Yes, through `wslc.provision.portMappings`. Proxied sandboxes bind here and hold the port until deprovision. |
+| Lifecycle `start`, `stop` | Bridged sandboxes bind at `start` and release at `stop`; another process can take the port while stopped. |
+| Lifecycle `exec`, `deprovision` | Unchanged |
 
 The daemon protocol version is bumped so an older daemon can't drop the
 address and silently listen on `127.0.0.1`.
@@ -179,6 +180,12 @@ flowchart LR
   egress: `egress.default: "allow"`, a rule covering the address, or a proxy.
   An egress `deny` entry for the host address blocks it in proxied mode.
 
+- **Shadowing:** after one container maps `0.0.0.0:P`, another can still map
+  a specific LAN address on `P` and receives that address's connections.
+  The reverse order, or `127.0.0.1` after `0.0.0.0`, fails with
+  `WSAEADDRINUSE`. This is WSLC's socket behavior; MXC doesn't track ports
+  across sandboxes. Use a specific address when this matters.
+
 - **Client address:** the workload sees the WSLC relay or the controller as
   the source, never the LAN client. A workload that must tell addresses apart
   needs a separate `containerPort` for each.
@@ -190,7 +197,7 @@ flowchart LR
 ## Resource ownership and failure recovery
 
 No new resources. WSLC owns the Windows listener and releases it when the
-container is deleted, as for loopback mappings today.
+container stops, as for loopback mappings today.
 
 - **Bind failure:** create-and-run and proxied `provision` fail and use their
   existing cleanup. Nothing is left; the next run is unaffected. A bridged
@@ -218,16 +225,18 @@ need it are written at test time with that address.
 | Proxied, `ingress.default: allow`, egress deny, mapping on host IPv4 | Reached on the host address; not on `127.0.0.1`; workload egress denied | Extend Network Tests |
 | `BRIDGED`, mapping on `0.0.0.0` | Reached on `127.0.0.1` and the host address | Extend Network Tests |
 | One `windowsPort` and `containerPort` on `127.0.0.1` and the host address, bridged and proxied | Payload received through both | Extend Network Tests |
-| `::1`, bridged and proxied | Payload received | Extend Network Tests |
+| `::1`, and `0.0.0.0` with `::1` on one port, bridged and proxied | Payload received through each address | Extend Network Tests |
 | Host address, `0.0.0.0` or `::ffff:` host address with `ingress.default: deny` or omitted | `policy_validation` error; no container created | New rejection configs; `provision` rejection in `run_wslc_state_aware_tests.ps1` |
 | `127.0.0.2`, `224.0.0.1`, `255.255.255.255`, `::`, `2001:db8::1`, hostname | Rejected before creation | Rejection configs and parser/validator unit tests |
 | Overlap: `0.0.0.0` and omitted address on one port; same address twice, including an `::ffff:` spelling | Rejected; same port on two non-wildcard addresses, or `0.0.0.0` and `::1`, accepted | Validator unit tests; update the existing duplicate rejection config |
 | Valid address on no interface (`192.0.2.1`), proxied | WSLC error naming the mapping; no controller, workload or networks remain; next run succeeds | Extend Network Tests |
 | Same, bridged lifecycle | `start` fails naming the mapping; deprovision succeeds | Extend `run_wslc_state_aware_tests.ps1` |
 | Lifecycle provision on host IPv4, exec a server, deprovision, re-provision the same address and port | Reached during the sandbox; the port is reusable afterward | Extend `run_wslc_state_aware_tests.ps1` |
+| Bridged lifecycle on host IPv4: `start`, `stop`, `start` | Payload received after each `start`; port free while stopped | Extend `run_wslc_state_aware_tests.ps1` |
+| Second sandbox on the same port: wildcard then loopback, wildcard then LAN, and each reversed | Matches the measured [shadowing](#design-and-security) results | Extend the lifecycle CQ collision scenario |
 | Sandbox A maps `0.0.0.0`; proxied sandbox B with `egress.default: allow`, then with a deny entry for the host address | B reaches A's port through the host address; with the deny entry, refused | Extend Network Tests |
 | Configs valid today | Unchanged results; no ingress warning | Existing tests |
-| Policy identity: omitted, `127.0.0.1`, `::ffff:127.0.0.1` | Same as today's identity | Unit test |
+| Policy identity, create-and-run and lifecycle | Omitted, `127.0.0.1` and `::ffff:127.0.0.1` hash as today; loopback, LAN and `0.0.0.0` hash differently | Unit tests |
 
 - **Measured on WSL 3.0.5 (ARM64)** with the `wslc` CLI and MXC on `main`:
   - IPv4 LAN, Hyper-V switch and `0.0.0.0` mappings were reached.
@@ -240,9 +249,14 @@ need it are written at test time with that address.
     session's `0.0.0.0` mapping through the Hyper-V switch address; a deny
     entry for that address returned 403.
 
-- **Not yet measured:** whether a bridged lifecycle bind failure surfaces at
-  `start` or `provision`. This design assumes `start`, as for loopback
-  conflicts today; the bridged failed-start test confirms it.
+- **Measured on WSL 3.1.0 (ARM64)** with the `wslc` CLI:
+  - `0.0.0.0` with `::1` on one port delivered payloads on `127.0.0.1`, the
+    LAN address and `::1`.
+  - A bridged container bound its mapping at `start` and released it at
+    `stop`; another container took the port while it was stopped. The
+    lifecycle CQ collision test already shows bridged bind failures at `start`.
+  - Cross-container wildcard results are under
+    [shadowing](#design-and-security).
 
 - **Not testable in CI:** connections from another machine, Windows Firewall
   prompts and rules, and an address disappearing after creation.
