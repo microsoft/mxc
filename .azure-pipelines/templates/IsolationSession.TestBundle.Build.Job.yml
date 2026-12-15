@@ -3,7 +3,7 @@
 #
 # Parameterized "package isolation_session test bundle" job used by
 # 1ES.IsolationSession.TestBundle.yml. Builds wxc-exec with
-# --features isolation_session from the source repo and
+# --features isolation_session,isosession-new from the source repo and
 # publishes the bundle under the given pipeline artifact name. Artifacts
 # produced by this job are intended for OS vpack consumption so that wxc-exec
 # can be invoked from the IsoEnvBroker (IsolationSession) APIs on Windows 11 targets
@@ -24,10 +24,6 @@ parameters:
 # Short id ('main'/'feature') for a unique job name
 - name: packageName
   type: string
-
-- name: enableNewIsoSession
-  type: boolean
-  default: false
 
 - name: ESRPInfo
   type: object
@@ -52,10 +48,7 @@ jobs:
     npmrcPath: '$(Agent.TempDirectory)/mxc.npmrc'
     NPM_CONFIG_USERCONFIG: '$(npmrcPath)'
     sourceRepositoryRef: $[ resources.repositories.${{ parameters.checkoutRepo }}.ref ]
-    ${{ if eq(parameters.enableNewIsoSession, true) }}:
-      isolationSessionFeatures: isolation_session,isosession-new
-    ${{ else }}:
-      isolationSessionFeatures: isolation_session
+    isolationSessionFeatures: isolation_session,isosession-new
 
   templateContext:
     rust:
@@ -332,7 +325,7 @@ jobs:
           Write-Host "  -> test_scripts/$s"
       }
 
-      # Optional until every bundled branch carries it (the feature bundle builds an older branch).
+      # Optional until every bundled branch carries it.
       $optionalScripts = @('run_isolation_session_network_test.ps1')
       foreach ($s in $optionalScripts) {
           $src = "$(Build.SourcesDirectory)/tests/scripts/$s"
@@ -467,6 +460,13 @@ jobs:
             "Parameters": {}
           }
         ]
+
+  - powershell: |
+      & "$(outputDirectory)/bin/x64/wxc-exec.exe" --experimental --use-new-isosession --probe | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+          throw 'The packaged executor failed its new IsolationSession build-feature probe.'
+      }
+    displayName: 'Validate packaged new IsolationSession support'
 
   # Load the packaged entry point with the packaged runtime and verify that
   # its tests are discoverable. The tests themselves require an
