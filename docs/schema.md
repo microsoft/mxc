@@ -89,6 +89,45 @@ functions take NUL-terminated UTF-8 JSON strings. The schemas specify fields
 and values; backend validation checks whether the requested policy can run.
 For full lifecycle examples, see [container lifecycle JSON requests](#container-lifecycle-json-requests).
 
+### Service enumeration (development contract only)
+
+Version `1.1.0-alpha` supports native Windows ProcessContainer service enumeration:
+
+```json
+{
+    "version": "1.1.0-alpha",
+    "containment": "processcontainer",
+    "process": { "commandLine": "sc.exe query type= service state= all" },
+    "processContainer": {
+        "services": { "enumerateVisible": true }
+    }
+}
+```
+
+Only explicit `enumerateVisible: true` grants enumeration of visible services,
+not creation, configuration, or control. MXC uses PSEC 1.3, not a caller-visible
+capability name. Omission, `{}`, and `false` add no permission and do not revoke
+independent grants.
+
+Any present `services` section requires native Windows ProcessContainer and
+PSEC 1.3; unsupported hosts and other backends reject it before creation.
+Omission preserves existing behavior and version requirements. Published
+contracts and typed V1 inputs neither expose the setting nor gain an implicit
+grant; V1.Dev JSON APIs accept it in development-contract requests.
+
+Policy preparation preserves services policy and checks candidate compatibility
+when observations are nonempty. Empty observations return valid, authorized
+JSON unchanged, even on unsupported hosts; this does not approve execution.
+Request-aware `wxc-exec --probe <config>` uses creation's PSEC 1.3 gate for
+present services sections. Host-only probes do not check this policy, and
+omitted services retain existing probe behavior. Probing does not approve OS
+creation; launch rechecks the selected PSEC version.
+
+Direct native in-process PTY is unsupported. Node V1.Dev `spawnWithPtyJson`
+enforces the policy through `wxc-exec` under ConPTY. Its Promise resolves at
+executor startup; later refusal produces terminal output and a nonzero exit,
+not a rejected startup Promise.
+
 ### Directional networking (supported contracts)
 
 Supported contracts from `0.9.0-alpha` use explicit egress and ingress policy

@@ -3,9 +3,9 @@
 > **Audience:** MXC developers
 
 This directory contains convenience scripts for running MXC end-to-end tests
-locally and in CI. The primary Rust executor E2E path is
-`cargo test -p wxc_e2e_tests`, which invokes the MXC binaries directly instead
-of shelling through these scripts.
+locally and in CI. The Rust executor E2E tests run through
+`cargo test -p mxc-sdk --tests`, alongside the package's other tests.
+They invoke the MXC binaries directly instead of shelling through these scripts.
 
 Arguments and build-profile defaults vary by suite. Use the script's help or
 header comment for its supported parameters.
@@ -42,6 +42,7 @@ Linux / macOS (`.sh`):
 | `run_base_container_network_tests.ps1` | Native ProcessContainer egress defaults, host-loopback policy, and IPv4/IPv6 proxy endpoint isolation | Native PSEC support for host loopback and identity-less loopback proxy; IPv6 loopback; Windows PowerShell 5.1; `curl.exe`; outbound access to the egress fixture |
 | `run_processcontainer_network_loopback_test.ps1` | Focused default-deny, explicit-deny, and explicit-allow host-loopback checks under both ingress defaults | Native PSEC; `curl.exe`; host loopback; no internet fixture |
 | `run_processcontainer_filesystem_enumerate_test.ps1` | Focused request-probe agreement, enumeration-only enforcement, unsupported-host refusal, and unchanged fixture ACLs | Native PSEC; Windows PowerShell 5.1; no UI probe or internet fixture |
+| `run_processcontainer_filesystem_matrix_test.ps1` | Filesystem grant combinations: single-file, nested, duplicate, denied, and enumerate grants; path forms including paths longer than `MAX_PATH`; absent targets; junctions and symbolic links; moves and deletes; volume roots; and a read-only working directory. Leaves its fixture in `TEMP` | Native PSEC; Windows PowerShell 5.1; symbolic-link creation (elevated or Developer Mode) with `-RequireSymlink`, and PSEC denied-path and enumeration-only support with `-RequireDeniedPaths` and `-RequireEnumeratePaths`; CI passes all three |
 | `run_processcontainer_policy_tests.ps1` | Native filesystem policy, CLI contract boundaries, final-path regression #694, functional UI policy matrix, atom isolation, and host-controlled privilege removal | Native PSEC; Windows PowerShell 5.1; `wxc-ui-probe.exe`; no PLM |
 | `run_processcontainer_contract_tests.ps1` | Focused minimum/stable/development contract launches, capabilities and registry access, lifecycle/telemetry options, malformed network policies, embedded NUL `containerId` rejection, capture-output path rejection before execution, and unsupported versions | Native PSEC; Windows PowerShell 5.1 |
 | `run_processcontainer_workload_tests.ps1` | **Manual only, not wired into CI:** 19 native runtime scenarios covering PowerShell 7, Git, Node, Python, file I/O, child processes, and runtime directory changes | Native PSEC; missing optional interpreters are reported as skips |
@@ -58,7 +59,7 @@ Linux / macOS (`.sh`):
 | `run_wslc_all_tests.ps1` | All WSLC create-and-run and container-lifecycle E2E tests; delegates the lifecycle half to `run_wslc_state_aware_tests.ps1` | WSL2, WSLC SDK, staged daemon, and registry access for the image preflight, which warms the create-and-run store and daemon store slots 0 through 2 (`-SkipSetup` needs all stores already warm, because the lifecycle fixtures deny egress) |
 | `run_wslc_state_aware_tests.ps1` | WSLC container and session lifecycle E2E suite, including shared sandboxes, identical-session independence, guest CPU/memory sizing, cold-store refusal, warm reuse, exec concurrency and idle teardown; GPU enforcement is not verified | WSL2, WSLC SDK, `wxc-wslc-daemon.exe` staged beside `wxc-exec.exe`, and `alpine:latest` / `python:3.12-alpine` cached in daemon store slots 0 through 2 (warm them with `scripts\setup-wslc.ps1 -DaemonSlots 3`); the fresh cold-store regression requires registry access even with `-SkipSetup` |
 | `run_telemetry_consent_smoke_test.ps1` | Consent maintenance, presentation, policy, and exit-code smoke tests | Debug `wxc-exec.exe` built with `test-support` |
-| `run_telemetry_etw_smoke_test.ps1` | Isolated consent flow plus public-provider ETW capture; `-IsolationSessionLifecycle` checks three real cross-process lifecycles, one per supported contract, and fresh session attribution after cleanup | Local-only debug `wxc-exec.exe` built with `test-support` (also `isosession-test-support` for lifecycle implementation checks); ETW tooling; Administrator. Missing privileges skip the basic smoke test but fail lifecycle and keyword modes |
+| `run_telemetry_etw_smoke_test.ps1` | Isolated consent flow plus public-provider ETW capture; `-IsolationSessionLifecycle` checks three real cross-process lifecycles, one per supported contract, and fresh session attribution after cleanup | Local-only debug `wxc-exec.exe` built with `test-support` (also `isosession-test-support` for lifecycle implementation checks and `isosession-new` for `-UseNewIsoSession`); ETW tooling; Administrator. Missing privileges skip the basic smoke test but fail lifecycle and keyword modes |
 | `test_telemetry_etw_assertions.ps1` | Offline ETW trace rejection controls, release consent fixture defaults, and real CLI dry-run validation of the lifecycle scenario's requests; no container, consent or registry mutations | PowerShell 7; `-WxcExePath` pointing to a debug executor with `isolation_session` |
 | `run_telemetry_consent_release_test.ps1` | Consent path in a **release** executor, where the debug store/policy overrides are compiled out. Mutates the real consent store and HKLM policy, so it requires `-AcceptRealMachineMutation` and an ephemeral machine | Release `wxc-exec.exe`; Administrator for the HKLM policy section, otherwise that section skips unless `-RequirePolicyCeiling` is passed |
 | `run_on_repeat.ps1` | Stress test (loops core tests) | `wxc-exec.exe` |
@@ -70,12 +71,13 @@ pair a successful proxied request with denied direct requests to other
 loopback endpoints; launch failures do not count as network denials.
 
 The aggregate network and policy suites call the focused loopback and
-enumeration runners, respectively. They can also be run independently from
-the repository root:
+enumeration runners, respectively. They and the filesystem matrix runner can
+also be run independently from the repository root:
 
 ```powershell
 .\tests\scripts\run_processcontainer_network_loopback_test.ps1 -BinDir .\src\target\debug
 .\tests\scripts\run_processcontainer_filesystem_enumerate_test.ps1 -BinDir .\src\target\debug
+.\tests\scripts\run_processcontainer_filesystem_matrix_test.ps1 -BinDir .\src\target\debug
 ```
 
 The enumeration runner probes and executes the same request. Supported hosts
@@ -84,10 +86,11 @@ ungranted-directory enumeration. Unsupported hosts must reject the request
 before execution with the enumeration-specific reason. Both paths leave the
 owned fixtures' security descriptors unchanged.
 
-Both native ProcessContainer suites run contained workloads through
+The native ProcessContainer policy, network, and filesystem matrix suites run
+contained workloads through
 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` with
 `-NoProfile -NonInteractive -ExecutionPolicy Bypass` and the shared
-`lib/processcontainer_policy_probe.ps1`. Neither suite requires Python or Node.
+`lib/processcontainer_policy_probe.ps1`. None of them requires Python or Node.
 The timeout child is a uniquely named copy of Windows PowerShell. Native
 Win32k-disabled and global-atom probes use `wxc-ui-probe`; no in-container C#
 compilation is needed. Clipboard tests skip non-text formats before changing
@@ -179,7 +182,8 @@ because that suite is not wired. Neither dispatcher accepts `hyperlight`.
 Pass the backend id exactly as it appears in the catalog — there is no separate
 handler name. The `process` case requires `wxc-exec --probe` to report an
 enabled native PSEC contract, then runs a filesystem smoke test and
-`run_base_container_network_tests.ps1` plus `run_processcontainer_policy_tests.ps1`.
+`run_base_container_network_tests.ps1`, `run_processcontainer_policy_tests.ps1`,
+and finally `run_processcontainer_filesystem_matrix_test.ps1 -RequireSymlink -RequireDeniedPaths -RequireEnumeratePaths`.
 The filesystem smoke checks a real write/read and its expected stdout marker.
 Network coverage includes explicit egress allow-list and deny precedence.
 Denied-path, enumerate-only, and Learning Mode cases verify enforcement when

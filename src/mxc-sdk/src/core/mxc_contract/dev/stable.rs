@@ -318,6 +318,19 @@ pub struct ProcessContainer {
     /// Optional ProcessContainer-specific network settings.
     #[serde(default)]
     pub network: OptionalField<ProcessContainerNetwork>,
+    /// Optional service enumeration policy for native Windows ProcessContainer.
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
+    pub services: OptionalField<ProcessContainerServices>,
+}
+
+/// Native Windows ProcessContainer service enumeration policy.
+#[derive(Debug, serde::Deserialize)]
+#[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessContainerServices {
+    /// Allow enumeration of services visible to the sandbox. Only explicit true adds permission; omitted and false do not.
+    #[serde(default)]
+    pub enumerate_visible: OptionalField<bool>,
 }
 
 /// ProcessContainer-specific filesystem policy.

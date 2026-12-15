@@ -116,7 +116,7 @@ if (Test-Path -LiteralPath $OutputDirectory) {
 }
 $OutputDirectory = New-Directory $OutputDirectory
 
-$sdkPackage = @('-p', 'mxc-sdk', '--features', 'isosession-test-support')
+$sdkPackage = @('-p', 'mxc-sdk', '--features', 'isosession-test-support,isosession-new')
 if (-not $WxcExecPath) {
     $WxcExecPath = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'wxc', '--features', 'isolation_session')) 'wxc-exec'
 }
@@ -124,6 +124,7 @@ $testArtifacts = Invoke-CargoBuild (@('test') + $sdkPackage + @(
     '--test', 'isolation_session', '--test', 'sdk_helpers',
     '--test', 'streaming_processcontainer', '--no-run'))
 $probeArtifacts = Invoke-CargoBuild (@('build') + $sdkPackage + @('--example', 'sta_probe'))
+$servicesProbe = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'wxc_ui_probe')) 'wxc-ui-probe'
 $nativeFeatures = 'isolation_session,wslc'
 if ($Architecture -eq 'x64') { $nativeFeatures += ',mxc-sdk/microvm' }
 $nativeLibrary = Invoke-CargoBuild @('build', '-p', 'mxc_ffi', '--features', $nativeFeatures) |
@@ -135,7 +136,7 @@ if (-not $nativeLibrary) {
     throw 'cargo reported no mxc_ffi.dll.'
 }
 $testNativeLibrary = Invoke-CargoDebugBuild @(
-    'build', '-p', 'mxc_ffi', '--features', "$nativeFeatures,test-support,isosession-test-support") |
+    'build', '-p', 'mxc_ffi', '--features', "$nativeFeatures,test-support,isosession-test-support,isosession-new") |
     Where-Object { $_.target.name -eq 'mxc_ffi' } |
     ForEach-Object { $_.filenames } |
     Where-Object { [IO.Path]::GetExtension($_) -eq '.dll' } |
@@ -155,7 +156,7 @@ $wslcGateway = Join-Path (Split-Path -Parent $nativeLibrary) 'mxc-wslc-gateway.t
 $sdkBin = New-Directory (Join-Path $nodeSdkRoot "bin\$Architecture")
 $retiredPlm = Join-Path $sdkBin 'plm.exe'
 if (Test-Path -LiteralPath $retiredPlm) { Remove-Item -LiteralPath $retiredPlm }
-Copy-Item -LiteralPath $WxcExecPath, $nativeLibrary, $wslcDaemon, $wslcSdk, $wslcGateway -Destination $sdkBin -Force
+Copy-Item -LiteralPath $WxcExecPath, $servicesProbe, $nativeLibrary, $wslcDaemon, $wslcSdk, $wslcGateway -Destination $sdkBin -Force
 foreach ($project in $nodeSdkRoot, $integrationRoot) {
     Push-Location $project
     try {
@@ -197,7 +198,7 @@ foreach ($source in $testNativeLibrary, $testWslcDaemon) {
     }
 }
 
-Copy-Item -LiteralPath $WxcExecPath -Destination (New-Directory (Join-Path $OutputDirectory "bin\$Architecture"))
+Copy-Item -LiteralPath $WxcExecPath, $servicesProbe -Destination (New-Directory (Join-Path $OutputDirectory "bin\$Architecture"))
 
 $inproc = New-Directory (Join-Path $OutputDirectory 'inproc')
 $finalPathProbe = Join-Path $inproc 'mxc-final-path-probe.exe'
@@ -277,7 +278,7 @@ $manifest = [ordered]@{
     build_id       = $BuildId
     pipeline       = $Pipeline
     triplet        = $triple
-    features       = @('isolation_session', 'isosession-test-support', 'test-support', 'wslc', 'dotnetsdk', 'node-sdk-integration')
+    features       = @('isolation_session', 'isosession-test-support', 'isosession-new', 'test-support', 'wslc', 'dotnetsdk', 'node-sdk-integration')
 }
 if ($Architecture -eq 'x64') { $manifest['features'] += 'microvm' }
 if ($Package) {
@@ -288,6 +289,7 @@ $manifest | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $Outpu
 $required = @(
     'manifest.json',
     "bin\$Architecture\wxc-exec.exe",
+    "bin\$Architecture\wxc-ui-probe.exe",
     'inproc\mxc-sdk-isolation-session-tests.exe',
     'inproc\mxc-sdk-helpers-tests.exe',
     'inproc\mxc-sdk-process-container-streaming-tests.exe',
@@ -313,6 +315,7 @@ $required = @(
     'sdk-integration\dist\nvx-json.test.js',
     'sdk-integration\dist\packaged-runtime-test.js',
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\mxc_ffi.dll",
+    "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\wxc-ui-probe.exe",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\wxc-wslc-daemon.exe",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\wslcsdk.dll",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\mxc-wslc-gateway.tar",
@@ -462,7 +465,7 @@ try {
     Assert-Discovery 'Node ProcessContainer suite' '(?m)^[^A-Za-z0-9]*tests\s+[1-9][0-9]*\r?$' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/windows-process-container.test.js
     }
-    Assert-Discovery 'Node exact-JSON creation suite' '(?s)(?=.*V1.Dev spawnWithPtyJson supports an interactive terminal)(?=.*V1.Dev installs both npm packages and discovers NVX without overrides)' {
+    Assert-Discovery 'Node exact-JSON creation suite' '(?s)(?=.*V1.Dev spawnWithPtyJson supports an interactive terminal)(?=.*V1.Dev ProcessContainer services preserve executor-backed PTY enforcement and refusal)(?=.*V1.Dev installs both npm packages and discovers NVX without overrides)' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/dev.test.js
     }
     Assert-Discovery 'Node prepared exact-JSON creation test' 'V1.Dev prepares filesystem ceilings for caller-accepted strict creation' {

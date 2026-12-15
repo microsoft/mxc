@@ -1446,3 +1446,462 @@ fn a_backgrounded_descendant_does_not_hold_the_exec_open() {
     );
     let _ = outcome;
 }
+
+/// How long a PTY test waits for something that should already have happened,
+/// so a regression fails the test instead of hanging it.
+const PTY_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `/d` skips the host's AutoRun commands, and a fixed prompt keeps the
+/// working directory, which could name the agent account, out of the output.
+const PTY_SHELL: &str = "cmd.exe /d /k prompt $G";
+
+/// Prints the console's size as `MXC_<rows>x<columns>`.
+const CONSOLE_SIZE: &str = "powershell -NoProfile -Command \"Write-Host ('{0}_{1}x{2}' -f \
+    $env:MXC_MARK, [Console]::WindowHeight, [Console]::WindowWidth)\"";
+
+/// What the PTY has printed so far, and why its output stopped, once it has.
+#[derive(Default)]
+struct Received {
+    bytes: Vec<u8>,
+    end: Option<String>,
+}
+
+/// PTY output, collected on its own thread so a test can wait for it with a
+/// bound.
+struct PtyOutput(std::sync::Arc<(std::sync::Mutex<Received>, std::sync::Condvar)>);
+
+impl PtyOutput {
+    fn collect(terminal: &mxc_sdk::v1::MxcPtyProcess) -> Self {
+        use std::io::Read;
+
+        let mut reader = terminal.try_clone_reader().expect("clone the PTY output");
+        let output = Self(Default::default());
+        let shared = std::sync::Arc::clone(&output.0);
+        std::thread::spawn(move || {
+            let (received, arrived) = &*shared;
+            let mut chunk = [0; 4096];
+            loop {
+                let read = reader.read(&mut chunk);
+                let Ok(mut received) = received.lock() else {
+                    break;
+                };
+                match read {
+                    Ok(read @ 1..) => received.bytes.extend_from_slice(&chunk[..read]),
+                    Ok(_) => received.end = Some("the PTY output ended".into()),
+                    Err(error) => {
+                        received.end = Some(format!("reading the PTY output failed: {error}"));
+                    }
+                }
+                arrived.notify_all();
+                if received.end.is_some() {
+                    break;
+                }
+            }
+        });
+        output
+    }
+
+    fn received(&self) -> String {
+        String::from_utf8_lossy(&self.0 .0.lock().unwrap().bytes).into_owned()
+    }
+
+    /// Waits until `find` matches the output received so far, and returns its
+    /// result.
+    fn wait_for<T>(&self, what: &str, mut find: impl FnMut(&str) -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + PTY_BOUND;
+        let (received, arrived) = &*self.0;
+        let mut received = received.lock().unwrap();
+        loop {
+            let text = String::from_utf8_lossy(&received.bytes).into_owned();
+            if let Some(found) = find(&text) {
+                return found;
+            }
+            if let Some(end) = &received.end {
+                panic!("{what} did not arrive before {end}; PTY output: {text:?}");
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !left.is_zero(),
+                "{what} did not arrive within {PTY_BOUND:?}; PTY output: {text:?}"
+            );
+            received = arrived.wait_timeout(received, left).unwrap().0;
+        }
+    }
+}
+
+/// An interactive `cmd.exe` behind a PTY, driven one command line at a time.
+///
+/// Every marker is typed as `%MXC_MARK%_...`, so the shell's output contains it
+/// and the console's echo of the typed line does not.
+struct PtyShell {
+    terminal: std::sync::Arc<mxc_sdk::v1::MxcPtyProcess>,
+    input: Box<dyn std::io::Write + Send>,
+    output: PtyOutput,
+    runs: u32,
+}
+
+impl PtyShell {
+    fn new(terminal: mxc_sdk::v1::MxcPtyProcess) -> Self {
+        let output = PtyOutput::collect(&terminal);
+        let input = terminal.take_writer().expect("take the PTY input");
+        let mut shell = Self {
+            terminal: std::sync::Arc::new(terminal),
+            input,
+            output,
+            runs: 0,
+        };
+        shell.type_text("set MXC_MARK=MXC\r");
+        shell
+    }
+
+    fn type_text(&mut self, text: &str) {
+        use std::io::Write;
+
+        self.input
+            .write_all(text.as_bytes())
+            .expect("write the PTY input");
+        self.input.flush().expect("flush the PTY input");
+    }
+
+    /// Runs `command` and returns what it printed, without escape sequences.
+    fn run(&mut self, command: &str) -> String {
+        self.runs += 1;
+        let run = self.runs;
+        self.type_text(&format!(
+            "echo %MXC_MARK%_{run}_BEGIN& {command} & echo %MXC_MARK%_{run}_END\r"
+        ));
+        let (begin, end) = (format!("MXC_{run}_BEGIN"), format!("MXC_{run}_END"));
+        self.output.wait_for(&end, |output| {
+            let text = strip_escapes(output);
+            let (_, rest) = text.split_once(&begin)?;
+            rest.split_once(&end)
+                .map(|(printed, _)| printed.to_string())
+        })
+    }
+
+    /// Ends the shell with `code`, keeping its input open until it exits:
+    /// closing PTY input can end the console.
+    fn exit(mut self, code: i32) -> mxc_sdk::v1::WaitResult {
+        self.type_text(&format!("exit /b {code}\r"));
+        let Self {
+            terminal, input, ..
+        } = self;
+        let result = wait_bounded(&terminal);
+        drop(input);
+        result
+    }
+}
+
+/// `output` without its ANSI escape sequences.
+fn strip_escapes(output: &str) -> String {
+    let mut text = String::with_capacity(output.len());
+    let mut chars = output.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            // A control sequence ends at its final byte.
+            Some('[') => {
+                let _ = chars.by_ref().find(|c| ('@'..='~').contains(c));
+            }
+            // An operating system command ends at BEL or at ESC \.
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// Runs `operation` on another thread and returns its result, or `None` if it
+/// does not return within the bound. If `operation` panics, so does this.
+fn within_bound<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = sender.send(operation());
+    });
+    match receiver.recv_timeout(PTY_BOUND) {
+        Ok(result) => Some(result),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+        // Only a panic in `operation` drops the sender unsent.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(worker.join().expect_err("the operation sent no result"))
+        }
+    }
+}
+
+/// Waits for `terminal` with a bound, and tries to kill it if the wait does not
+/// return.
+fn wait_bounded(terminal: &std::sync::Arc<mxc_sdk::v1::MxcPtyProcess>) -> mxc_sdk::v1::WaitResult {
+    let waited = std::sync::Arc::clone(terminal);
+    let Some(result) = within_bound(move || waited.wait()) else {
+        let killed = std::sync::Arc::clone(terminal);
+        std::thread::spawn(move || killed.kill());
+        panic!("waiting for the PTY process did not return within {PTY_BOUND:?}");
+    };
+    result.expect("wait for the PTY process")
+}
+
+/// The foreground colour in force where `text` first appears in `output`, as
+/// an indexed colour. `None` is the default colour, or `text` is missing.
+fn foreground_at(output: &str, text: &str) -> Option<u16> {
+    let (before, _) = output.split_once(text)?;
+    let mut foreground = None;
+    for sequence in before.split("\x1b[").skip(1) {
+        let Some(end) = sequence.find(|c: char| ('@'..='~').contains(&c)) else {
+            continue;
+        };
+        if !sequence[end..].starts_with('m') {
+            continue;
+        }
+        // An empty parameter is 0, which resets every attribute.
+        let mut codes = sequence[..end]
+            .split(';')
+            .map(|code| code.parse::<u16>().unwrap_or(0));
+        while let Some(code) = codes.next() {
+            match code {
+                0 | 39 => foreground = None,
+                30..=37 => foreground = Some(code - 30),
+                90..=97 => foreground = Some(code - 90 + 8),
+                // An extended colour is 5;<index>, or 2;<red>;<green>;<blue>,
+                // which has no index.
+                38 | 48 => {
+                    let colour = match codes.next() {
+                        Some(5) => codes.next(),
+                        Some(2) => codes.nth(2).map(|_| u16::MAX),
+                        _ => None,
+                    };
+                    if code == 38 {
+                        foreground = colour;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    foreground
+}
+
+/// Typed input reaches the shell: a variable it sets shows in later output.
+fn assert_typed_input_arrives(shell: &mut PtyShell) {
+    shell.type_text("set MXC_TYPED=reached\r");
+    let printed = shell.run("echo %MXC_MARK%_%MXC_TYPED%");
+    assert!(
+        printed.contains("MXC_reached"),
+        "typed input did not reach the shell: {printed:?}"
+    );
+}
+
+/// A PTY process past its deadline reports a timeout, and keeps reporting it.
+/// Returns when the timeout was first observed.
+fn assert_reports_a_timeout(
+    terminal: &std::sync::Arc<mxc_sdk::v1::MxcPtyProcess>,
+) -> std::time::Instant {
+    let deadline = std::time::Instant::now() + PTY_BOUND;
+    let (ended, observed) = loop {
+        match terminal.try_wait() {
+            Ok(None) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the PTY process reported neither an exit nor a timeout within {PTY_BOUND:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            ended => break (ended, std::time::Instant::now()),
+        }
+    };
+    fn is_timeout(result: &std::io::Result<Option<i32>>) -> bool {
+        matches!(result, Err(error) if error.kind() == std::io::ErrorKind::TimedOut)
+    }
+    assert!(
+        is_timeout(&ended),
+        "the PTY process did not report a timeout: {ended:?}"
+    );
+    let again = terminal.try_wait();
+    assert!(
+        is_timeout(&again),
+        "the timeout must stay reported: {again:?}"
+    );
+    assert_eq!(wait_bounded(terminal), mxc_sdk::v1::WaitResult::TimedOut);
+    observed
+}
+
+/// A terminal in an existing container passes typed input, sizes, output,
+/// Ctrl+C, non-ASCII text, colour and the exit code.
+#[test]
+#[serial_test::serial(isolation_session)]
+fn typed_pty_in_an_existing_container_behaves_as_a_terminal() {
+    use mxc_sdk::v1::{
+        container, ContainerId, ExecutionRequest, MxcPtySize, SpawnInContainerWithPtyOptions,
+        WaitResult,
+    };
+
+    skip_unless_supported!();
+    let started = provision_and_start();
+    let container_id = ContainerId::parse(started.sandbox_id.clone()).expect("container ID");
+    let size = |rows, cols| MxcPtySize {
+        rows,
+        cols,
+        ..Default::default()
+    };
+    let terminal = container::spawn_in_container_with_pty(
+        &container_id,
+        ExecutionRequest::new(PTY_SHELL),
+        SpawnInContainerWithPtyOptions {
+            size: size(30, 90),
+            ..Default::default()
+        },
+    )
+    .expect("spawn a PTY in the container");
+    let mut shell = PtyShell::new(terminal);
+
+    assert_typed_input_arrives(&mut shell);
+    assert_eq!(
+        shell.terminal.try_wait().expect("query the PTY process"),
+        None,
+        "the output must arrive while the shell waits for input"
+    );
+
+    let printed = shell.run(CONSOLE_SIZE);
+    assert!(
+        printed.split_whitespace().any(|word| word == "MXC_30x90"),
+        "the console did not have the spawn size: {printed:?}"
+    );
+
+    let terminal = std::sync::Arc::clone(&shell.terminal);
+    within_bound(move || terminal.resize(size(40, 120)))
+        .unwrap_or_else(|| panic!("the resize did not return within {PTY_BOUND:?}"))
+        .expect("resize the PTY");
+    // Ask until the new size shows, rather than assuming the resize lands
+    // before the next command runs.
+    let deadline = std::time::Instant::now() + PTY_BOUND;
+    loop {
+        let printed = shell.run(CONSOLE_SIZE);
+        if printed.split_whitespace().any(|word| word == "MXC_40x120") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the resize did not reach the shell: {printed:?}"
+        );
+    }
+
+    let printed = shell.run("echo %MXC_MARK%_stderr 1>&2");
+    assert!(
+        printed.contains("MXC_stderr"),
+        "standard error did not reach the PTY: {printed:?}"
+    );
+
+    // The shell reports the code points it received, and prints text built from
+    // code points, so a conversion and its inverse cannot hide each other.
+    shell.type_text("set MXC_TEXT=été Ω ж\r");
+    let printed = shell.run(
+        "powershell -NoProfile -Command \
+         \"Write-Host ('MXC_' + (([int[]][char[]]$env:MXC_TEXT) -join '_'))\"",
+    );
+    assert!(
+        printed
+            .split_whitespace()
+            .any(|word| word == "MXC_233_116_233_32_937_32_1078"),
+        "non-ASCII input did not reach the shell intact: {printed:?}"
+    );
+    let printed = shell.run(
+        "powershell -NoProfile -Command \"Write-Host ('MXC_' + [char]0xE9 + 't' + \
+         [char]0xE9 + ' ' + [char]0x3A9 + ' ' + [char]0x436)\"",
+    );
+    assert!(
+        printed.contains("MXC_été Ω ж"),
+        "non-ASCII output did not reach the PTY intact: {printed:?}"
+    );
+
+    shell.run(
+        "powershell -NoProfile -Command \
+         \"Write-Host ($env:MXC_MARK + '_colour') -ForegroundColor Red\"",
+    );
+    let foreground = foreground_at(&shell.output.received(), "MXC_colour");
+    // `-ForegroundColor Red` asks for bright red, colour 9. How the console
+    // sends brightness is not under test, so red, colour 1, also passes.
+    assert!(
+        matches!(foreground, Some(1 | 9)),
+        "the colour did not reach the PTY: {foreground:?}"
+    );
+
+    shell.type_text("echo %MXC_MARK%_ping& ping -t 127.0.0.1\r");
+    shell.output.wait_for("ping's output", |output| {
+        let text = strip_escapes(output);
+        let (_, rest) = text.split_once("MXC_ping")?;
+        rest.contains("127.0.0.1").then_some(())
+    });
+    shell.type_text("\x03");
+    // `ping -t` runs until it is interrupted, so the shell running the next
+    // command shows that Ctrl+C stopped `ping` and not the shell.
+    shell.run("echo %MXC_MARK%_continued");
+
+    assert_eq!(shell.exit(23), WaitResult::Exited(23));
+}
+
+#[test]
+#[serial_test::serial(isolation_session)]
+fn typed_one_shot_pty_supports_interactive_input() {
+    skip_unless_supported!();
+    let terminal = mxc_sdk::v1::spawn_with_pty(iso_request(PTY_SHELL, None), Default::default())
+        .expect("spawn a one-shot PTY");
+    let mut shell = PtyShell::new(terminal);
+
+    assert_typed_input_arrives(&mut shell);
+    assert_eq!(shell.exit(7), mxc_sdk::v1::WaitResult::Exited(7));
+}
+
+#[test]
+#[serial_test::serial(isolation_session)]
+fn typed_one_shot_pty_reports_a_timeout() {
+    const TIMEOUT_MS: u32 = 5_000;
+
+    skip_unless_supported!();
+    let request = iso_request("ping -t 127.0.0.1", Some(TIMEOUT_MS));
+    let spawned = std::time::Instant::now();
+    let terminal = std::sync::Arc::new(
+        mxc_sdk::v1::spawn_with_pty(request, Default::default()).expect("spawn a one-shot PTY"),
+    );
+
+    let observed = assert_reports_a_timeout(&terminal);
+    // The deadline starts after spawn begins, so an earlier report is not the
+    // timeout.
+    assert!(
+        observed - spawned >= std::time::Duration::from_millis(TIMEOUT_MS.into()),
+        "the timeout was reported {:?} after spawn, before its deadline",
+        observed - spawned
+    );
+}
+
+#[test]
+#[serial_test::serial(isolation_session)]
+fn typed_one_shot_pty_killed_for_timeout_reports_a_timeout() {
+    skip_unless_supported!();
+    // The backend's own timeout is far off, so only the caller's kill ends this.
+    let request = iso_request("ping -t 127.0.0.1", Some(600_000));
+    let terminal = std::sync::Arc::new(
+        mxc_sdk::v1::spawn_with_pty(request, Default::default()).expect("spawn a one-shot PTY"),
+    );
+    // Killing a process that has already exited would prove nothing.
+    PtyOutput::collect(&terminal).wait_for("ping's output", |output| {
+        strip_escapes(output).contains("127.0.0.1").then_some(())
+    });
+
+    let killed = std::sync::Arc::clone(&terminal);
+    within_bound(move || killed.kill_for_timeout())
+        .unwrap_or_else(|| panic!("the timeout kill did not return within {PTY_BOUND:?}"))
+        .expect("the timeout kill must be accepted");
+    assert_reports_a_timeout(&terminal);
+}

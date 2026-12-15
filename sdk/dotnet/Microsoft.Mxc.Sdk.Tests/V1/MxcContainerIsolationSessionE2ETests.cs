@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+using System.Diagnostics;
 using System.Security.Principal;
 using System.Text;
 using Microsoft.Mxc.Sdk;
@@ -125,5 +126,42 @@ public class MxcContainerIsolationSessionE2ETests
         Assert.False(result.TimedOut);
         Assert.Equal(0, result.ExitCode);
         Assert.Contains("mxc_iso_stream_ok", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SpawnWithPty_SupportsInteractiveInput()
+    {
+        IsolationSessionHost.Require();
+
+        using var terminal = MxcContainer.SpawnWithPty(Request(PtyShell.Command));
+        var shell = new PtyShell(terminal);
+
+        shell.AssertTypedInputArrives();
+        var result = await shell.ExitAsync(7);
+        Assert.False(result.TimedOut);
+        Assert.Equal(7, result.ExitCode);
+    }
+
+    [Fact]
+    public async Task SpawnWithPty_ReportsATimeout()
+    {
+        IsolationSessionHost.Require();
+        var request = Request("ping -t 127.0.0.1");
+        // The wait includes the session's teardown, which could carry an early
+        // report past a short timeout.
+        request.TimeoutMs = 20_000;
+
+        var spawned = Stopwatch.StartNew();
+        using var terminal = MxcContainer.SpawnWithPty(request);
+        var cancellation = TestContext.Current.CancellationToken;
+        var result = await terminal.WaitAsync(cancellation).WaitAsync(PtyShell.Bound, cancellation);
+        var elapsed = spawned.Elapsed;
+
+        Assert.True(result.TimedOut);
+        // The deadline starts after spawn begins, so an earlier report is not
+        // the timeout.
+        Assert.True(
+            elapsed >= TimeSpan.FromMilliseconds(request.TimeoutMs.Value),
+            $"the timeout was reported {elapsed} after spawn, before its deadline");
     }
 }

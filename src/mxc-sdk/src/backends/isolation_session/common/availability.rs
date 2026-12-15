@@ -12,34 +12,38 @@ use std::sync::OnceLock;
 use crate::isolation_session_bindings::bindings::{IsoSessionFeature, IsoSessionOps};
 use windows_core::HRESULT;
 
-use super::{owned_thread, use_new_implementation};
+use super::{error::map_lifecycle_error, owned_thread, use_new_implementation};
 
 static AVAILABLE_LEGACY: OnceLock<bool> = OnceLock::new();
 static AVAILABLE_NEW: OnceLock<bool> = OnceLock::new();
 
 /// Reports whether the default implementation is available.
 pub fn is_isolation_session_available() -> bool {
-    is_isolation_session_available_for(None)
+    is_isolation_session_available_for(None).unwrap_or(false)
 }
 
 /// Checks availability without elevation and caches the result per implementation for this process.
 /// `None` uses the default implementation.
-pub(crate) fn is_isolation_session_available_for(selection: Option<bool>) -> bool {
-    let (cache, probe): (_, fn() -> Result<i32, HRESULT>) = if use_new_implementation(selection) {
-        (&AVAILABLE_NEW, probe_feature_level_new)
-    } else {
-        (&AVAILABLE_LEGACY, probe_feature_level_legacy)
-    };
+/// Returns an error if new is requested without the `isosession-new` build feature.
+pub(crate) fn is_isolation_session_available_for(
+    selection: Option<bool>,
+) -> Result<bool, crate::Error> {
+    let (cache, probe): (_, fn() -> Result<i32, HRESULT>) =
+        if use_new_implementation(selection).map_err(map_lifecycle_error)? {
+            (&AVAILABLE_NEW, probe_feature_level_new)
+        } else {
+            (&AVAILABLE_LEGACY, probe_feature_level_legacy)
+        };
     if let Some(available) = cache.get() {
-        return *available;
+        return Ok(*available);
     }
     let probed = owned_thread::Impersonation::of_this_thread()
         .and_then(|impersonation| owned_thread::call(&impersonation, || Ok(probe())));
-    match probed {
+    Ok(match probed {
         Ok(level) => *cache.get_or_init(|| available_from(level)),
         // The probe did not run, so there is no answer to cache.
         Err(_) => false,
-    }
+    })
 }
 
 /// Split from the feature-level probes so the decision is testable without
@@ -81,25 +85,55 @@ mod tests {
     fn availability_and_request_probe_use_the_selected_cache() {
         use crate::mxc_common::models::ExecutionRequest;
 
+        // Re-run this test alone by its test-thread name so both caches start empty.
+        const CHILD: &str = "MXC_ISOLATION_SESSION_CACHE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("MXC_TEST_USE_NEW_ISOSESSION")
+                .env_remove("MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let available = is_isolation_session_available();
-        let default_is_new = use_new_implementation(None);
-        let (selected, other) = if default_is_new {
-            (&AVAILABLE_NEW, &AVAILABLE_LEGACY)
-        } else {
-            (&AVAILABLE_LEGACY, &AVAILABLE_NEW)
-        };
-        assert_eq!(selected.get(), Some(&available));
-        assert_eq!(other.get(), None);
+        assert_eq!(AVAILABLE_LEGACY.get(), Some(&available));
+        assert_eq!(AVAILABLE_NEW.get(), None);
 
         let request = ExecutionRequest {
-            use_new_isosession: Some(!default_is_new),
+            use_new_isosession: Some(true),
             ..Default::default()
         };
-        let output = crate::mxc_engine::probe_execution_request(Some(&request)).unwrap();
-        assert_eq!(
-            other.get(),
-            Some(&output.probes.isolation_session_available)
-        );
+        let result = crate::mxc_engine::probe_execution_request(Some(&request));
+        if cfg!(feature = "isosession-new") {
+            let output = result.unwrap();
+            assert_eq!(
+                AVAILABLE_NEW.get(),
+                Some(&output.probes.isolation_session_available)
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, crate::ErrorCode::BackendError);
+            assert!(error.message.contains("isosession-new"));
+            assert!(error
+                .remediation
+                .as_deref()
+                .is_some_and(|remedy| remedy.contains("--features isosession-new")));
+            assert!(error.operation.is_none());
+            assert!(error.native_code.is_none());
+            assert_eq!(AVAILABLE_NEW.get(), None);
+        }
+        assert_eq!(AVAILABLE_LEGACY.get(), Some(&available));
     }
 
     #[test]
