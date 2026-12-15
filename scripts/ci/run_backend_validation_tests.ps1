@@ -496,9 +496,10 @@ function Invoke-IsolationSessionSuites {
     $useNew = $Implementation -eq 'new'
     $bundle = Join-Path $binaryDirectoryPath 'windows-sdk-bundle'
     $inProcTests = Join-Path $bundle 'inproc\mxc-sdk-isolation-session-tests.exe'
+    $consoleTests = Join-Path $bundle 'inproc\mxc-sdk-isolation-session-console-tests.exe'
     $helperTests = Join-Path $bundle 'inproc\mxc-sdk-helpers-tests.exe'
     $staProbe = Join-Path $bundle 'inproc\sta_probe.exe'
-    foreach ($file in $inProcTests, $helperTests, $staProbe, (Join-Path $bundle 'dotnet\Microsoft.Mxc.Sdk.Tests.exe'), (Join-Path $bundle 'node\node.exe'), (Join-Path $bundle 'sdk-integration\dist\isolation-session-state-aware.test.js')) {
+    foreach ($file in $inProcTests, $consoleTests, $helperTests, $staProbe, (Join-Path $bundle 'dotnet\Microsoft.Mxc.Sdk.Tests.exe'), (Join-Path $bundle 'node\node.exe'), (Join-Path $bundle 'sdk-integration\dist\isolation-session-state-aware.test.js')) {
         Assert-File -Path $file
     }
 
@@ -561,6 +562,12 @@ function Invoke-IsolationSessionSuites {
         }
         'Rust SDK helpers' = {
             Get-LibtestFailure (Invoke-LoggedNative -FilePath $helperTests -ArgumentList '--test-threads=1' -LogName 'isolation-session-rust-helpers.log')
+        }
+        'console' = {
+            Get-LibtestFailure -Run (Invoke-LoggedNative -FilePath $consoleTests -ArgumentList @('--test-threads=1', '--show-output') -LogName 'isolation-session-console.log') `
+                -RequiredTests @('wxc_exec_create_and_run_behaves_as_a_terminal',
+                    'wxc_exec_in_a_container_runs_an_interactive_shell',
+                    'attached_console_ffi_runs_an_interactive_shell')
         }
         'C#' = {
             Invoke-XunitClasses -Bundle $bundle -Name 'isolation-session' -Classes 'MxcContainerIsolationSessionE2ETests', 'MxcLifecycleE2ETests' `

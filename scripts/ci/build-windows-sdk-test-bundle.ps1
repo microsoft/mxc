@@ -120,9 +120,14 @@ $sdkPackage = @('-p', 'mxc-sdk', '--features', 'isosession-test-support,isosessi
 if (-not $WxcExecPath) {
     $WxcExecPath = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'wxc', '--features', 'isolation_session')) 'wxc-exec'
 }
+# Copy the executor now: a later build can write to the path it came from.
+$bundleBin = New-Directory (Join-Path $OutputDirectory "bin\$Architecture")
+$bundleWxcExec = Join-Path $bundleBin 'wxc-exec.exe'
+Copy-Item -LiteralPath $WxcExecPath -Destination $bundleWxcExec
 $testArtifacts = Invoke-CargoBuild (@('test') + $sdkPackage + @(
     '--test', 'isolation_session', '--test', 'sdk_helpers',
-    '--test', 'streaming_processcontainer', '--no-run'))
+    '--test', 'streaming_processcontainer',
+    '--test', 'wxc_e2e_tests_e2e_isolation_session_console', '--no-run'))
 $probeArtifacts = Invoke-CargoBuild (@('build') + $sdkPackage + @('--example', 'sta_probe'))
 $servicesProbe = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'wxc_ui_probe')) 'wxc-ui-probe'
 $nativeFeatures = 'isolation_session,wslc'
@@ -135,8 +140,12 @@ $nativeLibrary = Invoke-CargoBuild @('build', '-p', 'mxc_ffi', '--features', $na
 if (-not $nativeLibrary) {
     throw 'cargo reported no mxc_ffi.dll.'
 }
-$testNativeLibrary = Invoke-CargoDebugBuild @(
-    'build', '-p', 'mxc_ffi', '--features', "$nativeFeatures,test-support,isosession-test-support,isosession-new") |
+# One invocation builds the test library and the example: another debug build
+# of mxc_ffi with other features rewrites the library in place.
+$testFfiArtifacts = Invoke-CargoDebugBuild @(
+    'build', '-p', 'mxc_ffi', '--lib', '--example', 'attached_console_ffi',
+    '--features', "$nativeFeatures,test-support,isosession-test-support,isosession-new")
+$testNativeLibrary = $testFfiArtifacts |
     Where-Object { $_.target.name -eq 'mxc_ffi' } |
     ForEach-Object { $_.filenames } |
     Where-Object { [IO.Path]::GetExtension($_) -eq '.dll' } |
@@ -144,9 +153,12 @@ $testNativeLibrary = Invoke-CargoDebugBuild @(
 if (-not $testNativeLibrary) {
     throw 'cargo reported no test-support mxc_ffi.dll.'
 }
+$testAttachedConsole = Get-CargoExecutable $testFfiArtifacts 'attached_console_ffi'
 $wslcDaemon = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'mxc-sdk', '--features', 'wslc', '--bin', 'wxc-wslc-daemon')) 'wxc-wslc-daemon'
 $testWslcDaemon = Get-CargoExecutable (Invoke-CargoDebugBuild @(
     'build', '-p', 'mxc-sdk', '--features', 'wslc,test-support', '--bin', 'wxc-wslc-daemon')) 'wxc-wslc-daemon'
+$testWxcExec = Get-CargoExecutable (Invoke-CargoDebugBuild @(
+    'build', '-p', 'wxc', '--features', 'isosession-test-support,isosession-new')) 'wxc-exec'
 $wslcTestArtifacts = Invoke-CargoBuild @('test', '-p', 'mxc-sdk', '--features', 'wslc', '--test', 'streaming_wslc', '--no-run')
 
 # The wslc build feature stages the WSLC SDK library and gateway image beside mxc_ffi.
@@ -156,7 +168,7 @@ $wslcGateway = Join-Path (Split-Path -Parent $nativeLibrary) 'mxc-wslc-gateway.t
 $sdkBin = New-Directory (Join-Path $nodeSdkRoot "bin\$Architecture")
 $retiredPlm = Join-Path $sdkBin 'plm.exe'
 if (Test-Path -LiteralPath $retiredPlm) { Remove-Item -LiteralPath $retiredPlm }
-Copy-Item -LiteralPath $WxcExecPath, $servicesProbe, $nativeLibrary, $wslcDaemon, $wslcSdk, $wslcGateway -Destination $sdkBin -Force
+Copy-Item -LiteralPath $bundleWxcExec, $servicesProbe, $nativeLibrary, $wslcDaemon, $wslcSdk, $wslcGateway -Destination $sdkBin -Force
 foreach ($project in $nodeSdkRoot, $integrationRoot) {
     Push-Location $project
     try {
@@ -198,7 +210,7 @@ foreach ($source in $testNativeLibrary, $testWslcDaemon) {
     }
 }
 
-Copy-Item -LiteralPath $WxcExecPath, $servicesProbe -Destination (New-Directory (Join-Path $OutputDirectory "bin\$Architecture"))
+Copy-Item -LiteralPath $servicesProbe -Destination $bundleBin
 
 $inproc = New-Directory (Join-Path $OutputDirectory 'inproc')
 $finalPathProbe = Join-Path $inproc 'mxc-final-path-probe.exe'
@@ -215,6 +227,12 @@ Copy-Item -LiteralPath (Get-CargoExecutable $testArtifacts 'sdk_helpers') -Desti
 Copy-Item -LiteralPath (Get-CargoExecutable $testArtifacts 'streaming_processcontainer') -Destination (Join-Path $inproc 'mxc-sdk-process-container-streaming-tests.exe')
 Copy-Item -LiteralPath (Get-CargoExecutable $wslcTestArtifacts 'streaming_wslc') -Destination (Join-Path $inproc 'mxc-sdk-wslc-streaming-tests.exe')
 Copy-Item -LiteralPath (Get-CargoExecutable $probeArtifacts 'sta_probe') -Destination (Join-Path $inproc 'sta_probe.exe')
+
+# The console tests start `wxc-exec` and the `attached_console_ffi` example
+# from beside them: test-support builds, which check the implementation each
+# run activates.
+Copy-Item -LiteralPath (Get-CargoExecutable $testArtifacts 'wxc_e2e_tests_e2e_isolation_session_console') -Destination (Join-Path $inproc 'mxc-sdk-isolation-session-console-tests.exe')
+Copy-Item -LiteralPath $testWxcExec, $testAttachedConsole -Destination $inproc
 
 # The Rust SDK starts the WSLC daemon from beside the running test binary, and
 # both load wslcsdk.dll from there.
@@ -291,6 +309,9 @@ $required = @(
     "bin\$Architecture\wxc-exec.exe",
     "bin\$Architecture\wxc-ui-probe.exe",
     'inproc\mxc-sdk-isolation-session-tests.exe',
+    'inproc\mxc-sdk-isolation-session-console-tests.exe',
+    'inproc\wxc-exec.exe',
+    'inproc\attached_console_ffi.exe',
     'inproc\mxc-sdk-helpers-tests.exe',
     'inproc\mxc-sdk-process-container-streaming-tests.exe',
     'inproc\mxc-sdk-wslc-streaming-tests.exe',
@@ -363,6 +384,11 @@ Assert-Discovery 'in-process tests' '(?m)^[1-9][0-9]* tests, 0 benchmarks\r?$' {
 foreach ($test in 'dev_json_one_shot_pty_supports_interactive_input', 'dev_json_lifecycle_preserves_execution_and_caller_ownership') {
     Assert-Discovery "in-process $test" "(?m)^${test}: test\r?$" {
         & (Join-Path $inproc 'mxc-sdk-isolation-session-tests.exe') --list --exact $test
+    }
+}
+foreach ($test in 'wxc_exec_create_and_run_behaves_as_a_terminal', 'wxc_exec_in_a_container_runs_an_interactive_shell', 'attached_console_ffi_runs_an_interactive_shell') {
+    Assert-Discovery "console $test" "(?m)^${test}: test\r?$" {
+        & (Join-Path $inproc 'mxc-sdk-isolation-session-console-tests.exe') --list --exact $test
     }
 }
 Assert-Discovery 'SDK helper tests' '(?m)^[1-9][0-9]* tests, 0 benchmarks\r?$' {

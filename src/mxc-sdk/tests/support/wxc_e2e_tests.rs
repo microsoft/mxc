@@ -222,6 +222,34 @@ pub fn has_lxc_host() -> bool {
     false
 }
 
+/// Return whether the isolation-session tests must run rather than skip.
+///
+/// A lane provisioned to run them reports a skip as success, so the gate would
+/// go green having tested nothing.
+pub fn isolation_session_tests_required() -> bool {
+    matches!(
+        std::env::var("MXC_ISO_TESTS_REQUIRED").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
+
+/// Return whether this host can run an isolation session, failing instead of
+/// skipping when [`isolation_session_tests_required`].
+pub fn has_isolation_session_host() -> bool {
+    if mxc_sdk::v1::available_backends()
+        .iter()
+        .any(|backend| backend.backend == "isolation_session")
+    {
+        return true;
+    }
+    let reason = "IsolationSession is not available on this host";
+    if isolation_session_tests_required() {
+        panic!("strict mode: {reason}");
+    }
+    println!("SKIPPED: {reason}");
+    false
+}
+
 /// Return whether the NanVix runtime binaries are available next to lxc-exec (Linux).
 pub fn has_lxc_nanvix_binaries() -> bool {
     let Some(exe) = find_binary("lxc-exec") else {
@@ -558,13 +586,28 @@ pub fn run_wxc_state_aware(
     extra_args: &[&str],
 ) -> CommandResult {
     let exe = find_binary("wxc-exec.exe").expect("wxc-exec.exe should be available");
+    run_executable(label, &exe, wxc_state_aware_args(request, extra_args))
+}
+
+/// [`run_wxc_state_aware`] bounded by a host-side deadline, returning `None`
+/// if it expired.
+pub fn run_wxc_state_aware_within_duration(
+    label: &str,
+    request: &serde_json::Value,
+    extra_args: &[&str],
+    deadline: Duration,
+) -> Option<CommandResult> {
+    let exe = find_binary("wxc-exec.exe").expect("wxc-exec.exe should be available");
+    let mut cmd = Command::new(&exe);
+    cmd.args(wxc_state_aware_args(request, extra_args));
+    run_command_within_duration(label, cmd, deadline)
+}
+
+fn wxc_state_aware_args(request: &serde_json::Value, extra_args: &[&str]) -> Vec<String> {
     let mut request = request.clone();
     let (operation, sandbox_id) = extract_wxc_state_aware_routing(&mut request);
-    let json = request.to_string();
-    let encoded = STANDARD.encode(json.as_bytes());
-    let args = build_wxc_state_aware_args(operation, sandbox_id, encoded, extra_args);
-
-    run_executable(label, &exe, args)
+    let encoded = STANDARD.encode(request.to_string().as_bytes());
+    build_wxc_state_aware_args(operation, sandbox_id, encoded, extra_args)
 }
 
 #[cfg(test)]
@@ -760,14 +803,6 @@ pub fn run_platform_config_value(
 /// [`run_platform_config_value`] bounded by a host-side deadline, returning
 /// `None` if it expired. Use this wherever termination is the
 /// property under test.
-///
-/// The deadline covers both the executor's exit and the close of its output
-/// pipes, so a descendant that outlives the executor still holding them open
-/// is reported as an expiry rather than blocking the caller.
-///
-/// On expiry the executor is killed and reaped. Its sandboxed descendants are
-/// not walked: that is the backend's teardown contract, and a test that has
-/// already timed out is in no position to enforce it.
 pub fn run_platform_config_value_within_duration(
     label: &str,
     config: &serde_json::Value,
@@ -775,14 +810,9 @@ pub fn run_platform_config_value_within_duration(
     cwd: Option<&Path>,
     deadline: Duration,
 ) -> Option<CommandResult> {
-    /// Short enough that a prompt failure is still reported as prompt, long
-    /// enough that polling is not a busy-wait.
-    const POLL_INTERVAL: Duration = Duration::from_millis(25);
-
     let exe = find_platform_exec().expect("native executor binary should be available");
     let encoded = STANDARD.encode(config.to_string().as_bytes());
 
-    let start = Instant::now();
     let mut cmd = Command::new(&exe);
     cmd.arg("--config-base64").arg(encoded);
     for (key, value) in extra_env {
@@ -791,6 +821,29 @@ pub fn run_platform_config_value_within_duration(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    run_command_within_duration(label, cmd, deadline)
+}
+
+/// Runs the executor command `cmd` bounded by a host-side deadline, returning
+/// `None` if it expired.
+///
+/// The deadline covers both the executor's exit and the close of its output
+/// pipes, so a descendant that outlives the executor still holding them open
+/// is reported as an expiry rather than blocking the caller.
+///
+/// On expiry the executor is killed and reaped. Its sandboxed descendants are
+/// not walked: that is the backend's teardown contract, and a test that has
+/// already timed out is in no position to enforce it.
+fn run_command_within_duration(
+    label: &str,
+    mut cmd: Command,
+    deadline: Duration,
+) -> Option<CommandResult> {
+    /// Short enough that a prompt failure is still reported as prompt, long
+    /// enough that polling is not a busy-wait.
+    const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+    let start = Instant::now();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
