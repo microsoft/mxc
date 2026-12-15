@@ -232,7 +232,7 @@ $helperPaths = @(& (Join-Path $PSScriptRoot 'stage-isolation-session-test-helper
     -SourceDirectory (Join-Path $repoRoot 'tests\scripts') -ScriptsDirectory $scriptsOut)
 
 $integrationOut = New-Directory (Join-Path $OutputDirectory 'sdk-integration')
-Copy-Item -Path (Join-Path $integrationRoot 'dist\isolation-session-*.test.js'), (Join-Path $integrationRoot 'dist\windows-process-container.test.js'), (Join-Path $integrationRoot 'dist\dev.test.js'), (Join-Path $integrationRoot 'dist\wslc-state-aware.test.js'), (Join-Path $integrationRoot 'dist\wslc-e2e.test.js'), (Join-Path $integrationRoot 'dist\nvx-json.test.js'), (Join-Path $integrationRoot 'dist\packaged-runtime-test.js'), (Join-Path $integrationRoot 'dist\test-helpers.js') -Destination (New-Directory (Join-Path $integrationOut 'dist'))
+Copy-Item -Path (Join-Path $integrationRoot 'dist\isolation-session-*.test.js'), (Join-Path $integrationRoot 'dist\windows-process-container.test.js'), (Join-Path $integrationRoot 'dist\capture-diagnostics.test.js'), (Join-Path $integrationRoot 'dist\dev.test.js'), (Join-Path $integrationRoot 'dist\wslc-state-aware.test.js'), (Join-Path $integrationRoot 'dist\wslc-e2e.test.js'), (Join-Path $integrationRoot 'dist\nvx-json.test.js'), (Join-Path $integrationRoot 'dist\packaged-runtime-test.js'), (Join-Path $integrationRoot 'dist\test-helpers.js') -Destination (New-Directory (Join-Path $integrationOut 'dist'))
 Copy-Item -LiteralPath (Join-Path $integrationRoot 'package.json'), (Join-Path $integrationRoot 'run-tests.js') -Destination $integrationOut
 # Stages the SDK built above in place of the installed copy.
 $modulesOut = New-Directory (Join-Path $integrationOut 'node_modules')
@@ -309,6 +309,7 @@ $required = @(
     'sdk-integration\run-tests.js',
     'sdk-integration\dist\isolation-session-state-aware.test.js',
     'sdk-integration\dist\windows-process-container.test.js',
+    'sdk-integration\dist\capture-diagnostics.test.js',
     'sdk-integration\dist\dev.test.js',
     'sdk-integration\dist\wslc-state-aware.test.js',
     'sdk-integration\dist\wslc-e2e.test.js',
@@ -373,6 +374,7 @@ $requiredProcessContainerTests = @(
     'streaming_processcontainer_bidirectional_stdio'
     'dev_json_processcontainer_capture_and_pipes'
     'dev_json_processcontainer_policy_feedback_restricts_current_request'
+    'processcontainer_capture_returns_typed_diagnostics'
     'inherited_stdio_processcontainer_uses_caller_stdio'
     'merged_pipes_processcontainer_preserves_order_and_stdin_eof'
     'merged_pipes_processcontainer_keeps_other_output_handle_open'
@@ -403,6 +405,9 @@ Assert-Discovery '.NET public merged-pipes test' 'MxcProcessTests\.SpawnWithExte
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
 }
 Assert-Discovery '.NET exact-JSON creation tests' 'MxcProcessTests\.DevJson_CapturesOutputAndStreamsInput' {
+    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
+}
+Assert-Discovery '.NET typed capture diagnostics' 'MxcProcessTests\.CaptureDenials_ReturnsTypedVerboseDiagnosticsWhileReadStaysDenied' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
 }
 Assert-Discovery '.NET prepared exact-JSON creation test' 'MxcProcessTests\.DevJson_CapturesOutputAndStreamsInput\(version: \\"1\.1\.0-alpha\\", preparePolicy: True\)' {
@@ -462,7 +467,7 @@ try {
     Assert-Discovery 'Node SDK integration suite' '(?m)^[^A-Za-z0-9]*tests\s+[1-9][0-9]*\r?$' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/isolation-session-state-aware.test.js
     }
-    Assert-Discovery 'Node ProcessContainer suite' '(?m)^[^A-Za-z0-9]*tests\s+[1-9][0-9]*\r?$' {
+    Assert-Discovery 'Node ProcessContainer suite' 'public capture returns typed verbose diagnostics while file access stays denied' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/windows-process-container.test.js
     }
     Assert-Discovery 'Node exact-JSON creation suite' '(?s)(?=.*V1.Dev spawnWithPtyJson supports an interactive terminal)(?=.*V1.Dev ProcessContainer services preserve executor-backed PTY enforcement and refusal)(?=.*V1.Dev installs both npm packages and discovers NVX without overrides)' {

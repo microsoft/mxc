@@ -419,6 +419,63 @@ for (const variant of discoveredRustBackends) {
   }
 }
 
+const rustCaptureDiagnostics = read("src", "mxc-sdk", "src", "core", "learning_mode_core", "capture_diagnostics.rs");
+const rustResourceModel = read("src", "mxc-sdk", "src", "core", "learning_mode_core", "model.rs");
+const rustDiagnostics = read("src", "mxc-sdk", "src", "diagnostics.rs");
+const managedDiagnostics = read("sdk", "dotnet", "Microsoft.Mxc.Sdk", "V1", "MxcDiagnostics.cs");
+const nodeDiagnostics = read("sdk", "node", "src", "v1", "diagnostics.ts");
+
+for (const [name, nativeName, nativeSource, managedName] of [
+  ["VerboseLoggingOutcomeReason", "CaptureVerboseLoggingOutcomeReason", rustCaptureDiagnostics, "VerboseLoggingOutcomeReason"],
+  ["VerboseLoggingProvider", "CaptureVerboseLoggingProvider", rustCaptureDiagnostics, "VerboseLoggingProvider"],
+  ["AccessType", "AccessType", rustResourceModel, "AccessType"],
+  ["ResourceType", "ResourceType", rustResourceModel, "VerboseLoggingResourceType"],
+  ["NetworkDecisionReason", "NetworkDecisionReason", rustCaptureDiagnostics, "NetworkDecisionReason"],
+  ["ConfigurationRecommendation", "ConfigurationRecommendation", rustCaptureDiagnostics, "ConfigurationRecommendation"],
+]) {
+  const nativeMembers = enumMembers(nativeSource, nativeName, "rust");
+  const variants = nativeMembers.map((member) => member.name);
+  const rustBody = new RegExp(
+    `\\b${name}\\s*,\\s*[\\w:]+\\s*,\\s*\\{([\\s\\S]*?)\\n\\s*\\}`
+  ).exec(rustDiagnostics)?.[1];
+  if (!rustBody) throw new Error(`could not find Rust diagnostics vocabulary ${name}`);
+  const rustValues = new Map(
+    [...rustBody.matchAll(/(\w+)\s*=>\s*"([^"]+)"/g)].map((match) => [match[1], match[2]])
+  );
+  const nodeValues = new Map(
+    [...namedBody(nodeDiagnostics, "const", name).matchAll(/\b(\w+)\s*:\s*'([^']+)'/g)]
+      .map((match) => [match[1], match[2]])
+  );
+  compare(`diagnostics ${name} Rust adapter`, [...rustValues.keys()], variants);
+  compare(`diagnostics ${name} .NET enum`, enumVariants(managedDiagnostics, managedName, "csharp"), variants);
+  compare(`diagnostics ${name} Node constants`, [...nodeValues.keys()], variants);
+  const namingPolicy = new RegExp(
+    `#\\[serde\\(rename_all\\s*=\\s*"([^"]+)"\\)\\]\\s*(?:pub(?:\\([^)]*\\))?\\s+)?enum\\s+${nativeName}\\b`
+  ).exec(nativeSource)?.[1];
+  if (!["camelCase", "lowercase"].includes(namingPolicy)) {
+    errors.push(`diagnostics ${name}: unsupported native JSON naming policy "${namingPolicy}"`);
+  }
+  if (!new RegExp(
+    `JsonStringEnumConverter<${managedName}>\\(JsonNamingPolicy\\.CamelCase,\\s*false\\)`
+  ).test(managedDiagnostics)) {
+    errors.push(`diagnostics ${name}: .NET JSON converter must use camelCase and reject integers`);
+  }
+  for (const member of nativeMembers) {
+    const renamed = /#\[serde\([^]]*\brename\s*=\s*"([^"]+)"/s.exec(member.source);
+    const wire = renamed?.[1] ??
+      (namingPolicy === "lowercase" ? member.name.toLowerCase() : camelCase(member.name));
+    for (const [sdk, actual] of [
+      ["Rust", rustValues.get(member.name)],
+      [".NET", camelCase(member.name)],
+      ["Node", nodeValues.get(member.name)],
+    ]) {
+      if (actual !== wire) {
+        errors.push(`diagnostics ${name}.${member.name}: ${sdk} JSON "${actual}", native "${wire}"`);
+      }
+    }
+  }
+}
+
 compare(
   "backend capability enum",
   enumVariants(managedDiscovery, "BackendCapability", "csharp").filter(
@@ -557,5 +614,5 @@ console.log(
   `C# API parity OK: exact v1 request/policy fields, sandbox-id prefixes, ` +
     `${schemaEnumStrings(exactV1, "OneShotContainment").length} one-shot backends, ` +
     `${new Set(discoveredRustBackends).size} discovery backends, ` +
-    `${rustCapabilities.length} capabilities`
+    `${rustCapabilities.length} capabilities, 6 diagnostics vocabularies across Rust/.NET/Node`
 );

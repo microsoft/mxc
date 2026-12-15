@@ -406,6 +406,34 @@ Every successful decode also writes a deterministic sibling file:
 logging artifact is a bounded, sensitive-value-redacted superset containing
 policy denial occurrences plus diagnostic outcomes omitted from the policy file.
 
+SDK consumers can read this file and compare typed values rather than repeat
+the reason strings below:
+
+| SDK | Reader | Example reason |
+|---|---|---|
+| Rust | `mxc_sdk::v1::diagnostics::parse_verbose_logging_document(&json)` | `VerboseLoggingOutcomeReason::SchemaUnavailable` |
+| .NET | `Microsoft.Mxc.Sdk.V1.MxcDiagnostics.ParseVerboseLoggingDocument(json)` | `VerboseLoggingOutcomeReason.SchemaUnavailable` |
+| Node | `parseVerboseLoggingDocument(json)` from `@microsoft/mxc-sdk/v1` | `VerboseLoggingOutcomeReason.SchemaUnavailable` |
+
+These readers accept complete verbose artifact JSON for versions 3-6 and
+reject unsupported versions, fields, and vocabulary. They retain the original
+artifact version, optional classifications, ordered property pairs (including
+duplicate names), and summary flags without recomputing them. Counts remain
+exact: Rust `u64`, .NET `ulong`, and Node `bigint`. Node results cannot be passed
+directly to ordinary `JSON.stringify`. New Rust diagnostic enums are
+non-exhaustive; the legacy analyzer enums are unchanged.
+
+Parsing requires no capture-capable backend on the caller's host. .NET and
+Node use the matching in-process native library; their constants do not load
+it. The caller owns file reading and cleanup. Use the actual stamped output
+path from capture metadata, not the requested destination. Parsing performs
+no file I/O, backend probing, or additional redaction and does not authenticate
+caller-supplied JSON. See the [versioned SDK references](api-reference/README.md)
+for types, errors, and examples.
+Malformed-input error messages contain only a fixed category and numeric
+location when available, use printable ASCII, and are at most 512 UTF-8 bytes.
+They do not expose input field names, values, or the underlying parser text.
+
 The following is an **abridged, non-literal example**, not a complete producer
 output or an expected-output fixture. Only two `properties` entries are shown
 for readability. Accepted `NetworkDecisionV1` events contain all 24 schema
@@ -547,6 +575,12 @@ additional diagnostic groups were omitted. `actionableOverflowOccurrences`
 counts omitted actionable-denial occurrences, while `processedEventsTruncated`
 indicates that the 1,000,000-event limit prevented complete accounting. The
 actionable file itself is never reduced to make room for verbose logging.
+
+`actionableLimitReached` means at least one otherwise valid unique denial was
+omitted from the actionable output because of its cap. Exactly filling the
+output or observing duplicates does not set it; verbose accounting continues
+when a distinct denial is omitted. This flag is separate from verbose aggregate
+overflow, and false does not prove that the complete result was captured.
 
 The actionable and verbose logging files fail together: MXC stages both and reports
 capture failure unless both final artifacts are committed. The verbose logging path

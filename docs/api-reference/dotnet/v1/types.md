@@ -6,6 +6,115 @@ Public entrypoint: `Microsoft.Mxc.Sdk.V1`. [Operations](api.md) | [Overview](REA
 
 Declarations include public fields, variants, constructors, and members. Inherited SDK members remain defined on their base type; implementation-only helpers and external framework APIs are not expanded.
 
+## Capture diagnostics
+
+All types below belong to `Microsoft.Mxc.Sdk.V1`. Results are sealed
+SDK-constructed objects with read-only properties and read-only collection
+wrappers. They own their data and need no disposal.
+
+```csharp
+public enum VerboseLoggingOutcomeReason
+{
+    Actionable,
+    UnsupportedEventSchema,
+    SchemaUnavailable,
+    EventPayloadMalformed,
+    DecoderLimitReached,
+    UnsupportedPropertyEncoding,
+    MissingObjectType,
+    MissingObjectName,
+    UnsupportedObjectType,
+    UnusableResourcePath,
+    UnresolvedCapability,
+    ComActivation,
+    ComInterfaceCall,
+    NotActionable,
+    IntentionalNetworkPolicyDeny,
+    ProxyContainment,
+    UnknownNetworkReason,
+    IncompleteNetworkEndpoint,
+}
+public enum VerboseLoggingProvider
+{
+    KernelGeneral,
+    PrivacyAuditingPermissiveLearningMode,
+    LearningModeNetworkDecision,
+    Seatbelt,
+}
+public enum AccessType { Read, Write, Execute, Unknown }
+public enum VerboseLoggingResourceType { File, Ui, Network, Capability, Other }
+public enum NetworkDecisionReason
+{
+    AppIsolationMissingCapability,
+    DirectDefaultDeny,
+    AuthoredExplicitDeny,
+    AllowExclusion,
+    ProxyContainment,
+}
+public enum ConfigurationRecommendation
+{
+    AddCapability,
+    AddEgressAllow,
+    ReviewEgressDeny,
+    ReviewAllowExclusion,
+    UseConfiguredProxy,
+}
+
+public sealed class VerboseLoggingDocument
+{
+    public uint Version { get; }
+    public IReadOnlyList<VerboseLoggingAggregate> Signatures { get; }
+    public VerboseLoggingDocumentSummary Summary { get; }
+}
+public sealed class VerboseLoggingAggregate
+{
+    public VerboseLoggingSignature Signature { get; }
+    public ulong Count { get; }
+}
+public sealed class VerboseLoggingSignature
+{
+    public VerboseLoggingProvider Provider { get; }
+    public string ProviderGuid { get; }
+    public ushort EventId { get; }
+    public string? EventName { get; }
+    public VerboseLoggingOutcomeReason Reason { get; }
+    public uint Pid { get; }
+    public AccessType? AccessType { get; }
+    public VerboseLoggingResourceType? ResourceType { get; }
+    public NetworkDecisionReason? NetworkDecisionReason { get; }
+    public ConfigurationRecommendation? ConfigurationRecommendation { get; }
+    public NetworkEndpoint? NetworkEndpoint { get; }
+    public IReadOnlyList<KeyValuePair<string, string>> Properties { get; }
+}
+public sealed class NetworkEndpoint
+{
+    public string Protocol { get; }
+    public string RemoteAddress { get; }
+    public ushort? RemotePort { get; }
+}
+public sealed class VerboseLoggingDocumentSummary
+{
+    public ulong TotalOccurrences { get; }
+    public ulong OverflowOccurrences { get; }
+    public ulong ActionableOverflowOccurrences { get; }
+    public bool AggregateGroupsTruncated { get; }
+    public bool ProcessedEventsTruncated { get; }
+    public bool ActionableLimitReached { get; }
+}
+```
+
+`Version` retains the artifact version. Optional values are not inferred;
+omitted and JSON-null fields normalize to `null`. Properties retain order and
+duplicate names. Counts are occurrences, not unique denials; summary accounting
+and flags are not recomputed. `ProviderGuid` may be a Seatbelt bundle identifier.
+Endpoint protocol/address strings are retained without additional normalization.
+Recommendations are existing capture advice, not applied policy. Enum
+`ToString()` returns the .NET member name, not the artifact's JSON spelling.
+`VerboseLoggingResourceType` does not shadow the framework's
+`System.Security.AccessControl.ResourceType` when both namespaces are imported.
+See the [capture guide](../../../learning-mode.md#verbose-logging-event-signatures)
+for classification meanings and limits. No public JSON serializer is provided.
+
 ## `Microsoft.Mxc.Sdk.V1.AvailableBackend`
 
 One host-available backend and its probed capabilities.

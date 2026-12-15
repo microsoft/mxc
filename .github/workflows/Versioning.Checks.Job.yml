@@ -98,8 +98,8 @@ jobs:
       - name: Check telemetry policy binding parity
         run: node scripts/check-telemetry-policy-parity.js
 
-      - name: Test C# bindings build-script scanner
-        run: node --test scripts/tests/build-rs-inputs.test.js
+      - name: Test C# bindings scanner and diagnostics parity gate
+        run: node --test scripts/tests/build-rs-inputs.test.js scripts/tests/diagnostics-api-parity.test.js
 
       - name: Test W365 fixture CI wiring and result gates
         run: node --test scripts/tests/w365-fixtures.test.js scripts/tests/cargo-build-snapshot.test.js

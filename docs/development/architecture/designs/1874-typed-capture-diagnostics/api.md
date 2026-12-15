@@ -281,7 +281,7 @@ public enum VerboseLoggingProvider
 }
 
 public enum AccessType { Read, Write, Execute, Unknown }
-public enum ResourceType { File, Ui, Network, Capability, Other }
+public enum VerboseLoggingResourceType { File, Ui, Network, Capability, Other }
 
 public enum NetworkDecisionReason
 {
@@ -323,7 +323,7 @@ public sealed class VerboseLoggingSignature
     public VerboseLoggingOutcomeReason Reason { get; }
     public uint Pid { get; }
     public AccessType? AccessType { get; }
-    public ResourceType? ResourceType { get; }
+    public VerboseLoggingResourceType? ResourceType { get; }
     public NetworkDecisionReason? NetworkDecisionReason { get; }
     public ConfigurationRecommendation? ConfigurationRecommendation { get; }
     public NetworkEndpoint? NetworkEndpoint { get; }
@@ -571,6 +571,8 @@ remain empty; parsing does not apply backend defaults or repair a document.
 
 Language differences:
 
+- .NET uses `VerboseLoggingResourceType` to avoid shadowing the framework's
+  `System.Security.AccessControl.ResourceType`. Rust and Node use `ResourceType`.
 - Rust and .NET counts use native unsigned 64-bit integer types. Node uses
   `bigint`; do not convert to `number` without an application-owned range check.
   Ordinary `JSON.stringify` does not accept a result containing `bigint`.
