@@ -59,6 +59,13 @@ jobs:
           name: windows-sdk-test-bundle-${{ matrix.target }}
           path: artifacts/bin/windows-sdk-bundle
 
+      - name: Download new IsolationSession command executor
+        if: matrix.backend == 'isolation-session'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: isolation-session-new-executor-${{ matrix.target }}
+          path: artifacts/bin/isolation-session-new
+
       - name: Download local-only telemetry test executor
         if: matrix.backend == 'isolation-session'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

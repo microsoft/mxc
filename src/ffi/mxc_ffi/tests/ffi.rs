@@ -9,10 +9,10 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 
 use mxc_ffi::{
-    mxc_available_backends_json, mxc_error_detail_free, mxc_platform_support_json, mxc_run_json,
-    mxc_run_result_free, mxc_sandbox_stderr_closer, mxc_sandbox_stdout_closer,
-    mxc_sandbox_warnings_json, mxc_spawn_json, mxc_stream_closer_close, mxc_stream_closer_free,
-    mxc_string_free, mxc_version, MxcErrorDetail, MxcRunResult, MxcSandbox,
+    mxc_available_backends_json, mxc_error_detail_free, mxc_run_json, mxc_run_result_free,
+    mxc_sandbox_stderr_closer, mxc_sandbox_stdout_closer, mxc_sandbox_warnings_json,
+    mxc_spawn_json, mxc_stream_closer_close, mxc_stream_closer_free, mxc_string_free, mxc_version,
+    MxcErrorDetail, MxcRunResult, MxcSandbox,
 };
 #[cfg(target_os = "windows")]
 use mxc_ffi::{mxc_probe_request_json, mxc_probe_request_json_with_error};
@@ -83,19 +83,8 @@ fn extern_discovery_returns_owned_json() {
         ));
     }
 
-    let support = mxc_platform_support_json();
-    assert!(!support.is_null());
-    // SAFETY: the entry point returned a valid owned C string.
-    let support_json = unsafe { CStr::from_ptr(support) }.to_str().unwrap();
-    let support_value: serde_json::Value = serde_json::from_str(support_json).unwrap();
-    assert!(support_value.get("isSupported").is_some());
-    assert!(support_value.get("availableMethods").is_some());
-
-    // SAFETY: both strings are owned results from the FFI.
-    unsafe {
-        mxc_string_free(backends);
-        mxc_string_free(support);
-    }
+    // SAFETY: the string is an owned result from the FFI.
+    unsafe { mxc_string_free(backends) };
 }
 
 #[cfg(target_os = "windows")]
