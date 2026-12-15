@@ -6,9 +6,9 @@ How MXC runs its backend end-to-end suites across real operating systems, what
 each job covers today, and what to change when you need to add, remove, or
 retire something.
 
-This document describes the GitHub Actions validation matrix only. PR-time
-build/lint/SDK validation is covered by [`pull-requests.md`](pull-requests.md);
-the individual local test scripts are documented in
+This document describes the GitHub Actions validation matrix and CI-only Linux
+platform-support tests.  Other PR-time build/lint/SDK validation is covered by
+[`pull-requests.md`](pull-requests.md); the individual local test scripts are documented in
 [`tests/scripts/README.md`](../../../tests/scripts/README.md).
 Offline TLS fixture coverage in GitHub Actions and Azure build/SDK jobs is
 also noted below.
@@ -24,10 +24,6 @@ preserve compatibility with the older supported host.
   `Build.MacOS.Job.yml`, and for ProcessContainer, IsolationSession, WSLC,
   and MicroVM the Windows SDK bundle from `Package.WindowsSdk.TestBundle.Job.yml`,
   in the same workflow run, so what gets tested is exactly what got built.
-
-- IsolationSession also downloads `telemetry-test-executor-<target>`, a separate
-  local-only debug executor with `test-support` and `isosession-test-support`. Shipping
-  release binaries never enable the consent/policy test overrides.
 
 - The matrix is **declarative**. `scripts/ci/validation-test-matrix.json` is the
   only file you edit to change *what runs where*;
@@ -121,7 +117,7 @@ source or Git inputs. Repository-consistency CI runs it as well.
 | `scripts/ci/resolve-validation-test-matrix.mjs` | Matrix validator + plan expander. Emits the GitHub Actions matrices. |
 | `scripts/ci/prepare-windows-host.ps1` | Per-backend Windows host preparation / prerequisite assertions, plus the `winget` repair and the workload-tooling install. Runs in Windows PowerShell, because it installs the `pwsh` the steps after it use. |
 | `scripts/ci/prepare-linux-host.sh` | Per-backend Linux package install and service startup (distro-aware), plus the workload-interpreter inventory. |
-| `scripts/ci/bwrap-root-ids.py` | Temporarily reserves root subordinate UID/GID ranges on disposable Bubblewrap CI hosts and restores their original configuration. |
+| `scripts/ci/bwrap-root-ids.py` | Prepares and restores root UID/GID ranges and optional LXC mappings on disposable CI hosts. |
 | `scripts/ci/prepare-macos-host.sh` | Per-backend macOS host preparation / prerequisite assertions. |
 | `scripts/ci/run_backend_validation_tests.ps1` | Windows dispatcher: backend id → existing backend suite. Also points `TEMP` at the directory CI passes as `-TempDirectory`, so logs get collected. |
 | `scripts/ci/run_backend_validation_tests.sh` | Linux/macOS dispatcher: backend id → existing backend suite. |
@@ -155,7 +151,7 @@ test jobs only ever `download-artifact`.
 |-----|--------------|
 | `dependency-feed-check` | Resolves the locked crate graph through the public `MxcDependencies` feed. Gates the builds. |
 | `windows-build` | `Build.Windows.Shared.Job.yml` — x64 + arm64 production builds and same-run Cargo snapshots. Downstream jobs restore tracked source timestamps and release outputs before invoking Cargo. |
-| `windows` | `Build.Windows.Job.yml` — restores shared builds, runs filesystem-probe tests and telemetry smoke tests, uploads `wxc-binaries-<target>` and the separate `telemetry-test-executor-<target>`. Parallel telemetry-component jobs run default-feature release consent/policy tests. The `Windows validation` aggregate requires both groups to pass. The x64 release artifact also includes SDK MicroVM tests and the complete signed NVX bundle staged by `aci_edge_sandboxes`. |
+| `windows` | `Build.Windows.Job.yml` — restores shared builds, runs filesystem-probe tests and telemetry smoke tests, uploads `wxc-binaries-<target>` and the separate `telemetry-test-executor-<target>`. Then builds and checks the release `isolation-session-new-executor-<target>` for new-implementation command suites. Parallel telemetry-component jobs run default-feature release consent/policy tests. The `Windows validation` aggregate requires both groups to pass. The x64 release artifact also includes SDK MicroVM tests and the complete signed NVX bundle staged by `aci_edge_sandboxes`. |
 | `windows-workspace-tests` | `Test.Windows.Job.yml` — requires the production build, then runs parallel x64 + arm64 unfiltered release workspace suites that build the module-lifetime fixture, with the required minimal-feature NVX module-lifetime scenario afterward. |
 | `linux` | `Build.Linux.Job.yml` — x64 + arm64 release build, unit tests including Bubblewrap seccomp, argument generation, host tool lookup, version checks, and probe subprocess cleanup, native Bubblewrap filesystem-policy and denied-path masking suites, Bubblewrap SDK streaming/PTY tests, `wxc_e2e_tests`, Bubblewrap proxy-networking, workload-capability, and user-namespace-denial CLI tests, uploads `lxc-binaries-<target>`. |
 | `macos` | `Build.MacOS.Job.yml` — arm64 release build, unit tests, Seatbelt SDK streaming/PTY tests, `wxc_e2e_tests`, uploads `mxc-binaries-aarch64-apple-darwin`. |
@@ -206,6 +202,23 @@ test step 45 min on Linux, 120 for Windows IsolationSession, and 60 on other
 Windows jobs and macOS, so a hung backend fails
 while the log is still useful. Logs are
 uploaded either way — see [Log collection](#log-collection).
+
+## CI-only Linux platform-support tests
+
+Linux Rust test jobs run the SDK and FFI suites without elevation, with
+`MXC_PLATFORM_SUPPORT_HOST_TESTS=1` on the normal test command.
+A temporary per-user LXC configuration uses the runner's subordinate UID/GID
+ranges, and the SDK command runs in a delegated user scope.  The original
+configuration and home permissions are restored when the command exits,
+including on failure.
+System-LXC networking fixtures remain in the privileged LXC E2E jobs.
+The package fixture elevates itself to run scenarios that install and remove
+backend packages and proxy tools.  Test builds remain separate from published
+binary outputs.
+The .NET Linux SDK test job also enables those package scenarios through its
+existing test command.
+
+Do not enable these tests on a development host.
 
 ## The catalog
 
@@ -337,8 +350,15 @@ Before the Node lifecycle and .NET suites, the dispatcher stops every
 session left by an earlier suite cannot hold its store. CI passes
 `-AllowMachineMutation` to allow this; without it, both suites are skipped.
 
-Every scheduled `isolation-session` job runs the same binaries and suites twice:
+Every scheduled `isolation-session` job runs the same suites twice:
 first with the legacy implementation, then with the new implementation.
+The legacy command suites use the production executor; the new command suites
+and their initial probe use the release `wxc-exec.exe` under `isolation-session-new`,
+built with the production features plus `isosession-new` and no test controls.
+A build-time `--experimental --use-new-isosession --probe` check verifies that
+the feature is present. Telemetry and explicit implementation-selection checks
+use the separate debug executor under `telemetry-test`; it prints extra warnings,
+so the command suites do not use it.
 Both passes run even if a suite fails in the first pass. Each pass
 checks the set of local accounts before and after the suites. The uploaded
 `mxc-test-temp/legacy` and `mxc-test-temp/new` directories contain separate
@@ -346,21 +366,34 @@ validation logs, SDK test results, and lifecycle telemetry traces.
 
 The second pass adds `--experimental --use-new-isosession` to workload,
 lifecycle, and probe commands, but not telemetry consent commands. The in-process Rust, .NET,
-Node, and apartment tests use native payloads built with `isosession-test-support`.
-This feature enables the IsolationSession backend and its test controls without
+Node, and apartment tests use native payloads built with
+`isosession-test-support,isosession-new`.
+`isosession-test-support` enables the backend and its test controls without
 enabling shared `test-support`. The combined native test library and telemetry
-test executor enable both features.
+test executor also enable `test-support`. `isosession-new` separately permits
+selection of the new implementation; test support alone does not permit it.
+Production release builds do not enable the test-only consent and policy overrides.
 In those tests and the telemetry test executor, each concrete manager checks
 `MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL` (`legacy` or `new`) when it activates.
 Direct library tests set `MXC_TEST_USE_NEW_ISOSESSION=1` only in the new pass.
 The command-line tests do the opposite: the legacy pass sets the variable but omits
 the flag, and the new pass supplies the flag with the variable unset. This checks
 that the executable's choice wins for `--probe`, create-and-run, and lifecycle operations.
-The production executor's `--probe` check confirms that isolation sessions are
+Each pass's initial `--probe` check confirms that isolation sessions are
 available. It cannot show which probe ran because both probes currently give
 the same answer. Each pass therefore also runs `--probe` with the test executor
 and requires exactly one line naming the expected probe.
 The create-and-run workload must also return its expected exit code, 42.
+
+The production executor stays built without `isosession-new`.
+`tests/scripts/test_isolation_session_build_gate.ps1` verifies that it rejects
+new-implementation probing, create-and-run execution, provisioning, and dry runs
+of create-and-run and all supported lifecycle operations with a
+missing-build-feature error. This check runs in both Windows build jobs and
+once before the scheduled IsolationSession passes, even if the host cannot
+run isolation sessions. Its output is saved in `build-feature-rejection.log`
+under the validation results directory. A failed check is reported without
+preventing either implementation pass from running.
 
 The IsolationSession command-line suite also checks that piped and file stdin
 reach the workload when stdout is a console. A workload reads one line and
