@@ -29,7 +29,7 @@ outputs:
 
 ## Story 1.1 — Generation 2 isolation boundary
 
-**Status:** Ready for review — not yet run through `implement-story`  
+**Status:** Implemented — verified via [verify_epic1_isolation.ps1](../../scripts/hyperv/verify_epic1_isolation.ps1)  
 **As a** Platform Engineer, **I want** provision ADPA and SIDPA on Generation 2 Hyper-V guests, **so that** confidential workloads never share the host kernel.
 
 **Acceptance Criteria:**
@@ -38,7 +38,7 @@ outputs:
 
 ## Story 1.2 — Windows subsystems on the guest
 
-**Status:** Ready for review — not yet run through `implement-story`  
+**Status:** Implemented — verified via [verify_epic1_subsystems.ps1](../../scripts/hyperv/verify_epic1_subsystems.ps1)  
 **As a** Software Release Engineer, **I want** run WMI, COM+, a Windows service, and Group Policy inside the guest, **so that** legacy Windows automation required by ADPA/SIDPA remains in scope.
 
 **Acceptance Criteria:**
