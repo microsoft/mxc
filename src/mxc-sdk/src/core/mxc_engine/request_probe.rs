@@ -49,7 +49,7 @@ pub fn probe_execution_request(request: Option<&ExecutionRequest>) -> Result<Pro
         output.probes.isolation_session_available =
             crate::isolation_session_common::availability::is_isolation_session_available_for(
                 request.use_new_isosession,
-            );
+            )?;
         output
     };
 
@@ -100,5 +100,17 @@ mod tests {
             error.message,
             "request-aware probe supports only ProcessContainer containment; got wslc"
         );
+    }
+
+    #[cfg(not(feature = "isolation_session"))]
+    #[test]
+    fn request_probe_reports_unavailable_without_the_backend() {
+        let request = ExecutionRequest {
+            use_new_isosession: Some(true),
+            ..Default::default()
+        };
+        let output = probe_execution_request(Some(&request))
+            .expect("a build without IsolationSession reports unavailable");
+        assert!(!output.probes.isolation_session_available);
     }
 }

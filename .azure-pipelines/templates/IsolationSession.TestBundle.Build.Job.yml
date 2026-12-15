@@ -3,7 +3,7 @@
 #
 # Parameterized "package isolation_session test bundle" job used by
 # 1ES.IsolationSession.TestBundle.yml. Builds wxc-exec with
-# --features isolation_session from the given source repo resource and
+# --features isolation_session from the source repo and
 # publishes the bundle under the given pipeline artifact name. Artifacts
 # produced by this job are intended for OS vpack consumption so that wxc-exec
 # can be invoked from the IsoEnvBroker (IsolationSession) APIs on Windows 11 targets
@@ -24,6 +24,10 @@ parameters:
 # Short id ('main'/'feature') for a unique job name
 - name: packageName
   type: string
+
+- name: enableNewIsoSession
+  type: boolean
+  default: false
 
 - name: ESRPInfo
   type: object
@@ -48,6 +52,10 @@ jobs:
     npmrcPath: '$(Agent.TempDirectory)/mxc.npmrc'
     NPM_CONFIG_USERCONFIG: '$(npmrcPath)'
     sourceRepositoryRef: $[ resources.repositories.${{ parameters.checkoutRepo }}.ref ]
+    ${{ if eq(parameters.enableNewIsoSession, true) }}:
+      isolationSessionFeatures: isolation_session,isosession-new
+    ${{ else }}:
+      isolationSessionFeatures: isolation_session
 
   templateContext:
     rust:
@@ -96,7 +104,7 @@ jobs:
     parameters:
       targetTriple: $(triplet)
       workingDirectory: $(workingDirectory)
-      cargoFeatures: isolation_session
+      cargoFeatures: $(isolationSessionFeatures)
       enableTest: 'false'
 
   - powershell: |
@@ -108,7 +116,7 @@ jobs:
           $metadata = cargo metadata --locked --no-deps --format-version 1
           if ($LASTEXITCODE -ne 0) { throw 'Could not read Cargo features from the checked-out source.' }
           $sdk = ($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'mxc-sdk'
-          $isoFeatures = 'isolation_session'
+          $isoFeatures = '$(isolationSessionFeatures)'
           if ($sdk.features.PSObject.Properties.Name -contains 'isosession-test-support') {
               $isoFeatures += ',isosession-test-support'
           }
