@@ -503,7 +503,9 @@ adds a warning; the report and verbose file are not affected.
   confirm that reports are being logged and to catch any that the saved log
   misses. macOS sometimes takes much longer to make the newest reports
   available, so MXC keeps retrying for up to 60 seconds. After 60 seconds,
-  the report is marked truncated.
+  the report is marked truncated. After heavy logging, the saved log can
+  stay slow, so runs take longer and reports are more often marked
+  truncated. To fix this, restart the Mac or run `sudo killall logd`.
 
 - Logging very large bursts of denials, such as hundreds of thousands in a
   minute, can cause macOS to quarantine the kernel logs. When this
