@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -37,12 +37,13 @@ const WATCHDOG_SCRIPT: &str = r#""$@" & exec >/dev/null 2>&1; read _; kill -KILL
 const MARKER_PROBE: &str = "/bin/ls";
 // Must exist: Seatbelt does not report lookups of missing paths.
 const MARKER_TARGET: &str = "/private/var/empty";
-// How long a marker may take to reach `log stream`.
+// How long the ready marker may take to reach `log stream`.
 const STREAM_MARKER_TIMEOUT: Duration = Duration::from_secs(10);
 const MARKER_TIMEOUT: Duration = Duration::from_secs(5);
 const SHOW_TIMEOUT: Duration = Duration::from_secs(20);
-// How long `finish` waits for the run's reports to reach the log store. On CI
-// hosts the newest reports have taken up to 37 seconds to appear.
+// How long `finish` waits for the closing marker to reach the log store, or
+// `log stream` when kernel log saving has stopped. On CI hosts the marker
+// has taken up to 51 seconds to reach the log store.
 const COLLECT_TIMEOUT: Duration = Duration::from_secs(60);
 // When a terminal user is told that collection is taking longer than usual.
 const SLOW_NOTE_AFTER: Duration = Duration::from_secs(5);
@@ -102,7 +103,10 @@ pub(crate) struct DenialCollector {
     /// Print progress notes to stderr while `finish` waits.
     progress_notes: bool,
     /// Reads the run's reports live, to fill in any the log store lacks.
-    stream: LogProcess,
+    /// Stopped once the closing marker reaches it.
+    stream: Option<LogProcess>,
+    /// What `stream` read, once stopped.
+    streamed: Option<CollectedEvents>,
     /// Markers seen by `stream`.
     markers: Receiver<CaptureMarker>,
     /// The stream's raw output.
@@ -145,7 +149,8 @@ impl DenialCollector {
             started,
             trace,
             progress_notes,
-            stream,
+            stream: Some(stream),
+            streamed: None,
             markers,
             stream_output,
             quarantined_at_start,
@@ -154,8 +159,9 @@ impl DenialCollector {
 
     /// Logs the closing marker and reads the run's reports with `log show`,
     /// retrying while a marker is missing from the log store, then adds any
-    /// reports only the stream received. Uses the stream alone once macOS is
-    /// found to have stopped saving kernel log messages.
+    /// reports only the stream received before its closing marker. Uses the
+    /// stream alone once macOS is found to have stopped saving kernel log
+    /// messages.
     pub(crate) fn finish(self) -> Result<CollectedEvents, String> {
         let mut notes = WaitNotes::new(self.progress_notes, timeout(COLLECT_TIMEOUT));
         let result = self.collect(&mut notes);
@@ -180,7 +186,7 @@ impl DenialCollector {
         result
     }
 
-    fn collect(self, notes: &mut WaitNotes) -> Result<CollectedEvents, String> {
+    fn collect(mut self, notes: &mut WaitNotes) -> Result<CollectedEvents, String> {
         emit_marker(
             &self.tag,
             CaptureMarker::Done,
@@ -195,7 +201,10 @@ impl DenialCollector {
             let window = self.started.elapsed().as_secs() + WINDOW_MARGIN_SECS;
             let mut log = LogProcess::show(&self.tag, window, trace)?;
             let show_deadline = (Instant::now() + timeout(SHOW_TIMEOUT)).min(notes.deadline);
-            let status = wait_until(&mut log.child, show_deadline, || notes.check());
+            let status = wait_until(&mut log.child, show_deadline, || {
+                notes.check();
+                self.stop_stream_at_marker();
+            });
             let (mut collected, stderr) = log.stop();
             match status {
                 Ok(Some(status)) if !status.success() => {
@@ -221,13 +230,14 @@ impl DenialCollector {
             }
             std::thread::sleep(RETRY);
             notes.check();
+            self.stop_stream_at_marker();
         };
         Ok(self.add_streamed_reports(stored, notes))
     }
 
     /// Returns what the stream read.
-    fn collect_from_stream(self, quarantined: u64, notes: &mut WaitNotes) -> CollectedEvents {
-        let mut collected = stop_stream(self.stream, &self.markers, notes);
+    fn collect_from_stream(mut self, quarantined: u64, notes: &mut WaitNotes) -> CollectedEvents {
+        let mut collected = self.wait_for_stream(notes.deadline, notes);
         collected.kernel_log_quarantined = Some(quarantined);
         if let (Some(trace), None) = (&self.trace, &collected.trace_error) {
             if let Err(error) = copy_trace(&self.stream_output, trace) {
@@ -240,11 +250,13 @@ impl DenialCollector {
     /// Adds to `stored` the reports the stream received but the log store
     /// lacks, and appends their raw lines to the trace.
     fn add_streamed_reports(
-        self,
+        mut self,
         mut stored: CollectedEvents,
         notes: &mut WaitNotes,
     ) -> CollectedEvents {
-        let streamed = stop_stream(self.stream, &self.markers, notes);
+        // The log store's closing marker ends the wait, so the stream gets no
+        // extra time.
+        let streamed = self.wait_for_stream(Instant::now(), notes);
         let missed: HashSet<LogEntryId> = streamed
             .entries
             .difference(&stored.entries)
@@ -284,25 +296,39 @@ impl DenialCollector {
     }
 }
 
-/// Waits for the closing marker to reach `stream`, then stops it and returns
-/// what it read.
-fn stop_stream(
-    stream: LogProcess,
-    markers: &Receiver<CaptureMarker>,
-    notes: &mut WaitNotes,
-) -> CollectedEvents {
-    let deadline = (Instant::now() + timeout(STREAM_MARKER_TIMEOUT)).min(notes.deadline);
-    loop {
-        let wait = deadline
-            .saturating_duration_since(Instant::now())
-            .min(RETRY);
-        match markers.recv_timeout(wait) {
-            Ok(CaptureMarker::Done) | Err(RecvTimeoutError::Disconnected) => break,
-            _ if Instant::now() >= deadline => break,
-            _ => notes.check(),
+impl DenialCollector {
+    /// Stops the stream if the closing marker has reached it.
+    fn stop_stream_at_marker(&mut self) {
+        while self.stream.is_some() {
+            match self.markers.try_recv() {
+                Ok(CaptureMarker::Done) | Err(TryRecvError::Disconnected) => self.stop_stream(),
+                Ok(CaptureMarker::Ready) => {}
+                Err(TryRecvError::Empty) => break,
+            }
         }
     }
-    stream.stop().0
+
+    /// Waits until `deadline` for the closing marker to reach the stream,
+    /// then stops it and returns what it read.
+    fn wait_for_stream(&mut self, deadline: Instant, notes: &mut WaitNotes) -> CollectedEvents {
+        while self.stream.is_some() {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(RETRY);
+            match self.markers.recv_timeout(wait) {
+                Ok(CaptureMarker::Done) | Err(RecvTimeoutError::Disconnected) => self.stop_stream(),
+                _ if Instant::now() >= deadline => self.stop_stream(),
+                _ => notes.check(),
+            }
+        }
+        self.streamed.take().unwrap_or_default()
+    }
+
+    fn stop_stream(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            self.streamed = Some(stream.stop().0);
+        }
+    }
 }
 
 /// Opens `trace` for appending and returns it with its current length.
@@ -854,7 +880,6 @@ mod tests {
         serde_json::json!({
             "eventMessage": format!("Sandbox: cat(7) deny(1) file-read-data {path}\n{tag}"),
             "machTimestamp": mach_timestamp,
-            "threadID": 7,
         })
         .to_string()
     }
@@ -1069,6 +1094,25 @@ mod tests {
         assert!(analysis.denied_resources_truncated, "may be incomplete");
         let resources: Vec<_> = analysis.denials.into_iter().map(|d| d.resource).collect();
         assert_eq!(resources, ["/secret", "/streamed"]);
+    }
+
+    #[test]
+    fn the_stream_gets_no_extra_time_after_the_log_store_is_drained() {
+        let tag = "mxc-capture-streamslow";
+        let _directory = fake_log(
+            tag,
+            "cat ready.ndjson; /bin/sleep 5; cat streamed.ndjson done.ndjson; exec /bin/sleep 60",
+            "cat ready.ndjson report.ndjson done.ndjson",
+        );
+        let collector = DenialCollector::start(tag, None, false).unwrap();
+        let started = Instant::now();
+
+        let collected = collector.finish().unwrap();
+
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(collected.drained());
+        assert_eq!(collected.missed_by_log_store, 0);
+        assert_eq!(resources(collected), ["/secret"]);
     }
 
     #[test]

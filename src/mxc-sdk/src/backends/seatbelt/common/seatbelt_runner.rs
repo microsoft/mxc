@@ -674,9 +674,9 @@ impl SeatbeltSandboxProcess {
         } else {
             if collected.missed_by_log_store > 0 {
                 self.capture_warnings.push(format!(
-                    "macOS did not save {} of this run's denials to its log store. They were \
-                     captured live and added to the denials report, which may still be \
-                     incomplete",
+                    "{} of this run's denials were missing from the macOS log store when MXC \
+                     read it. They were captured live and added to the denials report, which \
+                     may still be incomplete",
                     collected.missed_by_log_store
                 ));
             }

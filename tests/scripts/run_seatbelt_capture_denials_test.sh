@@ -102,10 +102,13 @@ esac
 
 # Report path from the pointer line mxc-exec-mac prints on stderr. LIVE_LOG is
 # 1 when MXC read the run's denials from the live log, which the test confirms
-# against its own quarantine check.
+# against its own quarantine check. INCOMPLETE is 1 when MXC warned that the
+# report may be incomplete for any log reason; checks that need a complete
+# report then only check that it's marked truncated.
 REPORT=""
 POINTER=""
 LIVE_LOG=0
+INCOMPLETE=0
 read_pointer() {
     local label="$1" now
     POINTER="$(grep -m1 '^{"type":"captureDenials"' <<<"$OUT")" ||
@@ -126,9 +129,14 @@ read_pointer() {
     # A quarantine that started during this run may begin after MXC already
     # read the whole run from the saved log, so either result is valid.
     QUARANTINED_SINCE="$now"
-    if [ "$LIVE_LOG" = 1 ]; then
+    INCOMPLETE=$LIVE_LOG
+    grep -q 'missing from the macOS log store\|could not confirm that all sandbox log events' <<<"$OUT" &&
+        INCOMPLETE=1
+    if [ "$INCOMPLETE" = 1 ]; then
         [ "$(pointer_field deniedResourcesTruncated)" = True ] ||
-            fail "$label (a report read from the live log is not marked truncated)" "$OUT"
+            fail "$label (MXC warned that the report may be incomplete, but it is not marked truncated)" "$OUT"
+        [ "$LIVE_LOG" = 1 ] ||
+            echo "NOTE: $label: the macOS log store missed or delayed reports, so the report may be incomplete."
     fi
     pass "$label"
 }
@@ -417,13 +425,13 @@ chmod -R a+rX "$TESTDIR/ungranted"
 run_config "$(render seatbelt_capture_denials_repeats.json LONGDIR "$LONGDIR" OUTPUT "$TESTDIR/out/repeats.json")"
 expect_ok "a run with heavy repeated denials completes" "CAPTURE_REPEAT_LOOP_DONE"
 read_pointer "a run with heavy repeated denials writes a report"
-# The live log can drop denials under heavy load, so a report read from it
+# Either log can drop denials under heavy load, so a report MXC warned about
 # is only checked for being marked possibly incomplete.
-if [ "$LIVE_LOG" = 1 ]; then
-    pass "a heavy repeated-denial report read from the live log is marked possibly incomplete"
+if [ "$INCOMPLETE" = 1 ]; then
+    pass "a possibly incomplete heavy repeated-denial report is marked truncated"
 else
     [ "$(pointer_field deniedResourcesTruncated)" = False ] ||
-        fail "repeated denials marked the report truncated" "$POINTER"
+        fail "repeated denials marked the report truncated" "$OUT"
     pass "repeated denials don't mark the report truncated"
     expect_listed "a repeated denial is listed" file "$LONGDIR/f9" read
     expect_listed "a denial after heavy repeats is still listed" file "$LONGDIR/late" read
@@ -453,11 +461,11 @@ run_config "$(render seatbelt_capture_denials_unique_limit.json \
     MANYDIR "$MANYDIR" COUNT 15000 OUTPUT "$TESTDIR/out/limit.json")"
 expect_ok "a run past the different-denial limit completes" "CAPTURE_UNIQUE_LOOP_DONE"
 read_pointer "a run past the different-denial limit writes a report"
-if [ "$LIVE_LOG" = 1 ]; then
-    pass "a different-denial-limit report read from the live log is marked possibly incomplete"
+if [ "$INCOMPLETE" = 1 ]; then
+    pass "a possibly incomplete different-denial-limit report is marked truncated"
 else
     [ "$(pointer_field deniedResourcesTruncated)" = True ] ||
-        fail "a report at the different-denial limit is not marked truncated" "$POINTER"
+        fail "a report at the different-denial limit is not marked truncated" "$OUT"
     pass "a report at the different-denial limit is marked truncated"
     /usr/bin/python3 - "$REPORT" "${REPORT%.json}.verbose.json" <<'EOF' || fail "the different-denial limit was not applied" "$POINTER"
 import json, sys
