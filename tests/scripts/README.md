@@ -3,9 +3,9 @@
 > **Audience:** MXC developers
 
 This directory contains convenience scripts for running MXC end-to-end tests
-locally and in CI. The primary Rust executor E2E path is
-`cargo test -p wxc_e2e_tests`, which invokes the MXC binaries directly instead
-of shelling through these scripts.
+locally and in CI. The Rust executor E2E tests run through
+`cargo test -p mxc-sdk --tests`, alongside the package's other tests.
+They invoke the MXC binaries directly instead of shelling through these scripts.
 
 Arguments and build-profile defaults vary by suite. Use the script's help or
 header comment for its supported parameters.
