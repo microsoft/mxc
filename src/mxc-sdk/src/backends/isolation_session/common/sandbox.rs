@@ -40,7 +40,6 @@ use super::process_options::{
     build_process_options, build_pty_process_options, with_service_timeout_grace,
 };
 use super::IsolationSessionRunner;
-use windows::Win32::Foundation::HANDLE;
 
 /// Why a one-shot launch failed, with the two classes kept apart so a caller
 /// maps each without parsing prose.
@@ -602,7 +601,7 @@ impl IsolationPtyProcess {
     fn clone_output_reader(&self) -> std::io::Result<(InterruptiblePipeReader, PipeReadCanceller)> {
         let output = Self::duplicate_pipe(self.process.stdout(), "output")?;
         let raw = output.into_raw_handle();
-        let reader = InterruptiblePipeReader::new(ProcessOwnedHandle::new(HANDLE(raw)));
+        let reader = InterruptiblePipeReader::new(ProcessOwnedHandle::new(raw));
         let closer = reader.canceller();
         Ok((reader, closer))
     }

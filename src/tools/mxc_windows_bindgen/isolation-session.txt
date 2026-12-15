@@ -1,0 +1,44 @@
+IClosable::Close
+IIsoSessionError::{Code, IsError, Message, Remediation}
+IIsoSessionOps::{
+    AddUserAsync,
+    BehaviorVersion,
+    GetFeatureLevel,
+    RemoveUserAsync,
+    RunProcessWithOptionsAsync,
+    StartSessionAsync,
+    StopSessionAsync,
+}
+IIsoSessionOpsPreview2::AddUserAsync2
+IIsoSessionOpsPreview4::{AddUserAsync3, StartSessionAsync2}
+IIsoSessionProcess::{
+    CloseStandardInput,
+    ErrorHandle,
+    ExitCode,
+    InputHandle,
+    OutputHandle,
+    ResizeConsole,
+    SendCtrlClose,
+    Terminate,
+    WaitForExit,
+}
+IIsoSessionProcessOptions::{
+    Environment,
+    put_InteractiveConsole,
+    put_RedirectStandardError,
+    put_RedirectStandardInput,
+    put_RedirectStandardOutput,
+    put_TimeoutMilliseconds,
+    put_WorkingDirectory,
+}
+IIsoSessionProcessResult::{Error, Process}
+IIsoSessionResult::Error
+IIsoSessionUserResult::{AgentUserName, AgentUserSid, EphemeralWorkspacePath, Error}
+IsoSessionError::{}
+IsoSessionFeature::{AppScopedRegistration, DeducedEnterpriseAgentUser, LocalAgentUser}
+IsoSessionOps::CreateInstance
+IsoSessionProcess::{}
+IsoSessionProcessOptions::CreateInstance
+IsoSessionProcessResult::{}
+IsoSessionResult::{}
+IsoSessionUserResult::{}

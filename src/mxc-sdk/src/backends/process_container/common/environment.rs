@@ -3,10 +3,7 @@
 
 use std::ptr;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::TOKEN_QUERY;
-use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use crate::windows::*;
 
 use crate::mxc_common::error::WxcError;
 use crate::mxc_common::logger::Logger;
@@ -42,11 +39,12 @@ pub(crate) fn encode_env_block(entries: &[(String, String)]) -> Vec<u16> {
 pub(crate) fn create_default_env_entries() -> Result<Vec<(String, String)>, WxcError> {
     unsafe {
         let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY as u32, &mut token)
+            .ok()
             .map_err(|e| WxcError::Process(format!("OpenProcessToken failed: {e}")))?;
 
         let mut block_ptr: *mut core::ffi::c_void = ptr::null_mut();
-        let result = CreateEnvironmentBlock(&mut block_ptr, Some(token), false);
+        let result = CreateEnvironmentBlock(&mut block_ptr, token, false.into()).ok();
         let _ = CloseHandle(token);
         result.map_err(|e| WxcError::Process(format!("CreateEnvironmentBlock failed: {e}")))?;
 

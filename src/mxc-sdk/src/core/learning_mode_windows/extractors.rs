@@ -52,7 +52,7 @@ use crate::learning_mode_core::{
     AccessType, ResourceType, VerboseLoggingOutcomeReason, VerboseLoggingProvider,
 };
 use crate::mxc_common::hashing::sha256_hex;
-use windows::core::GUID;
+use windows_core::GUID;
 
 /// Microsoft-Windows-Kernel-General provider.
 pub(crate) const KERNEL_GENERAL_PROVIDER: GUID = GUID {

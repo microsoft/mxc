@@ -17,12 +17,13 @@ use std::sync::OnceLock;
 /// call fails outright (return value 0 — a broken/stripped Windows install;
 /// does not happen on a real install).
 pub fn resolve_system_directory() -> Option<PathBuf> {
-    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use crate::windows::*;
 
     let mut buf = vec![0u16; 260];
     // SAFETY: `buf` is initialized and owned for the call; we read only the
     // returned prefix.
-    let mut n = unsafe { GetSystemDirectoryW(Some(&mut buf)) };
+    let mut n =
+        unsafe { GetSystemDirectoryW(windows_core::PWSTR(buf.as_mut_ptr()), buf.len() as u32) };
     if n == 0 {
         return None;
     }
@@ -30,7 +31,7 @@ pub fn resolve_system_directory() -> Option<PathBuf> {
     // (including the NUL) — grow and retry once.
     if n as usize >= buf.len() {
         buf = vec![0u16; n as usize];
-        n = unsafe { GetSystemDirectoryW(Some(&mut buf)) };
+        n = unsafe { GetSystemDirectoryW(windows_core::PWSTR(buf.as_mut_ptr()), buf.len() as u32) };
         if n == 0 || n as usize >= buf.len() {
             return None;
         }

@@ -3,7 +3,7 @@
 
 //! Windows API-set contract helpers.
 
-use windows::Win32::System::WindowsProgramming::IsApiSetImplemented;
+use crate::windows::IsApiSetImplemented;
 use windows_core::PCSTR;
 
 /// Whether Windows implements the named API-set contract.

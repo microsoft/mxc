@@ -10,32 +10,8 @@ use std::path::{Component, Prefix};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{
-    LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WIN32_ERROR,
-};
-use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo, SetEntriesInAclW,
-    SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SDDL_REVISION_1, SE_FILE_OBJECT,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
-};
-use windows::Win32::Security::{
-    AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl,
-    GetTokenInformation, IsValidSid, TokenOwner, TokenUser, ACCESS_ALLOWED_ACE, ACE_FLAGS,
-    ACE_HEADER, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-    OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-    TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
-};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
-    SYNCHRONIZE,
-};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use crate::windows::*;
+use windows_core::{PCWSTR, PWSTR};
 
 /// Failure to inspect or secure an MXC-owned filesystem object.
 #[derive(Debug, thiserror::Error)]
@@ -71,9 +47,9 @@ impl LockedDirectoryPath {
 
 impl Drop for OwnedToken {
     fn drop(&mut self) {
-        if !self.0.is_invalid() {
+        if !(self.0.is_null() || self.0 == INVALID_HANDLE_VALUE) {
             unsafe {
-                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+                let _ = crate::windows::CloseHandle(self.0);
             }
         }
     }
@@ -82,13 +58,14 @@ impl Drop for OwnedToken {
 impl OwnedSid {
     fn parse(value: &str) -> Result<Self, FilesystemSecurityError> {
         let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut sid = PSID(ptr::null_mut());
+        let mut sid = ptr::null_mut();
         unsafe {
             ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut sid)
+                .ok()
                 .map_err(|error| FilesystemSecurityError::InvalidSid(error.to_string()))?;
-            if sid.0.is_null() || !IsValidSid(sid).as_bool() {
-                if !sid.0.is_null() {
-                    let _ = LocalFree(Some(HLOCAL(sid.0)));
+            if sid.is_null() || !IsValidSid(sid).as_bool() {
+                if !sid.is_null() {
+                    let _ = LocalFree(sid);
                 }
                 return Err(FilesystemSecurityError::InvalidSid(value.to_string()));
             }
@@ -103,9 +80,9 @@ impl OwnedSid {
 
 impl Drop for OwnedSid {
     fn drop(&mut self) {
-        if !self.0 .0.is_null() {
+        if !self.0.is_null() {
             unsafe {
-                let _ = LocalFree(Some(HLOCAL(self.0 .0)));
+                let _ = LocalFree(self.0);
             }
         }
     }
@@ -118,10 +95,10 @@ fn wide(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-fn win32_error(path: &Path, operation: &str, error: WIN32_ERROR) -> FilesystemSecurityError {
+fn win32_error(path: &Path, operation: &str, error: u32) -> FilesystemSecurityError {
     FilesystemSecurityError::Win32 {
         path: path.to_path_buf(),
-        reason: format!("{operation}: {error:?}"),
+        reason: format!("{operation}: {:?}", WIN32_ERROR(error)),
     }
 }
 
@@ -135,10 +112,10 @@ fn message_error(path: &Path, message: impl Into<String>) -> FilesystemSecurityE
 fn trustee(sid: &OwnedSid) -> TRUSTEE_W {
     TRUSTEE_W {
         pMultipleTrustee: ptr::null_mut(),
-        MultipleTrusteeOperation: windows::Win32::Security::Authorization::NO_MULTIPLE_TRUSTEE,
+        MultipleTrusteeOperation: crate::windows::NO_MULTIPLE_TRUSTEE,
         TrusteeForm: TRUSTEE_IS_SID,
         TrusteeType: TRUSTEE_IS_UNKNOWN,
-        ptstrName: PWSTR(sid.as_psid().0.cast()),
+        ptstrName: sid.as_psid().cast(),
     }
 }
 
@@ -150,13 +127,14 @@ fn owned_sid_from_psid(
     let mut string_sid = PWSTR::null();
     unsafe {
         ConvertSidToStringSidW(sid, &mut string_sid)
+            .ok()
             .map_err(|error| message_error(path, format!("{context}: {error}")))?;
     }
     let sid_string = unsafe { string_sid.to_string() }
         .map_err(|error| FilesystemSecurityError::InvalidSid(error.to_string()));
     if !string_sid.is_null() {
         unsafe {
-            let _ = LocalFree(Some(HLOCAL(string_sid.0.cast())));
+            let _ = LocalFree(string_sid.0.cast());
         }
     }
     OwnedSid::parse(&sid_string?)
@@ -170,13 +148,20 @@ fn token_sid(
     let path = Path::new("<process token>");
     unsafe {
         let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY as u32, &mut token)
+            .ok()
             .map_err(|error| message_error(path, format!("OpenProcessToken: {error}")))?;
         let _token = OwnedToken(token);
 
         let mut length = 0;
-        let probe = GetTokenInformation(token, information_class, None, 0, &mut length);
-        if probe.is_ok() || length == 0 {
+        let probe = GetTokenInformation(
+            token,
+            information_class,
+            std::ptr::null_mut(),
+            0,
+            &mut length,
+        );
+        if probe.as_bool() || length == 0 {
             return Err(message_error(
                 path,
                 format!("GetTokenInformation({label}) size probe failed"),
@@ -187,10 +172,11 @@ fn token_sid(
         GetTokenInformation(
             token,
             information_class,
-            Some(buffer.as_mut_ptr().cast()),
+            buffer.as_mut_ptr().cast(),
             length,
             &mut length,
         )
+        .ok()
         .map_err(|error| message_error(path, format!("GetTokenInformation({label}): {error}")))?;
         owned_sid_from_psid(extract(&buffer), path, label)
     }
@@ -206,13 +192,14 @@ fn sid_string(sid: PSID, path: &Path) -> Result<String, FilesystemSecurityError>
     let mut string_sid = PWSTR::null();
     unsafe {
         ConvertSidToStringSidW(sid, &mut string_sid)
+            .ok()
             .map_err(|error| message_error(path, format!("ConvertSidToStringSidW: {error}")))?;
     }
     let result = unsafe { string_sid.to_string() }
         .map_err(|error| FilesystemSecurityError::InvalidSid(error.to_string()));
     if !string_sid.is_null() {
         unsafe {
-            let _ = LocalFree(Some(HLOCAL(string_sid.0.cast())));
+            let _ = LocalFree(string_sid.0.cast());
         }
     }
     result
@@ -222,9 +209,9 @@ struct OwnedSecurityDescriptor(PSECURITY_DESCRIPTOR);
 
 impl Drop for OwnedSecurityDescriptor {
     fn drop(&mut self) {
-        if !self.0 .0.is_null() {
+        if !self.0.is_null() {
             unsafe {
-                let _ = LocalFree(Some(HLOCAL(self.0 .0)));
+                let _ = LocalFree(self.0);
             }
         }
     }
@@ -242,7 +229,7 @@ fn owner_only_security_descriptor_for_user(
     path: &Path,
 ) -> Result<OwnedSecurityDescriptor, FilesystemSecurityError> {
     let system = OwnedSid::parse("S-1-5-18")?;
-    let sddl = if unsafe { EqualSid(user, system.as_psid()).is_ok() } {
+    let sddl = if unsafe { EqualSid(user, system.as_psid()).as_bool() } {
         "D:P(A;OICI;FA;;;SY)".to_owned()
     } else {
         let user = sid_string(user, path)?;
@@ -253,10 +240,11 @@ fn owner_only_security_descriptor_for_user(
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             PCWSTR(wide.as_ptr()),
-            SDDL_REVISION_1,
+            SDDL_REVISION_1 as u32,
             &mut descriptor,
-            None,
+            std::ptr::null_mut(),
         )
+        .ok()
         .map_err(|error| {
             message_error(
                 path,
@@ -315,27 +303,28 @@ const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
 const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
 
 fn owned_handle(handle: HANDLE, path: &Path) -> Result<OwnedHandle, FilesystemSecurityError> {
-    if handle.is_invalid() {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(message_error(
             path,
             "Windows returned an invalid directory handle",
         ));
     }
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 fn open_volume_root(path: &Path) -> Result<OwnedHandle, FilesystemSecurityError> {
     let wide = wide(path);
     let handle = unsafe {
-        CreateFileW(
+        check_handle(CreateFileW(
             PCWSTR(wide.as_ptr()),
-            FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | SYNCHRONIZE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
+            (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE) as u32,
+            (FILE_SHARE_READ | FILE_SHARE_WRITE) as u32,
+            std::ptr::null_mut(),
+            OPEN_EXISTING as u32,
+            (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                as u32,
+            std::ptr::null_mut(),
+        ))
     }
     .map_err(|error| message_error(path, format!("CreateFileW(directory): {error}")))?;
     if handle == INVALID_HANDLE_VALUE {
@@ -367,10 +356,10 @@ fn open_relative_directory(
     };
     let attributes = ObjectAttributes {
         length: std::mem::size_of::<ObjectAttributes>() as u32,
-        root_directory: HANDLE(parent.as_raw_handle()),
+        root_directory: parent.as_raw_handle(),
         object_name: &mut unicode,
         attributes: OBJ_CASE_INSENSITIVE,
-        security_descriptor: descriptor.map_or(ptr::null_mut(), |value| value.0 .0),
+        security_descriptor: descriptor.map_or(ptr::null_mut(), |value| value.0),
         security_quality_of_service: ptr::null_mut(),
     };
     let mut handle = HANDLE::default();
@@ -381,12 +370,12 @@ fn open_relative_directory(
     let status = unsafe {
         NtCreateFile(
             &mut handle,
-            FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | SYNCHRONIZE.0,
+            (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE) as u32,
             &attributes,
             &mut io_status,
             ptr::null(),
-            FILE_ATTRIBUTE_NORMAL.0,
-            (FILE_SHARE_READ | FILE_SHARE_WRITE).0,
+            FILE_ATTRIBUTE_NORMAL as u32,
+            (FILE_SHARE_READ | FILE_SHARE_WRITE) as u32,
             if create { FILE_OPEN_IF } else { FILE_OPEN },
             FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT,
             ptr::null(),
@@ -407,10 +396,10 @@ fn validate_directory_handle(
     path: &Path,
 ) -> Result<(), FilesystemSecurityError> {
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(HANDLE(handle.as_raw_handle()), &mut information) }
+    unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut information).ok() }
         .map_err(|error| message_error(path, format!("GetFileInformationByHandle: {error}")))?;
-    if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
-        || information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    if information.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY as u32) == 0
+        || information.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT as u32) != 0
     {
         return Err(message_error(
             path,
@@ -424,27 +413,27 @@ fn owner_only_directory_handle(
     handle: &OwnedHandle,
     path: &Path,
 ) -> Result<bool, FilesystemSecurityError> {
-    let mut owner = PSID(ptr::null_mut());
+    let mut owner = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     let result = unsafe {
         GetSecurityInfo(
-            HANDLE(handle.as_raw_handle()),
+            handle.as_raw_handle(),
             SE_FILE_OBJECT,
-            OBJECT_SECURITY_INFORMATION(OWNER_SECURITY_INFORMATION.0 | DACL_SECURITY_INFORMATION.0),
-            Some(&mut owner),
-            None,
-            Some(&mut dacl),
-            None,
-            Some(&mut descriptor),
+            (OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION) as u32,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
         )
     };
-    if result != ERROR_SUCCESS {
+    if result != ERROR_SUCCESS as u32 {
         return Err(win32_error(path, "GetSecurityInfo", result));
     }
     let validation = validate_owner_only_acl(owner, dacl, descriptor, path);
     unsafe {
-        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        let _ = LocalFree(descriptor);
     }
     validation
 }
@@ -562,30 +551,30 @@ pub fn owner_is_current_user(path: &Path) -> Result<bool, FilesystemSecurityErro
 
 fn owner_is_any(path: &Path, accepted: &[OwnedSid]) -> Result<bool, FilesystemSecurityError> {
     let path_wide = wide(path);
-    let mut owner = PSID(ptr::null_mut());
-    let mut descriptor = PSECURITY_DESCRIPTOR(ptr::null_mut());
+    let mut owner = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
     let result = unsafe {
         GetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            None,
-            None,
+            OWNER_SECURITY_INFORMATION as u32,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
             &mut descriptor,
         )
     };
-    if result != ERROR_SUCCESS {
+    if result != ERROR_SUCCESS as u32 {
         return Err(win32_error(path, "GetNamedSecurityInfoW(owner)", result));
     }
 
-    let matches = !owner.0.is_null()
+    let matches = !owner.is_null()
         && accepted
             .iter()
-            .any(|candidate| unsafe { EqualSid(owner, candidate.as_psid()).is_ok() });
+            .any(|candidate| unsafe { EqualSid(owner, candidate.as_psid()).as_bool() });
     unsafe {
-        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        let _ = LocalFree(descriptor);
     }
     Ok(matches)
 }
@@ -600,44 +589,50 @@ pub fn set_owner_only_dacl(path: &Path, inheritable: bool) -> Result<(), Filesys
     let user = current_user_sid()?;
     let system = OwnedSid::parse("S-1-5-18")?;
     let inheritance = if inheritable {
-        OBJECT_INHERIT_ACE.0 | CONTAINER_INHERIT_ACE.0
+        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
     } else {
         0
     };
     let grant = |sid: &OwnedSid| EXPLICIT_ACCESS_W {
-        grfAccessPermissions: FILE_ALL_ACCESS.0,
+        grfAccessPermissions: FILE_ALL_ACCESS as u32,
         grfAccessMode: GRANT_ACCESS,
-        grfInheritance: ACE_FLAGS(inheritance),
+        grfInheritance: inheritance as u32,
         Trustee: trustee(sid),
     };
     let entries = [grant(&user), grant(&system)];
     let mut dacl: *mut ACL = ptr::null_mut();
-    let result = unsafe { SetEntriesInAclW(Some(&entries), None, &mut dacl) };
-    if result != ERROR_SUCCESS {
+    let result = unsafe {
+        SetEntriesInAclW(
+            entries.len() as u32,
+            entries.as_ptr().cast_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+        )
+    };
+    if result != ERROR_SUCCESS as u32 {
         return Err(win32_error(path, "SetEntriesInAclW", result));
     }
 
     let path_wide = wide(path);
-    let information = OBJECT_SECURITY_INFORMATION(
-        DACL_SECURITY_INFORMATION.0 | PROTECTED_DACL_SECURITY_INFORMATION.0,
-    );
+    let information =
+        (DACL_SECURITY_INFORMATION | (PROTECTED_DACL_SECURITY_INFORMATION as i32)) as u32;
     let result = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             SE_FILE_OBJECT,
             information,
-            None,
-            None,
-            Some(dacl.cast_const()),
-            None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
         )
     };
     unsafe {
         if !dacl.is_null() {
-            let _ = LocalFree(Some(HLOCAL(dacl.cast::<c_void>())));
+            let _ = LocalFree(dacl.cast::<c_void>());
         }
     }
-    if result != ERROR_SUCCESS {
+    if result != ERROR_SUCCESS as u32 {
         return Err(win32_error(path, "SetNamedSecurityInfoW", result));
     }
     Ok(())
@@ -665,14 +660,14 @@ fn set_owner(path: &Path, owner: &OwnedSid) -> Result<(), FilesystemSecurityErro
         SetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(owner.as_psid()),
-            None,
-            None,
-            None,
+            OWNER_SECURITY_INFORMATION as u32,
+            owner.as_psid(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
-    if result != ERROR_SUCCESS {
+    if result != ERROR_SUCCESS as u32 {
         return Err(win32_error(path, "SetNamedSecurityInfoW(owner)", result));
     }
     Ok(())
@@ -705,12 +700,12 @@ fn validate_owner_only_acl_for_user(
     token_owner: Option<PSID>,
 ) -> Result<bool, FilesystemSecurityError> {
     let system = OwnedSid::parse("S-1-5-18")?;
-    let same_identity = unsafe { EqualSid(user, system.as_psid()).is_ok() };
-    if owner.0.is_null()
-        || (!unsafe { EqualSid(owner, user).is_ok() }
+    let same_identity = unsafe { EqualSid(user, system.as_psid()).as_bool() };
+    if owner.is_null()
+        || (!unsafe { EqualSid(owner, user).as_bool() }
             && !token_owner
                 .as_ref()
-                .is_some_and(|candidate| unsafe { EqualSid(owner, *candidate).is_ok() }))
+                .is_some_and(|candidate| unsafe { EqualSid(owner, *candidate).as_bool() }))
     {
         return Ok(false);
     }
@@ -721,10 +716,11 @@ fn validate_owner_only_acl_for_user(
         }
         let mut control = 0u16;
         let mut revision = 0u32;
-        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }.map_err(
-            |error| message_error(path, format!("GetSecurityDescriptorControl: {error}")),
-        )?;
-        if control & SE_DACL_PROTECTED.0 == 0 {
+        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision).ok() }
+            .map_err(|error| {
+                message_error(path, format!("GetSecurityDescriptorControl: {error}"))
+            })?;
+        if control & (SE_DACL_PROTECTED as u16) == 0 {
             return Ok(false);
         }
 
@@ -736,18 +732,19 @@ fn validate_owner_only_acl_for_user(
                 std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
                 AclSizeInformation,
             )
+            .ok()
         }
         .map_err(|error| message_error(path, format!("GetAclInformation: {error}")))?;
         if information.AceCount != if same_identity { 1 } else { 2 } {
             return Ok(false);
         }
 
-        let expected_flags = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8;
+        let expected_flags = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8;
         let mut user_grant = false;
         let mut system_grant = false;
         for index in 0..information.AceCount {
             let mut ace = ptr::null_mut();
-            unsafe { GetAce(dacl, index, &mut ace) }
+            unsafe { GetAce(dacl, index, &mut ace).ok() }
                 .map_err(|error| message_error(path, format!("GetAce: {error}")))?;
             let Some(ace) = NonNull::new(ace) else {
                 return Ok(false);
@@ -760,11 +757,11 @@ fn validate_owner_only_acl_for_user(
                 return Ok(false);
             }
             let allowed = unsafe { ace.cast::<ACCESS_ALLOWED_ACE>().as_ref() };
-            if allowed.Mask != FILE_ALL_ACCESS.0 {
+            if allowed.Mask != FILE_ALL_ACCESS as u32 {
                 return Ok(false);
             }
-            let sid = PSID((&raw const allowed.SidStart).cast_mut().cast());
-            if unsafe { EqualSid(sid, user).is_ok() } {
+            let sid = (&raw const allowed.SidStart).cast_mut().cast();
+            if unsafe { EqualSid(sid, user).as_bool() } {
                 if user_grant {
                     return Ok(false);
                 }
@@ -772,7 +769,7 @@ fn validate_owner_only_acl_for_user(
                 if same_identity {
                     system_grant = true;
                 }
-            } else if unsafe { EqualSid(sid, system.as_psid()).is_ok() } {
+            } else if unsafe { EqualSid(sid, system.as_psid()).as_bool() } {
                 if system_grant {
                     return Ok(false);
                 }
@@ -789,10 +786,6 @@ fn validate_owner_only_acl_for_user(
 mod tests {
     use super::*;
     use std::ptr::NonNull;
-    use windows::Win32::Security::{
-        AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACE_HEADER,
-        ACL_SIZE_INFORMATION, INHERITED_ACE,
-    };
 
     #[test]
     fn owner_is_self_true_for_dir_we_create() {
@@ -842,15 +835,15 @@ mod tests {
             GetNamedSecurityInfoW(
                 PCWSTR(wide(path).as_ptr()),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                Some(&mut dacl),
-                None,
+                DACL_SECURITY_INFORMATION as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
                 &mut descriptor,
             )
         };
-        assert_eq!(result, ERROR_SUCCESS);
+        assert_eq!(result, ERROR_SUCCESS as u32);
         let mut information = ACL_SIZE_INFORMATION::default();
         unsafe {
             GetAclInformation(
@@ -860,7 +853,7 @@ mod tests {
                 AclSizeInformation,
             )
             .expect("ACL size");
-            let same_identity = EqualSid(user.as_psid(), system.as_psid()).is_ok();
+            let same_identity = EqualSid(user.as_psid(), system.as_psid()).as_bool();
             assert_eq!(information.AceCount, if same_identity { 1 } else { 2 });
             for index in 0..information.AceCount {
                 let mut raw = ptr::null_mut();
@@ -870,18 +863,18 @@ mod tests {
                 let header = raw.cast::<ACE_HEADER>().as_ref();
                 assert_eq!(header.AceType, 0, "only access-allowed ACEs");
                 let ace = raw.cast::<ACCESS_ALLOWED_ACE>().as_ref();
-                assert_eq!(ace.Mask, FILE_ALL_ACCESS.0);
+                assert_eq!(ace.Mask, FILE_ALL_ACCESS as u32);
                 assert_eq!(
-                    (u32::from(ace.Header.AceFlags) & INHERITED_ACE.0) != 0,
+                    (u32::from(ace.Header.AceFlags) & (INHERITED_ACE as u32)) != 0,
                     inherited
                 );
-                let sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                let sid = (&ace.SidStart as *const u32).cast_mut().cast();
                 assert!(
-                    EqualSid(sid, user.as_psid()).is_ok()
-                        || EqualSid(sid, system.as_psid()).is_ok()
+                    EqualSid(sid, user.as_psid()).as_bool()
+                        || EqualSid(sid, system.as_psid()).as_bool()
                 );
             }
-            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            let _ = LocalFree(descriptor);
         }
     }
 }

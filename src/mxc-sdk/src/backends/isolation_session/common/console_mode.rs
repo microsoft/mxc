@@ -12,15 +12,7 @@
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Console::{
-    GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, SetConsoleCtrlHandler,
-    SetConsoleMode, CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
-    DISABLE_NEWLINE_AUTO_RETURN, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
-    ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
-    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-};
-use windows::Win32::System::Threading::SetEvent;
+use crate::windows::*;
 use windows_core::BOOL;
 
 // ── Local console raw-VT-mode RAII guard ──────────────────────────────────
@@ -47,8 +39,8 @@ use windows_core::BOOL;
 pub(super) struct ConsoleModeRestorer {
     h_stdin: HANDLE,
     h_stdout: HANDLE,
-    original_stdin_mode: CONSOLE_MODE,
-    original_stdout_mode: CONSOLE_MODE,
+    original_stdin_mode: u32,
+    original_stdout_mode: u32,
     active: bool,
 }
 
@@ -70,14 +62,14 @@ impl ConsoleModeRestorer {
     /// because the handles are not console-mode handles, etc.), the guard
     /// is constructed inactive — no mode is changed, no restore on drop.
     pub(super) fn install_raw_vt() -> Self {
-        let h_stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.unwrap_or_default();
-        let h_stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.unwrap_or_default();
+        let h_stdin = unsafe { check_handle(GetStdHandle(STD_INPUT_HANDLE)) }.unwrap_or_default();
+        let h_stdout = unsafe { check_handle(GetStdHandle(STD_OUTPUT_HANDLE)) }.unwrap_or_default();
 
-        let mut original_stdin_mode = CONSOLE_MODE(0);
-        let mut original_stdout_mode = CONSOLE_MODE(0);
+        let mut original_stdin_mode = 0u32;
+        let mut original_stdout_mode = 0u32;
 
-        let stdin_ok = unsafe { GetConsoleMode(h_stdin, &mut original_stdin_mode) }.is_ok();
-        let stdout_ok = unsafe { GetConsoleMode(h_stdout, &mut original_stdout_mode) }.is_ok();
+        let stdin_ok = unsafe { GetConsoleMode(h_stdin, &mut original_stdin_mode) }.as_bool();
+        let stdout_ok = unsafe { GetConsoleMode(h_stdout, &mut original_stdout_mode) }.as_bool();
 
         if !stdin_ok || !stdout_ok {
             return Self {
@@ -89,17 +81,15 @@ impl ConsoleModeRestorer {
             };
         }
 
-        let raw_in = CONSOLE_MODE(
-            (original_stdin_mode.0 | ENABLE_VIRTUAL_TERMINAL_INPUT.0 | ENABLE_WINDOW_INPUT.0)
-                & !(ENABLE_PROCESSED_INPUT.0 | ENABLE_LINE_INPUT.0 | ENABLE_ECHO_INPUT.0),
-        );
-        let raw_out = CONSOLE_MODE(
-            original_stdout_mode.0
-                | ENABLE_VIRTUAL_TERMINAL_PROCESSING.0
-                | DISABLE_NEWLINE_AUTO_RETURN.0,
-        );
+        let raw_in = (original_stdin_mode
+            | ENABLE_VIRTUAL_TERMINAL_INPUT as u32
+            | ENABLE_WINDOW_INPUT as u32)
+            & !((ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT) as u32);
+        let raw_out = original_stdout_mode
+            | ENABLE_VIRTUAL_TERMINAL_PROCESSING as u32
+            | DISABLE_NEWLINE_AUTO_RETURN as u32;
 
-        let in_set = unsafe { SetConsoleMode(h_stdin, raw_in) }.is_ok();
+        let in_set = unsafe { SetConsoleMode(h_stdin, raw_in) }.as_bool();
         if !in_set {
             return Self {
                 h_stdin,
@@ -109,7 +99,7 @@ impl ConsoleModeRestorer {
                 active: false,
             };
         }
-        let out_set = unsafe { SetConsoleMode(h_stdout, raw_out) }.is_ok();
+        let out_set = unsafe { SetConsoleMode(h_stdout, raw_out) }.as_bool();
         if !out_set {
             // Stdin succeeded; restore it so we don't leave a half-mutated state.
             let _ = unsafe { SetConsoleMode(h_stdin, original_stdin_mode) };
@@ -193,7 +183,7 @@ fn lock_ctrl_handler() -> std::sync::MutexGuard<'static, ()> {
 /// thread when a ctrl event fires. Only signals the stored event and
 /// returns; no other state is touched.
 unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
-    if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_CLOSE_EVENT {
+    if ctrl_type == CTRL_C_EVENT as u32 || ctrl_type == CTRL_CLOSE_EVENT as u32 {
         // Guard against use-after-free of STDIN_STOP_EVENT_RAW.
         let _lock = lock_ctrl_handler();
 
@@ -201,7 +191,7 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
         #[cfg(test)]
         tests::ctrl_handler_pause_point();
         if raw != 0 {
-            let h = HANDLE(raw as *mut core::ffi::c_void);
+            let h = raw as *mut core::ffi::c_void;
             let _ = SetEvent(h);
         }
         BOOL::from(true)
@@ -231,8 +221,8 @@ impl CtrlHandlerGuard {
     /// `Drop` becomes a no-op in that case.
     pub(super) fn install(stop_event: HANDLE) -> Self {
         let _lock = lock_ctrl_handler();
-        STDIN_STOP_EVENT_RAW.store(stop_event.0 as isize, Ordering::SeqCst);
-        let installed = unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), true) }.is_ok();
+        STDIN_STOP_EVENT_RAW.store(stop_event as isize, Ordering::SeqCst);
+        let installed = unsafe { SetConsoleCtrlHandler(Some(ctrl_handler), true.into()) }.as_bool();
         if !installed {
             STDIN_STOP_EVENT_RAW.store(0, Ordering::SeqCst);
         }
@@ -250,7 +240,7 @@ impl Drop for CtrlHandlerGuard {
         let _lock = lock_ctrl_handler();
         if self.installed {
             unsafe {
-                let _ = SetConsoleCtrlHandler(Some(ctrl_handler), false);
+                let _ = SetConsoleCtrlHandler(Some(ctrl_handler), false.into());
             }
         }
         STDIN_STOP_EVENT_RAW.store(0, Ordering::SeqCst);
@@ -265,9 +255,9 @@ impl Drop for CtrlHandlerGuard {
 /// rather than `dwSize`, which is the full back-buffer and can be larger.
 /// Callers that drive a ConPTY want the viewport.
 pub(super) fn get_local_console_size() -> Option<(u16, u16)> {
-    let h_stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.ok()?;
+    let h_stdout = unsafe { check_handle(GetStdHandle(STD_OUTPUT_HANDLE)) }.ok()?;
     let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
-    if unsafe { GetConsoleScreenBufferInfo(h_stdout, &mut info) }.is_err() {
+    if !unsafe { GetConsoleScreenBufferInfo(h_stdout, &mut info) }.as_bool() {
         return None;
     }
     let cols = (info.srWindow.Right - info.srWindow.Left + 1).max(0) as u16;
@@ -285,13 +275,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::mxc_common::process_util::OwnedHandle;
-    use windows::Win32::Foundation::WAIT_OBJECT_0;
-    use windows::Win32::System::Console::{
-        CTRL_BREAK_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
-    };
-    use windows::Win32::System::Threading::{
-        CreateEventW, ResetEvent, SetEvent, WaitForSingleObject,
-    };
+
     use windows_core::PCWSTR;
 
     /// All `CtrlHandlerGuard` / `ctrl_handler` tests must serialize against
@@ -322,8 +306,15 @@ mod tests {
     /// Create a per-execution manual-reset stop event, mirroring the one
     /// `create_process` owns via `OwnedHandle`.
     fn make_stop_event() -> OwnedHandle {
-        let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .expect("create manual-reset test event");
+        let handle = unsafe {
+            check_handle(CreateEventW(
+                std::ptr::null_mut(),
+                true.into(),
+                false.into(),
+                PCWSTR::null(),
+            ))
+        }
+        .expect("create manual-reset test event");
         OwnedHandle::new(handle)
     }
 
@@ -389,12 +380,12 @@ mod tests {
             }
             let pre = unsafe { WaitForSingleObject(event, 0) };
             assert_ne!(
-                pre, WAIT_OBJECT_0,
+                pre, WAIT_OBJECT_0.0 as u32,
                 "event should be reset before handler runs (signal {})",
                 signal
             );
 
-            let result = unsafe { ctrl_handler(signal) };
+            let result = unsafe { ctrl_handler(signal as u32) };
             assert!(
                 result.as_bool(),
                 "handler must return TRUE for tracked signal {}",
@@ -403,7 +394,7 @@ mod tests {
 
             let post = unsafe { WaitForSingleObject(event, 100) };
             assert_eq!(
-                post, WAIT_OBJECT_0,
+                post, WAIT_OBJECT_0.0 as u32,
                 "event should be signaled after handler runs (signal {})",
                 signal
             );
@@ -431,14 +422,14 @@ mod tests {
         unsafe {
             ResetEvent(event).unwrap();
         }
-        let result = unsafe { ctrl_handler(CTRL_C_EVENT) };
+        let result = unsafe { ctrl_handler(CTRL_C_EVENT as u32) };
         assert!(
             result.as_bool(),
             "handler still suppresses the OS default after teardown"
         );
         let post = unsafe { WaitForSingleObject(event, 0) };
         assert_ne!(
-            post, WAIT_OBJECT_0,
+            post, WAIT_OBJECT_0.0 as u32,
             "a handler after teardown must not signal the retired event"
         );
     }
@@ -462,7 +453,7 @@ mod tests {
         let (resume_tx, resume_rx) = mpsc::channel();
         *CTRL_HANDLER_PAUSE.lock().unwrap() = Some((loaded_tx, resume_rx));
 
-        let handler = std::thread::spawn(|| unsafe { ctrl_handler(CTRL_C_EVENT) }.as_bool());
+        let handler = std::thread::spawn(|| unsafe { ctrl_handler(CTRL_C_EVENT as u32) }.as_bool());
         loaded_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("handler should reach the pause point");
@@ -495,7 +486,7 @@ mod tests {
 
         assert_eq!(
             unsafe { WaitForSingleObject(event, 0) },
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0.0 as u32,
             "the in-flight handler signals the still-open event"
         );
         assert_eq!(STDIN_STOP_EVENT_RAW.load(Ordering::SeqCst), 0);
@@ -514,16 +505,16 @@ mod tests {
         let owned_b = make_stop_event();
         let guard_b = CtrlHandlerGuard::install(owned_b.get());
 
-        assert!(unsafe { ctrl_handler(CTRL_C_EVENT) }.as_bool());
+        assert!(unsafe { ctrl_handler(CTRL_C_EVENT as u32) }.as_bool());
 
         assert_ne!(
             unsafe { WaitForSingleObject(owned_a.get(), 0) },
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0.0 as u32,
             "the retired execution's event must not be signaled"
         );
         assert_eq!(
             unsafe { WaitForSingleObject(owned_b.get(), 0) },
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0.0 as u32,
             "the current execution's event is signaled"
         );
         drop(guard_b);
@@ -547,11 +538,11 @@ mod tests {
         let a_state = unsafe { WaitForSingleObject(owned_a.get(), 0) };
         let b_state = unsafe { WaitForSingleObject(owned_b.get(), 0) };
         assert_eq!(
-            a_state, WAIT_OBJECT_0,
+            a_state, WAIT_OBJECT_0.0 as u32,
             "A's own event is signaled for A's relay"
         );
         assert_ne!(
-            b_state, WAIT_OBJECT_0,
+            b_state, WAIT_OBJECT_0.0 as u32,
             "B's event is independent and stays unsignaled"
         );
     }
@@ -564,7 +555,7 @@ mod tests {
         let _lock = CTRL_HANDLER_TEST_LOCK.lock().unwrap();
 
         for signal in [CTRL_BREAK_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
-            let result = unsafe { ctrl_handler(signal) };
+            let result = unsafe { ctrl_handler(signal as u32) };
             assert!(
                 !result.as_bool(),
                 "handler must return FALSE for untracked signal {}",
@@ -586,7 +577,7 @@ mod tests {
         STDIN_STOP_EVENT_RAW.store(0, Ordering::SeqCst);
 
         for signal in [CTRL_C_EVENT, CTRL_CLOSE_EVENT] {
-            let result = unsafe { ctrl_handler(signal) };
+            let result = unsafe { ctrl_handler(signal as u32) };
             assert!(
                 result.as_bool(),
                 "handler must return TRUE for signal {} even with no target",

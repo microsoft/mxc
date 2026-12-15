@@ -23,22 +23,7 @@ use std::time::{Duration, SystemTime};
 
 use clap::Parser;
 
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows::Win32::Security::{
-    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
-};
-use windows::Win32::Storage::FileSystem::FILE_FLAG_FIRST_PIPE_INSTANCE;
-use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-};
-use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use mxc_sdk::windows::*;
 use windows_core::PCWSTR;
 
 /// Maximum message size in bytes (256 KB -- enough for large redacted JSON).
@@ -114,20 +99,21 @@ fn is_elevated() -> bool {
     // CloseHandle is called on the token handle before returning.
     unsafe {
         let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+        if !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY as u32, &mut token).as_bool() {
             return false;
         }
         let mut elevation = TOKEN_ELEVATION::default();
         let mut returned = 0u32;
-        let ok = windows::Win32::Security::GetTokenInformation(
+        let ok = mxc_sdk::windows::GetTokenInformation(
             token,
-            windows::Win32::Security::TokenElevation,
-            Some(std::ptr::from_mut(&mut elevation).cast()),
+            mxc_sdk::windows::TokenElevation,
+            std::ptr::from_mut(&mut elevation).cast(),
             std::mem::size_of::<TOKEN_ELEVATION>() as u32,
             &mut returned,
-        );
+        )
+        .as_bool();
         let _ = CloseHandle(token);
-        ok.is_ok() && elevation.TokenIsElevated != 0
+        ok && elevation.TokenIsElevated != 0
     }
 }
 
@@ -322,8 +308,8 @@ fn main() {
 
         // Block until a client connects.
         // SAFETY: `pipe` is a valid handle returned by create_pipe_instance.
-        let connected = unsafe { ConnectNamedPipe(pipe, None) };
-        if connected.is_err() {
+        let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+        if !connected.as_bool() {
             let err = std::io::Error::last_os_error();
             // ERROR_PIPE_CONNECTED (535) means client connected between Create and Connect.
             if err.raw_os_error() != Some(535) {
@@ -354,9 +340,9 @@ fn main() {
         let _ = tx.send(DisplayEvent::Connected { pid });
 
         // Convert HANDLE to raw pointer for thread transfer (HANDLE is !Send).
-        let raw_handle = pipe.0 as usize;
+        let raw_handle = pipe as usize;
         thread::spawn(move || {
-            let pipe = HANDLE(raw_handle as *mut std::ffi::c_void);
+            let pipe = raw_handle as *mut std::ffi::c_void;
             client_reader(pipe, pid, tx);
         });
     }
@@ -369,7 +355,7 @@ fn main() {
 /// Create a named pipe instance for the server.
 fn create_pipe_instance(pipe_name: &str, first: bool) -> Result<HANDLE, String> {
     let name_wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
-    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use mxc_sdk::windows::*;
 
     let sid = mxc_sdk::mxc_common::diagnostic::current_user_sid()
         .ok_or_else(|| "could not determine current user SID".to_string())?;
@@ -380,26 +366,27 @@ fn create_pipe_instance(pipe_name: &str, first: bool) -> Result<HANDLE, String> 
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             PCWSTR(sddl_wide.as_ptr()),
-            SDDL_REVISION_1,
+            SDDL_REVISION_1 as u32,
             &mut psd,
-            None,
+            std::ptr::null_mut(),
         )
+        .ok()
         .map_err(|e| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW: {e}"))?;
     }
-    if psd.0.is_null() {
+    if psd.is_null() {
         return Err("security descriptor conversion returned NULL".to_string());
     }
 
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: psd.0,
+        lpSecurityDescriptor: psd,
         bInheritHandle: false.into(),
     };
 
     // PIPE_ACCESS_INBOUND (0x1) -- server reads, clients write.
-    let mut open_mode = FILE_FLAGS_AND_ATTRIBUTES(0x0000_0001);
+    let mut open_mode = 0x0000_0001_u32;
     if first {
-        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE as u32;
     }
 
     // SAFETY: `name_wide` is a valid null-terminated UTF-16 string that outlives the call.
@@ -408,12 +395,12 @@ fn create_pipe_instance(pipe_name: &str, first: bool) -> Result<HANDLE, String> 
         CreateNamedPipeW(
             PCWSTR(name_wide.as_ptr()),
             open_mode,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
+            (PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT) as u32,
+            PIPE_UNLIMITED_INSTANCES as u32,
             0,           // out buffer (server reads only)
             BUFFER_SIZE, // in buffer
             0,           // default timeout
-            Some(&sa),
+            std::ptr::from_ref(&sa).cast_mut(),
         )
     };
 
@@ -426,7 +413,7 @@ fn create_pipe_instance(pipe_name: &str, first: bool) -> Result<HANDLE, String> 
         Ok(handle)
     };
     unsafe {
-        let _ = LocalFree(Some(HLOCAL(psd.0)));
+        let _ = LocalFree(psd);
     }
 
     result
@@ -471,8 +458,8 @@ fn escape_display_message(text: &str) -> String {
 fn get_client_pid(pipe: HANDLE) -> Option<u32> {
     let mut pid: u32 = 0;
     // SAFETY: `pipe` is a valid connected pipe handle; `pid` is a valid out pointer.
-    let ok = unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) };
-    if ok.is_ok() && pid != 0 {
+    let ok = unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }.as_bool();
+    if ok && pid != 0 {
         Some(pid)
     } else {
         None
@@ -487,7 +474,7 @@ fn client_reader(pipe: HANDLE, pid: u32, tx: mpsc::Sender<DisplayEvent>) {
     // Wrap the pipe handle in a File for Read trait.
     // SAFETY: we own the handle and will close it at the end.
     use std::os::windows::io::FromRawHandle;
-    let mut file: std::fs::File = unsafe { FromRawHandle::from_raw_handle(pipe.0) };
+    let mut file: std::fs::File = unsafe { FromRawHandle::from_raw_handle(pipe) };
 
     let mut buf = vec![0u8; BUFFER_SIZE as usize];
     loop {
@@ -538,9 +525,8 @@ fn client_reader(pipe: HANDLE, pid: u32, tx: mpsc::Sender<DisplayEvent>) {
     // SAFETY: `raw` is a valid pipe handle extracted from the File (which no longer owns it).
     // DisconnectNamedPipe and CloseHandle are both safe to call on a valid pipe handle.
     unsafe {
-        let h = HANDLE(raw);
-        let _ = DisconnectNamedPipe(h);
-        let _ = CloseHandle(h);
+        let _ = DisconnectNamedPipe(raw);
+        let _ = CloseHandle(raw);
     }
 }
 
@@ -752,13 +738,22 @@ fn process_exe_name(pid: u32) -> String {
     // GetModuleFileNameExW writes into a stack buffer with bounded length.
     // CloseHandle is called on the valid process handle.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        let handle = check_handle(OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION as u32,
+            false.into(),
+            pid,
+        ));
         let handle = match handle {
             Ok(h) => h,
             Err(_) => return format!("PID{pid}"),
         };
         let mut buf = [0u16; 260];
-        let len = GetModuleFileNameExW(Some(handle), None, &mut buf);
+        let len = GetModuleFileNameExW(
+            handle,
+            std::ptr::null_mut(),
+            windows_core::PWSTR(buf.as_mut_ptr()),
+            buf.len() as u32,
+        );
         let _ = CloseHandle(handle);
         if len == 0 {
             // GetLastError would give details, but this is best-effort name resolution.
@@ -893,17 +888,14 @@ fn finalize_collection(dir: &std::path::Path) {
 
 /// Enable ANSI virtual terminal processing on the Windows console.
 fn enable_virtual_terminal() {
-    use windows::Win32::System::Console::{
-        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-        STD_OUTPUT_HANDLE,
-    };
+    use mxc_sdk::windows::*;
     // SAFETY: GetStdHandle returns the stdout handle (or error, checked with is_ok).
     // GetConsoleMode/SetConsoleMode operate on the valid stdout handle.
     unsafe {
-        if let Ok(handle) = GetStdHandle(STD_OUTPUT_HANDLE) {
+        if let Ok(handle) = check_handle(GetStdHandle(STD_OUTPUT_HANDLE)) {
             let mut mode = Default::default();
-            if GetConsoleMode(handle, &mut mode).is_ok() {
-                let _ = SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            if GetConsoleMode(handle, &mut mode).as_bool() {
+                let _ = SetConsoleMode(handle, mode | (ENABLE_VIRTUAL_TERMINAL_PROCESSING as u32));
             }
         }
     }
@@ -911,10 +903,10 @@ fn enable_virtual_terminal() {
 
 /// Register a console Ctrl handler to cleanly stop the ETW trace session.
 fn register_ctrl_handler() {
-    use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_CLOSE_EVENT, CTRL_C_EVENT};
+    use mxc_sdk::windows::*;
 
     unsafe extern "system" fn handler(ctrl_type: u32) -> windows_core::BOOL {
-        if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_CLOSE_EVENT {
+        if ctrl_type == CTRL_C_EVENT as u32 || ctrl_type == CTRL_CLOSE_EVENT as u32 {
             etw::stop_etw_listener();
 
             if COLLECT_MODE_FLAG.load(Ordering::Relaxed) {
@@ -934,6 +926,6 @@ fn register_ctrl_handler() {
     // SAFETY: SetConsoleCtrlHandler with a valid function pointer is safe.
     // The handler function has the correct `unsafe extern "system"` signature.
     unsafe {
-        let _ = SetConsoleCtrlHandler(Some(handler), true);
+        let _ = SetConsoleCtrlHandler(Some(handler), true.into());
     }
 }

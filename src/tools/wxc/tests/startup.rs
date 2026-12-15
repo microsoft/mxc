@@ -61,13 +61,17 @@ fn com_activation_imports_are_delayed() {
     // IMAGE_IMPORT_DESCRIPTOR and IMAGE_DELAYLOAD_DESCRIPTOR have different layouts.
     let eager = imported_dlls(1, 20, 12);
     let delayed = imported_dlls(13, 32, 4);
-    for dll in ["combase.dll", "api-ms-win-core-winrt-l1-1-0.dll"] {
+    for dll in [
+        "ole32.dll",
+        "combase.dll",
+        "api-ms-win-core-winrt-l1-1-0.dll",
+    ] {
         assert!(
             !eager.iter().any(|name| name == dll),
             "{dll} must not eagerly load COM at executable startup"
         );
     }
-    assert!(delayed.iter().any(|name| name == "combase.dll"));
+    assert!(delayed.iter().any(|name| name == "ole32.dll"));
     assert!(
         !delayed.iter().any(|name| name == "ws2_32.dll"),
         "Winsock must remain eagerly loaded for W365 executor execution"

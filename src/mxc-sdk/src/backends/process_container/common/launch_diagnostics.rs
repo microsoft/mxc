@@ -118,7 +118,7 @@ pub fn diagnose_missing_required_env(
     win32_error: u32,
     supplied_env: Option<&[String]>,
 ) -> Option<LaunchDiagnostic> {
-    if win32_error != ERROR_ENVVAR_NOT_FOUND.0 {
+    if win32_error != ERROR_ENVVAR_NOT_FOUND as u32 {
         return None;
     }
     let supplied = supplied_env?;
@@ -131,7 +131,7 @@ pub fn diagnose_missing_required_env(
 /// Always returns a `LaunchDiagnostic` -- if no specific heuristic matches,
 /// a generic message is produced from the raw error code.
 pub fn diagnose_create_process_failure(win32_error: u32, command_line: &str) -> LaunchDiagnostic {
-    if win32_error == ERROR_ACCESS_DISABLED_BY_POLICY.0 {
+    if win32_error == ERROR_ACCESS_DISABLED_BY_POLICY as u32 {
         return LaunchDiagnostic {
             kind: "launch_blocked_by_policy",
             message:
@@ -143,7 +143,7 @@ pub fn diagnose_create_process_failure(win32_error: u32, command_line: &str) -> 
     }
 
     // Check for feature-not-enabled (velocity keys).
-    if win32_error == ERROR_CALL_NOT_IMPLEMENTED.0 || win32_error == E_NOTIMPL.0 as u32 {
+    if win32_error == ERROR_CALL_NOT_IMPLEMENTED as u32 || win32_error == E_NOTIMPL.0 as u32 {
         return diagnose_api_not_implemented();
     }
 
@@ -179,7 +179,7 @@ pub(crate) fn security_environment_failure_message(
         LearningModeError::HResultCall {
             function: "CreateProcessSecurityEnvironment",
             code,
-        } if *code == ERROR_ACCESS_DISABLED_BY_POLICY.to_hresult().0
+        } if *code == WIN32_ERROR(ERROR_ACCESS_DISABLED_BY_POLICY as u32).to_hresult().0
     ) {
         message.push_str(
             ". Windows blocked creation of the requested sandbox because of an IT-managed \
@@ -210,10 +210,7 @@ const REQUIRED_VELOCITY_KEYS: &[(u32, &str)] = &[
 // are re-exported from the `windows` crate. Comparisons against them
 // flow through `u32`, which matches the existing public surface of
 // this module (`diagnose_create_process_failure` takes `u32`).
-use windows::Win32::Foundation::{
-    ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_CALL_NOT_IMPLEMENTED, ERROR_ENVVAR_NOT_FOUND, E_NOTIMPL,
-    STATUS_DLL_INIT_FAILED,
-};
+use crate::windows::*;
 
 // -- Internal heuristics -----------------------------------------------------
 
@@ -367,7 +364,7 @@ mod tests {
     #[test]
     fn missing_required_env_names_the_absent_variables() {
         let supplied = env(&["PATH=C:\\Windows"]);
-        let diag = diagnose_missing_required_env(ERROR_ENVVAR_NOT_FOUND.0, Some(&supplied))
+        let diag = diagnose_missing_required_env(ERROR_ENVVAR_NOT_FOUND as u32, Some(&supplied))
             .expect("203 with a sparse caller env must produce a diagnostic");
 
         assert_eq!(diag.kind, "missing_required_env");
@@ -385,7 +382,7 @@ mod tests {
     fn missing_required_env_reports_only_what_is_absent() {
         let supplied = env(&["SystemRoot=C:\\Windows"]);
         let diag =
-            diagnose_missing_required_env(ERROR_ENVVAR_NOT_FOUND.0, Some(&supplied)).unwrap();
+            diagnose_missing_required_env(ERROR_ENVVAR_NOT_FOUND as u32, Some(&supplied)).unwrap();
 
         // Presence is case-insensitive, so SystemRoot satisfies SYSTEMROOT.
         assert!(!diag.message.contains("SYSTEMROOT"));
@@ -394,7 +391,7 @@ mod tests {
 
     #[test]
     fn missing_required_env_describes_an_explicitly_empty_environment() {
-        let diag = diagnose_missing_required_env(ERROR_ENVVAR_NOT_FOUND.0, Some(&[])).unwrap();
+        let diag = diagnose_missing_required_env(ERROR_ENVVAR_NOT_FOUND as u32, Some(&[])).unwrap();
         assert!(diag.message.contains("an empty environment"));
     }
 
@@ -412,14 +409,16 @@ mod tests {
             "SYSTEMROOT=C:\\Windows",
             "LOCALAPPDATA=C:\\Users\\u\\AppData\\Local",
         ]);
-        assert!(diagnose_missing_required_env(ERROR_ENVVAR_NOT_FOUND.0, Some(&supplied)).is_none());
+        assert!(
+            diagnose_missing_required_env(ERROR_ENVVAR_NOT_FOUND as u32, Some(&supplied)).is_none()
+        );
     }
 
     #[test]
     fn missing_required_env_ignores_a_block_mxc_built_itself() {
         // `None` means the caller supplied no environment, so MXC built the
         // block; a 203 there is not something the caller can fix in config.
-        assert!(diagnose_missing_required_env(ERROR_ENVVAR_NOT_FOUND.0, None).is_none());
+        assert!(diagnose_missing_required_env(ERROR_ENVVAR_NOT_FOUND as u32, None).is_none());
     }
 
     #[test]
@@ -482,7 +481,7 @@ mod tests {
 
     #[test]
     fn api_not_implemented_triggers_feature_diagnostic() {
-        let diag = diagnose_create_process_failure(ERROR_CALL_NOT_IMPLEMENTED.0, "pwsh.exe");
+        let diag = diagnose_create_process_failure(ERROR_CALL_NOT_IMPLEMENTED as u32, "pwsh.exe");
         assert_eq!(diag.kind, "feature_not_enabled");
         assert!(diag
             .message
@@ -516,7 +515,7 @@ mod tests {
     #[test]
     fn policy_block_takes_priority_over_executable_heuristics() {
         let diag = diagnose_create_process_failure(
-            ERROR_ACCESS_DISABLED_BY_POLICY.0,
+            ERROR_ACCESS_DISABLED_BY_POLICY as u32,
             r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile"#,
         );
         assert_eq!(diag.kind, "launch_blocked_by_policy");
@@ -532,16 +531,20 @@ mod tests {
         for capture in [false, true] {
             let error = LearningModeError::HResultCall {
                 function,
-                code: ERROR_ACCESS_DISABLED_BY_POLICY.to_hresult().0,
+                code: WIN32_ERROR(ERROR_ACCESS_DISABLED_BY_POLICY as u32)
+                    .to_hresult()
+                    .0,
             };
             let message = security_environment_failure_message(&error, capture);
             assert!(message.contains("IT-managed policy rule"));
             assert!(message.contains("requested sandbox permissions"));
             assert!(message.contains("system administrator"));
-            assert!(message.contains(&ERROR_ACCESS_DISABLED_BY_POLICY.0.to_string()));
+            assert!(message.contains(&ERROR_ACCESS_DISABLED_BY_POLICY.to_string()));
             assert!(message.contains(&format!(
                 "0x{:08X}",
-                ERROR_ACCESS_DISABLED_BY_POLICY.to_hresult().0 as u32
+                WIN32_ERROR(ERROR_ACCESS_DISABLED_BY_POLICY as u32)
+                    .to_hresult()
+                    .0 as u32
             )));
             assert!(message.contains(function));
             assert_eq!(message.starts_with("captureDenials:"), capture);
@@ -554,20 +557,24 @@ mod tests {
         for (function, code) in [
             (
                 "CreateProcessSecurityEnvironment",
-                windows::Win32::Foundation::E_ACCESSDENIED.0,
+                crate::windows::E_ACCESSDENIED.0,
             ),
             ("CreateProcessSecurityEnvironment", E_NOTIMPL.0),
             (
                 "CreateProcessSecurityEnvironment",
-                ERROR_ACCESS_DISABLED_BY_POLICY.0 as i32,
+                ERROR_ACCESS_DISABLED_BY_POLICY,
             ),
             (
                 "GetLastProcessSecurityEnvironmentPolicyResult",
-                ERROR_ACCESS_DISABLED_BY_POLICY.to_hresult().0,
+                WIN32_ERROR(ERROR_ACCESS_DISABLED_BY_POLICY as u32)
+                    .to_hresult()
+                    .0,
             ),
             (
                 "StartLearningModeTrace",
-                ERROR_ACCESS_DISABLED_BY_POLICY.to_hresult().0,
+                WIN32_ERROR(ERROR_ACCESS_DISABLED_BY_POLICY as u32)
+                    .to_hresult()
+                    .0,
             ),
         ] {
             let error = LearningModeError::HResultCall { function, code };

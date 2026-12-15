@@ -86,10 +86,10 @@ struct ComApartment;
 
 impl ComApartment {
     fn enter() -> Self {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        use mxc_sdk::windows::*;
 
         // SAFETY: `Drop` balances this on the same thread.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
         assert!(hr.is_ok(), "CoInitializeEx(MTA) failed: {hr:?}");
         Self
     }
@@ -98,7 +98,7 @@ impl ComApartment {
 impl Drop for ComApartment {
     fn drop(&mut self) {
         // SAFETY: balances the `CoInitializeEx` in `enter`, on the same thread.
-        unsafe { windows::Win32::System::Com::CoUninitialize() };
+        unsafe { mxc_sdk::windows::CoUninitialize() };
     }
 }
 

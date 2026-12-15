@@ -15,15 +15,15 @@ fn run_with_sufficient_stack<T: Send>(
     run: impl FnOnce() -> Result<T, crate::mxc_common::mxc_error::MxcError> + Send,
 ) -> Result<T, crate::mxc_common::mxc_error::MxcError> {
     use crate::mxc_common::mxc_error::MxcError;
-    let (mut low, mut high) = (0usize, 0usize);
+    let (mut low, mut high) = (0, 0);
     // SAFETY: both output pointers refer to writable stack locals.
-    unsafe { windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+    unsafe { crate::windows::GetCurrentThreadStackLimits(&mut low, &mut high) };
     let current: usize;
     // SAFETY: this reads the current x64 stack pointer without changing it.
     unsafe {
         std::arch::asm!("mov {}, rsp", out(reg) current, options(nomem, nostack, preserves_flags));
     }
-    if stack_has_sufficient_space(low, high, current) {
+    if stack_has_sufficient_space(low as usize, high as usize, current) {
         return run();
     }
     let context = crate::lifecycle_thread_context::LifecycleThreadContext::capture()

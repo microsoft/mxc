@@ -9,6 +9,8 @@ use std::time::Duration;
 
 #[cfg(windows)]
 use mxc_sdk::mxc_common;
+#[cfg(windows)]
+use mxc_sdk::windows;
 
 #[allow(dead_code)]
 #[path = "../../src/core/mxc_common/config_deserialize.rs"]

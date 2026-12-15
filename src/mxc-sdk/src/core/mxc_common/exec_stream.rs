@@ -771,9 +771,7 @@ fn wrap_cancellable_read(handle: PipeHandle) -> Option<ReadStream> {
     // releases it from the std wrapper without closing it, and
     // `process_util::OwnedHandle` takes over closing it.
     let raw = dup_handle_to_owned(handle)?.into_raw_handle();
-    let owned = crate::mxc_common::process_util::OwnedHandle::new(
-        windows::Win32::Foundation::HANDLE(raw as _),
-    );
+    let owned = crate::mxc_common::process_util::OwnedHandle::new(raw);
     let reader = crate::mxc_common::process_util::InterruptiblePipeReader::new(owned);
     let canceller = reader.canceller();
     Some((Box::new(reader) as Box<dyn Read + Send>, canceller))
@@ -789,7 +787,7 @@ fn wrap_write(handle: PipeHandle) -> Option<Box<dyn Write + Send>> {
 /// duplicated, which is a failure rather than an absence.
 #[cfg(target_os = "windows")]
 pub(crate) fn is_null_pipe(handle: PipeHandle) -> bool {
-    handle.0.is_null()
+    handle.is_null()
 }
 
 /// Whether a [`PipeHandle`] is the null sentinel — see the Windows variant.
@@ -809,7 +807,7 @@ fn dup_handle_to_owned(handle: PipeHandle) -> Option<std::os::windows::io::Owned
     }
     // SAFETY: a non-null exec pipe handle is valid for the borrow; we only
     // duplicate it (DuplicateHandle) and never take ownership of the original.
-    let borrowed = unsafe { BorrowedHandle::borrow_raw(handle.0 as _) };
+    let borrowed = unsafe { BorrowedHandle::borrow_raw(handle) };
     borrowed.try_clone_to_owned().ok()
 }
 
@@ -823,7 +821,7 @@ fn dup_handle_to_file(handle: PipeHandle) -> Option<std::fs::File> {
 /// This neither duplicates nor takes ownership of the backend's handle.
 #[cfg(target_os = "windows")]
 fn native_pipe_source(handle: PipeHandle) -> Option<isize> {
-    (!is_null_pipe(handle)).then_some(handle.0 as isize)
+    (!is_null_pipe(handle)).then_some(handle as isize)
 }
 
 /// Duplicates a recorded Windows pipe `HANDLE`.
@@ -2074,12 +2072,12 @@ mod tests {
     #[cfg(target_os = "windows")]
     fn reader_handle(r: &std::io::PipeReader) -> PipeHandle {
         use std::os::windows::io::AsRawHandle;
-        windows::Win32::Foundation::HANDLE(r.as_raw_handle() as _)
+        r.as_raw_handle()
     }
     #[cfg(target_os = "windows")]
     fn writer_handle(w: &std::io::PipeWriter) -> PipeHandle {
         use std::os::windows::io::AsRawHandle;
-        windows::Win32::Foundation::HANDLE(w.as_raw_handle() as _)
+        w.as_raw_handle()
     }
     #[cfg(not(target_os = "windows"))]
     fn reader_handle(r: &std::io::PipeReader) -> PipeHandle {

@@ -258,10 +258,8 @@ fn merged_pipes_processcontainer_preserves_order_and_stdin_eof() {
 #[ignore = "requires a PSEC-capable Windows host"]
 fn merged_pipes_processcontainer_keeps_other_output_handle_open() {
     use mxc_sdk::v1::{spawn_with_extended_options, SpawnExtendedOptions, SpawnStdio};
+    use mxc_sdk::windows::*;
     use std::io::Read;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::Storage::FileSystem::WriteFile;
-    use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
 
     const CHILD: &str = "MXC_MERGED_PIPES_CLOSE_CHILD";
     const MARKER: &[u8] = b"SURVIVING_OUTPUT_HANDLE\r\n";
@@ -275,13 +273,19 @@ fn merged_pipes_processcontainer_keeps_other_output_handle_open() {
         // SAFETY: These are this fixture process's inherited standard handles.
         // It exits immediately after closing one and writing through the other.
         unsafe {
-            let close = GetStdHandle(close).expect("handle to close");
-            let keep = GetStdHandle(keep).expect("surviving handle");
+            let close = check_handle(GetStdHandle(close)).expect("handle to close");
+            let keep = check_handle(GetStdHandle(keep)).expect("surviving handle");
             assert_ne!(close, keep, "output handles must be independently owned");
             CloseHandle(close).expect("close output handle");
             let mut written = 0;
-            WriteFile(keep, Some(MARKER), Some(&mut written), None)
-                .expect("other output handle must remain writable");
+            WriteFile(
+                keep,
+                MARKER.as_ptr().cast(),
+                MARKER.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+            .expect("other output handle must remain writable");
             assert_eq!(written as usize, MARKER.len());
         }
         std::process::exit(7);

@@ -18,7 +18,7 @@ use crate::mxc_common::logger::Logger;
 use crate::mxc_common::process_util::{duplicate_thread_token, SendOwnedHandle};
 use crate::mxc_common::telemetry::session;
 
-use windows::Win32::System::Threading::SetThreadToken;
+use crate::windows::*;
 use windows_core::RuntimeType;
 use windows_future::IAsyncOperation;
 
@@ -65,14 +65,16 @@ pub(super) fn call<T: Send>(
             .spawn_scoped(scope, move || {
                 let _session = session::resume(telemetry_context);
                 if let Some(token) = &impersonation.token {
-                    // SAFETY: `token` is a live impersonation token; `None`
+                    // SAFETY: `token` is a live impersonation token; a null thread pointer
                     // targets the current thread.
-                    unsafe { SetThreadToken(None, Some(token.get())) }.map_err(|e| {
-                        lifecycle_err(format!(
-                            "could not impersonate on the thread for the IsolationSession \
+                    unsafe { SetThreadToken(std::ptr::null_mut(), token.get()).ok() }.map_err(
+                        |e| {
+                            lifecycle_err(format!(
+                                "could not impersonate on the thread for the IsolationSession \
                              call: {e}"
-                        ))
-                    })?;
+                            ))
+                        },
+                    )?;
                 }
                 let _sink = sink.as_ref().map(Logger::install_thread_diagnostic_sink);
                 f()
@@ -103,23 +105,6 @@ mod tests {
     use crate::mxc_common::logger::Mode;
     use crate::mxc_common::process_util::OwnedHandle;
 
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Security::{
-        CreateRestrictedToken, CreateWellKnownSid, DuplicateTokenEx, GetTokenInformation,
-        ImpersonateSelf, IsTokenRestricted, RevertToSelf, SecurityIdentification,
-        SecurityImpersonation, TokenImpersonation, TokenImpersonationLevel, WinWorldSid,
-        CREATE_RESTRICTED_TOKEN_FLAGS, PSID, SECURITY_IMPERSONATION_LEVEL, SECURITY_MAX_SID_SIZE,
-        SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
-    };
-    use windows::Win32::System::Com::{
-        CoGetApartmentType, CoInitializeEx, CoUninitialize, APTTYPE, APTTYPEQUALIFIER,
-        APTTYPEQUALIFIER_IMPLICIT_MTA, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_STA,
-        COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
-    };
-
     use super::*;
     use crate::isolation_session_common::error::LifecycleFailure;
 
@@ -129,7 +114,8 @@ mod tests {
     impl Sta {
         fn enter() -> Self {
             // SAFETY: balanced by `CoUninitialize` in `drop`.
-            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let hr =
+                unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED as u32) };
             assert!(hr.is_ok(), "CoInitializeEx failed: {hr:?}");
             Self
         }
@@ -154,9 +140,10 @@ mod tests {
         }
 
         fn token(token: &OwnedHandle) -> Self {
-            // SAFETY: `token` is a live impersonation token; `None` targets the
+            // SAFETY: `token` is a live impersonation token; a null thread pointer targets the
             // current thread. Ended in `drop`.
-            unsafe { SetThreadToken(None, Some(token.get())) }.expect("SetThreadToken failed");
+            unsafe { SetThreadToken(std::ptr::null_mut(), token.get()) }
+                .expect("SetThreadToken failed");
             Self
         }
     }
@@ -176,7 +163,7 @@ mod tests {
         unsafe {
             OpenProcessToken(
                 GetCurrentProcess(),
-                TOKEN_DUPLICATE | TOKEN_QUERY,
+                (TOKEN_DUPLICATE | TOKEN_QUERY) as u32,
                 &mut process_token,
             )
         }
@@ -189,14 +176,14 @@ mod tests {
         unsafe {
             CreateWellKnownSid(
                 WinWorldSid,
-                None,
-                Some(PSID(everyone.as_mut_ptr().cast())),
+                std::ptr::null_mut(),
+                everyone.as_mut_ptr().cast(),
                 &mut size,
             )
         }
         .expect("CreateWellKnownSid failed");
         let restricting = [SID_AND_ATTRIBUTES {
-            Sid: PSID(everyone.as_mut_ptr().cast()),
+            Sid: everyone.as_mut_ptr().cast(),
             Attributes: 0,
         }];
 
@@ -206,10 +193,13 @@ mod tests {
         unsafe {
             CreateRestrictedToken(
                 process_token.get(),
-                CREATE_RESTRICTED_TOKEN_FLAGS(0),
-                None,
-                None,
-                Some(&restricting),
+                0,
+                0,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                restricting.len() as u32,
+                restricting.as_ptr().cast_mut(),
                 &mut restricted,
             )
         }
@@ -222,8 +212,8 @@ mod tests {
         unsafe {
             DuplicateTokenEx(
                 restricted.get(),
-                TOKEN_QUERY | TOKEN_IMPERSONATE,
-                None,
+                (TOKEN_QUERY | TOKEN_IMPERSONATE) as u32,
+                std::ptr::null_mut(),
                 SecurityImpersonation,
                 TokenImpersonation,
                 &mut impersonation,
@@ -237,7 +227,7 @@ mod tests {
         let mut apartment = APTTYPE::default();
         let mut qualifier = APTTYPEQUALIFIER::default();
         // SAFETY: both out-parameters are valid, writable locals.
-        unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) }
+        unsafe { CoGetApartmentType(&mut apartment, &mut qualifier).ok() }
             .expect("CoGetApartmentType failed");
         (apartment, qualifier)
     }
@@ -247,11 +237,20 @@ mod tests {
     fn thread_token() -> Option<(bool, SECURITY_IMPERSONATION_LEVEL)> {
         let mut token = HANDLE::default();
         // SAFETY: the out-parameter is a valid, writable local.
-        unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }.ok()?;
+        unsafe {
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_QUERY as u32,
+                true.into(),
+                &mut token,
+            )
+            .ok()
+        }
+        .ok()?;
         let token = OwnedHandle::new(token);
 
         // SAFETY: `token` is live.
-        let restricted = unsafe { IsTokenRestricted(token.get()) }.is_ok();
+        let restricted = unsafe { IsTokenRestricted(token.get()) }.as_bool();
         let mut level = SECURITY_IMPERSONATION_LEVEL::default();
         let mut size = 0;
         // SAFETY: `level` is writable for the length passed, and `size` is a
@@ -260,7 +259,7 @@ mod tests {
             GetTokenInformation(
                 token.get(),
                 TokenImpersonationLevel,
-                Some(std::ptr::from_mut(&mut level).cast()),
+                std::ptr::from_mut(&mut level).cast(),
                 std::mem::size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
                 &mut size,
             )
@@ -311,7 +310,7 @@ mod tests {
             let impersonation = Impersonation::of_this_thread().unwrap();
             let (stdout_read, stdout_write) = std::io::pipe().unwrap();
             let handle = ExecHandle {
-                stdout: HANDLE(stdout_read.as_raw_handle()),
+                stdout: stdout_read.as_raw_handle(),
                 stderr: null_pipe_handle(),
                 stdin: null_pipe_handle(),
                 stdin_closer: None,

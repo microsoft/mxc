@@ -10,7 +10,6 @@ name = "mxc-diagnostic-console"
 path = "src/main.rs"
 
 [dependencies]
-windows.workspace = true
 windows-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

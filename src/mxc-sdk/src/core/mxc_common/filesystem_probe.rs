@@ -147,13 +147,19 @@ impl FilesystemProbe {
 
                 #[cfg(windows)]
                 {
-                    use windows::Win32::System::Threading::SetThreadToken;
+                    use crate::windows::*;
 
-                    // SAFETY: the token is owned by this job; None clears any earlier impersonation.
-                    unsafe { SetThreadToken(None, token.as_ref().map(|token| token.get())) }
-                        .map_err(|error| {
-                            format!("could not use the caller's access token: {error}")
-                        })?;
+                    // SAFETY: the token is owned by this job; a null token clears impersonation.
+                    unsafe {
+                        SetThreadToken(
+                            std::ptr::null_mut(),
+                            token
+                                .as_ref()
+                                .map_or(std::ptr::null_mut(), |token| token.get()),
+                        )
+                        .ok()
+                    }
+                    .map_err(|error| format!("could not use the caller's access token: {error}"))?;
                 }
 
                 Ok(probe(&path))
@@ -430,12 +436,7 @@ mod tests {
     mod windows_tests {
         use super::*;
         use crate::mxc_common::process_util::OwnedHandle;
-        use windows::Win32::Foundation::{ERROR_NO_TOKEN, HANDLE};
-        use windows::Win32::Security::{
-            ImpersonateSelf, RevertToSelf, SecurityIdentification, SecurityImpersonation,
-            SECURITY_IMPERSONATION_LEVEL, TOKEN_QUERY,
-        };
-        use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+        use crate::windows::*;
 
         struct Impersonation;
 
@@ -452,16 +453,26 @@ mod tests {
             }
         }
 
-        fn is_impersonating() -> windows::core::Result<bool> {
+        fn is_impersonating() -> windows_core::Result<bool> {
             let mut token = HANDLE::default();
 
             // SAFETY: token is a writable handle slot for the current thread.
-            match unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) } {
+            match unsafe {
+                OpenThreadToken(
+                    GetCurrentThread(),
+                    TOKEN_QUERY as u32,
+                    true.into(),
+                    &mut token,
+                )
+                .ok()
+            } {
                 Ok(()) => {
                     let _token = OwnedHandle::new(token);
                     Ok(true)
                 }
-                Err(error) if error.code() == ERROR_NO_TOKEN.to_hresult() => Ok(false),
+                Err(error) if error.code() == WIN32_ERROR(ERROR_NO_TOKEN as u32).to_hresult() => {
+                    Ok(false)
+                }
                 Err(error) => Err(error),
             }
         }

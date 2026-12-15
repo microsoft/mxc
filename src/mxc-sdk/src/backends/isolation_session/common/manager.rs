@@ -11,11 +11,7 @@ use crate::mxc_common::logger::Logger;
 use crate::mxc_common::process_util::{OwnedHandle, PipeReadCanceller};
 use crate::mxc_common::state_aware_backend::{ExecHandle, ExecOutcome};
 
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR};
-use windows::Win32::System::Com::{CoDecrementMTAUsage, CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE};
-use windows::Win32::System::Console::{GetConsoleMode, CONSOLE_MODE};
-use windows::Win32::System::Threading::WaitForSingleObject;
+use crate::windows::*;
 
 use super::console_relay::{create_console_relay_thread, ConsoleRelayParams};
 use super::error::{lifecycle_err, op, transport_err, IsolationSessionError};
@@ -52,9 +48,9 @@ enum StdinHandleKind {
 
 fn classify_stdin_handle(handle: HANDLE) -> StdinHandleKind {
     let file_type = unsafe { GetFileType(handle) };
-    if file_type == FILE_TYPE_CHAR {
-        let mut mode = CONSOLE_MODE(0);
-        if unsafe { GetConsoleMode(handle, &mut mode) }.is_ok() {
+    if file_type == FILE_TYPE_CHAR as u32 {
+        let mut mode = 0u32;
+        if unsafe { GetConsoleMode(handle, &mut mode) }.as_bool() {
             return StdinHandleKind::Console;
         }
     }
@@ -135,7 +131,8 @@ pub(super) struct MtaReference {
 impl MtaReference {
     pub(super) fn acquire() -> Result<Self, IsolationSessionError> {
         // SAFETY: the out-parameter is a valid, writable local.
-        let cookie = unsafe { CoIncrementMTAUsage() }.map_err(|e| {
+        let mut cookie = std::ptr::null_mut();
+        unsafe { CoIncrementMTAUsage(&mut cookie).ok() }.map_err(|e| {
             transport_err(
                 op::CO_INCREMENT_MTA_USAGE,
                 "could not keep a multi-threaded apartment alive",
@@ -285,8 +282,8 @@ pub(super) fn wait_for_relay(
     };
     // SAFETY: the relay's owned thread handle remains valid throughout the wait.
     match unsafe { WaitForSingleObject(relay.get(), timeout_ms) } {
-        WAIT_OBJECT_0 => Ok(true),
-        WAIT_TIMEOUT => Ok(false),
+        value if value == WAIT_OBJECT_0.0 as u32 => Ok(true),
+        value if value == WAIT_TIMEOUT as u32 => Ok(false),
         _ => Err(lifecycle_err(format!(
             "waiting for relay failed: {}",
             std::io::Error::last_os_error()
@@ -300,7 +297,7 @@ mod tests {
     use crate::mxc_common::logger::Mode;
     use crate::mxc_common::sandbox_process::StreamCloser;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
     use windows_core::PCWSTR;
 
     fn counting_stdin_closer(calls: Arc<AtomicUsize>) -> StdinCloser {
@@ -343,19 +340,36 @@ mod tests {
     }
 
     fn read_stdin_test_payload(handle: HANDLE, size: usize) -> Vec<u8> {
+        use crate::windows::*;
         use std::time::{Duration, Instant};
-        use windows::Win32::Storage::FileSystem::ReadFile;
-        use windows::Win32::System::Pipes::PeekNamedPipe;
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut available = 0;
-            unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) }
-                .expect("destination pipe should remain readable");
+            unsafe {
+                PeekNamedPipe(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            }
+            .expect("destination pipe should remain readable");
             if available as usize >= size {
                 let mut payload = vec![0; size];
                 let mut read = 0;
-                unsafe { ReadFile(handle, Some(&mut payload), Some(&mut read), None) }.unwrap();
+                unsafe {
+                    ReadFile(
+                        handle,
+                        payload.as_mut_ptr().cast(),
+                        payload.len() as u32,
+                        &mut read,
+                        std::ptr::null_mut(),
+                    )
+                }
+                .unwrap();
                 payload.truncate(read as usize);
                 return payload;
             }
@@ -370,16 +384,21 @@ mod tests {
     #[test]
     fn stdin_routing_delivers_pipe_input_and_releases_writer_for_both_output_modes() {
         use crate::mxc_common::process_util::{create_local_pipe, PipeWriter};
+        use crate::windows::*;
         use std::io::Write;
-        use windows::Win32::Foundation::ERROR_BROKEN_PIPE;
-        use windows::Win32::System::Pipes::PeekNamedPipe;
 
         for (interactive, cancel) in [(true, true), (true, false), (false, true), (false, false)] {
             let (source_read, source_write) = create_local_pipe().unwrap();
             let mut source_write = PipeWriter::new(source_write);
             let (dest_read, dest_write) = create_local_pipe().unwrap();
             let stop = OwnedHandle::new(unsafe {
-                CreateEventW(None, true, false, PCWSTR::null()).unwrap()
+                check_handle(CreateEventW(
+                    std::ptr::null_mut(),
+                    true.into(),
+                    false.into(),
+                    PCWSTR::null(),
+                ))
+                .unwrap()
             });
             let calls = Arc::new(AtomicUsize::new(0));
             // SAFETY: all handles remain valid until the relay has exited.
@@ -414,9 +433,22 @@ mod tests {
                 if !interactive && !cancel { 1 } else { 0 }
             );
             drop(dest_write);
-            let error = unsafe { PeekNamedPipe(dest_read.get(), None, 0, None, None, None) }
-                .expect_err("the selected relay must release its write duplicate");
-            assert_eq!(error.code(), ERROR_BROKEN_PIPE.to_hresult());
+            let error = unsafe {
+                PeekNamedPipe(
+                    dest_read.get(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+                .ok()
+            }
+            .expect_err("the selected relay must release its write duplicate");
+            assert_eq!(
+                error.code(),
+                WIN32_ERROR(ERROR_BROKEN_PIPE as u32).to_hresult()
+            );
         }
     }
 
@@ -433,13 +465,19 @@ mod tests {
             input.rewind().unwrap();
             let (dest_read, dest_write) = create_local_pipe().unwrap();
             let stop = OwnedHandle::new(unsafe {
-                CreateEventW(None, true, false, PCWSTR::null()).unwrap()
+                check_handle(CreateEventW(
+                    std::ptr::null_mut(),
+                    true.into(),
+                    false.into(),
+                    PCWSTR::null(),
+                ))
+                .unwrap()
             });
             let calls = Arc::new(AtomicUsize::new(0));
             // SAFETY: all handles remain valid until the relay has exited.
             let (relay, canceller) = unsafe {
                 create_stdin_relay(
-                    HANDLE(input.as_raw_handle()),
+                    input.as_raw_handle(),
                     dest_write.get(),
                     stop.get(),
                     interactive,
@@ -465,14 +503,10 @@ mod tests {
     #[test]
     fn stdin_routing_console_uses_stop_event_for_both_output_modes() {
         use crate::mxc_common::process_util::create_local_pipe;
+        use crate::windows::*;
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
-        use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
-        use windows::Win32::Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        };
-        use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
 
         const CHILD: &str = "MXC_STDIN_ROUTING_CONSOLE_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -482,7 +516,7 @@ mod tests {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", test_name])
                 .env(CHILD, "1")
-                .creation_flags(CREATE_NEW_CONSOLE.0)
+                .creation_flags(CREATE_NEW_CONSOLE as u32)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -506,15 +540,15 @@ mod tests {
         }
 
         let console = OwnedHandle::new(unsafe {
-            CreateFileW(
+            check_handle(CreateFileW(
                 windows_core::w!("CONIN$"),
-                GENERIC_READ.0 | GENERIC_WRITE.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
+                GENERIC_READ | (GENERIC_WRITE as u32),
+                (FILE_SHARE_READ | FILE_SHARE_WRITE) as u32,
+                std::ptr::null_mut(),
+                OPEN_EXISTING as u32,
+                FILE_ATTRIBUTE_NORMAL as u32,
+                std::ptr::null_mut(),
+            ))
             .unwrap()
         });
         assert_eq!(
@@ -524,7 +558,13 @@ mod tests {
         for interactive in [true, false] {
             let (_dest_read, dest_write) = create_local_pipe().unwrap();
             let stop = OwnedHandle::new(unsafe {
-                CreateEventW(None, true, false, PCWSTR::null()).unwrap()
+                check_handle(CreateEventW(
+                    std::ptr::null_mut(),
+                    true.into(),
+                    false.into(),
+                    PCWSTR::null(),
+                ))
+                .unwrap()
             });
             let calls = Arc::new(AtomicUsize::new(0));
             // SAFETY: the private console and pipes outlive the relay.

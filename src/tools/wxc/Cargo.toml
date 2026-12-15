@@ -14,9 +14,9 @@ mxc-sdk.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
-windows.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+windows-core.workspace = true
 chrono.workspace = true
 tempfile.workspace = true
 

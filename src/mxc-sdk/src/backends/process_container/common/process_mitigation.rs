@@ -4,14 +4,14 @@
 //! Process mitigation policy values for use with
 //! `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY` on `UpdateProcThreadAttribute`.
 //!
-//! The attribute identifier itself is available from the `windows` crate as
-//! [`windows::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`].
+//! The attribute identifier is generated as
+//! [`crate::windows::PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`].
 //! Call sites cast it to `usize` because `UpdateProcThreadAttribute`'s
 //! `dwAttribute` parameter is `DWORD_PTR`.
 //!
 //! The Win32k-syscall-disable mitigation flag below is documented in
-//! `winnt.h` but is not generated into the `windows` crate metadata, so it
-//! lives here. If a future `windows` crate release adds it, the local
+//! `winnt.h` but is absent from the bundled metadata, so it
+//! lives here. If a future metadata release adds it, the local
 //! constant and helper become redundant and this module can be deleted.
 //! These mitigations are applied by the kernel before the child's first
 //! user-mode instruction runs, so there is no race window. The
@@ -28,7 +28,7 @@ pub const PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_O
 /// Returns the mitigation `DWORD64` value that disables Win32k syscalls.
 ///
 /// Pass this through `UpdateProcThreadAttribute` with attribute
-/// `windows::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`
+/// `crate::windows::PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`
 /// (cast to `usize`). Combine with other mitigation flags via
 /// bitwise-OR if/when more are added.
 #[inline]

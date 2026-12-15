@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use mxc_sdk::windows::*;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -29,16 +30,7 @@ use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
-use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows::Win32::Security::{
-    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER,
-};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_core::{PCWSTR, PWSTR};
 
 use mxc_sdk::wslc_common::container_steps::OutStream;
 use mxc_sdk::wslc_common::daemon_protocol::{
@@ -346,19 +338,20 @@ impl OwnerOnlySecurity {
         let mut wide: Vec<u16> = sddl.encode_utf16().collect();
         wide.push(0);
 
-        let mut psd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        let mut psd = std::ptr::null_mut();
         // SAFETY: `wide` is a NUL-terminated UTF-16 SDDL string; `psd` receives a
         // LocalAlloc'd descriptor freed in `Drop`.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 PCWSTR(wide.as_ptr()),
-                SDDL_REVISION_1,
+                SDDL_REVISION_1 as u32,
                 &mut psd,
-                None,
+                std::ptr::null_mut(),
             )
+            .ok()
         }
         .context("ConvertStringSecurityDescriptorToSecurityDescriptorW")?;
-        if psd.0.is_null() {
+        if psd.is_null() {
             bail!("ConvertStringSecurityDescriptorToSecurityDescriptorW returned NULL");
         }
         Ok(Self { psd })
@@ -369,7 +362,7 @@ impl OwnerOnlySecurity {
     fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.psd.0,
+            lpSecurityDescriptor: self.psd,
             bInheritHandle: false.into(),
         }
     }
@@ -377,12 +370,12 @@ impl OwnerOnlySecurity {
 
 impl Drop for OwnerOnlySecurity {
     fn drop(&mut self) {
-        if !self.psd.0.is_null() {
+        if !self.psd.is_null() {
             // SAFETY: `psd` was allocated by
             // `ConvertStringSecurityDescriptorToSecurityDescriptorW`, which
             // documents `LocalFree` as the matching deallocator.
             unsafe {
-                let _ = LocalFree(Some(HLOCAL(self.psd.0)));
+                let _ = LocalFree(self.psd);
             }
         }
     }
@@ -395,31 +388,34 @@ fn current_user_sid_string() -> Result<String> {
     // released before returning.
     unsafe {
         let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY as u32, &mut token)
+            .ok()
             .context("OpenProcessToken")?;
 
         // First call sizes the buffer (expected to fail with insufficient buffer).
         let mut len = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
         let mut buf = vec![0u8; len as usize];
         let info = GetTokenInformation(
             token,
             TokenUser,
-            Some(buf.as_mut_ptr() as *mut c_void),
+            buf.as_mut_ptr() as *mut c_void,
             len,
             &mut len,
-        );
+        )
+        .ok();
         let _ = CloseHandle(token);
         info.context("GetTokenInformation(TokenUser)")?;
 
         let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
         let mut sid_wstr = PWSTR::null();
         ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wstr)
+            .ok()
             .context("ConvertSidToStringSidW")?;
         let sid = sid_wstr
             .to_string()
             .context("SID string was not valid UTF-16")?;
-        let _ = LocalFree(Some(HLOCAL(sid_wstr.0 as *mut c_void)));
+        let _ = LocalFree(sid_wstr.0 as *mut c_void);
         Ok(sid)
     }
 }

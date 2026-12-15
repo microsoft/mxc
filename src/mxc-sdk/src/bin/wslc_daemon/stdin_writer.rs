@@ -10,10 +10,9 @@ use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use mxc_sdk::windows::*;
 use mxc_sdk::wslc_common::container_steps::StdinControl;
 use tokio::sync::mpsc;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::IO::CancelIoEx;
 
 #[derive(Debug)]
 pub enum StdinEnd {
@@ -199,7 +198,7 @@ impl StdinStop {
             let _ = wake.try_send(Vec::new());
         }
 
-        let handle = HANDLE(shared.stdin.as_raw_handle());
+        let handle = shared.stdin.as_raw_handle();
         let deadline = Instant::now() + STOP_WRITE_WAIT;
         let mut gate = shared.gate();
         while gate.writing {
@@ -215,7 +214,7 @@ impl StdinStop {
             // SAFETY: `shared` keeps the handle open for this call; cancelling
             // another thread's synchronous write on it is supported.
             unsafe {
-                let _ = CancelIoEx(handle, None);
+                let _ = CancelIoEx(handle, std::ptr::null_mut());
             }
 
             // A cancellation issued before the write reaches the kernel finds
@@ -258,8 +257,6 @@ mod tests {
     use std::io::Read;
     use std::os::windows::io::FromRawHandle;
 
-    use windows::Win32::System::Pipes::CreatePipe;
-
     /// An anonymous pipe as `(reader, writer)`, with a small buffer so a reader
     /// that stops draining stalls the writer quickly.
     fn pipe() -> (File, File) {
@@ -267,15 +264,11 @@ mod tests {
         let mut write = HANDLE::default();
 
         // SAFETY: both out pointers are valid locals.
-        unsafe { CreatePipe(&mut read, &mut write, None, 4096) }.expect("CreatePipe");
+        unsafe { CreatePipe(&mut read, &mut write, std::ptr::null_mut(), 4096) }
+            .expect("CreatePipe");
 
         // SAFETY: CreatePipe returned two fresh handles that nothing else owns.
-        unsafe {
-            (
-                File::from_raw_handle(read.0),
-                File::from_raw_handle(write.0),
-            )
-        }
+        unsafe { (File::from_raw_handle(read), File::from_raw_handle(write)) }
     }
 
     /// Read `reader` to end-of-file on another thread, failing if that takes

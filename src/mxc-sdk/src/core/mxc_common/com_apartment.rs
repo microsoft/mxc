@@ -17,10 +17,10 @@ pub(crate) struct ComApartment {
 impl ComApartment {
     /// Join the MTA, or reuse an existing apartment with a different model.
     pub(crate) fn enter() -> Result<Self, String> {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        use crate::windows::*;
 
         // SAFETY: a successful call is balanced by Drop on this thread.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
         let owns_init = if hr.is_ok() {
             true
         } else if hr.0 as u32 == RPC_E_CHANGED_MODE {
@@ -42,7 +42,7 @@ impl Drop for ComApartment {
     fn drop(&mut self) {
         if self.owns_init {
             // SAFETY: balances the successful call in enter on the same thread.
-            unsafe { windows::Win32::System::Com::CoUninitialize() };
+            unsafe { crate::windows::CoUninitialize() };
         }
     }
 }

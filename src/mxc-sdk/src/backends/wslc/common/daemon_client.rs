@@ -571,15 +571,14 @@ impl DaemonClient {
     /// answering on this pipe name — refuse to send it anything.
     #[cfg(windows)]
     fn verify_server_identity(&self, pipe: &File) -> Result<()> {
+        use crate::windows::*;
         use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
-        let handle = HANDLE(pipe.as_raw_handle());
+        let handle = pipe.as_raw_handle();
         let mut server_pid: u32 = 0;
         // SAFETY: `handle` is a live pipe handle owned by `pipe`; `server_pid`
         // is a valid out pointer.
-        unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) }
+        unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid).ok() }
             .map_err(|e| anyhow::anyhow!("GetNamedPipeServerProcessId failed: {e}"))?;
 
         if server_pid != self.server_pid {
@@ -656,13 +655,9 @@ fn ready_daemon() -> Result<Option<DaemonRecord>> {
 /// so the daemon is given its own new console with a hidden (`SW_HIDE`) window.
 #[cfg(windows)]
 fn spawn_daemon() -> Result<()> {
+    use crate::windows::*;
     use std::os::windows::ffi::OsStrExt;
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        CreateProcessW, CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, PROCESS_INFORMATION,
-        STARTF_USESHOWWINDOW, STARTUPINFOW,
-    };
+    use windows_core::{PCWSTR, PWSTR};
 
     let exe = daemon_exe_path()?;
 
@@ -677,7 +672,7 @@ fn spawn_daemon() -> Result<()> {
     // SW_HIDE == 0: the daemon owns a console but its window is never shown.
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        dwFlags: STARTF_USESHOWWINDOW,
+        dwFlags: STARTF_USESHOWWINDOW as u32,
         wShowWindow: 0,
         ..Default::default()
     };
@@ -689,16 +684,17 @@ fn spawn_daemon() -> Result<()> {
     unsafe {
         CreateProcessW(
             PCWSTR::null(),
-            Some(PWSTR(command_line.as_mut_ptr())),
-            None,
-            None,
-            false,
-            CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
-            None,
+            PWSTR(command_line.as_mut_ptr()),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            false.into(),
+            (CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP) as u32,
+            std::ptr::null_mut(),
             PCWSTR::null(),
-            &startup,
+            std::ptr::from_ref(&startup).cast_mut(),
             &mut info,
         )
+        .ok()
         .with_context(|| format!("spawn wslc daemon {}", exe.display()))?;
 
         // We never wait on the daemon; release the handles we own so they do not
@@ -872,12 +868,11 @@ fn recover_or_cancel_read<T>(
     reader: std::thread::JoinHandle<()>,
     rx: &std::sync::mpsc::Receiver<Result<T>>,
 ) -> Option<Result<T>> {
+    use crate::windows::*;
     use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::IO::CancelSynchronousIo;
 
     // SAFETY: `reader` owns the thread handle and keeps it alive across the call.
-    let cancelled = unsafe { CancelSynchronousIo(HANDLE(reader.as_raw_handle())) }.is_ok();
+    let cancelled = unsafe { CancelSynchronousIo(reader.as_raw_handle()) }.as_bool();
 
     // Nothing was pending, so the read completed in the gap between the
     // deadline expiring and this call. The daemon recorded that reply as
@@ -909,13 +904,8 @@ pub(crate) mod test_daemon {
     use std::os::windows::io::FromRawHandle;
     use std::sync::mpsc::{channel, Receiver};
 
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
-    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
-    use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-    };
+    use crate::windows::*;
+    use windows_core::PCWSTR;
 
     pub(crate) struct Connection {
         pub(crate) request: DaemonRequest,
@@ -954,24 +944,32 @@ pub(crate) mod test_daemon {
                     let server = unsafe {
                         CreateNamedPipeW(
                             PCWSTR(wide.as_ptr()),
-                            PIPE_ACCESS_DUPLEX,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                            PIPE_UNLIMITED_INSTANCES,
+                            PIPE_ACCESS_DUPLEX as u32,
+                            (PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT) as u32,
+                            PIPE_UNLIMITED_INSTANCES as u32,
                             4096,
                             4096,
                             0,
-                            None,
+                            std::ptr::null_mut(),
                         )
                     };
-                    assert!(!server.is_invalid(), "create a test daemon pipe instance");
+                    assert!(
+                        !(server.is_null() || server == INVALID_HANDLE_VALUE),
+                        "create a test daemon pipe instance"
+                    );
 
                     // SAFETY: `server` is a pipe instance this loop just created.
-                    if let Err(error) = unsafe { ConnectNamedPipe(server, None) } {
-                        assert_eq!(error.code(), ERROR_PIPE_CONNECTED.to_hresult());
+                    if let Err(error) =
+                        unsafe { ConnectNamedPipe(server, std::ptr::null_mut()).ok() }
+                    {
+                        assert_eq!(
+                            error.code(),
+                            WIN32_ERROR(ERROR_PIPE_CONNECTED as u32).to_hresult()
+                        );
                     }
 
                     // SAFETY: the instance is owned by nothing else.
-                    let mut pipe = unsafe { File::from_raw_handle(server.0) };
+                    let mut pipe = unsafe { File::from_raw_handle(server) };
                     let Ok(request) = read_frame(&mut pipe) else {
                         continue;
                     };
@@ -1211,14 +1209,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_timed_out_pipe_read_is_cancelled_so_the_server_sees_the_close() {
+        use crate::windows::*;
         use std::io::Read;
         use std::sync::mpsc::channel;
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
-        use windows::Win32::System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT,
-        };
+        use windows_core::PCWSTR;
 
         let name = format!(
             r"\\.\pipe\mxc-wslc-cancel-{}-{:?}",
@@ -1231,38 +1225,42 @@ mod tests {
         let server = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_WAIT,
+                PIPE_ACCESS_DUPLEX as u32,
+                (PIPE_TYPE_BYTE | PIPE_WAIT) as u32,
                 1,
                 4096,
                 4096,
                 0,
-                None,
+                std::ptr::null_mut(),
             )
         };
-        assert!(!server.is_invalid(), "could not create the test pipe");
+        assert!(
+            !(server.is_null() || server == INVALID_HANDLE_VALUE),
+            "could not create the test pipe"
+        );
 
         let (connected_tx, connected_rx) = channel();
         let (write_tx, write_rx) = channel();
-        let server_raw = server.0 as isize;
+        let server_raw = server as isize;
         let server_thread = std::thread::spawn(move || {
-            let handle = HANDLE(server_raw as *mut _);
+            let handle = server_raw as *mut _;
             // SAFETY: this thread owns the handle until it closes it below.
             unsafe {
-                let _ = ConnectNamedPipe(handle, None);
+                let _ = ConnectNamedPipe(handle, std::ptr::null_mut());
                 let _ = connected_tx.send(());
 
                 // The client is blocked in a read that its deadline will cancel.
                 // Once it does, this write has nobody to deliver to.
                 std::thread::sleep(Duration::from_millis(600));
                 let mut written = 0u32;
-                let wrote = windows::Win32::Storage::FileSystem::WriteFile(
+                let wrote = crate::windows::WriteFile(
                     handle,
-                    Some(b"frame"),
-                    Some(&mut written),
-                    None,
+                    b"frame".as_ptr().cast(),
+                    b"frame".len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
                 );
-                let _ = write_tx.send(wrote.is_ok());
+                let _ = write_tx.send(wrote.as_bool());
                 let _ = CloseHandle(handle);
             }
         });

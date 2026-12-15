@@ -94,8 +94,7 @@ pub struct HostCapacity {
 
 /// Read what this host has installed.
 fn host_capacity() -> Option<HostCapacity> {
-    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
+    use crate::windows::*;
 
     let mut status = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -104,13 +103,13 @@ fn host_capacity() -> Option<HostCapacity> {
 
     // SAFETY: `status` is a valid `MEMORYSTATUSEX` whose `dwLength` is set, as
     // the API requires.
-    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    unsafe { GlobalMemoryStatusEx(&mut status).ok() }.ok()?;
 
     // Every processor group, not just the caller's: `GetSystemInfo` reports one
     // group and caps at 64, so a host with more would refuse a size it can run.
     // A job object narrowing what mxc may run on does not narrow what the
     // hypervisor can give a VM either.
-    let logical_cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+    let logical_cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS as u16) };
 
     Some(HostCapacity {
         total_memory_mb: status.ullTotalPhys / (1024 * 1024),
@@ -1333,7 +1332,7 @@ pub(crate) unsafe fn list_stored_images(
             });
         }
     }
-    windows::Win32::System::Com::CoTaskMemFree(Some(images as *const c_void));
+    crate::windows::CoTaskMemFree(images as *mut c_void);
 
     Ok(stored)
 }
@@ -1519,19 +1518,19 @@ unsafe fn wait_for_exit_event(
         }
 
         let wait_result = unsafe {
-            windows::Win32::System::Threading::WaitForSingleObject(
-                windows::Win32::Foundation::HANDLE(exit_event),
+            crate::windows::WaitForSingleObject(
+                exit_event,
                 wait_slice_ms(timeout, started.elapsed()),
             )
         };
-        if wait_result == windows::Win32::Foundation::WAIT_OBJECT_0 {
+        if wait_result == crate::windows::WAIT_OBJECT_0.0 as u32 {
             return ExitWait::Signalled;
         }
-        if wait_result != windows::Win32::Foundation::WAIT_TIMEOUT {
-            let last_error = unsafe { windows::Win32::Foundation::GetLastError() };
+        if wait_result != (crate::windows::WAIT_TIMEOUT as u32) {
+            let last_error = unsafe { crate::windows::GetLastError() };
             return ExitWait::Failed {
-                wait_result: wait_result.0,
-                last_error: last_error.0,
+                wait_result,
+                last_error,
             };
         }
     }

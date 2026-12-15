@@ -8,13 +8,7 @@
 //! best-effort, so the caller also bounds stdio drain time.
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+use mxc_sdk::windows::*;
 
 /// An owned Job Object configured to kill all member processes when its last
 /// handle closes.
@@ -31,19 +25,26 @@ impl Job {
     pub fn new() -> Result<Self> {
         // SAFETY: passing null security attributes / name creates an anonymous
         // job; the returned handle is validated below.
-        let handle = unsafe { CreateJobObjectW(None, None) }.context("CreateJobObjectW")?;
+        let handle = unsafe {
+            check_handle(CreateJobObjectW(
+                std::ptr::null_mut(),
+                windows_core::PCWSTR::null(),
+            ))
+        }
+        .context("CreateJobObjectW")?;
 
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as u32;
         // SAFETY: `info` is a correctly-sized, fully-initialized structure for
         // the JobObjectExtendedLimitInformation class.
         let set = unsafe {
             SetInformationJobObject(
                 handle,
                 JobObjectExtendedLimitInformation,
-                &info as *const _ as *const core::ffi::c_void,
+                std::ptr::from_ref(&info).cast_mut().cast(),
                 core::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
+            .ok()
         };
         if let Err(err) = set {
             // SAFETY: handle came from CreateJobObjectW above.
@@ -60,9 +61,15 @@ impl Job {
     pub fn assign(&self, pid: u32) -> Result<()> {
         // SAFETY: pid is a live child's PID; we request only the rights needed
         // to assign it to a job, and close the process handle immediately.
-        let proc = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) }
-            .context("OpenProcess for job assignment")?;
-        let result = unsafe { AssignProcessToJobObject(self.handle, proc) };
+        let proc = unsafe {
+            check_handle(OpenProcess(
+                (PROCESS_SET_QUOTA | PROCESS_TERMINATE) as u32,
+                false.into(),
+                pid,
+            ))
+        }
+        .context("OpenProcess for job assignment")?;
+        let result = unsafe { AssignProcessToJobObject(self.handle, proc).ok() };
         // SAFETY: proc came from OpenProcess above.
         unsafe {
             let _ = CloseHandle(proc);
@@ -73,7 +80,7 @@ impl Job {
     /// Terminate every process currently in the job.
     pub fn terminate(&self) {
         // SAFETY: self.handle is a valid job handle for the job's lifetime.
-        if let Err(err) = unsafe { TerminateJobObject(self.handle, 1) } {
+        if let Err(err) = unsafe { TerminateJobObject(self.handle, 1).ok() } {
             eprintln!("[guest] TerminateJobObject failed: {err}");
         }
     }

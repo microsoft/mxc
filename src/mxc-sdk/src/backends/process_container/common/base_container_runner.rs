@@ -16,19 +16,7 @@ use crate::learning_mode_core::{capture_diagnostics::CaptureAnalysis, AnalyzeErr
 use crate::learning_mode_windows::{
     EtlDenialAnalyzer, LearningModeApi, LearningModeError, LearningModeTraceSources,
 };
-use windows::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, GetLastError, SetHandleInformation, DUPLICATE_SAME_ACCESS,
-    ERROR_CALL_NOT_IMPLEMENTED, E_NOTIMPL, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
-};
-use windows::Win32::System::Console::{
-    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-};
-use windows::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcess, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
-    EXTENDED_STARTUPINFO_PRESENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOW,
-};
+use crate::windows::*;
 use windows_core::{PCWSTR, PWSTR};
 
 use crate::learning_mode_core::capture_output::{
@@ -77,10 +65,6 @@ use crate::process_container_common::secenv::{
     self, CreationError, ProcessSecurityEnvironment, SecurityEnvironmentStartupInfo,
     SecurityEnvironmentSupport, SecurityEnvironmentVersion, PROCESS_SECURITY_ENVIRONMENT_FLAG_NONE,
     SECURITY_ENVIRONMENT_API_SET,
-};
-
-use windows::Win32::System::Threading::{
-    ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
 };
 
 trait CaptureDenialAnalyzer {
@@ -193,7 +177,7 @@ impl std::error::Error for CaptureCleanupError {}
 /// True when a Win32 error code signals the BaseContainer feature is not
 /// enabled on this build (symbol present, capability gated off).
 fn is_api_not_implemented(err: u32) -> bool {
-    err == ERROR_CALL_NOT_IMPLEMENTED.0 || err == E_NOTIMPL.0 as u32
+    err == ERROR_CALL_NOT_IMPLEMENTED as u32 || err == E_NOTIMPL.0 as u32
 }
 
 pub(crate) trait CaptureSessionOps {
@@ -813,9 +797,10 @@ impl BaseContainerRunner {
                             GetCurrentProcess(),
                             &mut duplicate,
                             0,
-                            true,
-                            DUPLICATE_SAME_ACCESS,
+                            true.into(),
+                            DUPLICATE_SAME_ACCESS as u32,
                         )
+                        .ok()
                     } {
                         return Err(ScriptResponse::error(&format!(
                             "stderr pipe duplication: {e}"
@@ -840,59 +825,55 @@ impl BaseContainerRunner {
                 captured_stdin_write = Some(stdin_write);
                 capture_reads = Some((stdout_read, stderr_read));
             } else {
-                h_stdin = match unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
+                h_stdin = match unsafe { check_handle(GetStdHandle(STD_INPUT_HANDLE)) } {
                     Ok(h) => h,
                     Err(e) => {
                         return Err(ScriptResponse::error(&format!("GetStdHandle(STDIN): {e}")));
                     }
                 };
-                h_stdout = match unsafe { GetStdHandle(STD_OUTPUT_HANDLE) } {
+                h_stdout = match unsafe { check_handle(GetStdHandle(STD_OUTPUT_HANDLE)) } {
                     Ok(h) => h,
                     Err(e) => {
                         return Err(ScriptResponse::error(&format!("GetStdHandle(STDOUT): {e}")));
                     }
                 };
-                h_stderr = match unsafe { GetStdHandle(STD_ERROR_HANDLE) } {
+                h_stderr = match unsafe { check_handle(GetStdHandle(STD_ERROR_HANDLE)) } {
                     Ok(h) => h,
                     Err(e) => {
                         return Err(ScriptResponse::error(&format!("GetStdHandle(STDERR): {e}")));
                     }
                 };
 
-                if h_stdin.is_invalid() || h_stdin == HANDLE::default() {
-                    return Err(ScriptResponse::error(
-                        "GetStdHandle(STDIN) returned null/invalid handle",
-                    ));
-                }
-                if h_stdout.is_invalid() || h_stdout == HANDLE::default() {
-                    return Err(ScriptResponse::error(
-                        "GetStdHandle(STDOUT) returned null/invalid handle",
-                    ));
-                }
-                if h_stderr.is_invalid() || h_stderr == HANDLE::default() {
-                    return Err(ScriptResponse::error(
-                        "GetStdHandle(STDERR) returned null/invalid handle",
-                    ));
-                }
-
                 // Ensure the handles are inheritable.
                 unsafe {
-                    if let Err(e) =
-                        SetHandleInformation(h_stdin, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)
+                    if let Err(e) = SetHandleInformation(
+                        h_stdin,
+                        HANDLE_FLAG_INHERIT as u32,
+                        HANDLE_FLAG_INHERIT as u32,
+                    )
+                    .ok()
                     {
                         return Err(ScriptResponse::error(&format!(
                             "SetHandleInformation(STDIN): {e}"
                         )));
                     }
-                    if let Err(e) =
-                        SetHandleInformation(h_stdout, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)
+                    if let Err(e) = SetHandleInformation(
+                        h_stdout,
+                        HANDLE_FLAG_INHERIT as u32,
+                        HANDLE_FLAG_INHERIT as u32,
+                    )
+                    .ok()
                     {
                         return Err(ScriptResponse::error(&format!(
                             "SetHandleInformation(STDOUT): {e}"
                         )));
                     }
-                    if let Err(e) =
-                        SetHandleInformation(h_stderr, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)
+                    if let Err(e) = SetHandleInformation(
+                        h_stderr,
+                        HANDLE_FLAG_INHERIT as u32,
+                        HANDLE_FLAG_INHERIT as u32,
+                    )
+                    .ok()
                     {
                         return Err(ScriptResponse::error(&format!(
                             "SetHandleInformation(STDERR): {e}"
@@ -907,7 +888,7 @@ impl BaseContainerRunner {
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
             dwFlags: if pipe_mode {
-                STARTF_USESTDHANDLES
+                STARTF_USESTDHANDLES as u32
             } else {
                 Default::default()
             },
@@ -933,13 +914,13 @@ impl BaseContainerRunner {
         // stdio is piped (no console is shared). In console-sharing mode (ConPTY)
         // the child inherits the parent's live console for interactive I/O, so
         // CREATE_NO_WINDOW must not be set there.
-        let no_window_flag = if pipe_mode { CREATE_NO_WINDOW.0 } else { 0 };
+        let no_window_flag = if pipe_mode { CREATE_NO_WINDOW } else { 0 };
         // Create the child suspended so its main thread cannot spawn any
         // descendant before we've assigned it to the job object below.
-        let creation_flags = CREATE_SUSPENDED.0
+        let creation_flags = CREATE_SUSPENDED
             | no_window_flag
             | if env_block.is_some() {
-                CREATE_UNICODE_ENVIRONMENT.0
+                CREATE_UNICODE_ENVIRONMENT
             } else {
                 0
             };
@@ -1060,9 +1041,7 @@ impl BaseContainerRunner {
             working_directory: &cwd_wide,
             environment: env_block.as_deref(),
             inherit_handles: !inherited_handles.is_empty(),
-            creation_flags: PROCESS_CREATION_FLAGS(
-                current_creation_flags | EXTENDED_STARTUPINFO_PRESENT.0,
-            ),
+            creation_flags: (current_creation_flags | EXTENDED_STARTUPINFO_PRESENT) as u32,
             startup: &extended_startup,
             process_information: &mut pi,
         };
@@ -1080,10 +1059,10 @@ impl BaseContainerRunner {
             let err = last_error.unwrap_or_else(|| unsafe { GetLastError() });
             // Clean up any partially-populated handles from the failed API call.
             unsafe {
-                if !pi.hProcess.is_invalid() {
+                if !(pi.hProcess.is_null() || pi.hProcess == INVALID_HANDLE_VALUE) {
                     let _ = CloseHandle(pi.hProcess);
                 }
-                if !pi.hThread.is_invalid() {
+                if !(pi.hThread.is_null() || pi.hThread == INVALID_HANDLE_VALUE) {
                     let _ = CloseHandle(pi.hThread);
                 }
             }
@@ -1099,8 +1078,8 @@ impl BaseContainerRunner {
             } else {
                 request.env.as_deref()
             };
-            let diag = diagnose_missing_required_env(err.0, diagnostic_env)
-                .unwrap_or_else(|| diagnose_create_process_failure(err.0, &request.script_code));
+            let diag = diagnose_missing_required_env(err, diagnostic_env)
+                .unwrap_or_else(|| diagnose_create_process_failure(err, &request.script_code));
 
             let mut extended_error = format!(
                 "{CREATE_PROCESS_IN_SECURITY_ENVIRONMENT_API} failed: {err:?} (working directory: {})",
@@ -1122,7 +1101,7 @@ impl BaseContainerRunner {
 
             // Classify a disabled-feature error as BackendUnavailable; any
             // other launch error stays LaunchFailed.
-            let failure_phase = if is_api_not_implemented(err.0) {
+            let failure_phase = if is_api_not_implemented(err) {
                 FailurePhase::BackendUnavailable
             } else {
                 FailurePhase::LaunchFailed
@@ -1287,7 +1266,7 @@ pub(crate) struct BaseProcessLaunch<'a> {
     pub(crate) working_directory: &'a [u16],
     pub(crate) environment: Option<&'a [u16]>,
     pub(crate) inherit_handles: bool,
-    pub(crate) creation_flags: PROCESS_CREATION_FLAGS,
+    pub(crate) creation_flags: u32,
     pub(crate) startup: &'a SecurityEnvironmentStartupInfo,
     pub(crate) process_information: &'a mut PROCESS_INFORMATION,
 }
@@ -1300,18 +1279,19 @@ fn create_base_process(launch: BaseProcessLaunch<'_>) -> windows_core::Result<()
     unsafe {
         CreateProcessW(
             PCWSTR::null(),
-            Some(PWSTR(launch.command_line.as_mut_ptr())),
-            None,
-            None,
-            launch.inherit_handles,
+            PWSTR(launch.command_line.as_mut_ptr()),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            launch.inherit_handles.into(),
             launch.creation_flags,
-            launch
-                .environment
-                .map(|block| block.as_ptr().cast::<c_void>()),
+            launch.environment.map_or(std::ptr::null_mut(), |block| {
+                block.as_ptr().cast::<c_void>().cast_mut()
+            }),
             PCWSTR(launch.working_directory.as_ptr()),
-            &launch.startup.startup_info().StartupInfo,
+            std::ptr::from_ref(&launch.startup.startup_info().StartupInfo).cast_mut(),
             launch.process_information,
         )
+        .ok()
     }
 }
 
@@ -1707,14 +1687,14 @@ impl BaseContainerSandboxProcess {
                      (continuing): {drain_warning}"
                 ));
             }
-        } else if let Err(error) = unsafe { TerminateProcess(self.process.get(), u32::MAX) } {
+        } else if let Err(error) = unsafe { TerminateProcess(self.process.get(), u32::MAX).ok() } {
             self.record_kill_failure(KillMethod::TerminateProcess, &error);
             return Err(std::io::Error::other(format!("TerminateProcess: {error}")));
         }
         Ok(())
     }
 
-    fn record_kill_failure(&mut self, method: KillMethod, error: &windows::core::Error) {
+    fn record_kill_failure(&mut self, method: KillMethod, error: &windows_core::Error) {
         crate::mxc_common::telemetry::log_process_event(
             &self.identity,
             self.pid,
@@ -1751,7 +1731,7 @@ impl BaseContainerSandboxProcess {
         self.kill_process_tree()?;
         unsafe {
             match WaitForSingleObject(self.process.get(), u32::MAX) {
-                WAIT_OBJECT_0 => Ok(()),
+                value if value == WAIT_OBJECT_0.0 as u32 => Ok(()),
                 status => Err(std::io::Error::other(format!(
                     "WaitForSingleObject(process) returned {status:?}"
                 ))),
@@ -1960,9 +1940,9 @@ impl SandboxProcess for BaseContainerSandboxProcess {
 
     fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
         match unsafe { WaitForSingleObject(self.process.get(), 0) } {
-            WAIT_OBJECT_0 => {
+            value if value == WAIT_OBJECT_0.0 as u32 => {
                 let mut code: u32 = 0;
-                if unsafe { GetExitCodeProcess(self.process.get(), &mut code) }.is_err() {
+                if !unsafe { GetExitCodeProcess(self.process.get(), &mut code) }.as_bool() {
                     return Err(std::io::Error::other("GetExitCodeProcess failed"));
                 }
                 // Keep polling non-blocking and independent of captureDenials.
@@ -1977,7 +1957,7 @@ impl SandboxProcess for BaseContainerSandboxProcess {
                     Ok(Some(code as i32))
                 }
             }
-            WAIT_TIMEOUT => Ok(None),
+            value if value == WAIT_TIMEOUT as u32 => Ok(None),
             _ => Err(std::io::Error::other("WaitForSingleObject failed")),
         }
     }
@@ -2009,9 +1989,9 @@ impl SandboxProcess for BaseContainerSandboxProcess {
         let stderr_thread = spawn_discard(self.stderr.take());
 
         let result = match unsafe { WaitForSingleObject(self.process.get(), self.timeout_ms) } {
-            WAIT_OBJECT_0 => {
+            value if value == WAIT_OBJECT_0.0 as u32 => {
                 let mut code: u32 = 0;
-                if unsafe { GetExitCodeProcess(self.process.get(), &mut code) }.is_err() {
+                if !unsafe { GetExitCodeProcess(self.process.get(), &mut code) }.as_bool() {
                     Err(std::io::Error::other("GetExitCodeProcess failed"))
                 } else if self.timeout_requested {
                     self.timeout_result()
@@ -2031,7 +2011,7 @@ impl SandboxProcess for BaseContainerSandboxProcess {
                     Ok(exit_code)
                 }
             }
-            WAIT_TIMEOUT => self.timeout_result(),
+            value if value == WAIT_TIMEOUT as u32 => self.timeout_result(),
             _ => Err(std::io::Error::other("WaitForSingleObject failed")),
         };
 
@@ -2438,7 +2418,7 @@ mod tests {
 
     impl CaptureSessionOps for FakeCaptureSession {
         fn environment(&self) -> HANDLE {
-            HANDLE(std::ptr::dangling_mut())
+            std::ptr::dangling_mut()
         }
 
         fn finish(
@@ -2582,8 +2562,8 @@ mod tests {
     fn set_age(path: &Path, days: u64) {
         use std::os::windows::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
-            .access_mode(windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES.0)
-            .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0)
+            .access_mode(crate::windows::FILE_WRITE_ATTRIBUTES as u32)
+            .custom_flags(crate::windows::FILE_FLAG_BACKUP_SEMANTICS as u32)
             .open(path)
             .expect("open for timestamp")
             .set_modified(
@@ -2912,7 +2892,7 @@ mod tests {
 
         impl CaptureSessionOps for DiscardRecordingSession {
             fn environment(&self) -> HANDLE {
-                HANDLE(std::ptr::dangling_mut())
+                std::ptr::dangling_mut()
             }
 
             fn finish(
@@ -2978,7 +2958,7 @@ mod tests {
 
     #[test]
     fn is_api_not_implemented_classifies_disabled_feature() {
-        assert!(is_api_not_implemented(ERROR_CALL_NOT_IMPLEMENTED.0));
+        assert!(is_api_not_implemented(ERROR_CALL_NOT_IMPLEMENTED as u32));
         assert!(is_api_not_implemented(E_NOTIMPL.0 as u32));
         // ERROR_INVALID_PARAMETER and success are not disabled-feature failures.
         assert!(!is_api_not_implemented(87));
@@ -2989,10 +2969,7 @@ mod tests {
     fn capture_factory_injects_begin_failure() {
         let factory = Arc::new(FakeCaptureFactory {
             trace_sources: LearningModeTraceSources::AccessAndNetwork,
-            begin_error: Some((
-                "StartLearningModeTrace",
-                windows::Win32::Foundation::E_FAIL.0,
-            )),
+            begin_error: Some(("StartLearningModeTrace", crate::windows::E_FAIL.0)),
             finish_error: None,
             begin_calls: AtomicUsize::new(0),
             finish_calls: Arc::new(AtomicUsize::new(0)),
@@ -3017,10 +2994,7 @@ mod tests {
         let factory = Arc::new(FakeCaptureFactory {
             trace_sources: LearningModeTraceSources::AccessAndNetwork,
             begin_error: None,
-            finish_error: Some((
-                "StopLearningModeTrace",
-                windows::Win32::Foundation::E_FAIL.0,
-            )),
+            finish_error: Some(("StopLearningModeTrace", crate::windows::E_FAIL.0)),
             begin_calls: AtomicUsize::new(0),
             finish_calls: Arc::new(AtomicUsize::new(0)),
         });

@@ -124,14 +124,13 @@ impl InputRelay {
         self.cancelled.store(true, Ordering::Release);
         #[cfg(windows)]
         {
+            use crate::windows::*;
             use std::os::windows::io::AsRawHandle;
-            use windows::Win32::Foundation::HANDLE;
-            use windows::Win32::System::IO::CancelSynchronousIo;
             // Retry across the cancellation-check -> kernel-I/O window.
             while let Some(worker) = self.worker.as_ref().filter(|worker| !worker.is_finished()) {
                 // SAFETY: JoinHandle owns this exact input worker's thread handle.
                 unsafe {
-                    let _ = CancelSynchronousIo(HANDLE(worker.as_raw_handle()));
+                    let _ = CancelSynchronousIo(worker.as_raw_handle());
                 }
                 thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -179,11 +178,8 @@ impl ConsoleInput {
 #[cfg(windows)]
 impl Read for ConsoleInput {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        use crate::windows::*;
         use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::{
-            GetLastError, SetLastError, ERROR_OPERATION_ABORTED, HANDLE, WIN32_ERROR,
-        };
-        use windows::Win32::System::Console::{ReadConsoleW, CONSOLE_READCONSOLE_CONTROL};
         if bytes.is_empty() {
             return Ok(0);
         }
@@ -204,7 +200,7 @@ impl Read for ConsoleInput {
                 wide[0] = high;
             }
             let mut read = 0;
-            let control = CONSOLE_READCONSOLE_CONTROL {
+            let mut control = CONSOLE_READCONSOLE_CONTROL {
                 nLength: std::mem::size_of::<CONSOLE_READCONSOLE_CONTROL>() as u32,
                 dwCtrlWakeupMask: 1 << 26,
                 ..Default::default()
@@ -213,22 +209,20 @@ impl Read for ConsoleInput {
             // interrupted read internally, hiding cancellation from our worker.
             // SAFETY: file owns the console handle; wide and read are valid buffers.
             unsafe {
-                SetLastError(WIN32_ERROR(0));
-                if ReadConsoleW(
-                    HANDLE(self.file.as_raw_handle()),
+                SetLastError(0);
+                if !ReadConsoleW(
+                    self.file.as_raw_handle(),
                     wide[prefix..].as_mut_ptr().cast(),
                     (wide.len() - prefix) as u32,
                     &mut read,
-                    Some(&control),
+                    &mut control,
                 )
-                .is_err()
+                .as_bool()
                 {
                     return Err(io::Error::last_os_error());
                 }
-                if read == 0 && GetLastError() == ERROR_OPERATION_ABORTED {
-                    return Err(io::Error::from_raw_os_error(
-                        ERROR_OPERATION_ABORTED.0 as i32,
-                    ));
+                if read == 0 && GetLastError() == ERROR_OPERATION_ABORTED as u32 {
+                    return Err(io::Error::from_raw_os_error(ERROR_OPERATION_ABORTED));
                 }
             }
             if read == 0 {
@@ -310,8 +304,7 @@ fn cancelled_io(error: &io::Error, stop: &AtomicBool) -> bool {
     #[cfg(windows)]
     {
         stop.load(Ordering::Acquire)
-            && error.raw_os_error()
-                == Some(windows::Win32::Foundation::ERROR_OPERATION_ABORTED.0 as i32)
+            && error.raw_os_error() == Some(crate::windows::ERROR_OPERATION_ABORTED)
     }
     #[cfg(unix)]
     {
@@ -326,9 +319,9 @@ fn pipe_closed(error: &io::Error) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA};
+        use crate::windows::*;
         matches!(error.raw_os_error(), Some(code)
-            if code == ERROR_BROKEN_PIPE.0 as i32 || code == ERROR_NO_DATA.0 as i32)
+            if code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA)
     }
     #[cfg(unix)]
     {

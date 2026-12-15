@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#[path = "build/build_isolation_session_bindings.rs"]
-mod build_isolation_session_bindings;
 #[allow(dead_code)]
 #[path = "build/build_mxc_build_common.rs"]
 mod build_mxc_build_common;
@@ -17,9 +15,11 @@ mod build_wslc_common;
 mod build_wslc_gateway_image;
 #[path = "build/verify_nvx_runtime_signatures.rs"]
 mod verify_nvx_runtime_signatures;
+#[cfg(windows)]
+#[path = "build/windows/mod.rs"]
+mod windows;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    build_isolation_session_bindings::run();
     build_mxc_telemetry::run();
     verify_nvx_runtime_signatures::run()?;
     #[cfg(feature = "link-wslcsdk")]

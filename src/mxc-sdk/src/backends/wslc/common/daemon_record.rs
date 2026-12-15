@@ -355,11 +355,7 @@ fn set_owner_only_file(_path: &Path) -> Result<()> {
 /// state and returns `None` for an exited-but-retained process.
 #[cfg(windows)]
 pub fn running_process_creation_time(pid: u32) -> Option<u64> {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE,
-    };
+    use crate::windows::*;
 
     if pid == 0 {
         return None;
@@ -367,18 +363,19 @@ pub fn running_process_creation_time(pid: u32) -> Option<u64> {
     // SAFETY: `pid` is a plain integer; the handle is closed on every path and
     // the FILETIME out-params are fully initialised before use.
     unsafe {
-        let handle = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            false,
+        let handle = check_handle(OpenProcess(
+            (PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) as u32,
+            false.into(),
             pid,
-        )
+        ))
         .ok()?;
-        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0.0 as u32;
         let mut creation = FILETIME::default();
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let ok =
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).as_bool();
         let _ = CloseHandle(handle);
         if !ok || exited {
             return None;
@@ -397,10 +394,7 @@ pub fn running_process_creation_time(_pid: u32) -> Option<u64> {
 /// stamp its own record). Returns `None` for pid 0 or a query failure.
 #[cfg(windows)]
 pub fn process_creation_time(pid: u32) -> Option<u64> {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use crate::windows::*;
 
     if pid == 0 {
         return None;
@@ -408,12 +402,18 @@ pub fn process_creation_time(pid: u32) -> Option<u64> {
     // SAFETY: `pid` is a plain integer; the handle is closed on every path and
     // the FILETIME out-params are fully initialised before use.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let handle = check_handle(OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION as u32,
+            false.into(),
+            pid,
+        ))
+        .ok()?;
         let mut creation = FILETIME::default();
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let ok =
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).as_bool();
         let _ = CloseHandle(handle);
         if !ok {
             return None;
@@ -437,7 +437,7 @@ pub fn process_creation_time(_pid: u32) -> Option<u64> {
 /// spawn/teardown races. Released on drop.
 #[cfg(windows)]
 pub struct TransitionLock {
-    handle: windows::Win32::Foundation::HANDLE,
+    handle: crate::windows::HANDLE,
 }
 
 #[cfg(windows)]
@@ -445,11 +445,8 @@ impl TransitionLock {
     /// Acquire the transition mutex, waiting up to `timeout`. `Err` on either
     /// contention (timeout) or a real create/wait failure.
     pub fn acquire(timeout: std::time::Duration) -> Result<Self> {
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{
-            CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-        };
-        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        use crate::windows::*;
+        use windows_core::PCWSTR;
 
         let wide: Vec<u16> = TRANSITION_MUTEX_NAME
             .encode_utf16()
@@ -458,13 +455,19 @@ impl TransitionLock {
 
         // SAFETY: `wide` is a valid null-terminated UTF-16 buffer that outlives
         // the call; the returned handle is owned by `self` and closed on drop.
-        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
-            .context("create transition mutex")?;
+        let handle = unsafe {
+            check_handle(CreateMutexW(
+                std::ptr::null_mut(),
+                false.into(),
+                PCWSTR(wide.as_ptr()),
+            ))
+        }
+        .context("create transition mutex")?;
 
         let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
         // SAFETY: `handle` is a valid mutex handle from `CreateMutexW`.
         let wait = unsafe { WaitForSingleObject(handle, ms) };
-        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+        if wait == WAIT_OBJECT_0.0 as u32 || wait == WAIT_ABANDONED.0 as u32 {
             // WAIT_ABANDONED: a prior holder died without releasing. We now own
             // the mutex; protected state is reconciled separately via the daemon
             // record + process-identity liveness, so taking ownership is correct.
@@ -474,7 +477,7 @@ impl TransitionLock {
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            if wait == WAIT_TIMEOUT {
+            if wait == WAIT_TIMEOUT as u32 {
                 anyhow::bail!(
                     "timed out acquiring transition lock after {timeout:?} (another phase process \
                      is spawning or tearing down the daemon)"
@@ -488,8 +491,7 @@ impl TransitionLock {
 #[cfg(windows)]
 impl Drop for TransitionLock {
     fn drop(&mut self) {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::ReleaseMutex;
+        use crate::windows::*;
         // SAFETY: `handle` is a valid mutex handle owned by `self`.
         unsafe {
             let _ = ReleaseMutex(self.handle);

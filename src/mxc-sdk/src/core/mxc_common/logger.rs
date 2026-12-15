@@ -118,13 +118,9 @@ impl Logger {
             );
             return;
         }
+        use crate::windows::*;
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
-        use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
-        use windows::Win32::System::Threading::{
-            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
 
         // `READ_CONTROL` (a generic access right, distinct from the SQOS
         // flags below despite sharing a numeric value) lets us read the
@@ -151,13 +147,11 @@ impl Logger {
         match std::fs::OpenOptions::new()
             .write(true)
             .access_mode(
-                windows::Win32::Storage::FileSystem::FILE_GENERIC_WRITE.0
+                crate::windows::FILE_GENERIC_WRITE as u32
                     | READ_CONTROL
-                    | windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES.0,
+                    | crate::windows::FILE_READ_ATTRIBUTES as u32,
             )
-            .custom_flags(
-                FILE_FLAG_WRITE_THROUGH.0 | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            )
+            .custom_flags(FILE_FLAG_WRITE_THROUGH | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
             .open(&pipe_path)
         {
             Ok(file) => {
@@ -191,34 +185,36 @@ impl Logger {
         /// Verify the pipe belongs to the current user and its server runs at
         /// High integrity level or above.
         fn verify_server_integrity(pipe_file: &std::fs::File) -> Result<(), String> {
-            use windows::Win32::Foundation::{CloseHandle, HANDLE};
-            use windows::Win32::Security::{
-                GetTokenInformation, TokenIntegrityLevel, TokenUser, TOKEN_MANDATORY_LABEL,
-                TOKEN_QUERY, TOKEN_USER,
-            };
-            use windows::Win32::System::SystemServices::SECURITY_MANDATORY_HIGH_RID;
+            use crate::windows::*;
 
-            let pipe_handle = HANDLE(pipe_file.as_raw_handle());
+            let pipe_handle = pipe_file.as_raw_handle();
 
             // Get the server PID from the pipe handle.
             let mut server_pid: u32 = 0;
             // SAFETY: pipe_handle is valid (from an open File); server_pid is a valid out pointer.
-            unsafe { GetNamedPipeServerProcessId(pipe_handle, &mut server_pid) }
+            unsafe { GetNamedPipeServerProcessId(pipe_handle, &mut server_pid).ok() }
                 .map_err(|e| format!("GetNamedPipeServerProcessId failed: {e}"))?;
 
             // 2. Open the server process.
             // SAFETY: server_pid was returned by the OS above; flags request limited info only.
-            let process =
-                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid) }
-                    .map_err(|e| format!("OpenProcess({server_pid}) failed: {e}"))?;
+            let process = unsafe {
+                check_handle(OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION as u32,
+                    false.into(),
+                    server_pid,
+                ))
+            }
+            .map_err(|e| format!("OpenProcess({server_pid}) failed: {e}"))?;
 
             // 3. Open the process token.
             let mut token = HANDLE::default();
             // SAFETY: `process` is a valid handle from OpenProcess above; token is a valid out ptr.
-            unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.map_err(|e| {
-                let _ = unsafe { CloseHandle(process) };
-                format!("OpenProcessToken failed: {e}")
-            })?;
+            unsafe { OpenProcessToken(process, TOKEN_QUERY as u32, &mut token).ok() }.map_err(
+                |e| {
+                    let _ = unsafe { CloseHandle(process) };
+                    format!("OpenProcessToken failed: {e}")
+                },
+            )?;
 
             // Validate the server identity from its token rather than the
             // pipe object's default owner, which may differ for elevated
@@ -237,10 +233,11 @@ impl Logger {
                 GetTokenInformation(
                     token,
                     TokenUser,
-                    Some(user_buf.as_mut_ptr().cast()),
+                    user_buf.as_mut_ptr().cast(),
                     user_buf.len() as u32,
                     &mut user_returned,
                 )
+                .ok()
             }
             .map_err(|e| {
                 let _ = unsafe { CloseHandle(token) };
@@ -249,7 +246,7 @@ impl Logger {
             })?;
             let server_user = unsafe { &*(user_buf.as_ptr() as *const TOKEN_USER) };
             let server_sid =
-                unsafe { crate::mxc_common::string_util::sid_to_string(server_user.User.Sid.0) };
+                unsafe { crate::mxc_common::string_util::sid_to_string(server_user.User.Sid) };
             if server_sid.as_deref() != Some(expected_sid.as_str()) {
                 let _ = unsafe { CloseHandle(token) };
                 let _ = unsafe { CloseHandle(process) };
@@ -264,10 +261,11 @@ impl Logger {
                 GetTokenInformation(
                     token,
                     TokenIntegrityLevel,
-                    Some(buf.as_mut_ptr().cast()),
+                    buf.as_mut_ptr().cast(),
                     buf.len() as u32,
                     &mut returned,
                 )
+                .ok()
             }
             .map_err(|e| {
                 let _ = unsafe { CloseHandle(token) };
@@ -282,8 +280,7 @@ impl Logger {
 
             // The integrity level is the last sub-authority of the SID.
             // SAFETY: sid is valid (from the token information query above).
-            let sub_authority_count =
-                unsafe { *windows::Win32::Security::GetSidSubAuthorityCount(sid) };
+            let sub_authority_count = unsafe { *crate::windows::GetSidSubAuthorityCount(sid) };
             if sub_authority_count == 0 {
                 let _ = unsafe { CloseHandle(token) };
                 let _ = unsafe { CloseHandle(process) };
@@ -291,7 +288,7 @@ impl Logger {
             }
             // SAFETY: sid is valid and sub_authority_count > 0, so (count - 1) is a valid index.
             let integrity_rid = unsafe {
-                *windows::Win32::Security::GetSidSubAuthority(sid, (sub_authority_count - 1) as u32)
+                *crate::windows::GetSidSubAuthority(sid, (sub_authority_count - 1) as u32)
             };
 
             let _ = unsafe { CloseHandle(token) };

@@ -11,26 +11,8 @@ use crate::mxc_common::error::WxcError;
 use crate::mxc_common::sandbox_process::StreamCloser;
 use crate::mxc_common::string_util;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Foundation::{
-    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
-};
-use windows::Win32::Security::{PSID, SECURITY_ATTRIBUTES};
-use windows::Win32::Storage::FileSystem::{GetFileType, ReadFile, WriteFile, FILE_TYPE_PIPE};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
-use windows::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-};
-use windows::Win32::System::Pipes::CreatePipe;
-use windows::Win32::System::Threading::{
-    QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_FORMAT,
-};
-use windows::Win32::System::IO::CancelIoEx;
-use windows_core::BOOL;
+use crate::windows::*;
+use windows_core::{BOOL, PCWSTR};
 
 /// Resolve the loaded module containing `address`.
 ///
@@ -42,19 +24,27 @@ pub fn module_path_for_address(address: *const ()) -> Result<PathBuf, String> {
     let mut module = HMODULE::default();
     unsafe {
         GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT)
+                as u32,
             PCWSTR(address.cast()),
             &mut module,
         )
+        .ok()
     }
     .map_err(|error| format!("failed to locate the loaded module: {error}"))?;
 
     let mut path = vec![0u16; 32_768];
-    let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+    let len = unsafe {
+        GetModuleFileNameW(
+            module,
+            windows_core::PWSTR(path.as_mut_ptr()),
+            path.len() as u32,
+        )
+    } as usize;
     if len == 0 {
         return Err(format!(
             "failed to resolve the loaded module path: {}",
-            windows::core::Error::from_thread()
+            windows_core::Error::from_thread()
         ));
     }
     if len >= path.len() {
@@ -65,36 +55,39 @@ pub fn module_path_for_address(address: *const ()) -> Result<PathBuf, String> {
 }
 
 /// Return the direct parent recorded for the current process.
-pub(crate) fn parent_process_id() -> windows::core::Result<u32> {
+pub(crate) fn parent_process_id() -> windows_core::Result<u32> {
     // SAFETY: The snapshot needs no input pointers and is owned until enumeration completes.
-    let snapshot = OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?);
+    let snapshot = OwnedHandle::new(unsafe {
+        check_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0))
+    }?);
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
     // SAFETY: The snapshot is live and entry has the required size and writable storage.
-    unsafe { Process32FirstW(snapshot.get(), &mut entry) }?;
+    unsafe { Process32FirstW(snapshot.get(), &mut entry).ok() }?;
     loop {
         if entry.th32ProcessID == std::process::id() {
             return Ok(entry.th32ParentProcessID);
         }
         // SAFETY: The snapshot and entry remain valid for the entire enumeration.
-        unsafe { Process32NextW(snapshot.get(), &mut entry) }?;
+        unsafe { Process32NextW(snapshot.get(), &mut entry).ok() }?;
     }
 }
 
 /// Query an image path without opening another process or taking ownership of its handle.
-pub(crate) fn process_image_path(process: HANDLE) -> windows::core::Result<PathBuf> {
+pub(crate) fn process_image_path(process: HANDLE) -> windows_core::Result<PathBuf> {
     let mut path = vec![0u16; 32_768];
     let mut length = path.len() as u32;
     // SAFETY: Callers keep the process handle live; path is writable for length UTF-16 units.
     unsafe {
         QueryFullProcessImageNameW(
             process,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(path.as_mut_ptr()),
+            0u32,
+            windows_core::PWSTR(path.as_mut_ptr()),
             &mut length,
         )
+        .ok()
     }?;
     path.truncate(length as usize);
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&path)))
@@ -119,14 +112,23 @@ impl PipeReader {
 
 impl std::io::Read for PipeReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use windows::Win32::Foundation::ERROR_BROKEN_PIPE;
+        use crate::windows::*;
         let mut read: u32 = 0;
         // SAFETY: `self.0` owns a valid pipe handle for the lifetime of this
         // `PipeReader`; `buf`/`read` are valid local out-params for the call.
-        match unsafe { ReadFile(self.0.get(), Some(buf), Some(&mut read), None) } {
+        match unsafe {
+            ReadFile(
+                self.0.get(),
+                buf.as_mut_ptr().cast(),
+                buf.len().try_into().unwrap(),
+                &mut read,
+                std::ptr::null_mut(),
+            )
+            .ok()
+        } {
             Ok(()) => Ok(read as usize),
             // Write ends all closed: normal end-of-stream, report EOF.
-            Err(e) if e.code() == ERROR_BROKEN_PIPE.to_hresult() => Ok(0),
+            Err(e) if e.code() == WIN32_ERROR(ERROR_BROKEN_PIPE as u32).to_hresult() => Ok(0),
             Err(e) => Err(std::io::Error::other(e)),
         }
     }
@@ -222,7 +224,7 @@ impl InterruptiblePipeReader {
 
 impl std::io::Read for InterruptiblePipeReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_OPERATION_ABORTED};
+        use crate::windows::*;
         if buf.is_empty() {
             return Ok(0);
         }
@@ -240,7 +242,16 @@ impl std::io::Read for InterruptiblePipeReader {
             let mut read: u32 = 0;
             // SAFETY: the `Arc` keeps the pipe handle valid for this call;
             // `buf`/`read` are valid local out-params.
-            let result = unsafe { ReadFile(self.0.handle.get(), Some(buf), Some(&mut read), None) };
+            let result = unsafe {
+                ReadFile(
+                    self.0.handle.get(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len().try_into().unwrap(),
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+                .ok()
+            };
             let cancelled = {
                 let mut gate = self.0.lock();
                 gate.reading = false;
@@ -256,15 +267,19 @@ impl std::io::Read for InterruptiblePipeReader {
                 Ok(()) => {
                     // A successful empty pipe read is an empty write, not EOF.
                     // SAFETY: the Arc still owns the handle during the type query.
-                    if read == 0 && unsafe { GetFileType(self.0.handle.get()) } == FILE_TYPE_PIPE {
+                    if read == 0
+                        && unsafe { GetFileType(self.0.handle.get()) } == FILE_TYPE_PIPE as u32
+                    {
                         continue;
                     }
                     Ok(read as usize)
                 }
                 // Write ends all closed: normal end-of-stream, report EOF.
-                Err(e) if e.code() == ERROR_BROKEN_PIPE.to_hresult() => Ok(0),
+                Err(e) if e.code() == WIN32_ERROR(ERROR_BROKEN_PIPE as u32).to_hresult() => Ok(0),
                 // A canceller's `CancelIoEx` aborted this read: report EOF.
-                Err(e) if e.code() == ERROR_OPERATION_ABORTED.to_hresult() => Ok(0),
+                Err(e) if e.code() == WIN32_ERROR(ERROR_OPERATION_ABORTED as u32).to_hresult() => {
+                    Ok(0)
+                }
                 Err(e) => Err(std::io::Error::other(e)),
             };
         }
@@ -306,7 +321,7 @@ impl StreamCloser for PipeReadCanceller {
             // it. Ignore the result — a benign no-op (ERROR_NOT_FOUND) when none
             // is pending.
             unsafe {
-                let _ = CancelIoEx(pipe.handle.get(), None);
+                let _ = CancelIoEx(pipe.handle.get(), std::ptr::null_mut());
             }
             if !pipe.lock().reading {
                 return;
@@ -334,16 +349,25 @@ impl PipeWriter {
 
 impl std::io::Write for PipeWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        use windows::Win32::Foundation::ERROR_BROKEN_PIPE;
+        use crate::windows::*;
         let mut written: u32 = 0;
         // SAFETY: `self.0` owns a valid pipe handle for the lifetime of this
         // `PipeWriter`; `buf`/`written` are valid local params for the call.
-        match unsafe { WriteFile(self.0.get(), Some(buf), Some(&mut written), None) } {
+        match unsafe {
+            WriteFile(
+                self.0.get(),
+                buf.as_ptr().cast(),
+                buf.len().try_into().unwrap(),
+                &mut written,
+                std::ptr::null_mut(),
+            )
+            .ok()
+        } {
             Ok(()) => Ok(written as usize),
             // The read end is gone (child exited / closed its stdin): surface the
             // standard `BrokenPipe` kind so callers' graceful handling fires
             // instead of an opaque OS error.
-            Err(e) if e.code() == ERROR_BROKEN_PIPE.to_hresult() => {
+            Err(e) if e.code() == WIN32_ERROR(ERROR_BROKEN_PIPE as u32).to_hresult() => {
                 Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
             }
             Err(e) => Err(std::io::Error::other(e)),
@@ -394,7 +418,7 @@ impl CancelableWritePipe {
         let Some(pipe) = gate.pipe.take() else {
             return;
         };
-        let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&*pipe));
+        let handle = std::os::windows::io::AsRawHandle::as_raw_handle(&*pipe);
         let deadline = std::time::Instant::now() + CLOSE_WRITE_WAIT;
         while gate.writing {
             let now = std::time::Instant::now();
@@ -404,7 +428,7 @@ impl CancelableWritePipe {
             // SAFETY: `pipe` keeps the handle open for this call; cancelling
             // another thread's synchronous write on it is supported.
             unsafe {
-                let _ = CancelIoEx(handle, None);
+                let _ = CancelIoEx(handle, std::ptr::null_mut());
             }
 
             // A cancellation issued before the write reaches the kernel finds
@@ -477,20 +501,25 @@ impl StreamCloser for PipeWriteCanceller {
 const BUFFER_SIZE: u32 = 4096;
 const MAX_OUTPUT_CHARS: usize = 1024 * 1024;
 
-pub(crate) fn duplicate_thread_token() -> windows::core::Result<Option<SendOwnedHandle>> {
-    use windows::Win32::Foundation::ERROR_NO_TOKEN;
-    use windows::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, TokenImpersonation, TOKEN_DUPLICATE,
-        TOKEN_IMPERSONATE,
-    };
-    use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+pub(crate) fn duplicate_thread_token() -> windows_core::Result<Option<SendOwnedHandle>> {
+    use crate::windows::*;
 
     let mut token = HANDLE::default();
 
     // SAFETY: token is a writable handle slot for the current thread.
-    match unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_DUPLICATE, true, &mut token) } {
+    match unsafe {
+        OpenThreadToken(
+            GetCurrentThread(),
+            TOKEN_DUPLICATE as u32,
+            true.into(),
+            &mut token,
+        )
+        .ok()
+    } {
         Ok(()) => {}
-        Err(error) if error.code() == ERROR_NO_TOKEN.to_hresult() => return Ok(None),
+        Err(error) if error.code() == WIN32_ERROR(ERROR_NO_TOKEN as u32).to_hresult() => {
+            return Ok(None)
+        }
         Err(error) => return Err(error),
     }
     let token = OwnedHandle::new(token);
@@ -500,12 +529,13 @@ pub(crate) fn duplicate_thread_token() -> windows::core::Result<Option<SendOwned
     unsafe {
         DuplicateTokenEx(
             token.get(),
-            TOKEN_IMPERSONATE,
-            None,
+            TOKEN_IMPERSONATE as u32,
+            std::ptr::null_mut(),
             SecurityImpersonation,
             TokenImpersonation,
             &mut duplicate,
         )
+        .ok()
     }?;
     let mut duplicate = OwnedHandle::new(duplicate);
     Ok(Some(SendOwnedHandle::take(&mut duplicate)))
@@ -523,25 +553,25 @@ impl SendOwnedHandle {
     /// Takes ownership of the handle from an `OwnedHandle`.
     /// The original `OwnedHandle` is invalidated and will not close the handle.
     pub fn take(handle: &mut OwnedHandle) -> Self {
-        Self(handle.take().0 as isize)
+        Self(handle.take() as isize)
     }
 
     pub fn get(&self) -> HANDLE {
-        HANDLE(self.0 as *mut core::ffi::c_void)
+        self.0 as *mut core::ffi::c_void
     }
 
     fn try_clone_owned_handle(&self) -> std::io::Result<StdOwnedHandle> {
         // SAFETY: this wrapper owns a valid process-wide handle for the
         // duration of the borrow; `try_clone_to_owned` duplicates it.
-        let borrowed = unsafe { BorrowedHandle::borrow_raw(self.get().0) };
+        let borrowed = unsafe { BorrowedHandle::borrow_raw(self.get()) };
         borrowed.try_clone_to_owned()
     }
 }
 
 impl Drop for SendOwnedHandle {
     fn drop(&mut self) {
-        let h = HANDLE(self.0 as *mut core::ffi::c_void);
-        if !h.is_invalid() && h != HANDLE::default() {
+        let h = self.0 as *mut core::ffi::c_void;
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
             unsafe {
                 let _ = CloseHandle(h);
             }
@@ -568,7 +598,7 @@ impl OwnedHandle {
     }
 
     pub fn is_valid(&self) -> bool {
-        !self.0.is_invalid() && self.0 != HANDLE::default()
+        !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE
     }
 
     /// Transfer this handle into the standard library's owning wrapper.
@@ -579,7 +609,7 @@ impl OwnedHandle {
                 "cannot transfer an invalid Windows handle",
             ));
         }
-        let raw = self.take().0;
+        let raw = self.take();
         // SAFETY: `self` owned this valid handle and was invalidated by
         // `take`, so the returned wrapper becomes its sole owner.
         Ok(unsafe { StdOwnedHandle::from_raw_handle(raw) })
@@ -597,14 +627,26 @@ impl Drop for OwnedHandle {
 }
 
 /// Read all data from a pipe as UTF-8 text, capped at 1MB of characters.
+#[allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Windows handles are opaque values, not dereferenced pointers"
+)]
 pub fn read_from_pipe(pipe: HANDLE) -> String {
     let mut result = String::with_capacity(BUFFER_SIZE as usize);
     let mut char_count: usize = 0;
     let mut buffer = [0u8; BUFFER_SIZE as usize];
     loop {
         let mut bytes_read = 0u32;
-        let ok = unsafe { ReadFile(pipe, Some(&mut buffer), Some(&mut bytes_read), None) };
-        if ok.is_err() || bytes_read == 0 {
+        let ok = unsafe {
+            ReadFile(
+                pipe,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut bytes_read,
+                std::ptr::null_mut(),
+            )
+        };
+        if !ok.as_bool() || bytes_read == 0 {
             break;
         }
         let chunk = String::from_utf8_lossy(&buffer[..bytes_read as usize]);
@@ -638,15 +680,23 @@ pub fn create_std_pipes(no_inherit_read: bool) -> Result<(OwnedHandle, OwnedHand
     let mut h_write = HANDLE::default();
 
     unsafe {
-        CreatePipe(&mut h_read, &mut h_write, Some(&sa), 0)
-            .map_err(|_| WxcError::Process("Failed to create pipe".into()))?;
+        CreatePipe(
+            &mut h_read,
+            &mut h_write,
+            std::ptr::from_ref(&sa).cast_mut(),
+            0,
+        )
+        .ok()
+        .map_err(|_| WxcError::Process("Failed to create pipe".into()))?;
 
         let h_dup = if no_inherit_read { h_read } else { h_write };
-        SetHandleInformation(h_dup, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)).map_err(|_| {
-            let _ = CloseHandle(h_read);
-            let _ = CloseHandle(h_write);
-            WxcError::Process("Failed to set handle information on pipe".into())
-        })?;
+        SetHandleInformation(h_dup, HANDLE_FLAG_INHERIT as u32, 0u32)
+            .ok()
+            .map_err(|_| {
+                let _ = CloseHandle(h_read);
+                let _ = CloseHandle(h_write);
+                WxcError::Process("Failed to set handle information on pipe".into())
+            })?;
     }
 
     Ok((OwnedHandle::new(h_read), OwnedHandle::new(h_write)))
@@ -663,7 +713,8 @@ pub fn create_local_pipe() -> Result<(OwnedHandle, OwnedHandle), WxcError> {
     // SAFETY: both output pointers are valid local variables. Passing no
     // security attributes creates non-inheritable handles.
     unsafe {
-        CreatePipe(&mut h_read, &mut h_write, None, 0)
+        CreatePipe(&mut h_read, &mut h_write, std::ptr::null_mut(), 0)
+            .ok()
             .map_err(|error| WxcError::Process(format!("Failed to create local pipe: {error}")))?;
     }
 
@@ -715,10 +766,7 @@ pub fn run_process_with_captured_output(
     command_line: &str,
     timeout_ms: u32,
 ) -> Result<CapturedOutput, WxcError> {
-    use windows::Win32::System::Threading::{
-        CreateProcessW, GetExitCodeProcess, TerminateProcess, CREATE_NO_WINDOW,
-        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
-    };
+    use crate::windows::*;
     use windows_core::{PCWSTR, PWSTR};
 
     // Create pipes (stdin not connected to anything — child gets EOF)
@@ -731,7 +779,7 @@ pub fn run_process_with_captured_output(
 
     let si = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        dwFlags: STARTF_USESTDHANDLES,
+        dwFlags: STARTF_USESTDHANDLES as u32,
         hStdInput: _stdin_read.get(),
         hStdOutput: stdout_write.get(),
         hStdError: stderr_write.get(),
@@ -752,16 +800,17 @@ pub fn run_process_with_captured_output(
     unsafe {
         CreateProcessW(
             app_pcwstr,
-            Some(PWSTR(cmd_wide.as_mut_ptr())),
-            None,
-            None,
-            true,
-            CREATE_NO_WINDOW,
-            None,
+            PWSTR(cmd_wide.as_mut_ptr()),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            true.into(),
+            CREATE_NO_WINDOW as u32,
+            std::ptr::null_mut(),
             PCWSTR::null(),
-            &si,
+            std::ptr::from_ref(&si).cast_mut(),
             &mut pi,
         )
+        .ok()
         .map_err(|e| WxcError::Process(format!("CreateProcessW failed: {}", e)))?;
     }
 
@@ -783,7 +832,7 @@ pub fn run_process_with_captured_output(
     // Wait for process with timeout
     let wait_result = unsafe { WaitForSingleObject(process_handle.get(), timeout_ms) };
 
-    if wait_result != WAIT_OBJECT_0 {
+    if wait_result != WAIT_OBJECT_0.0 as u32 {
         unsafe {
             let _ = TerminateProcess(process_handle.get(), 1);
             // Wait for the OS to confirm the process is gone
@@ -803,6 +852,7 @@ pub fn run_process_with_captured_output(
     let mut exit_code: u32 = 0;
     unsafe {
         GetExitCodeProcess(process_handle.get(), &mut exit_code)
+            .ok()
             .map_err(|_| WxcError::Process("GetExitCodeProcess failed".into()))?;
     }
 
@@ -819,7 +869,7 @@ pub fn run_process_with_captured_output(
 /// and loopback exemption lists.
 ///
 /// Using a manual struct avoids issues with conditional availability of
-/// `windows::Win32::Security::SID_AND_ATTRIBUTES`.
+/// `crate::windows::SID_AND_ATTRIBUTES`.
 #[repr(C)]
 pub struct SidAndAttributes {
     pub sid: PSID,
@@ -858,7 +908,6 @@ pub fn resolve_sibling_binary(name: &str) -> Result<PathBuf, WxcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Storage::FileSystem::WriteFile;
 
     #[test]
     fn module_path_for_address_finds_the_containing_binary() {
@@ -912,10 +961,12 @@ mod tests {
         unsafe {
             WriteFile(
                 write_handle.get(),
-                Some(test_msg),
-                Some(&mut bytes_written),
-                None,
-            )?;
+                test_msg.as_ptr().cast(),
+                test_msg.len() as u32,
+                &mut bytes_written,
+                std::ptr::null_mut(),
+            )
+            .ok()?;
         }
         drop(write_handle);
         let output = read_from_pipe(read_handle.take());
@@ -925,7 +976,7 @@ mod tests {
 
     #[test]
     fn test_create_std_pipes_no_inherit_read() {
-        use windows::Win32::Foundation::GetHandleInformation;
+        use crate::windows::*;
 
         let (read_handle, write_handle) = create_std_pipes(true).unwrap();
         let mut read_flags = 0u32;
@@ -936,12 +987,12 @@ mod tests {
         }
         // no_inherit_read=true: read end should NOT be inheritable, write end SHOULD be
         assert_eq!(
-            read_flags & HANDLE_FLAG_INHERIT.0,
+            read_flags & (HANDLE_FLAG_INHERIT as u32),
             0,
             "read end should be non-inheritable"
         );
         assert_ne!(
-            write_flags & HANDLE_FLAG_INHERIT.0,
+            write_flags & (HANDLE_FLAG_INHERIT as u32),
             0,
             "write end should be inheritable"
         );
@@ -949,7 +1000,7 @@ mod tests {
 
     #[test]
     fn test_create_std_pipes_no_inherit_write() {
-        use windows::Win32::Foundation::GetHandleInformation;
+        use crate::windows::*;
 
         let (read_handle, write_handle) = create_std_pipes(false).unwrap();
         let mut read_flags = 0u32;
@@ -960,12 +1011,12 @@ mod tests {
         }
         // no_inherit_read=false: read end SHOULD be inheritable, write end should NOT be
         assert_ne!(
-            read_flags & HANDLE_FLAG_INHERIT.0,
+            read_flags & (HANDLE_FLAG_INHERIT as u32),
             0,
             "read end should be inheritable"
         );
         assert_eq!(
-            write_flags & HANDLE_FLAG_INHERIT.0,
+            write_flags & (HANDLE_FLAG_INHERIT as u32),
             0,
             "write end should be non-inheritable"
         );
@@ -973,17 +1024,17 @@ mod tests {
 
     #[test]
     fn test_create_local_pipe_is_not_inheritable() -> Result<(), Box<dyn std::error::Error>> {
-        use windows::Win32::Foundation::GetHandleInformation;
+        use crate::windows::*;
 
         let (read_handle, write_handle) = create_local_pipe()?;
         let mut read_flags = 0u32;
         let mut write_flags = 0u32;
         unsafe {
-            GetHandleInformation(read_handle.get(), &mut read_flags)?;
-            GetHandleInformation(write_handle.get(), &mut write_flags)?;
+            GetHandleInformation(read_handle.get(), &mut read_flags).ok()?;
+            GetHandleInformation(write_handle.get(), &mut write_flags).ok()?;
         }
-        assert_eq!(read_flags & HANDLE_FLAG_INHERIT.0, 0);
-        assert_eq!(write_flags & HANDLE_FLAG_INHERIT.0, 0);
+        assert_eq!(read_flags & (HANDLE_FLAG_INHERIT as u32), 0);
+        assert_eq!(write_flags & (HANDLE_FLAG_INHERIT as u32), 0);
         Ok(())
     }
 

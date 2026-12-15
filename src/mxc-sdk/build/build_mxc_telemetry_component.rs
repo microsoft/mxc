@@ -2,16 +2,15 @@
 // Licensed under the MIT License.
 
 // Reads Required-telemetry routing metadata from the signed component DLL.
-// 
+//
 // `MXC_TELEMETRY_COMPONENT_PATH` names the DLL. It is optional: without it the
 // build is unrouted. When it is set, any failure (missing file, bad signature,
 // wrong signer, missing export, malformed metadata) fails the build rather than
 // silently producing an unrouted binary. Values are never printed.
-// 
+//
 // The export `mxc_telemetry_metadata_v1` returns a NUL-terminated UTF-8 string:
 // `1;<group>;<keyword>;<privacy tag>;<critical keyword>;<critical privacy tag>`
 // where the numbers are `0x`-prefixed hex.
-
 
 #[cfg(windows)]
 const EXPECTED_SIGNER: &str = "Microsoft Corporation";
@@ -24,18 +23,8 @@ mod imp {
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
 
-    use windows::core::{PCSTR, PCWSTR};
-    use windows::Win32::Foundation::{FreeLibrary, HANDLE, HWND};
-    use windows::Win32::Security::Cryptography::{
-        CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
-    };
-    use windows::Win32::Security::WinTrust::{
-        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
-        WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
-        WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
-        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-    };
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use crate::windows::*;
+    use windows_core::{PCSTR, PCWSTR};
 
     use super::{parse_component_metadata, ComponentMetadata, EXPECTED_SIGNER};
 
@@ -52,18 +41,18 @@ mod imp {
         let mut file_info = WINTRUST_FILE_INFO {
             cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
             pcwszFilePath: PCWSTR(wide.as_ptr()),
-            hFile: HANDLE(file.as_raw_handle()),
+            hFile: file.as_raw_handle(),
             ..Default::default()
         };
         let mut data = WINTRUST_DATA {
             cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
-            dwUIChoice: WTD_UI_NONE,
-            fdwRevocationChecks: WTD_REVOKE_NONE,
-            dwUnionChoice: WTD_CHOICE_FILE,
+            dwUIChoice: WTD_UI_NONE as u32,
+            fdwRevocationChecks: WTD_REVOKE_NONE as u32,
+            dwUnionChoice: WTD_CHOICE_FILE as u32,
             Anonymous: WINTRUST_DATA_0 {
                 pFile: &mut file_info,
             },
-            dwStateAction: WTD_STATEACTION_VERIFY,
+            dwStateAction: WTD_STATEACTION_VERIFY as u32,
             ..Default::default()
         };
         let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
@@ -82,7 +71,7 @@ mod imp {
         } else {
             None
         };
-        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        data.dwStateAction = WTD_STATEACTION_CLOSE as u32;
         // SAFETY: closes the state opened above.
         unsafe {
             WinVerifyTrust(
@@ -101,7 +90,7 @@ mod imp {
         if provider.is_null() {
             return None;
         }
-        let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
+        let signer = WTHelperGetProvSignerFromChain(provider, 0, false.into(), 0);
         if signer.is_null() {
             return None;
         }
@@ -112,10 +101,11 @@ mod imp {
         let mut buffer = [0u16; 512];
         let len = CertGetNameStringW(
             (*cert).pCert,
-            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE as u32,
             0,
-            None,
-            Some(&mut buffer),
+            std::ptr::null(),
+            windows_core::PWSTR(buffer.as_mut_ptr()),
+            buffer.len() as u32,
         ) as usize;
         if len <= 1 || len > buffer.len() {
             return None;
@@ -149,10 +139,16 @@ mod imp {
             .chain(std::iter::once(0))
             .collect();
         // SAFETY: the signed DLL is held write-locked; `wide` is NUL-terminated.
-        let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
-            .map_err(|e| format!("cannot load component (host architecture must match): {e}"))?;
+        let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) };
+        if module.is_null() {
+            return Err(format!(
+                "cannot load component (host architecture must match): {}",
+                windows_core::Error::from_thread()
+            ));
+        }
         // SAFETY: `module` is valid until FreeLibrary below.
-        let export = unsafe { GetProcAddress(module, PCSTR(c"mxc_telemetry_metadata_v1".as_ptr().cast())) };
+        let export =
+            unsafe { GetProcAddress(module, PCSTR(c"mxc_telemetry_metadata_v1".as_ptr().cast())) };
         let result = match export {
             None => Err("component does not export mxc_telemetry_metadata_v1".to_string()),
             Some(export) => {
@@ -164,7 +160,9 @@ mod imp {
                     Err("component returned no metadata".to_string())
                 } else {
                     // SAFETY: the export returns a NUL-terminated static string.
-                    let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+                    let text = unsafe { CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned();
                     parse_component_metadata(&text)
                 }
             }

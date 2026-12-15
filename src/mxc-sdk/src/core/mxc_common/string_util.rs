@@ -1,13 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::windows::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use widestring::{U16CString, U16Str};
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::PSID;
 
 /// Compare Windows path strings using ordinal case-insensitive semantics.
 pub fn windows_paths_equal_ignore_case(a: &str, b: &str) -> bool {
@@ -16,7 +14,6 @@ pub fn windows_paths_equal_ignore_case(a: &str, b: &str) -> bool {
     }
 
     use std::borrow::Cow;
-    use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 
     const STACK_UNITS: usize = 512;
     fn encode<'a>(value: &str, stack: &'a mut [u16; STACK_UNITS]) -> Cow<'a, [u16]> {
@@ -36,7 +33,15 @@ pub fn windows_paths_equal_ignore_case(a: &str, b: &str) -> bool {
     let a = encode(a, &mut a_stack);
     let b = encode(b, &mut b_stack);
     // SAFETY: Both slices remain valid UTF-16 buffers for the duration of the call.
-    unsafe { CompareStringOrdinal(a.as_ref(), b.as_ref(), true) == CSTR_EQUAL }
+    unsafe {
+        CompareStringOrdinal(
+            a.as_ptr(),
+            a.len().try_into().unwrap(),
+            b.as_ptr(),
+            b.len().try_into().unwrap(),
+            true.into(),
+        ) == CSTR_EQUAL
+    }
 }
 
 /// Convert a UTF-8 string to a null-terminated UTF-16 wide string.
@@ -92,14 +97,12 @@ pub unsafe fn sid_to_string(sid: *mut std::ffi::c_void) -> Option<String> {
     }
 
     let mut string_sid = windows_core::PWSTR::null();
-    let psid = PSID(sid);
-
-    unsafe { ConvertSidToStringSidW(psid, &mut string_sid) }.ok()?;
+    unsafe { ConvertSidToStringSidW(sid, &mut string_sid).ok() }.ok()?;
 
     let result = unsafe { string_sid.to_string() }.ok();
 
     unsafe {
-        let _ = LocalFree(Some(HLOCAL(string_sid.0 as *mut std::ffi::c_void)));
+        let _ = LocalFree(string_sid.0 as *mut std::ffi::c_void);
     }
 
     result
@@ -166,9 +169,7 @@ impl Drop for CoTaskMemPWSTR {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                windows::Win32::System::Com::CoTaskMemFree(Some(
-                    self.ptr as *const std::ffi::c_void,
-                ));
+                crate::windows::CoTaskMemFree(self.ptr.cast());
             }
             self.ptr = std::ptr::null_mut();
         }

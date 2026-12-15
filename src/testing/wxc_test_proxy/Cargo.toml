@@ -16,7 +16,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 clap.workspace = true
-windows.workspace = true
+windows-core.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 cc = "1"

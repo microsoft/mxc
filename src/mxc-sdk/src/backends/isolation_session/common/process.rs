@@ -109,7 +109,7 @@ impl Drop for ClosingProcess {
     }
 }
 
-/// `STILL_ACTIVE` (0x103) is exposed by the `windows` crate as
+/// `STILL_ACTIVE` (0x103) is exposed by the generated bindings as
 /// `STATUS_PENDING: NTSTATUS` — same numeric value, different name. A process
 /// whose `ExitCode()` reads this has not exited.
 ///
@@ -117,7 +117,7 @@ impl Drop for ClosingProcess {
 /// exit code, so a workload that exits with it is indistinguishable here from
 /// one that never exited. Every liveness decision in this file therefore pairs
 /// this with a second, independent signal; see [`plan_wait`].
-pub(super) const STILL_ACTIVE: i32 = windows::Win32::Foundation::STATUS_PENDING.0;
+pub(super) const STILL_ACTIVE: i32 = crate::windows::STATUS_PENDING.0;
 
 /// What `WaitForExit` returns when the deadline elapses before the process
 /// exits. Like [`STILL_ACTIVE`] this is a legal exit code in its own right, so

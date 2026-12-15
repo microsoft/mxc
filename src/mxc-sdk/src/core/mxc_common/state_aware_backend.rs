@@ -33,7 +33,7 @@ use crate::mxc_common::sandbox_process::{PtySize, SandboxProcess};
 /// Platform pipe-handle wrapper used by `ExecHandle`. On Windows this is a
 /// kernel `HANDLE`; on Unix-like targets it is a raw file descriptor.
 #[cfg(target_os = "windows")]
-pub type PipeHandle = windows::Win32::Foundation::HANDLE;
+pub type PipeHandle = crate::windows::HANDLE;
 
 #[cfg(not(target_os = "windows"))]
 pub type PipeHandle = i32;
@@ -42,7 +42,7 @@ pub type PipeHandle = i32;
 /// stream it does not expose (e.g. IsolationSession, which relays internally).
 #[cfg(target_os = "windows")]
 pub fn null_pipe_handle() -> PipeHandle {
-    windows::Win32::Foundation::HANDLE(std::ptr::null_mut())
+    std::ptr::null_mut()
 }
 
 /// A null / invalid [`PipeHandle`] — see the Windows variant.

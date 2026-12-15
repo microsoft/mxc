@@ -48,11 +48,7 @@ mod windows_impl {
         finish_process_security_environment_buffer, ProcessSecurityEnvironment,
         ProcessSecurityEnvironmentArgs, SchemaVersion,
     };
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{
-        CreateProcessW, GetExitCodeProcess, WaitForSingleObject, EXTENDED_STARTUPINFO_PRESENT,
-        INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
-    };
+    use mxc_sdk::windows::*;
     use windows_core::{PCWSTR, PWSTR};
 
     /// Build a minimal PSEC 1.0 FlatBuffer carrying the learning-mode capability.
@@ -158,33 +154,34 @@ mod windows_impl {
         unsafe {
             CreateProcessW(
                 PCWSTR::null(),
-                Some(PWSTR(cmd.as_mut_ptr())),
-                None,
-                None,
-                false,
-                EXTENDED_STARTUPINFO_PRESENT,
-                None,
+                PWSTR(cmd.as_mut_ptr()),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                false.into(),
+                EXTENDED_STARTUPINFO_PRESENT as u32,
+                std::ptr::null_mut(),
                 PCWSTR::null(),
-                &extended_startup.startup_info().StartupInfo,
+                std::ptr::from_ref(&extended_startup.startup_info().StartupInfo).cast_mut(),
                 &mut process_information,
             )
+            .ok()
         }
         .map_err(|error| format!("CreateProcessW failed: {error}"))?;
 
         // SAFETY: `hProcess` is a valid process handle returned by the launch.
         let wait = unsafe { WaitForSingleObject(process_information.hProcess, INFINITE) };
-        let result = if wait == WAIT_OBJECT_0 {
+        let result = if wait == WAIT_OBJECT_0.0 as u32 {
             let mut exit_code: u32 = 0;
             // SAFETY: `hProcess` is valid and the process has signalled exit.
-            unsafe { GetExitCodeProcess(process_information.hProcess, &mut exit_code) }
+            unsafe { GetExitCodeProcess(process_information.hProcess, &mut exit_code).ok() }
                 .map(|()| exit_code)
                 .map_err(|e| format!("GetExitCodeProcess failed: {e}"))
         } else if wait == WAIT_FAILED {
             // SAFETY: reads the last-error value set by WaitForSingleObject.
-            let err = unsafe { windows::Win32::Foundation::GetLastError() };
+            let err = unsafe { mxc_sdk::windows::GetLastError() };
             Err(format!(
                 "WaitForSingleObject failed (GetLastError = {})",
-                err.0
+                err
             ))
         } else {
             Err(format!(

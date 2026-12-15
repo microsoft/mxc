@@ -149,6 +149,10 @@ mod backend_modules;
 #[path = "core/mod.rs"]
 mod core_modules;
 
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod windows;
+
 #[doc(hidden)]
 pub use backend_modules::bubblewrap::common as bwrap_common;
 #[doc(hidden)]
@@ -526,11 +530,9 @@ mod lifecycle_thread_context {
         pub fn run<T>(self, f: impl FnOnce() -> T) -> Result<T, String> {
             #[cfg(target_os = "windows")]
             if let Some(token) = &self.token {
-                // SAFETY: token is a live impersonation token and None selects this thread.
-                unsafe {
-                    windows::Win32::System::Threading::SetThreadToken(None, Some(token.get()))
-                }
-                .map_err(|error| {
+                // SAFETY: token is a live impersonation token; a null thread selects this thread.
+                unsafe { crate::windows::SetThreadToken(std::ptr::null_mut(), token.get()).ok() }
+                    .map_err(|error| {
                     format!("could not impersonate on the lifecycle worker: {error}")
                 })?;
             }

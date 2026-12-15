@@ -82,12 +82,8 @@ fn classify_access_error(error: std::io::Error) -> Access {
 
 #[cfg(windows)]
 fn user_can_access(path: &str, mode: AccessMode) -> Access {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE};
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
+    use crate::windows::*;
+    use windows_core::PCWSTR;
 
     #[cfg(test)]
     super::filesystem_probe::launch_tests::stall("delegation", path);
@@ -99,47 +95,52 @@ fn user_can_access(path: &str, mode: AccessMode) -> Access {
     // FILE_ADD_SUBDIRECTORY), which is the common WSLC `readwritePaths` case.
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     let desired = match mode {
-        AccessMode::Read => GENERIC_READ.0,
-        AccessMode::ReadWrite => GENERIC_READ.0 | GENERIC_WRITE.0,
+        AccessMode::Read => GENERIC_READ,
+        AccessMode::ReadWrite => GENERIC_READ | (GENERIC_WRITE as u32),
     };
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let share = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) as u32;
 
     // SAFETY: `wide` is a local NUL-terminated buffer; all other pointers are NULL.
     let handle = unsafe {
-        CreateFileW(
+        check_handle(CreateFileW(
             PCWSTR(wide.as_ptr()),
             desired,
             share,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            None,
-        )
+            std::ptr::null_mut(),
+            OPEN_EXISTING as u32,
+            FILE_FLAG_BACKUP_SEMANTICS as u32,
+            std::ptr::null_mut(),
+        ))
     };
     match handle {
-        Ok(h) if !h.is_invalid() => {
+        Ok(h) => {
             // SAFETY: `h` is a valid handle returned by CreateFileW.
             unsafe {
                 let _ = CloseHandle(h);
             }
             Access::Granted
         }
-        // SAFETY: reads the thread-local last error set by the failed call above.
-        _ => classify_access_error(unsafe { GetLastError() }),
+        Err(error) => classify_access_error(error.code()),
     }
 }
 
 #[cfg(windows)]
-fn classify_access_error(error: windows::Win32::Foundation::WIN32_ERROR) -> Access {
-    use windows::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
-        ERROR_WRITE_PROTECT,
-    };
+fn classify_access_error(error: windows_core::HRESULT) -> Access {
+    use crate::windows::*;
 
     match error {
-        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Access::Missing,
-        ERROR_ACCESS_DENIED | ERROR_INVALID_NAME | ERROR_WRITE_PROTECT => Access::Denied,
-        _ => Access::Uninspectable(std::io::Error::from_raw_os_error(error.0 as i32).to_string()),
+        code if code == WIN32_ERROR(ERROR_FILE_NOT_FOUND as u32).to_hresult()
+            || code == WIN32_ERROR(ERROR_PATH_NOT_FOUND as u32).to_hresult() =>
+        {
+            Access::Missing
+        }
+        code if code == WIN32_ERROR(ERROR_ACCESS_DENIED as u32).to_hresult()
+            || code == WIN32_ERROR(ERROR_INVALID_NAME as u32).to_hresult()
+            || code == WIN32_ERROR(ERROR_WRITE_PROTECT as u32).to_hresult() =>
+        {
+            Access::Denied
+        }
+        _ => Access::Uninspectable(windows_core::Error::from_hresult(error).to_string()),
     }
 }
 
@@ -302,8 +303,9 @@ mod tests {
         );
         #[cfg(windows)]
         let (denied, uninspectable) = (
-            windows::Win32::Foundation::ERROR_ACCESS_DENIED,
-            windows::Win32::Foundation::ERROR_SHARING_VIOLATION,
+            crate::windows::WIN32_ERROR(crate::windows::ERROR_ACCESS_DENIED as u32).to_hresult(),
+            crate::windows::WIN32_ERROR(crate::windows::ERROR_SHARING_VIOLATION as u32)
+                .to_hresult(),
         );
 
         assert_eq!(classify_access_error(denied), Access::Denied);

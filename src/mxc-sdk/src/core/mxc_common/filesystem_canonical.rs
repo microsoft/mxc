@@ -37,16 +37,8 @@ pub enum PathCanonical {
 /// [`PathCanonical::Unknown`] when the object exists but cannot be examined.
 #[cfg(windows)]
 pub fn canonicalize_path(path: &str) -> PathCanonical {
-    use windows::core::{HRESULT, PCWSTR};
-    use windows::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
-    };
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GETFINALPATHNAMEBYHANDLE_FLAGS,
-        OPEN_EXISTING, VOLUME_NAME_DOS,
-    };
+    use crate::windows::*;
+    use windows_core::PCWSTR;
 
     // RAII guard so the handle is closed on every exit path, including an
     // allocation unwind between the two GetFinalPathNameByHandleW calls.
@@ -61,31 +53,31 @@ pub fn canonicalize_path(path: &str) -> PathCanonical {
     }
 
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let share = (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) as u32;
 
     // Open without data access; FILE_FLAG_BACKUP_SEMANTICS lets the same call
     // open directories as well as files. SAFETY: `wide` is a local
     // NUL-terminated buffer; all other pointers are NULL.
     let handle = unsafe {
-        CreateFileW(
+        check_handle(CreateFileW(
             PCWSTR(wide.as_ptr()),
-            FILE_READ_ATTRIBUTES.0,
+            FILE_READ_ATTRIBUTES as u32,
             share,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            None,
-        )
+            std::ptr::null_mut(),
+            OPEN_EXISTING as u32,
+            FILE_FLAG_BACKUP_SEMANTICS as u32,
+            std::ptr::null_mut(),
+        ))
     };
     let handle = match handle {
-        Ok(h) if !h.is_invalid() => OwnedHandle(h),
+        Ok(h) => OwnedHandle(h),
         Err(e) => {
             // Distinguish a cleanly-missing path from an unexaminable one using
             // the error captured by the failed call itself (no second, racy
             // GetLastError round-trip).
             let code = e.code();
-            if code != HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
-                && code != HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+            if code != WIN32_ERROR(ERROR_FILE_NOT_FOUND as u32).to_hresult()
+                && code != WIN32_ERROR(ERROR_PATH_NOT_FOUND as u32).to_hresult()
             {
                 // Exists but unexaminable (access denied, I/O error, …).
                 return PathCanonical::Unknown;
@@ -99,29 +91,27 @@ pub fn canonicalize_path(path: &str) -> PathCanonical {
             // SAFETY: `wide` is a local NUL-terminated buffer; all other pointers
             // are NULL.
             let reparse = unsafe {
-                CreateFileW(
+                check_handle(CreateFileW(
                     PCWSTR(wide.as_ptr()),
-                    FILE_READ_ATTRIBUTES.0,
+                    FILE_READ_ATTRIBUTES as u32,
                     share,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                    None,
-                )
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING as u32,
+                    (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) as u32,
+                    std::ptr::null_mut(),
+                ))
             };
             return match reparse {
                 // The link object itself exists: present but unresolvable →
                 // fail closed. Drop the probe handle immediately via the guard.
-                Ok(h) if !h.is_invalid() => {
+                Ok(h) => {
                     let _guard = OwnedHandle(h);
                     PathCanonical::Unknown
                 }
-                // Success with an invalid handle: no error to read → unexaminable.
-                Ok(_) => PathCanonical::Unknown,
                 Err(e) => {
                     let code = e.code();
-                    if code == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
-                        || code == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+                    if code == WIN32_ERROR(ERROR_FILE_NOT_FOUND as u32).to_hresult()
+                        || code == WIN32_ERROR(ERROR_PATH_NOT_FOUND as u32).to_hresult()
                     {
                         // Genuinely missing (or a missing parent): absent.
                         PathCanonical::Absent
@@ -133,22 +123,27 @@ pub fn canonicalize_path(path: &str) -> PathCanonical {
                 }
             };
         }
-        // CreateFileW reported success but returned an invalid handle: there is
-        // no error to read, so treat the path as unexaminable.
-        Ok(_) => return PathCanonical::Unknown,
     };
 
-    let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0);
+    let flags = (FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) as u32;
     // Probe the required length (incl. NUL) with an empty buffer, then fetch.
-    // SAFETY: `handle.0` is valid; an empty slice is a valid zero-length buffer.
-    let needed = unsafe { GetFinalPathNameByHandleW(handle.0, &mut [], flags) };
+    // SAFETY: `handle.0` is valid; a null buffer with zero length queries the required size.
+    let needed =
+        unsafe { GetFinalPathNameByHandleW(handle.0, windows_core::PWSTR::null(), 0, flags) };
     if needed == 0 {
         return PathCanonical::Unknown;
     }
 
     let mut buf = vec![0u16; needed as usize];
     // SAFETY: `handle.0` is valid; `buf` holds `needed` elements.
-    let written = unsafe { GetFinalPathNameByHandleW(handle.0, &mut buf, flags) };
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            handle.0,
+            windows_core::PWSTR(buf.as_mut_ptr()),
+            buf.len() as u32,
+            flags,
+        )
+    };
     // 0 = failure; `>= len` means the path grew between calls (race) — treat
     // either as unresolvable rather than returning a truncated path.
     if written == 0 || written as usize >= buf.len() {
@@ -337,7 +332,7 @@ mod tests {
     /// every letter is in use. Skips `A`/`B`/`C` to avoid floppy/system drives.
     #[cfg(windows)]
     fn first_free_drive_letter() -> Option<char> {
-        use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+        use crate::windows::*;
         // Bit i (0 = A) is set when that drive letter is assigned.
         let mask = unsafe { GetLogicalDrives() };
         ('D'..='Z').find(|letter| {

@@ -466,13 +466,11 @@ fn exec_piped(
     let (stderr_reader, stderr_pump) = stderr_pipe
         .activate(stderr_source)
         .map_err(|error| MxcError::backend_error(format!("start WSLC stderr pump: {error}")))?;
-    let stdout = windows::Win32::Foundation::HANDLE(stdout_reader.as_raw_handle());
-    let stderr = windows::Win32::Foundation::HANDLE(stderr_reader.as_raw_handle());
+    let stdout = stdout_reader.as_raw_handle();
+    let stderr = stderr_reader.as_raw_handle();
     let stdin = stdin_pipe
         .as_ref()
-        .map_or_else(null_pipe_handle, |(_, write)| {
-            windows::Win32::Foundation::HANDLE(write.as_raw_handle())
-        });
+        .map_or_else(null_pipe_handle, |(_, write)| write.as_raw_handle());
     let (stdin_read, stdin_write) = stdin_pipe.unzip();
     let stdin_canceller = stdin_read.as_ref().map(InterruptiblePipeReader::canceller);
     let stdin_write = Arc::new(Mutex::new(stdin_write));
@@ -1132,7 +1130,7 @@ mod stdin_relay_tests {
         assert!(matches!(&exec.request, DaemonRequest::Exec(config) if !config.stdin));
         exec.reply(&StreamFrame::Exit { code: 0 });
 
-        assert!(handle.stdin.0.is_null());
+        assert!(handle.stdin.is_null());
         assert!(handle.stdin_closer.is_none());
         assert_eq!(
             within("the waiter", handle.waiter).unwrap(),
@@ -1144,7 +1142,7 @@ mod stdin_relay_tests {
     fn killing_a_piped_exec_while_its_stdin_is_backed_up_ends_the_exec_and_the_write() {
         let (handle, daemon, mut exec) = admitted_piped_exec(TestDaemon::start(), true);
         // SAFETY: the handle stays open until the waiter runs, below.
-        let stdin = unsafe { BorrowedHandle::borrow_raw(handle.stdin.0) }
+        let stdin = unsafe { BorrowedHandle::borrow_raw(handle.stdin) }
             .try_clone_to_owned()
             .unwrap();
         let mut stdin = std::fs::File::from(stdin);

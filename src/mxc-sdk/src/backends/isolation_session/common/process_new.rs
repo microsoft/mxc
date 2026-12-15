@@ -6,11 +6,12 @@ use super::process::{
     plan_wait, termination_is_confirmed, StartedProcess, WaitPlan, STILL_ACTIVE, TERMINATE_WAIT_MS,
     WAIT_FOR_EXIT_TIMEOUT,
 };
-use crate::isolation_session_bindings::bindings::IsoSessionProcess;
+use crate::isolation_session_bindings::bindings::{IClosable, IsoSessionProcess};
 use crate::mxc_common::audit::{AuditEvent, AuditEventName, KillMethod};
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::state_aware_backend::ExecOutcome;
 use std::sync::{Arc, Mutex, PoisonError};
+use windows_core::Interface;
 
 /// A process started inside an isolation session but **not yet awaited**.
 ///
@@ -279,7 +280,10 @@ impl StartedProcess for StartedProcessNew {
         self.stderr
     }
     fn close(&self) {
-        let _ = self.process.Close();
+        let _ = self
+            .process
+            .cast::<IClosable>()
+            .and_then(|process| process.Close());
     }
     fn close_standard_input(&self) -> Result<(), IsolationSessionError> {
         self.process
