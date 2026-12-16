@@ -35,13 +35,16 @@ that SID is torn down, and removal deletes only the entry MXC added.
 
 The host process needs `READ_CONTROL` and `WRITE_DAC` on `\\.\pipe`, which
 normally means it is elevated. If it cannot read or update the device, or a
-deny entry already blocks the package SID, MXC leaves the device unchanged,
-records a launch warning, and still starts the process. `CreatePipe` can
-then fail with access denied. A null device DACL is left unchanged. A host
-that exits before teardown leaves the entry until a later MXC process on
-this machine runs. The session object directory is not modified. A
-package-SID grant does not change how the file system translates
-`\\.\pipe\LOCAL\`.
+deny entry for the package SID or for a group in the child token already
+blocks pipe creation, MXC leaves the device unchanged, records a launch
+warning, and still starts the process. `CreatePipe` can then fail with
+access denied. A null device DACL is left unchanged. Holder records live in
+the ProgramData known folder at `MXC\named-pipe-grants`. That directory
+allows only Administrators and SYSTEM, and the file lock gives up after a
+short wait instead of blocking later launches. A host that exits before
+teardown leaves the entry until a later MXC process on this machine runs.
+The session object directory is not modified. A package-SID grant does not
+change how the file system translates `\\.\pipe\LOCAL\`.
 
 ## Merged output pipes
 

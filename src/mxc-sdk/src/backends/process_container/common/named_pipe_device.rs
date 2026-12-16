@@ -10,16 +10,18 @@
 //! other entry, including a pre-existing allow or deny for the same SID.
 //!
 //! The device is shared by every MXC process on the machine. Holders are
-//! recorded under `%ProgramData%\MXC\named-pipe-grants` and updated while a
-//! file lock is held, including the DACL write. A later launch drops records
-//! whose process has exited and retries a removal that failed. A null device
-//! DACL, a deny entry, and a host that cannot edit the device leave the DACL
+//! recorded under the ProgramData known folder `MXC\named-pipe-grants` and
+//! updated while a file lock is held, including the DACL write. That
+//! directory allows only Administrators and SYSTEM. A later launch drops
+//! records whose process has exited and retries a removal that failed. A
+//! null device DACL, a deny entry for the package SID or for a group in the
+//! child token, and a host that cannot edit the device leave the DACL
 //! unchanged. The session object directory is not modified.
 
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_SUCCESS, FILETIME, HANDLE, HLOCAL, WAIT_TIMEOUT, WIN32_ERROR,
+    CloseHandle, LocalFree, ERROR_SUCCESS, FILETIME, HANDLE, HLOCAL, WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetNamedSecurityInfoW,
@@ -28,24 +30,32 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     AclSizeInformation, AddAccessAllowedAceEx, AddAce, CopySid, EqualSid, GetAce,
     GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
-    InitializeAcl, IsValidSid, TokenAppContainerSid, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
-    UNPROTECTED_DACL_SECURITY_INFORMATION,
+    InitializeAcl, IsValidSid, TokenAppContainerSid, TokenGroups, ACL, ACL_REVISION,
+    ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE,
+    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS,
+    TOKEN_IMPERSONATE, TOKEN_QUERY, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::Storage::FileSystem::{
-    LockFileEx, UnlockFileEx, FILE_CREATE_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_READ_EA, FILE_WRITE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, READ_CONTROL, SYNCHRONIZE,
+    CreateFileW, GetFileInformationByHandle, LockFileEx, UnlockFileEx, BY_HANDLE_FILE_INFORMATION,
+    FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_CREATE_PIPE_INSTANCE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
-    WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::IO::OVERLAPPED;
+use windows::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows_core::{PCWSTR, PWSTR};
 
 use crate::backend_modules::process_container_object_namespace::is_container_package_sid;
+use crate::mxc_common::com_apartment::ComApartment;
 use crate::mxc_common::logger::Logger;
+use crate::mxc_common::string_util::CoTaskMemPWSTR;
 
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
@@ -54,6 +64,18 @@ const INHERIT_ONLY_FLAG: u8 = 0x08;
 const ERROR_INVALID_ACL: u32 = 1336;
 /// `ERROR_INVALID_PARAMETER`. OpenProcess returns this when the pid is gone.
 const ERROR_INVALID_PARAMETER: u32 = 87;
+/// `ERROR_LOCK_VIOLATION`.
+const ERROR_LOCK_VIOLATION: u32 = 33;
+/// `ERROR_PATH_NOT_FOUND`.
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+/// `STILL_ACTIVE` (`STATUS_PENDING`). `GetExitCodeProcess` returns this while
+/// the process is still running.
+const STILL_ACTIVE: u32 = 259;
+const SE_GROUP_ENABLED: u32 = 0x4;
+const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
+/// Exclusive lock attempts, 50ms apart. A stuck holder must not block launch.
+const LOCK_ATTEMPTS: u32 = 40;
+const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 /// `SECURITY_MAX_SID_SIZE`.
 const MAX_SID_BYTES: usize = 68;
 const PIPE_DEVICE: &str = "\\\\.\\pipe";
@@ -170,10 +192,16 @@ pub(crate) struct PipeDeviceGrant {
     sid_text: String,
     pid: u32,
     creation: u64,
+    /// Set only after the holder record is saved. An inactive guard must not
+    /// take the holder lock, because the caller may still hold it.
+    active: bool,
 }
 
 impl Drop for PipeDeviceGrant {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         let Ok(_lock) = GrantLock::acquire() else {
             log_grant_error("holder lock was not acquired");
             return;
@@ -233,10 +261,10 @@ pub(crate) fn grant_for_process(process: HANDLE, logger: &mut Logger) -> Option<
     };
     let pid = unsafe { GetCurrentProcessId() };
     let Ok(_lock) = GrantLock::acquire() else {
-        return skip_without_holder_table(&sid, logger);
+        return skip_without_holder_table(process, &sid, logger);
     };
     sweep_abandoned();
-    match track_grant(&sid, &sid_text, pid, creation, logger) {
+    match track_grant(process, &sid, &sid_text, pid, creation, logger) {
         Ok(grant) => grant,
         Err(error) => {
             warn_skip(logger, &format!("Win32 error {}", error.0));
@@ -248,8 +276,12 @@ pub(crate) fn grant_for_process(process: HANDLE, logger: &mut Logger) -> Option<
 /// A missing holder directory must not hide a device that already allows
 /// pipe creation, and it must not add an entry that this process cannot
 /// record.
-fn skip_without_holder_table(sid: &PackageSid, logger: &mut Logger) -> Option<PipeDeviceGrant> {
-    match device_access(sid) {
+fn skip_without_holder_table(
+    process: HANDLE,
+    sid: &PackageSid,
+    logger: &mut Logger,
+) -> Option<PipeDeviceGrant> {
+    match device_access(process, sid) {
         Ok(DeviceAccess::NullDacl | DeviceAccess::Sufficient { marker: false }) => None,
         Ok(DeviceAccess::DenyBlocks) => {
             warn_skip(logger, "a deny entry blocks pipe creation");
@@ -370,7 +402,17 @@ fn parse_holder_table(text: &str) -> Result<HolderTable, WIN32_ERROR> {
     Ok(HolderTable { owned, holders })
 }
 
+fn tracked_grant(sid_text: &str, pid: u32, creation: u64) -> PipeDeviceGrant {
+    PipeDeviceGrant {
+        sid_text: sid_text.to_string(),
+        pid,
+        creation,
+        active: true,
+    }
+}
+
 fn track_grant(
+    process: HANDLE,
     sid: &PackageSid,
     sid_text: &str,
     pid: u32,
@@ -379,22 +421,19 @@ fn track_grant(
 ) -> Result<Option<PipeDeviceGrant>, WIN32_ERROR> {
     let dir = grant_dir()?;
     let mut table = load_table_in(&dir, sid_text)?;
-    let access = device_access(sid)?;
+    let access = device_access(process, sid)?;
     if matches!(access, DeviceAccess::DenyBlocks) {
         warn_skip(logger, "a deny entry blocks pipe creation");
         return Ok(None);
     }
-    let grant = PipeDeviceGrant {
-        sid_text: sid_text.to_string(),
-        pid,
-        creation,
-    };
+    // The caller still holds the holder lock, so the guard cannot be dropped
+    // on the skip or failure path.
     match plan(access, table.owned) {
         GrantPlan::Skip => Ok(None),
         GrantPlan::TrackOnly => {
             add_holder(&mut table, pid, creation);
             save_table_in(&dir, sid_text, &table)?;
-            Ok(Some(grant))
+            Ok(Some(tracked_grant(sid_text, pid, creation)))
         }
         GrantPlan::AddAceAndTrack => {
             table.owned = true;
@@ -410,7 +449,7 @@ fn track_grant(
                     return Err(error);
                 }
             }
-            Ok(Some(grant))
+            Ok(Some(tracked_grant(sid_text, pid, creation)))
         }
     }
 }
@@ -421,9 +460,12 @@ struct GrantLock {
 
 impl GrantLock {
     fn acquire() -> Result<Self, WIN32_ERROR> {
+        Self::lock_in(&grant_dir()?)
+    }
+
+    fn lock_in(dir: &Path) -> Result<Self, WIN32_ERROR> {
         use std::os::windows::io::AsRawHandle;
 
-        let dir = grant_dir()?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -431,21 +473,34 @@ impl GrantLock {
             .truncate(false)
             .open(dir.join(HOLDER_LOCK_NAME))
             .map_err(io_to_win32)?;
-        let mut overlapped = OVERLAPPED::default();
-        // SAFETY: `file` stays open until this guard drops, and `overlapped`
-        // is a zeroed synchronous lock request that outlives the call.
-        unsafe {
-            LockFileEx(
-                HANDLE(file.as_raw_handle()),
-                LOCKFILE_EXCLUSIVE_LOCK,
-                Some(0),
-                1,
-                0,
-                &mut overlapped,
-            )
+        let mut last = WIN32_ERROR(ERROR_LOCK_VIOLATION);
+        for attempt in 0..LOCK_ATTEMPTS {
+            let mut overlapped = OVERLAPPED::default();
+            // SAFETY: `file` stays open until this guard drops, and
+            // `overlapped` is a zeroed request that outlives this attempt.
+            // `LOCKFILE_FAIL_IMMEDIATELY` returns instead of waiting forever.
+            let result = unsafe {
+                LockFileEx(
+                    HANDLE(file.as_raw_handle()),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    Some(0),
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            match result {
+                Ok(()) => return Ok(Self { file }),
+                Err(error) => {
+                    last = win32_from_error(error);
+                    if last.0 != ERROR_LOCK_VIOLATION || attempt + 1 == LOCK_ATTEMPTS {
+                        return Err(last);
+                    }
+                    std::thread::sleep(LOCK_PAUSE);
+                }
+            }
         }
-        .map_err(win32_from_error)?;
-        Ok(Self { file })
+        Err(last)
     }
 }
 
@@ -467,13 +522,254 @@ impl Drop for GrantLock {
 }
 
 fn grant_dir() -> Result<PathBuf, WIN32_ERROR> {
-    let mut root = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    root.push("MXC");
-    root.push("named-pipe-grants");
-    std::fs::create_dir_all(&root).map_err(io_to_win32)?;
+    let program_data = program_data_dir()?;
+    let parent = program_data.join("MXC");
+    let root = parent.join("named-pipe-grants");
+    ensure_real_directory(&parent)?;
+    ensure_real_directory(&root)?;
+    if !admin_store_is_trusted(&root)? {
+        // A pre-created directory can carry records this process did not
+        // write. Do not use them to edit the pipe device.
+        set_admin_store(&root)?;
+        discard_untrusted_records(&root)?;
+        if !admin_store_is_trusted(&root)? {
+            return Err(WIN32_ERROR(ERROR_INVALID_ACL));
+        }
+    }
     Ok(root)
+}
+
+fn program_data_dir() -> Result<PathBuf, WIN32_ERROR> {
+    let _com = ComApartment::enter().map_err(|_| WIN32_ERROR(1))?;
+    let mut token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` is a pseudo-handle. The token is closed
+    // before this function returns.
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_IMPERSONATE,
+            &mut token,
+        )
+    }
+    .map_err(win32_from_error)?;
+    // SAFETY: the folder id is the well-known ProgramData id, and `token` is
+    // the process token. The returned path is freed by `CoTaskMemPWSTR`.
+    let resolved =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, Some(token)) };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    let pwstr = resolved.map_err(win32_from_error)?;
+    let owned = CoTaskMemPWSTR::new(pwstr.0);
+    let text = owned.to_string_lossy();
+    if text.is_empty() {
+        return Err(WIN32_ERROR(ERROR_PATH_NOT_FOUND));
+    }
+    Ok(PathBuf::from(text))
+}
+
+fn ensure_real_directory(path: &Path) -> Result<(), WIN32_ERROR> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(io_to_win32(error)),
+    }
+    let wide = wide_path(path);
+    // SAFETY: `wide` is NUL-terminated and outlives the call. The reparse
+    // flag opens the directory itself instead of a junction target.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(win32_from_error)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let query = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    query.map_err(win32_from_error)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    {
+        return Err(WIN32_ERROR(ERROR_INVALID_PARAMETER));
+    }
+    Ok(())
+}
+
+fn admin_store_is_trusted(path: &Path) -> Result<bool, WIN32_ERROR> {
+    let wide = wide_path(path);
+    let mut owner = PSID(std::ptr::null_mut());
+    let mut dacl = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let result = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            Some(&mut dacl),
+            None,
+            &mut descriptor,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(result);
+    }
+    let trusted = unsafe { descriptor_is_admin_store(descriptor, owner, dacl) };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+    }
+    Ok(trusted)
+}
+
+unsafe fn descriptor_is_admin_store(
+    descriptor: PSECURITY_DESCRIPTOR,
+    owner: PSID,
+    dacl: *mut ACL,
+) -> bool {
+    if owner.0.is_null() || dacl.is_null() {
+        return false;
+    }
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }.is_err() {
+        return false;
+    }
+    if control & SE_DACL_PROTECTED.0 == 0 {
+        return false;
+    }
+    let Ok(admins) = sid_from_text("S-1-5-32-544") else {
+        return false;
+    };
+    let Ok(system) = sid_from_text("S-1-5-18") else {
+        return false;
+    };
+    let owner_ok = unsafe { EqualSid(owner, admins.0) }.is_ok()
+        || unsafe { EqualSid(owner, system.0) }.is_ok();
+    owner_ok && unsafe { acl_is_admin_or_system(dacl, admins.0, system.0) }.unwrap_or(false)
+}
+
+unsafe fn acl_is_admin_or_system(
+    acl: *const ACL,
+    admins: PSID,
+    system: PSID,
+) -> Result<bool, WIN32_ERROR> {
+    let mut info = ACL_SIZE_INFORMATION::default();
+    unsafe {
+        GetAclInformation(
+            acl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            u32::try_from(std::mem::size_of::<ACL_SIZE_INFORMATION>()).unwrap_or(u32::MAX),
+            AclSizeInformation,
+        )
+    }
+    .map_err(win32_from_error)?;
+    if info.AceCount == 0 {
+        return Ok(false);
+    }
+    for index in 0..info.AceCount {
+        let mut ace = std::ptr::null_mut();
+        unsafe { GetAce(acl, index, &mut ace) }.map_err(win32_from_error)?;
+        if ace.is_null() {
+            return Err(WIN32_ERROR(ERROR_INVALID_ACL));
+        }
+        let header = unsafe { &*ace.cast::<AceHeader>() };
+        let ace_size = usize::from(header.ace_size);
+        if header.ace_type != ACCESS_ALLOWED_ACE_TYPE || ace_size < 8 {
+            return Ok(false);
+        }
+        let mask = unsafe { ace.cast::<u8>().add(4).cast::<u32>().read_unaligned() };
+        if mask & FILE_ALL_ACCESS.0 != FILE_ALL_ACCESS.0 {
+            return Ok(false);
+        }
+        let ace_sid = PSID(unsafe { ace.cast::<u8>().add(8).cast() });
+        let known = unsafe { EqualSid(ace_sid, admins) }.is_ok()
+            || unsafe { EqualSid(ace_sid, system) }.is_ok();
+        if !known {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn set_admin_store(path: &Path) -> Result<(), WIN32_ERROR> {
+    let admins = sid_from_text("S-1-5-32-544")?;
+    let system = sid_from_text("S-1-5-18")?;
+    let acl = admin_acl(&admins, &system)?;
+    let wide = wide_path(path);
+    let result = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            Some(admins.0),
+            None,
+            Some(acl.as_ptr()),
+            None,
+        )
+    };
+    if result == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(result)
+    }
+}
+
+fn admin_acl(admins: &LocalSid, system: &LocalSid) -> Result<OwnedAcl, WIN32_ERROR> {
+    let byte_len = 512u32;
+    let mut owned = OwnedAcl {
+        bytes: vec![0u64; usize::try_from(byte_len).unwrap_or(64) / 8],
+    };
+    unsafe { InitializeAcl(owned.as_mut_ptr(), byte_len, ACL_REVISION) }
+        .map_err(win32_from_error)?;
+    let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    unsafe {
+        AddAccessAllowedAceEx(
+            owned.as_mut_ptr(),
+            ACL_REVISION,
+            inherit,
+            FILE_ALL_ACCESS.0,
+            admins.0,
+        )
+    }
+    .map_err(win32_from_error)?;
+    unsafe {
+        AddAccessAllowedAceEx(
+            owned.as_mut_ptr(),
+            ACL_REVISION,
+            inherit,
+            FILE_ALL_ACCESS.0,
+            system.0,
+        )
+    }
+    .map_err(win32_from_error)?;
+    Ok(owned)
+}
+
+fn discard_untrusted_records(dir: &Path) -> Result<(), WIN32_ERROR> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => return Err(io_to_win32(error)),
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name == HOLDER_LOCK_NAME || name.ends_with(".tmp") || is_container_package_sid(&name) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
 }
 
 fn load_table_in(dir: &Path, name: &str) -> Result<HolderTable, WIN32_ERROR> {
@@ -487,9 +783,21 @@ fn load_table_in(dir: &Path, name: &str) -> Result<HolderTable, WIN32_ERROR> {
     }
 }
 
+fn remove_record(dir: &Path, name: &str) -> Result<(), WIN32_ERROR> {
+    match std::fs::remove_file(dir.join(name)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_to_win32(error)),
+    }
+}
+
 fn save_table_in(dir: &Path, name: &str, table: &HolderTable) -> Result<(), WIN32_ERROR> {
     if !is_container_package_sid(name) {
         return Err(WIN32_ERROR(ERROR_INVALID_PARAMETER));
+    }
+    if !table.owned && table.holders.is_empty() {
+        let _ = std::fs::remove_file(dir.join(format!("{name}.tmp")));
+        return remove_record(dir, name);
     }
     let path = dir.join(name);
     let temporary = dir.join(format!("{name}.tmp"));
@@ -553,6 +861,12 @@ fn sweep_abandoned() {
                 }
             }
         }
+        if !table.owned && table.holders.is_empty() {
+            if remove_record(&dir, &name).is_err() {
+                log_grant_error("holder record could not be removed");
+            }
+            continue;
+        }
         if table != before && save_table_in(&dir, &name, &table).is_err() {
             log_grant_error("holder record could not be saved");
         }
@@ -574,11 +888,20 @@ fn holder_is_live(pid: u32, creation: u64) -> bool {
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     let times = unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) };
-    let wait = unsafe { WaitForSingleObject(handle, 0) };
+    let mut code = 0u32;
+    // A query-only handle cannot be waited on. `GetExitCodeProcess` accepts
+    // `PROCESS_QUERY_LIMITED_INFORMATION` and returns `STILL_ACTIVE` until exit.
+    let exit_code = unsafe { GetExitCodeProcess(handle, &mut code) };
     unsafe {
         let _ = CloseHandle(handle);
     }
-    times.is_ok() && wait == WAIT_TIMEOUT && filetime_u64(&created) == creation
+    if times.is_err() {
+        return true;
+    }
+    if filetime_u64(&created) != creation {
+        return false;
+    }
+    exit_code.is_err() || code == STILL_ACTIVE
 }
 
 fn current_creation() -> Result<u64, WIN32_ERROR> {
@@ -749,13 +1072,62 @@ fn read_device_security() -> Result<DeviceSecurity, WIN32_ERROR> {
     Ok(DeviceSecurity { descriptor, dacl })
 }
 
-fn device_access(sid: &PackageSid) -> Result<DeviceAccess, WIN32_ERROR> {
+fn device_access(process: HANDLE, sid: &PackageSid) -> Result<DeviceAccess, WIN32_ERROR> {
     let security = read_device_security()?;
     if security.dacl.is_null() {
         return Ok(DeviceAccess::NullDacl);
     }
+    let groups = enabled_group_sids(process)?;
     // SAFETY: `dacl` points into `security`'s descriptor, which is alive here.
-    unsafe { classify_acl(security.dacl, sid.as_psid()) }
+    unsafe {
+        classify_acl(security.dacl, sid.as_psid(), |ace_sid| {
+            groups
+                .iter()
+                .any(|group| EqualSid(group.as_psid(), ace_sid).is_ok())
+        })
+    }
+}
+
+fn enabled_group_sids(process: HANDLE) -> Result<Vec<PackageSid>, WIN32_ERROR> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.map_err(win32_from_error)?;
+    let groups = read_group_sids(token);
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    groups
+}
+
+fn read_group_sids(token: HANDLE) -> Result<Vec<PackageSid>, WIN32_ERROR> {
+    let mut length = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenGroups, None, 0, &mut length) };
+    if length == 0 {
+        return Err(WIN32_ERROR(ERROR_INVALID_PARAMETER));
+    }
+    let mut buffer = vec![0u8; length as usize];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenGroups,
+            Some(buffer.as_mut_ptr().cast()),
+            length,
+            &mut length,
+        )
+    }
+    .map_err(win32_from_error)?;
+    let groups = unsafe { &*buffer.as_ptr().cast::<TOKEN_GROUPS>() };
+    let count = usize::try_from(groups.GroupCount).unwrap_or(0);
+    let entries = unsafe { std::slice::from_raw_parts(groups.Groups.as_ptr(), count) };
+    let mut sids = Vec::new();
+    for entry in entries {
+        if entry.Attributes & (SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY) == 0 {
+            continue;
+        }
+        if let Ok(sid) = copy_sid(entry.Sid) {
+            sids.push(sid);
+        }
+    }
+    Ok(sids)
 }
 
 fn device_has_marker(sid: &PackageSid) -> bool {
@@ -823,8 +1195,15 @@ fn set_device_dacl(descriptor: PSECURITY_DESCRIPTOR, dacl: *const ACL) -> Result
 
 /// # Safety
 /// `acl` must point at a valid ACL for the duration of the call, and `sid`
-/// must be a valid SID.
-unsafe fn classify_acl(acl: *const ACL, sid: PSID) -> Result<DeviceAccess, WIN32_ERROR> {
+/// must be a valid SID. `member_of` is called with SIDs inside that ACL.
+unsafe fn classify_acl(
+    acl: *const ACL,
+    sid: PSID,
+    mut member_of: impl FnMut(PSID) -> bool,
+) -> Result<DeviceAccess, WIN32_ERROR> {
+    if unsafe { denied_by_member(acl, &mut member_of)? } {
+        return Ok(DeviceAccess::DenyBlocks);
+    }
     let aces = unsafe { sid_aces(acl, sid) }?;
     if aces.deny & PIPE_CREATE_MASK != 0 {
         return Ok(DeviceAccess::DenyBlocks);
@@ -838,6 +1217,55 @@ unsafe fn classify_acl(acl: *const ACL, sid: PSID) -> Result<DeviceAccess, WIN32
             marker: aces.marker,
         })
     }
+}
+
+/// # Safety
+/// `acl` must point at a valid ACL for the duration of the call.
+unsafe fn denied_by_member(
+    acl: *const ACL,
+    member_of: &mut impl FnMut(PSID) -> bool,
+) -> Result<bool, WIN32_ERROR> {
+    let mut info = ACL_SIZE_INFORMATION::default();
+    unsafe {
+        GetAclInformation(
+            acl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            u32::try_from(std::mem::size_of::<ACL_SIZE_INFORMATION>()).unwrap_or(u32::MAX),
+            AclSizeInformation,
+        )
+    }
+    .map_err(win32_from_error)?;
+    for index in 0..info.AceCount {
+        let mut ace = std::ptr::null_mut();
+        unsafe { GetAce(acl, index, &mut ace) }.map_err(win32_from_error)?;
+        if ace.is_null() {
+            return Err(WIN32_ERROR(ERROR_INVALID_ACL));
+        }
+        let header = unsafe { &*ace.cast::<AceHeader>() };
+        let ace_size = usize::from(header.ace_size);
+        if header.ace_type != ACCESS_DENIED_ACE_TYPE
+            || header.ace_flags & INHERIT_ONLY_FLAG != 0
+            || ace_size < 8
+        {
+            continue;
+        }
+        let mask = unsafe { ace.cast::<u8>().add(4).cast::<u32>().read_unaligned() };
+        if mask & PIPE_CREATE_MASK == 0 {
+            continue;
+        }
+        let ace_sid = PSID(unsafe { ace.cast::<u8>().add(8).cast() });
+        if unsafe { !IsValidSid(ace_sid).as_bool() } {
+            continue;
+        }
+        let sid_len = unsafe { GetLengthSid(ace_sid) } as usize;
+        if ace_size < 8 + sid_len {
+            continue;
+        }
+        if member_of(ace_sid) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// # Safety
@@ -1208,11 +1636,133 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp");
         let name = "S-1-15-2-111-222";
         save_table_in(dir.path(), name, &table).expect("save");
+        let loaded = std::fs::read_to_string(dir.path().join(name)).expect("read");
+        assert_eq!(parse_holder_table(&loaded).expect("parse"), table);
         let replacement = HolderTable::default();
         save_table_in(dir.path(), name, &replacement).expect("replace");
-        let loaded = std::fs::read_to_string(dir.path().join(name)).expect("read");
-        assert_eq!(parse_holder_table(&loaded).expect("parse"), replacement);
+        assert!(!dir.path().join(name).exists());
         assert!(!dir.path().join(format!("{name}.tmp")).exists());
+    }
+
+    #[test]
+    fn group_deny_blocks_pipe_creation_for_a_token_member() {
+        use windows::Win32::Security::EqualSid;
+
+        let package = test_sid("S-1-15-2-7");
+        let everyone = test_sid("S-1-1-0");
+        let (buffer, acl) = fresh_acl(2048);
+        deny(acl, everyone.0, FILE_READ_DATA.0);
+        allow(acl, package.0, NO_INHERITANCE, PIPE_CREATE_MASK);
+        let blocked = unsafe {
+            super::classify_acl(acl, package.0, |ace_sid| {
+                EqualSid(ace_sid, everyone.0).is_ok()
+            })
+        }
+        .expect("classify");
+        assert_eq!(blocked, DeviceAccess::DenyBlocks);
+        let allowed = unsafe { super::classify_acl(acl, package.0, |_| false) }.expect("classify");
+        assert_eq!(allowed, DeviceAccess::Sufficient { marker: true });
+        drop(buffer);
+    }
+
+    #[test]
+    fn inherit_only_group_deny_does_not_block() {
+        use windows::Win32::Security::{AddAccessDeniedAceEx, INHERIT_ONLY_ACE};
+
+        let package = test_sid("S-1-15-2-7");
+        let everyone = test_sid("S-1-1-0");
+        let (buffer, acl) = fresh_acl(2048);
+        unsafe {
+            AddAccessDeniedAceEx(
+                acl,
+                ACL_REVISION,
+                INHERIT_ONLY_ACE,
+                FILE_READ_DATA.0,
+                everyone.0,
+            )
+        }
+        .expect("deny");
+        allow(acl, package.0, NO_INHERITANCE, PIPE_CREATE_MASK);
+        let access = unsafe { super::classify_acl(acl, package.0, |_| true) }.expect("classify");
+        assert_eq!(access, DeviceAccess::Sufficient { marker: true });
+        drop(buffer);
+    }
+
+    #[test]
+    fn the_running_process_stays_a_live_holder() {
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+
+        let pid = unsafe { GetCurrentProcessId() };
+        let creation = super::current_creation().expect("creation");
+        assert!(super::holder_is_live(pid, creation));
+        assert!(!super::holder_is_live(pid, creation.wrapping_add(1)));
+        assert!(!super::holder_is_live(0, creation));
+    }
+
+    #[test]
+    fn an_inactive_grant_does_not_wait_on_the_holder_lock() {
+        let dir = tempfile::tempdir().expect("temp");
+        let _lock = super::GrantLock::lock_in(dir.path()).expect("lock");
+        let started = std::time::Instant::now();
+        drop(super::PipeDeviceGrant {
+            sid_text: "S-1-15-2-1".to_string(),
+            pid: 1,
+            creation: 1,
+            active: false,
+        });
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn admin_acl_rejects_a_user_trustee() {
+        use windows::Win32::Security::{CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE};
+        use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        let admins = test_sid("S-1-5-32-544");
+        let system = test_sid("S-1-5-18");
+        let user = test_sid("S-1-5-21-1-2-3-1001");
+        let (buffer, acl) = fresh_acl(2048);
+        let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        allow(acl, admins.0, inherit, FILE_ALL_ACCESS.0);
+        allow(acl, system.0, inherit, FILE_ALL_ACCESS.0);
+        assert!(unsafe { super::acl_is_admin_or_system(acl, admins.0, system.0) }.expect("acl"));
+        allow(acl, user.0, NO_INHERITANCE, FILE_ALL_ACCESS.0);
+        assert!(!unsafe { super::acl_is_admin_or_system(acl, admins.0, system.0) }.expect("acl"));
+        drop(buffer);
+    }
+
+    #[test]
+    fn a_reparse_directory_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp");
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&target).expect("target");
+        let linked = std::os::windows::fs::symlink_dir(&target, &link).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .status()
+                .is_ok_and(|status| status.success());
+        if !linked {
+            return;
+        }
+        assert!(super::ensure_real_directory(&link).is_err());
+    }
+
+    #[test]
+    fn a_user_directory_is_not_trusted_until_it_is_an_admin_store() {
+        let dir = tempfile::tempdir().expect("temp");
+        assert!(!super::admin_store_is_trusted(dir.path()).expect("read"));
+        match super::set_admin_store(dir.path()) {
+            Ok(()) => assert!(
+                super::admin_store_is_trusted(dir.path()).expect("re-read"),
+                "admin store was not trusted after it was written"
+            ),
+            // 1307 is ERROR_INVALID_OWNER. A token that cannot assign the
+            // Administrators owner fails closed instead of trusting the directory.
+            Err(_) => {}
+        }
     }
 
     #[test]

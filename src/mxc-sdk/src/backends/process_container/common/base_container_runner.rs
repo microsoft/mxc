@@ -1209,8 +1209,9 @@ impl BaseContainerRunner {
         };
 
         // The child is still suspended, so its package SID can be read before
-        // any guest call to CreatePipe. Absence of a package SID leaves the
-        // device unchanged.
+        // any guest call to CreatePipe. CreatePipe names live on the
+        // machine-wide device, which has no per-container directory. Absence
+        // of a package SID leaves the device unchanged.
         let pipe_grant = crate::process_container_common::named_pipe_device::grant_for_process(
             pi.hProcess,
             logger,
