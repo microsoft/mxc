@@ -16,6 +16,9 @@ mod inherited_stdio_contract;
 mod termination_signals_contract;
 mod unix_pty_contract;
 
+#[path = "support/bubblewrap_lifecycle.rs"]
+mod lifecycle;
+
 use mxc_sdk::v1::WaitResult;
 use mxc_sdk::v1::{spawn, ContainerRequest, FilesystemPolicy};
 use std::io;
@@ -914,6 +917,120 @@ fn streaming_bubblewrap_wait_retires_namespace_after_kill_or_launcher_crash() {
             "wait returned before namespace retirement (launcher crash: {crash_launcher}): {remaining:?}"
         );
     }
+}
+
+#[test]
+fn streaming_bubblewrap_pidfd_policy_preserves_unprivileged_spawn() {
+    use std::process::Command;
+
+    const FIXTURE: &str = "MXC_BWRAP_PIDFD_POLICY_FIXTURE";
+    if nix::unistd::geteuid().is_root() || !bwrap_available() {
+        return;
+    }
+    if std::env::var_os(FIXTURE).is_none() {
+        for policy in ["errno", "kill"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "streaming_bubblewrap_pidfd_policy_preserves_unprivileged_spawn",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, policy)
+                .output()
+                .unwrap();
+            lifecycle::assert_one_test_passed(output);
+        }
+        return;
+    }
+
+    let no_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: this changes only the fixture process and its future helper.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) }, 0);
+    // SAFETY: the isolated fixture installs its own seccomp filter.
+    let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    match std::env::var(FIXTURE).as_deref() {
+        Ok("errno") => lifecycle::deny_syscall(libc::SYS_pidfd_open),
+        Ok("kill") => {
+            lifecycle::filter_syscall(libc::SYS_pidfd_open, libc::SECCOMP_RET_KILL_PROCESS)
+        }
+        policy => panic!("unexpected pidfd policy fixture: {policy:?}"),
+    }
+    let mut process = spawn(bwrap_request("exit 42", 10_000), Default::default())
+        .expect("legacy spawn under pidfd denial");
+    assert_eq!(process.wait().expect("wait"), WaitResult::Exited(42));
+    assert!(!process.process_tree_exit_confirmed());
+    assert!(process
+        .warnings()
+        .iter()
+        .any(|warning| warning.contains("pidfd_open")));
+}
+
+#[test]
+fn streaming_bubblewrap_pidfd_confirmation_failure_after_timeout_remains_an_error() {
+    use std::io::ErrorKind;
+    use std::process::Command;
+
+    const FIXTURE: &str = "MXC_BWRAP_PIDFD_CONFIRMATION_FIXTURE";
+    if nix::unistd::geteuid().is_root() || !bwrap_available() {
+        return;
+    }
+    if std::env::var_os(FIXTURE).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "streaming_bubblewrap_pidfd_confirmation_failure_after_timeout_remains_an_error",
+                "--nocapture",
+            ])
+            .env(FIXTURE, "1")
+            .output()
+            .unwrap();
+        lifecycle::assert_one_test_passed(output);
+        return;
+    }
+    let mut process = spawn(bwrap_request("sleep 60", 50), Default::default())
+        .expect("spawn before denying confirmation");
+    if process
+        .warnings()
+        .iter()
+        .any(|warning| warning.contains("pidfd_open"))
+    {
+        assert!(
+            !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
+            "strict mode: pidfd confirmation is required",
+        );
+        println!("SKIPPED: pidfd confirmation is unavailable");
+        return;
+    }
+    lifecycle::observe_workload_timeout(|| process.try_wait());
+    assert!(!process.process_tree_exit_confirmed());
+
+    // SAFETY: the isolated fixture installs its own seccomp filter after timeout.
+    let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    // glibc implements poll through ppoll on targets without a poll syscall.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
+    lifecycle::deny_syscall(libc::SYS_poll);
+    lifecycle::deny_syscall(libc::SYS_ppoll);
+
+    let error = process.wait().expect_err("confirmation must fail");
+    assert_eq!(error.kind(), ErrorKind::Other);
+    assert!(
+        error
+            .to_string()
+            .contains("could not wait for namespace init"),
+        "{error}"
+    );
+    assert!(!process.process_tree_exit_confirmed());
+    let repeated = process
+        .wait()
+        .expect_err("confirmation failure must persist");
+    assert_eq!(repeated.kind(), error.kind());
+    assert_eq!(repeated.to_string(), error.to_string());
+    assert!(!process.process_tree_exit_confirmed());
 }
 
 #[test]

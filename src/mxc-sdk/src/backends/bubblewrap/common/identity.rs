@@ -535,6 +535,9 @@ fn account_database(database: &str, deadline: Instant) -> Result<String, String>
 
 enum ChildOperation {
     Namespace,
+    OpenProcess {
+        pid: libc::pid_t,
+    },
     Access {
         uid: u32,
         gid: u32,
@@ -747,23 +750,42 @@ impl NamespaceRetirement {
     pub(crate) fn for_unprivileged_init(pid: u32) -> Result<Option<Self>, String> {
         let pid = libc::pid_t::try_from(pid)
             .map_err(|_| format!("Bubblewrap: namespace init PID {pid} is out of range"))?;
-        // SAFETY: the startup gate is still held; pidfd_open takes no pointers
-        // and returns a new descriptor for this process instance.
-        match unsafe { open_process(pid) } {
-            Ok(fd) => {
-                // SAFETY: pidfd_open returned a new, owned descriptor.
-                let file = unsafe { File::from_raw_fd(fd) };
-                let file = above_stdio(file).map_err(|error| {
-                    format!("Bubblewrap: could not reserve the namespace init exit handle: {error}")
-                })?;
-                Ok(Some(Self::PidFd(file.into())))
+        // A host seccomp policy may kill the caller instead of returning errno.
+        // Keep that optional syscall in the existing syscall-only helper.
+        let mut helper =
+            IdentityChild::start(ChildOperation::OpenProcess { pid }).map_err(|error| {
+                format!("Bubblewrap: could not start the namespace init exit helper: {error}")
+            })?;
+        let opened = helper.result();
+        helper.terminate();
+        let status = helper.reap().map_err(|error| {
+            format!("Bubblewrap: could not reap the namespace init exit helper: {error}")
+        })?;
+        let fd = match opened {
+            Ok(Some(fd)) => fd,
+            Ok(None) => {
+                return Err("Bubblewrap: namespace init exit helper returned no handle".into())
             }
-            Err(libc::ENOSYS | libc::EPERM | libc::EACCES) => Ok(None),
-            Err(errno) => Err(format!(
-                "Bubblewrap: could not open the namespace init exit handle: {}",
-                io::Error::from_raw_os_error(errno)
-            )),
-        }
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+                ) || (error.kind() == ErrorKind::UnexpectedEof
+                    && libc::WIFSIGNALED(status)
+                    && libc::WTERMSIG(status) == libc::SIGSYS) =>
+            {
+                return Ok(None)
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Bubblewrap: could not open the namespace init exit handle: {error}"
+                ))
+            }
+        };
+        let file = above_stdio(File::from(fd)).map_err(|error| {
+            format!("Bubblewrap: could not reserve the namespace init exit handle: {error}")
+        })?;
+        Ok(Some(Self::PidFd(file.into())))
     }
 
     pub(crate) fn confirm(self) -> Result<(), String> {
@@ -909,10 +931,13 @@ unsafe fn arm_parent_death(parent: libc::pid_t) -> Result<(), i32> {
 }
 
 unsafe fn enter_identity(operation: &ChildOperation, parent: libc::pid_t) -> Result<(), i32> {
-    if libc::setgroups(0, std::ptr::null()) != 0 {
+    if !matches!(operation, ChildOperation::OpenProcess { .. })
+        && libc::setgroups(0, std::ptr::null()) != 0
+    {
         return Err(*libc::__errno_location());
     }
     let (uid, gid) = match operation {
+        ChildOperation::OpenProcess { .. } => return terminate_on_alarm(),
         ChildOperation::Namespace => {
             if libc::unshare(libc::CLONE_NEWUSER) != 0 {
                 return Err(*libc::__errno_location());
@@ -963,6 +988,18 @@ unsafe fn terminate_on_alarm() -> Result<(), i32> {
 unsafe fn run_child_operation(operation: &ChildOperation, socket: libc::c_int) -> libc::c_int {
     let probe_seconds = PROBE_TIMEOUT.as_secs() as libc::c_uint;
     match operation {
+        ChildOperation::OpenProcess { pid } => {
+            libc::alarm(probe_seconds);
+            match open_process(*pid) {
+                Ok(file) => {
+                    send_reply(socket, [0, 0], Some(file));
+                    libc::close(file);
+                }
+                Err(error) => {
+                    send_reply(socket, [0, error], None);
+                }
+            }
+        }
         ChildOperation::Namespace => {
             if send_reply(socket, [0, 0], None) {
                 let mut byte = 0_u8;
@@ -1109,6 +1146,14 @@ unsafe fn send_reply(socket: libc::c_int, status: [i32; 2], file: Option<libc::c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod lifecycle {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/bubblewrap_lifecycle.rs"
+        ));
+    }
+    use lifecycle::{assert_one_test_passed, deny_syscall, observe_workload_timeout};
 
     use crate::bwrap_common::bwrap_runner::BubblewrapScriptRunner;
     use crate::mxc_common::logger::{Logger, Mode};
@@ -1296,7 +1341,7 @@ mod tests {
             timeout_request.timeout_ms = Some(50);
             let mut process =
                 spawn(timeout_request, Default::default()).expect("root timeout launch");
-            observe_workload_timeout(&mut process);
+            observe_workload_timeout(|| process.try_wait());
 
             // SAFETY: this changes only the re-executed timeout fixture.
             let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
@@ -1445,180 +1490,6 @@ mod tests {
         true
     }
 
-    #[test]
-    fn pidfd_policy_does_not_prevent_unprivileged_spawn() {
-        use crate::v1::{spawn, ContainerRequest, WaitResult};
-
-        const FIXTURE: &str = "MXC_BWRAP_PIDFD_POLICY_FIXTURE";
-        if geteuid().is_root() {
-            return;
-        }
-        if let Err(error) = crate::bwrap_common::bwrap_version::probe_bwrap() {
-            assert!(
-                !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
-                "strict mode: {error}",
-            );
-            println!("SKIPPED: {error}");
-            return;
-        }
-        if std::env::var_os(FIXTURE).is_none() {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .arg("pidfd_policy_does_not_prevent_unprivileged_spawn")
-                .env(FIXTURE, "1")
-                .output()
-                .unwrap();
-            assert_one_test_passed(output);
-            return;
-        }
-
-        // SAFETY: this changes only the fixture process and is required to install its filter.
-        let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-        assert_eq!(result, 0, "{}", io::Error::last_os_error());
-        deny_syscall(libc::SYS_pidfd_open);
-        let request = ContainerRequest {
-            timeout_ms: Some(10_000),
-            ..ContainerRequest::new("exit 42")
-        };
-        let mut process =
-            spawn(request, Default::default()).expect("legacy spawn under pidfd denial");
-        assert_eq!(process.wait().expect("wait"), WaitResult::Exited(42));
-        assert!(!process.process_tree_exit_confirmed());
-        assert!(process
-            .warnings()
-            .iter()
-            .any(|warning| warning.contains("pidfd_open")));
-    }
-
-    #[test]
-    fn pidfd_confirmation_failure_after_timeout_remains_an_error() {
-        use crate::v1::{spawn, ContainerRequest};
-
-        const FIXTURE: &str = "MXC_BWRAP_PIDFD_CONFIRMATION_FIXTURE";
-        if geteuid().is_root() {
-            return;
-        }
-        if let Err(error) = crate::bwrap_common::bwrap_version::probe_bwrap() {
-            assert!(
-                !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
-                "strict mode: {error}",
-            );
-            println!("SKIPPED: {error}");
-            return;
-        }
-        if std::env::var_os(FIXTURE).is_none() {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .arg("pidfd_confirmation_failure_after_timeout_remains_an_error")
-                .env(FIXTURE, "1")
-                .output()
-                .unwrap();
-            assert_one_test_passed(output);
-            return;
-        }
-
-        let mut process = spawn(
-            ContainerRequest {
-                timeout_ms: Some(50),
-                ..ContainerRequest::new("sleep 60")
-            },
-            Default::default(),
-        )
-        .expect("spawn before denying confirmation");
-        if process
-            .warnings()
-            .iter()
-            .any(|warning| warning.contains("pidfd_open"))
-        {
-            assert!(
-                !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
-                "strict mode: pidfd confirmation is required",
-            );
-            println!("SKIPPED: pidfd confirmation is unavailable");
-            return;
-        }
-
-        observe_workload_timeout(&mut process);
-        assert!(!process.process_tree_exit_confirmed());
-
-        // Deny only in this fixture, after startup and timeout have succeeded.
-        // SAFETY: this changes only the fixture process before installing its filter.
-        let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-        assert_eq!(result, 0, "{}", io::Error::last_os_error());
-        // glibc implements poll through ppoll on targets without a poll syscall.
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
-        deny_syscall(libc::SYS_poll);
-        deny_syscall(libc::SYS_ppoll);
-
-        let error = process.wait().expect_err("confirmation must fail");
-        assert_eq!(error.kind(), ErrorKind::Other);
-        assert!(
-            error
-                .to_string()
-                .contains("could not wait for namespace init"),
-            "{error}"
-        );
-        assert!(!process.process_tree_exit_confirmed());
-        let repeated = process
-            .wait()
-            .expect_err("confirmation failure must persist");
-        assert_eq!(repeated.kind(), error.kind());
-        assert_eq!(repeated.to_string(), error.to_string());
-        assert!(!process.process_tree_exit_confirmed());
-    }
-
-    fn observe_workload_timeout(process: &mut crate::v1::MxcProcess) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match process.try_wait() {
-                Err(error) if error.kind() == ErrorKind::TimedOut => return,
-                Ok(None) => {
-                    assert!(Instant::now() < deadline, "workload did not time out");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                result => panic!("expected a workload timeout, got {result:?}"),
-            }
-        }
-    }
-
-    fn deny_syscall(syscall: libc::c_long) {
-        let instruction = |code: u32, jf: u8, k: u32| libc::sock_filter {
-            code: code as u16,
-            jt: 0,
-            jf,
-            k,
-        };
-
-        // Load the syscall number, then fail that syscall with EPERM and allow every other.
-        let program = [
-            instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
-            instruction(
-                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-                1,
-                syscall as u32,
-            ),
-            instruction(
-                libc::BPF_RET | libc::BPF_K,
-                0,
-                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-            ),
-            instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
-        ];
-        let filter = libc::sock_fprog {
-            len: program.len() as u16,
-            filter: program.as_ptr().cast_mut(),
-        };
-
-        // SAFETY: the filter and the program it points to outlive the call, which copies them.
-        let installed = unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                libc::SECCOMP_SET_MODE_FILTER,
-                libc::SECCOMP_FILTER_FLAG_TSYNC,
-                &filter as *const libc::sock_fprog,
-            )
-        };
-        assert_eq!(installed, 0, "{}", io::Error::last_os_error());
-    }
-
     fn live_processes_owned_by(uid: u32) -> Vec<String> {
         let uid = uid.to_string();
         std::fs::read_dir("/proc")
@@ -1630,15 +1501,6 @@ mod tests {
                     && !field("State:").is_some_and(|state| state.trim_start().starts_with('Z'))
             })
             .collect()
-    }
-
-    fn assert_one_test_passed(output: std::process::Output) {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("test result: ok. 1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     fn bind_fixture(directory: &Path, target: &Path, mode: u32, contents: &str) {
