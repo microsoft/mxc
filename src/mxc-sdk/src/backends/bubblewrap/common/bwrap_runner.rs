@@ -1378,15 +1378,24 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             pty.finish_native_bridge();
         }
         cancel_and_join_discard(pty_thread, &pty_canceller);
+        let pidfd_confirmation =
+            matches!(self.inner.retirement, Some(NamespaceRetirement::PidFd(_)));
         if let Err(error) = self.run_teardown() {
-            // The SDK maps TimedOut to an ordinary workload outcome, but
-            // failed teardown is an error even if the workload timed out.
+            // Failed pidfd confirmation is not an ordinary timeout; preserve
+            // the existing V1 error kind for root/watchdog teardown.
             let error = match result {
-                Ok(_) => error,
-                Err(previous) => format!("{previous}; {error}"),
+                Ok(_) => std::io::Error::other(error),
+                Err(previous) => std::io::Error::new(
+                    if pidfd_confirmation {
+                        std::io::ErrorKind::Other
+                    } else {
+                        previous.kind()
+                    },
+                    format!("{previous}; {error}"),
+                ),
             };
-            self.inner.termination_error = Some(error.clone());
-            return Err(std::io::Error::other(error));
+            self.inner.termination_error = Some(error.to_string());
+            return Err(error);
         }
         result
     }

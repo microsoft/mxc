@@ -1347,6 +1347,37 @@ mod tests {
         assert_eq!(nix::unistd::getgid(), gid);
         assert_eq!(nix::unistd::getgroups().unwrap(), groups);
         assert_eq!(std::fs::read_link("/proc/self/ns/user").unwrap(), namespace);
+        let children = || {
+            std::fs::read_to_string("/proc/thread-self/children")
+                .unwrap()
+                .split_whitespace()
+                .map(|pid| pid.parse::<u32>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let previous_children = children();
+        let mut timeout_request = request("sleep 60");
+        timeout_request.timeout_ms = Some(50);
+        let mut process = spawn(timeout_request, Default::default()).expect("root timeout launch");
+        let helpers: Vec<_> = children()
+            .into_iter()
+            .filter(|&pid| pid != process.id() && !previous_children.contains(&pid))
+            .collect();
+        assert_eq!(
+            helpers.len(),
+            1,
+            "expected only the root watchdog: {helpers:?}"
+        );
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(libc::pid_t::try_from(helpers[0]).unwrap()),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .expect("terminate this process's watchdog");
+        assert_eq!(
+            process.wait().expect("legacy root timeout"),
+            WaitResult::TimedOut
+        );
+        assert!(!process.process_tree_exit_confirmed());
+
         if std::env::var_os(GID_FIXTURE).is_none() {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -1458,6 +1489,89 @@ mod tests {
             .warnings()
             .iter()
             .any(|warning| warning.contains("pidfd_open")));
+    }
+
+    #[test]
+    fn pidfd_confirmation_failure_after_timeout_remains_an_error() {
+        use crate::v1::{spawn, ContainerRequest};
+
+        const FIXTURE: &str = "MXC_BWRAP_PIDFD_CONFIRMATION_FIXTURE";
+        if geteuid().is_root() {
+            return;
+        }
+        if let Err(error) = crate::bwrap_common::bwrap_version::probe_bwrap() {
+            assert!(
+                !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
+                "strict mode: {error}",
+            );
+            println!("SKIPPED: {error}");
+            return;
+        }
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .arg("pidfd_confirmation_failure_after_timeout_remains_an_error")
+                .env(FIXTURE, "1")
+                .output()
+                .unwrap();
+            assert_one_test_passed(output);
+            return;
+        }
+
+        let mut process = spawn(
+            ContainerRequest {
+                timeout_ms: Some(50),
+                ..ContainerRequest::new("sleep 60")
+            },
+            Default::default(),
+        )
+        .expect("spawn before denying confirmation");
+        if process
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("pidfd_open"))
+        {
+            assert!(
+                !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
+                "strict mode: pidfd confirmation is required",
+            );
+            println!("SKIPPED: pidfd confirmation is unavailable");
+            return;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match process.try_wait() {
+                Err(error) if error.kind() == ErrorKind::TimedOut => break,
+                Ok(None) => {
+                    assert!(Instant::now() < deadline, "workload did not time out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => panic!("expected a workload timeout, got {result:?}"),
+            }
+        }
+        assert!(!process.process_tree_exit_confirmed());
+
+        // Deny only in this fixture, after startup and timeout have succeeded.
+        // SAFETY: this changes only the fixture process before installing its filter.
+        let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        deny_syscall(libc::SYS_poll);
+
+        let error = process.wait().expect_err("confirmation must fail");
+        assert_eq!(error.kind(), ErrorKind::Other);
+        assert!(
+            error
+                .to_string()
+                .contains("could not wait for namespace init"),
+            "{error}"
+        );
+        assert!(!process.process_tree_exit_confirmed());
+        let repeated = process
+            .wait()
+            .expect_err("confirmation failure must persist");
+        assert_eq!(repeated.kind(), error.kind());
+        assert_eq!(repeated.to_string(), error.to_string());
+        assert!(!process.process_tree_exit_confirmed());
     }
 
     fn deny_syscall(syscall: libc::c_long) {

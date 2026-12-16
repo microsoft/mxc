@@ -335,6 +335,7 @@ impl MxcProcess {
   pub fn kill(&mut self) -> std::io::Result<()>;
   pub fn kill_for_timeout(&mut self) -> std::io::Result<()>;
   pub fn wait(&mut self) -> std::io::Result<WaitResult>;
+  pub fn process_tree_exit_confirmed(&self) -> bool;
   pub fn wait_detailed(&mut self) -> Result<WaitResult, Error>;
   pub fn wait_with_output(mut self) -> std::io::Result<ExecutionResult>;
   pub fn wait_with_output_detailed(self) -> Result<ExecutionResult, Error>;
@@ -346,6 +347,16 @@ The detailed wait methods preserve structured backend failures that occur
 after process admission. The existing methods retain their `std::io::Error`
 contracts and render the same message text. A cached terminal failure is
 replayed on later waits and does not prove that the process exited.
+
+`process_tree_exit_confirmed` is a Rust-only, hidden method on the non-PTY
+`MxcProcess`; it is not exposed by `MxcPtyProcess` or the .NET and Node SDKs.
+It returns true only after a terminal wait confirms that the entire process
+tree exited. Bubblewrap records this confirmation through its root watchdog
+or an unprivileged namespace-init pidfd. It returns false before terminal
+wait, after confirmation failure, on other backends, and when the host kernel
+or policy prevents acquiring the pidfd. The latter fallback emits a warning
+but preserves existing launches and parent-death cleanup. Observing launcher
+exit with `try_wait` alone does not confirm process-tree exit.
 
 
 ## `mxc_sdk::v1::MxcPtyProcess`
