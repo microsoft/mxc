@@ -111,6 +111,10 @@ There is no idle watchdog. A container started through lifecycle operations rema
 }
 ```
 
+The guest runs `process.commandLine` through `cmd.exe /C`. Before passing
+untrusted values after `--` to `wxc-exec.exe`, see
+[`wxc-exec` command arguments](../../schema.md#wxc-exec-command-arguments).
+
 ### Provision
 
 The provision "MXC request JSON" is:
