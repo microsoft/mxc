@@ -1555,7 +1555,10 @@ mod tests {
         // SAFETY: this changes only the fixture process before installing its filter.
         let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
         assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        // glibc implements poll through ppoll on targets without a poll syscall.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
         deny_syscall(libc::SYS_poll);
+        deny_syscall(libc::SYS_ppoll);
 
         let error = process.wait().expect_err("confirmation must fail");
         assert_eq!(error.kind(), ErrorKind::Other);
