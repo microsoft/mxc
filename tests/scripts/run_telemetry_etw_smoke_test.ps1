@@ -17,6 +17,7 @@
 
 .PARAMETER UseNewIsoSession
     Run workload and lifecycle commands with --experimental --use-new-isosession.
+    The debug executor must also be built with the isosession-new feature.
 
 .PARAMETER CheckKeywords
     Requires a local-only debug test-support executor built with

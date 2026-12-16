@@ -48,6 +48,19 @@ and in plain `wxc-exec --probe` output.
 `wxc-exec.exe` uses the legacy implementation by default. To test the
 experimental implementation, pass `--experimental --use-new-isosession` on
 each command, including cleanup. `--experimental` alone does not select it.
+The executable must also have been built with the opt-in `isosession-new`
+Cargo feature. A build that includes `isolation_session` but not `isosession-new`
+rejects new-implementation requests with `backend_error` and rebuild guidance
+instead of falling back to legacy, including for `--probe` and `--dry-run`.
+
+From `src`, build an executable with this selection enabled:
+
+```powershell
+cargo build -p wxc --features isosession-new
+```
+
+Both implementations currently call IsoSession Preview APIs.
+
 `wxc-exec --probe --experimental --use-new-isosession` reports the new
 implementation's availability in `probes.isolationSessionAvailable`. Plain
 `wxc-exec --probe` checks the legacy implementation. The flag does not affect

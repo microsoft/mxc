@@ -3,7 +3,7 @@
 #
 # IsoSession-MXC-TestPackage pipeline (1ES Official template)
 #
-# Builds wxc-exec with --features isolation_session and publishes internal
+# Builds wxc-exec with --features isolation_session,isosession-new and publishes internal
 # pipeline artifacts for deployment to Windows 11 targets with IsoEnvBroker
 # (IsolationSession) APIs.
 #

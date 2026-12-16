@@ -49,3 +49,7 @@ pub mod wslc {
     #[cfg(feature = "wslc")]
     pub mod gateway_policy;
 }
+
+#[cfg(target_os = "linux")]
+#[path = "Interfaces/ibackend.rs"]
+pub(crate) mod ibackend;
