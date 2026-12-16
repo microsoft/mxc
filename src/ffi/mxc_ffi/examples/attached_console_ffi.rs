@@ -2,25 +2,23 @@
 // Licensed under the MIT License.
 
 //! Drives a full isolation-session lifecycle **across the C ABI** — the surface
-//! the C# SDK binds to — ending in an interactive shell attached to this
-//! console.
-//!
-//! What this proves that no test can: that `mxc_exec_state_aware_attached_json`
-//! reaches a real workload and relays it onto the caller's console. That needs
-//! the OS-side service and a real terminal, so it has no unattended oracle.
+//! the C# SDK binds to — ending in an interactive shell that
+//! `mxc_exec_state_aware_attached_json` attaches to this console. The console
+//! tests in `src/mxc-sdk/tests/wxc_e2e_tests_e2e_isolation_session_console.rs`
+//! run it.
 //!
 //! ```text
-//! cargo run -p mxc_ffi --features isolation_session --example attached_console_ffi -- [<command line>]
+//! cargo run -p mxc_ffi --features isolation_session --example attached_console_ffi -- [<command line> [<timeout ms>]]
 //! ```
 //!
-//! Defaults to `powershell.exe -NoLogo`. Look for what the SDK-level
-//! `isolation_session_console` example asks for: the prompt draws and redraws,
-//! input works, and `exit 7` comes back as `exit_code: 7`. Running both isolates
-//! whether a failure is in the ABI or beneath it.
+//! Defaults to `powershell.exe -NoLogo` and a one-hour timeout. Look for what
+//! the SDK-level `isolation_session_console` example asks for: the prompt draws
+//! and redraws, input works, and `exit 7` comes back as `exit_code: 7`. Running
+//! both isolates whether a failure is in the ABI or beneath it.
 //!
 //! The driver exits with the workload's exit code.
 //!
-//! Must run at a real interactive console.
+//! Must run at a console.
 
 use std::ffi::{CStr, CString};
 
@@ -90,9 +88,15 @@ impl Drop for Teardown {
 /// Returns the exit code rather than calling `std::process::exit`, which would
 /// skip the `Teardown` guard.
 fn run() -> i32 {
-    let command = std::env::args()
-        .nth(1)
+    let mut args = std::env::args().skip(1);
+    let command = args
+        .next()
         .unwrap_or_else(|| "powershell.exe -NoLogo".into());
+    let timeout_ms: u32 = args.next().map_or(3_600_000, |timeout| {
+        timeout
+            .parse()
+            .expect("the timeout is a 32-bit number of milliseconds")
+    });
 
     let provisioned = phase(
         r#"{"version":"0.9.0-alpha","phase":"provision","containment":"isolation_session",
@@ -122,7 +126,7 @@ fn run() -> i32 {
     let escaped = command.replace('\\', "\\\\").replace('"', "\\\"");
     let exec = CString::new(format!(
         r#"{{"version":"0.9.0-alpha","phase":"exec","sandboxId":"{sandbox_id}",
-            "process":{{"commandLine":"{escaped}","timeout":3600000}}}}"#
+            "process":{{"commandLine":"{escaped}","timeout":{timeout_ms}}}}}"#
     ))
     .expect("request holds no interior NUL");
 

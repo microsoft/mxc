@@ -399,6 +399,18 @@ The IsolationSession command-line suite also checks that piped and file stdin
 reach the workload when stdout is a console. A workload reads one line and
 returns a distinct exit code only if the line matches.
 
+The console suite runs an interactive shell at a classic console through
+`wxc-exec` with a create-and-run request, `wxc-exec` executing in an existing
+container, and the `attached_console_ffi` example, which calls the C ABI. The
+tests type into the shell and read the screen. The create-and-run test checks
+that the shell behaves as a terminal; the other two check typed input and the
+exit code. All three also check that the program turns off the console's
+cooked input modes while the shell runs and restores the console's modes when
+it exits. Each test runs in a copy of itself started through
+`conhost.exe`, so the shell's output reaches the log only through failure
+messages. The bundle stages `wxc-exec` and the example, built with
+`isosession-test-support,isosession-new`, beside the tests.
+
 The Rust suite's `relayed_pipe_and_file_stdin_reach_eof_with_redirected_stdout`
 test covers finite pipe/file stdin with stdout redirected to a file, through
 both the create-and-run and lifecycle `Relayed` engine paths used by the CLI.
@@ -644,7 +656,7 @@ get fixed or wired.
 | Bubblewrap | ✅ Good | The scheduled CLI suite checks controlling-terminal isolation with private PTY fixtures, including redirected stdio. Private resolver fixtures check host IPC isolation, descriptor-backed snapshots, symlink layouts, filesystem-policy precedence, and nonregular-file rejection. The Linux build explicitly runs the resolver safety unit tests. It also checks SDK pipes under a controlling terminal, cancellation without parent-death protection, and private-PTY input/output and resizing. These checks do not require enabling legacy TIOCSTI. The scheduled CLI suite and the Linux build check that workloads cannot create user namespaces in isolated, firewall, and proxy modes, while threads and child processes still start. The proxy, firewall, and version-gate suites also run with host tools missing from `PATH`, so tool discovery and launch must find them in the standard system directories. |
 | LXC | ✅ Good | Some networking tests fail on distros other than Ubuntu 24.04; seems to be an issue with MXC. The in-process streaming handle is covered at PR time by `lxc-e2e.yml` instead, because this matrix runs prebuilt binaries. |
 | WSLC | ✅ Good | Might have to retry hung jobs - this is an issue with overzealous agent reclaiming. |
-| IsolationSession | ✅ Good | Runs the one-shot and state-aware suites, isolated lifecycle ETW capture, the Rust SDK in-process and helper tests, the C# end-to-end tests, the Node SDK suite and the COM apartment probe. Fails when the host cannot run isolation sessions, when a suite executes nothing, or when the run changes the set of local accounts. |
+| IsolationSession | ✅ Good | Runs the one-shot, state-aware and console suites, isolated lifecycle ETW capture, the Rust SDK in-process and helper tests, the C# end-to-end tests, the Node SDK suite and the COM apartment probe. Fails when the host cannot run isolation sessions, when a suite executes nothing, or when the run changes the set of local accounts. |
 | Windows Sandbox | ⛔ Blocked | Images don't support `Containers-DisposableClientVM` opt. feature |
 | MicroVM | Experimental | Windows 25H2 x64 nightly; see [MicroVM validation](#microvm-validation). |
 | Seatbelt | ✅ Good | Failures are genuine MXC bugs. |
