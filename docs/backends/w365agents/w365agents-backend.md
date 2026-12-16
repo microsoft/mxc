@@ -51,14 +51,15 @@ Supply configuration in the **caller environment**:
 | --- | --- |
 | `W365A_GRAPH_TOKEN` | Separate caller-supplied Graph bearer token, required only for provision. Use a token for the selected Graph environment. |
 | `W365A_GRAPH_ENVIRONMENT` | `public` (default) or `canary`. Selects a fixed Graph deployment, not an arbitrary URL. |
-| `W365A_CP_TOKEN` | Nonempty resource-specific control-plane bearer token, without whitespace or control characters. Required for provision and release; also used for start/exec when `W365A_DP_TOKEN` is absent. |
-| `W365A_DP_TOKEN` | Optional data-plane bearer token for start/exec, overriding `W365A_CP_TOKEN`. An explicitly set empty or invalid value fails validation rather than falling back. |
+| `W365A_CP_TOKEN` | Nonempty resource-specific control-plane bearer token, without whitespace or control characters. Required for provision and release. |
+| `W365A_DP_TOKEN` | Nonempty resource-specific data-plane bearer token, without whitespace or control characters. Required for start/exec; missing or invalid values fail locally without falling back to `W365A_CP_TOKEN`. |
 
-For example, with an approved token already in `$controlPlaneToken`:
+For example, with approved tokens already available:
 
 ```powershell
 $env:W365A_CP_TOKEN = $controlPlaneToken
 $env:W365A_GRAPH_TOKEN = $graphToken
+$env:W365A_DP_TOKEN = $dataPlaneToken
 ```
 
 Set the variables before launching the caller. Never put tokens in request
@@ -191,9 +192,9 @@ private directories and files with extended ACL entries are rejected.
 
 Later operations require the matching local record and ignore ambient endpoint
 variables, including `W365A_DP_SUFFIX`. They do not call Graph. Credentials
-remain caller-owned and resource-specific; CP credentials are reused for DP
-only when no explicit DP token is set. The caller must ensure the reused token
-is authorized for the data plane. No token cache or renewal provider is added.
+remain caller-owned and resource-specific. Start/exec require an explicit
+`W365A_DP_TOKEN`; MXC never implicitly reuses the CP token for the data plane.
+No token cache or renewal provider is added.
 Do not copy records between users or machines. Missing,
 corrupt, unsupported-version, foreign-owned or conflicting records fail
 explicitly; automatic import, endpoint refresh and legacy-ID fallback are not

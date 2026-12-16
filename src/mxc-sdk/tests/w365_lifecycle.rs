@@ -1121,26 +1121,29 @@ fn lifecycle_contract_and_recovery_fixture() {
             mxc_sdk::v1::ErrorCode::BackendUnavailable
         );
         sdk::validate_provision_json(&source, options).unwrap();
-        env.set("W365A_DP_TOKEN", "");
-        for error in [
-            sdk::start_container_json(&request("start", A).to_string(), options).err(),
-            sdk::run_in_container_json(&request("exec", A).to_string(), options).err(),
-            sdk::spawn_in_container_json(&request("exec", A).to_string(), options).err(),
-            sdk::spawn_in_container_with_pty_json(
-                &request("exec", A).to_string(),
-                sdk::PtyJsonOptions {
-                    experimental: true,
-                    ..Default::default()
-                },
-            )
-            .err(),
-        ] {
-            assert_eq!(
-                error.unwrap().code,
-                mxc_sdk::v1::ErrorCode::PolicyValidation
-            );
+        for token in [Some(""), None] {
+            match token {
+                Some(token) => env.set("W365A_DP_TOKEN", token),
+                None => std::env::remove_var("W365A_DP_TOKEN"),
+            }
+            for error in [
+                sdk::start_container_json(&request("start", A).to_string(), options).err(),
+                sdk::run_in_container_json(&request("exec", A).to_string(), options).err(),
+                sdk::spawn_in_container_json(&request("exec", A).to_string(), options).err(),
+                sdk::spawn_in_container_with_pty_json(
+                    &request("exec", A).to_string(),
+                    sdk::PtyJsonOptions {
+                        experimental: true,
+                        ..Default::default()
+                    },
+                )
+                .err(),
+            ] {
+                let error = error.unwrap();
+                assert_eq!(error.code, mxc_sdk::v1::ErrorCode::PolicyValidation);
+                assert!(error.message.contains("W365A_DP_TOKEN"));
+            }
         }
-        std::env::remove_var("W365A_DP_TOKEN");
         assert_eq!(
             fixture.count(),
             before,
@@ -1198,6 +1201,7 @@ fn lifecycle_contract_and_recovery_fixture() {
         assert!(fixture
             .request(fixture.count() - 1)
             .contains("renewed-sdk-fixture-token"));
+        env.set("W365A_DP_TOKEN", "synthetic-data-plane-token");
         fixture.configure(&env);
     }
 

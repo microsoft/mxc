@@ -335,11 +335,7 @@ fn record_client(record: Record, data_plane: bool) -> Result<Client, MxcError> {
                     "checkout did not supply usable computerUrl; retain the ID for explicit release",
                 )
             })?,
-            if std::env::var_os("W365A_DP_TOKEN").is_some() {
-                "W365A_DP_TOKEN"
-            } else {
-                "W365A_CP_TOKEN"
-            },
+            "W365A_DP_TOKEN",
         )
     } else {
         (record.control_plane_url, "W365A_CP_TOKEN")

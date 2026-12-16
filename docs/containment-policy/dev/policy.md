@@ -350,8 +350,8 @@ session authentication is not supported.
 
 Provision requires a caller-owned Graph token even with an explicit pool.
 Later operations use protected local routing, not endpoint environment variables.
-Start/readiness and execution use `W365A_DP_TOKEN` when supplied, otherwise
-`W365A_CP_TOKEN`. An explicitly empty or invalid DP token fails locally.
+Start/readiness and execution require `W365A_DP_TOKEN`. Missing, empty or invalid
+DP credentials fail locally; `W365A_CP_TOKEN` is not used as a fallback.
 
 Provision checks out a session; start waits for readiness, and exec runs commands
 on the same reservation. Stop and deprovision request terminal release; stop

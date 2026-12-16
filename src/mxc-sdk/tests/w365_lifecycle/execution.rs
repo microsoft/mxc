@@ -1235,36 +1235,37 @@ fn data_plane_credentials_fixture() {
     let fixture = Fixture::new();
     fixture.configure(&env);
     for (dp, cp) in [
-        (Some("dp-explicit"), None),
-        (Some("dp-renewed"), Some("cp-not-selected")),
-        (None, Some("cp-fallback")),
-        (None, Some("cp-renewed")),
+        ("dp-explicit", None),
+        ("dp-renewed", Some("cp-not-selected")),
+        ("explicitly-shared", Some("explicitly-shared")),
     ] {
-        match dp {
-            Some(token) => env.set("W365A_DP_TOKEN", token),
-            None => std::env::remove_var("W365A_DP_TOKEN"),
-        }
+        env.set("W365A_DP_TOKEN", dp);
         match cp {
             Some(token) => env.set("W365A_CP_TOKEN", token),
             None => std::env::remove_var("W365A_CP_TOKEN"),
         }
-        let token = dp.or(cp).unwrap();
         fixture.reply(200, r#"{"status":"Ready"}"#);
         invoke(&request("start", A), true).unwrap();
         assert!(fixture
             .request(fixture.count() - 1)
-            .contains(&format!("Bearer {token}\r\n")));
+            .contains(&format!("Bearer {dp}\r\n")));
         fixture.reply(401, "");
         let error = spawn(&exec_request()).err().unwrap();
         assert_eq!(error.details.unwrap()["httpStatus"], 401);
         assert!(fixture
             .request(fixture.count() - 1)
-            .contains(&format!("Bearer {token}\r\n")));
+            .contains(&format!("Bearer {dp}\r\n")));
     }
     let calls = fixture.count();
-    env.set("W365A_CP_TOKEN", "cp-must-not-replace-invalid-dp");
-    for token in ["", " ", "invalid token"] {
-        env.set("W365A_DP_TOKEN", token);
+    env.set(
+        "W365A_CP_TOKEN",
+        "cp-must-not-replace-missing-or-invalid-dp",
+    );
+    for token in [None, Some(""), Some(" "), Some("invalid token")] {
+        match token {
+            Some(token) => env.set("W365A_DP_TOKEN", token),
+            None => std::env::remove_var("W365A_DP_TOKEN"),
+        }
         assert_eq!(
             invoke(&request("start", A), true).unwrap_err().code,
             MxcErrorCode::PolicyValidation
@@ -1274,28 +1275,11 @@ fn data_plane_credentials_fixture() {
             ErrorCode::PolicyValidation
         );
     }
-    std::env::remove_var("W365A_DP_TOKEN");
-    for token in ["", " ", "invalid token"] {
-        env.set("W365A_CP_TOKEN", token);
-        assert_eq!(
-            invoke(&request("start", A), true).unwrap_err().code,
-            MxcErrorCode::PolicyValidation
-        );
-        assert_eq!(
-            spawn(&exec_request()).err().unwrap().code,
-            ErrorCode::PolicyValidation
-        );
-    }
-    std::env::remove_var("W365A_CP_TOKEN");
     assert_eq!(
-        invoke(&request("start", A), true).unwrap_err().code,
-        MxcErrorCode::PolicyValidation
+        fixture.count(),
+        calls,
+        "missing or invalid DP credentials must not dial even with a valid CP token"
     );
-    assert_eq!(
-        spawn(&exec_request()).err().unwrap().code,
-        ErrorCode::PolicyValidation
-    );
-    assert_eq!(fixture.count(), calls, "invalid credentials must not dial");
 }
 
 #[test]
