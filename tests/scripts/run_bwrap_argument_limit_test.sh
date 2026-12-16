@@ -26,7 +26,13 @@ for case, should_run in (("under", True), ("over", False)):
         print("PASS: The under-limit Bubblewrap call succeeds.")
     else:
         assert result.returncode != 0, f"MXC accepted the over-limit configuration:\n{output}"
-        error = json.loads(result.stderr)["error"]
-        assert error["code"] == "policy_validation", output
+        errors = []
+        for line in result.stderr.split("\n"):
+            if line.strip():
+                message = json.loads(line)
+                if "error" in message:
+                    errors.append(message["error"])
+        assert errors, output
+        assert all(error["code"] == "policy_validation" for error in errors), output
         print("PASS: The over-limit Bubblewrap call returns a policy error.")
 PY

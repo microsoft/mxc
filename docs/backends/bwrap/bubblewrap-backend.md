@@ -466,10 +466,9 @@ Policy validation and the resolution of denied and granted paths use the shared
 [filesystem probe deadlines](../../schema.md#filesystem-probe-timeouts).
 A stalled probe rejects startup rather than leaving a policy check unenforced.
 
-Bubblewrap requests must expand to fewer than **1,000 command-line arguments**,
-including sandbox options and the workload command.  MXC rejects requests that
-reach this limit before starting the workload; reduce filesystem paths or
-environment entries to continue.
+Bubblewrap has logic to expland the configuration entries into arguments passed to bubblewrap.  This expansion
+can cause the number of arguments to ballon into the thousands.  MXC throws an exception when the expansion leads to
+1000+ arguments.  Consider reducing the number of denied IO paths.
 
 | Field | bwrap Mapping | Description |
 |-------|---------------|-------------|
