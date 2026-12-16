@@ -7,7 +7,6 @@ import * as os from 'os';
 import osDefault from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
 import * as path from 'path';
-import koffi from 'koffi';
 import {
   getPlatformSupport,
   getAvailableBackends,
@@ -227,8 +226,7 @@ describe('native Linux platform support', () =>
     nativeJson = JSON.stringify(cleanReport);
     nativePointer = resultPointer;
     events = [];
-    mock.method(koffi, 'decode', decodeNative);
-    _setProbeNativeDependencies(loadNative as never, bindNative as never);
+    _setProbeNativeDependencies(loadNative as never, bindNative as never, decodeNative);
     _setPlatformDiagnosticLogger(() => {});
   });
 
@@ -277,7 +275,7 @@ describe('native Linux platform support', () =>
   it('loads and releases a native handle for every direct report read', () =>
   {
     const load = mock.fn(loadNative);
-    _setProbeNativeDependencies(load as never, bindNative as never);
+    _setProbeNativeDependencies(load as never, bindNative as never, decodeNative);
 
     for (const availableMethods of [['lxc', 'bubblewrap'], ['bubblewrap']])
     {
@@ -364,6 +362,7 @@ describe('native Linux platform support', () =>
       _setProbeNativeDependencies(
         load as never,
         bind as never,
+        decodeNative,
       );
 
       assert.throws(() => getPlatformSupport(), new RegExp(failure.message), boundary);
@@ -392,7 +391,7 @@ describe('native Linux platform support', () =>
       }
       return nativeFunction;
     });
-    _setProbeNativeDependencies(loadNative as never, bind as never);
+    _setProbeNativeDependencies(loadNative as never, bind as never, decodeNative);
 
     assert.throws(() => callPlatformSupportInMXC(), (error: unknown) => error === failure,
       `Native invocation error must propagate: ${failure.message}`);
@@ -432,12 +431,14 @@ describe('native Linux platform support', () =>
     {
       _resetPlatformSupportCache();
       events = [];
-      const decodeResult = mock.method(koffi, 'decode', decodeNative);
+      const decodeResult = mock.fn(decodeNative);
       decodeResult.mock.mockImplementationOnce((pointer: unknown) =>
       {
         decodeNative(pointer);
         return decode();
       });
+      _setProbeNativeDependencies(loadNative as never, bindNative as never, decodeResult);
+
       assert.throws(() => getPlatformSupport(), name);
       assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'], name);
       assert.strictEqual(getPlatformSupport().isSupported, true, name);

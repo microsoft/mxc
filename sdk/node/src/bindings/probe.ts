@@ -55,7 +55,7 @@ export function callPlatformSupportInMXC(): string {
         }
 
         try {
-            const json = decodeString(supportedPlatforms);
+            const json = decodeProbeString(supportedPlatforms);
 
             if (json === undefined) {
                 throw new MxcError('backend_error', 'native platform support returned an undecodable result');
