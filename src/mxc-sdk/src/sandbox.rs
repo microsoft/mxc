@@ -414,6 +414,16 @@ impl MxcProcess {
         }
     }
 
+    /// Whether terminal wait confirmed that the entire process tree exited.
+    ///
+    /// Before terminal wait and on backends or hosts without confirmation,
+    /// this returns false. Observing the root exit with [`Self::try_wait`]
+    /// is not confirmation.
+    #[doc(hidden)]
+    pub fn process_tree_exit_confirmed(&self) -> bool {
+        self.inner.process_tree_exit_confirmed()
+    }
+
     /// Wait for the child to finish while preserving structured backend failures.
     pub fn wait_detailed(&mut self) -> Result<WaitResult, Error> {
         match self.inner.wait() {

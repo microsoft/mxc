@@ -192,7 +192,17 @@ workload exits. On kernels before 5.3, which lack `pidfd_open`, root launches
 fail before the workload starts.
 
 Unprivileged callers keep their existing UID/GID behavior and do not require
-subordinate allocations.
+subordinate allocations. On Linux 5.3 or later, MXC obtains an exit handle
+for the namespace init before releasing the workload. Terminal wait confirms
+the init has exited even if Bubblewrap was killed or exited unexpectedly.
+If exit cannot be confirmed, wait reports an error, not a workload timeout.
+Nonblocking exit polling still reports the launcher status. If the calling
+process itself dies, parent-death cleanup still applies, but no terminal wait
+result can be returned.
+When the kernel does not provide `pidfd_open` or host policy denies it, MXC
+warns that it cannot confirm namespace exit and retains the existing
+parent-death cleanup. A successful wait on these hosts does not certify
+process-tree exit.
 
 ### Host tool lookup
 

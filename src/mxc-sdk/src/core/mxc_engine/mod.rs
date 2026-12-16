@@ -719,6 +719,10 @@ impl Drop for TelemetryProcess {
 }
 
 impl SandboxProcess for TelemetryProcess {
+    fn process_tree_exit_confirmed(&self) -> bool {
+        self.inner().process_tree_exit_confirmed()
+    }
+
     /// Merged at the call rather than when this wrapper was built: the wrapped
     /// process can report a cleanup failure long after that.
     fn warnings(&self) -> Vec<String> {
@@ -887,6 +891,10 @@ impl ProcessWithWarnings {
 }
 
 impl SandboxProcess for ProcessWithWarnings {
+    fn process_tree_exit_confirmed(&self) -> bool {
+        self.inner.process_tree_exit_confirmed()
+    }
+
     /// Merged at the call rather than when this wrapper was built: the wrapped
     /// process can report a cleanup failure long after that.
     fn warnings(&self) -> Vec<String> {

@@ -737,6 +737,76 @@ impl Drop for SandboxWatchdog {
     }
 }
 
+/// The backend's evidence that the sandbox PID namespace has exited.
+pub(crate) enum NamespaceRetirement {
+    Watchdog(SandboxWatchdog),
+    PidFd(OwnedFd),
+}
+
+impl NamespaceRetirement {
+    pub(crate) fn for_unprivileged_init(pid: u32) -> Result<Option<Self>, String> {
+        let pid = libc::pid_t::try_from(pid)
+            .map_err(|_| format!("Bubblewrap: namespace init PID {pid} is out of range"))?;
+        // SAFETY: the startup gate is still held; pidfd_open takes no pointers
+        // and returns a new descriptor for this process instance.
+        match unsafe { open_process(pid) } {
+            Ok(fd) => {
+                // SAFETY: pidfd_open returned a new, owned descriptor.
+                let file = unsafe { File::from_raw_fd(fd) };
+                let file = above_stdio(file).map_err(|error| {
+                    format!("Bubblewrap: could not reserve the namespace init exit handle: {error}")
+                })?;
+                Ok(Some(Self::PidFd(file.into())))
+            }
+            Err(libc::ENOSYS | libc::EPERM | libc::EACCES) => Ok(None),
+            Err(errno) => Err(format!(
+                "Bubblewrap: could not open the namespace init exit handle: {}",
+                io::Error::from_raw_os_error(errno)
+            )),
+        }
+    }
+
+    pub(crate) fn confirm(self) -> Result<(), String> {
+        let fd = match self {
+            Self::Watchdog(watchdog) => return watchdog.stop(),
+            Self::PidFd(fd) => fd,
+        };
+        let mut exit = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // SAFETY: exit is one initialized pollfd and fd is still owned here.
+            let ready = unsafe { libc::poll(&mut exit, 1, remaining.as_millis() as libc::c_int) };
+            if ready == 0 {
+                return Err(format!(
+                    "Bubblewrap: namespace init did not exit within {PROBE_TIMEOUT:?} after its launcher"
+                ));
+            }
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!(
+                    "Bubblewrap: could not wait for namespace init: {error}"
+                ));
+            }
+            // Namespace init exits only after the remaining namespace tasks stop.
+            if exit.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                return Ok(());
+            }
+            return Err(format!(
+                "Bubblewrap: namespace init exit handle returned unexpected events: {:#x}",
+                exit.revents
+            ));
+        }
+    }
+}
+
 unsafe fn close_child_descriptors(keep: i32) -> Result<(), i32> {
     let mut supported = true;
     for (first, last) in [(0, keep as u32), (keep as u32 + 1, u32::MAX)] {
@@ -1344,6 +1414,50 @@ mod tests {
             .unwrap();
         assert_one_test_passed(output);
         true
+    }
+
+    #[test]
+    fn pidfd_policy_does_not_prevent_unprivileged_spawn() {
+        use crate::v1::{spawn, ContainerRequest, WaitResult};
+
+        const FIXTURE: &str = "MXC_BWRAP_PIDFD_POLICY_FIXTURE";
+        if geteuid().is_root() {
+            return;
+        }
+        if let Err(error) = crate::bwrap_common::bwrap_version::probe_bwrap() {
+            assert!(
+                !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
+                "strict mode: {error}",
+            );
+            println!("SKIPPED: {error}");
+            return;
+        }
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .arg("pidfd_policy_does_not_prevent_unprivileged_spawn")
+                .env(FIXTURE, "1")
+                .output()
+                .unwrap();
+            assert_one_test_passed(output);
+            return;
+        }
+
+        // SAFETY: this changes only the fixture process and is required to install its filter.
+        let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        deny_syscall(libc::SYS_pidfd_open);
+        let request = ContainerRequest {
+            timeout_ms: Some(10_000),
+            ..ContainerRequest::new("exit 42")
+        };
+        let mut process =
+            spawn(request, Default::default()).expect("legacy spawn under pidfd denial");
+        assert_eq!(process.wait().expect("wait"), WaitResult::Exited(42));
+        assert!(!process.process_tree_exit_confirmed());
+        assert!(process
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("pidfd_open")));
     }
 
     fn deny_syscall(syscall: libc::c_long) {

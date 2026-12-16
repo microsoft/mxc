@@ -147,6 +147,11 @@ pub fn duplicate_and_take_native_stdio<I, O, E>(
 ///   before touching the other can hang on output-heavy children. Taking only
 ///   one stream (leaving the other for `wait()` to drain) is always safe.
 pub trait SandboxProcess: Send {
+    /// Evidence of process-tree exit recorded during terminal wait.
+    fn process_tree_exit_confirmed(&self) -> bool {
+        false
+    }
+
     /// Warnings associated with this sandbox, such as a policy that
     /// intentionally relaxes containment, an unavailable telemetry route, or a
     /// cleanup step that failed after the process exited.

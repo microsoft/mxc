@@ -840,6 +840,83 @@ fn streaming_bubblewrap_kill_reaps_the_child() {
 }
 
 #[test]
+fn streaming_bubblewrap_wait_retires_namespace_after_kill_or_launcher_crash() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{close, getpid, mkfifo, Pid, Uid};
+    use std::fs::OpenOptions;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    if Uid::effective().is_root() || !bwrap_available() {
+        return;
+    }
+
+    // SAFETY: pidfd_open takes no pointers and targets this test process.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, getpid().as_raw(), 0_u32) };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        assert!(
+            matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+            ),
+            "pidfd_open: {error}"
+        );
+        assert!(
+            !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
+            "strict mode: pidfd_open is required to verify namespace retirement: {error}"
+        );
+        println!("SKIPPED: pidfd_open is unavailable: {error}");
+        return;
+    }
+    close(i32::try_from(fd).expect("pidfd")).expect("close test process pidfd");
+
+    for crash_launcher in [false, true] {
+        let directory = tempfile::tempdir_in("/tmp").expect("test directory");
+        let fifo = directory.path().join("descendant.fifo");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("descendant FIFO");
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .expect("open descendant FIFO");
+        let command = format!(
+            "(exec 3>'{}'; printf R; exec sleep 30) & wait",
+            fifo.display()
+        );
+        let mut process =
+            spawn(bwrap_request(&command, 30_000), Default::default()).expect("spawn");
+        let mut ready = [0];
+        process
+            .take_stdout()
+            .expect("stdout")
+            .read_exact(&mut ready)
+            .expect("descendant readiness");
+        assert_eq!(&ready, b"R");
+        assert_eq!(
+            reader.read(&mut ready).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        if crash_launcher {
+            let launcher = Pid::from_raw(i32::try_from(process.id()).expect("launcher PID"));
+            kill(launcher, Signal::SIGKILL).expect("terminate this test's launcher");
+        } else {
+            process.kill().expect("kill");
+        }
+        let outcome = process.wait().expect("wait");
+        assert!(matches!(outcome, WaitResult::Exited(code) if code != 0));
+        assert!(process.process_tree_exit_confirmed());
+        let remaining = reader.read(&mut ready);
+        assert!(
+            matches!(remaining, Ok(0)),
+            "wait returned before namespace retirement (launcher crash: {crash_launcher}): {remaining:?}"
+        );
+    }
+}
+
+#[test]
 fn streaming_bubblewrap_timeout_reports_timed_out() {
     if !bwrap_available() {
         return;
