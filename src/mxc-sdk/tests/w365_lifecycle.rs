@@ -20,6 +20,9 @@ const A: &str = "22222222-2222-2222-2222-222222222222";
 const B: &str = "33333333-3333-3333-3333-333333333333";
 static ENV: Mutex<()> = Mutex::new(());
 
+#[cfg(windows)]
+#[path = "support/console_input.rs"]
+mod console_input;
 #[path = "w365_lifecycle/execution.rs"]
 mod execution;
 
