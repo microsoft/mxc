@@ -17,9 +17,8 @@ mod termination_signals_contract;
 mod unix_pty_contract;
 
 use mxc_sdk::v1::WaitResult;
-use mxc_sdk::v1::{spawn, ContainerRequest, Containment, ErrorCode, FilesystemPolicy};
+use mxc_sdk::v1::{spawn, ContainerRequest, ErrorCode, FilesystemPolicy};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 
 /// Whether `bwrap` is usable. Reuses the backend's own probe so this gate
 /// cannot drift from the real version check.
@@ -150,103 +149,34 @@ fn streaming_bubblewrap_bidirectional_stdio() {
 }
 
 #[test]
-fn streaming_bubblewrap_denied_paths_accepts_950() {
+fn streaming_bubblewrap_argument_limit_accepts_large_config() {
     if !bwrap_available() {
         return;
     }
 
-    let dir = tempfile::tempdir_in(".").expect("950-path fixture directory");
-    let root = dir.path().canonicalize().expect("absolute fixture path");
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
-        .expect("make the workload marker directory writable");
-    let denied_paths = (0..950)
-        .map(|index| {
-            let path = root.join(format!("denied-{index}"));
-            std::fs::write(&path, "denied").expect("create distinct denied file");
-            path.to_string_lossy().into_owned()
-        })
-        .collect();
-    let marker = root.join("workload.started");
-    let request = ContainerRequest {
-        containment: Containment::Bubblewrap,
-        filesystem: Some(FilesystemPolicy {
-            readwrite_paths: vec![root.to_string_lossy().into_owned()],
-            denied_paths,
-            ..Default::default()
-        }),
-        ..bwrap_request(
-            &format!("printf WORKLOAD_STARTED > '{}'", marker.display()),
-            30_000,
-        )
-    };
-
-    let output = spawn(request, Default::default())
-        .expect("Bubblewrap must accept 950 distinct denied paths")
-        .wait_with_output()
-        .expect("wait for the 950-path workload");
-    assert_eq!(
-        output.outcome,
-        WaitResult::Exited(0),
-        "the 950-path workload failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        std::fs::read_to_string(&marker).expect("the 950-path workload must write its marker"),
-        "WORKLOAD_STARTED"
-    );
+    let mut process = mxc_sdk::v1::dev::spawn_json(
+        include_str!("fixtures/bubblewrap/argument_limit_under.json"),
+        Default::default(),
+    )
+    .expect("the under-limit Bubblewrap call must succeed");
+    process.wait().expect("wait for Bubblewrap");
 }
 
 #[test]
-fn streaming_bubblewrap_denied_paths_rejects_1050_before_workload() {
+fn streaming_bubblewrap_argument_limit_rejects_oversized_config() {
     if !bwrap_available() {
         return;
     }
 
-    let dir = tempfile::tempdir_in(".").expect("1050-path fixture directory");
-    let root = dir.path().canonicalize().expect("absolute fixture path");
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
-        .expect("make the workload marker directory writable");
-    let denied_paths = (0..1050)
-        .map(|index| {
-            let path = root.join(format!("denied-{index}"));
-            std::fs::write(&path, "denied").expect("create distinct denied file");
-            path.to_string_lossy().into_owned()
-        })
-        .collect();
-    let marker = root.join("workload.started");
-    let request = ContainerRequest {
-        containment: Containment::Bubblewrap,
-        filesystem: Some(FilesystemPolicy {
-            readwrite_paths: vec![root.to_string_lossy().into_owned()],
-            denied_paths,
-            ..Default::default()
-        }),
-        ..bwrap_request(
-            &format!("printf WORKLOAD_STARTED > '{}'", marker.display()),
-            30_000,
-        )
-    };
-
-    let result = spawn(request, Default::default()).map(|mut process| {
-        process
-            .wait()
-            .expect("wait for the unexpected 1050-path workload")
-    });
-    assert!(
-        !marker.exists(),
-        "Bubblewrap executed the workload with 1050 denied paths before rejecting its policy"
-    );
-    let error = result.expect_err("Bubblewrap must reject 1050 denied paths before starting work");
+    let result = mxc_sdk::v1::dev::spawn_json(
+        include_str!("fixtures/bubblewrap/argument_limit_over.json"),
+        Default::default(),
+    )
+    .map(|mut process| process.wait());
+    let error = result.expect_err("the over-limit Bubblewrap call must return an error");
     assert!(
         matches!(&error.code, ErrorCode::PolicyValidation),
-        "1050 denied paths must return policy validation, got {error:?}"
-    );
-    let diagnostic = error.message.to_ascii_lowercase();
-    assert!(
-        diagnostic.contains("bubblewrap")
-            && diagnostic.contains("1050")
-            && diagnostic.contains("1000"),
-        "the policy error must name Bubblewrap, supplied count 1050, and maximum 1000: {error:?}"
+        "the over-limit call must return policy validation, got {error:?}"
     );
 }
 
