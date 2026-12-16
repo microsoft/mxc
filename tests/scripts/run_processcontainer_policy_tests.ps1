@@ -700,7 +700,10 @@ $pipeDaclBefore = Get-NamedPipeDeviceDacl
 Invoke-PolicyCase -Name 'native-kernel-objects' -Request $kernelRequest -Observe $observeKernelObjects `
     -ExpectedOutputPattern '(?s)CREATEPIPE=OK.*CREATESEMAPHORE=OK.*CREATEEVENT=OK.*CHILDPIPE=OK'
 $pipeDaclAfter = Get-NamedPipeDeviceDacl
-if ($pipeDaclBefore -cne $pipeDaclAfter) {
+# Writing a DACL can set the auto-inherit bit without changing access.
+$pipeBeforeComparable = $pipeDaclBefore -creplace '(?<=D:P?(?:AR)?)AI', ''
+$pipeAfterComparable = $pipeDaclAfter -creplace '(?<=D:P?(?:AR)?)AI', ''
+if ($pipeBeforeComparable -cne $pipeAfterComparable) {
     $script:Passed--
     throw "native-kernel-objects left the named-pipe device DACL changed.`nBefore: $pipeDaclBefore`nAfter: $pipeDaclAfter"
 }

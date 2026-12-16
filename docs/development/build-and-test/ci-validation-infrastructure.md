@@ -938,9 +938,10 @@ inside the container. The kernel-object case also checks that the host cannot
 open the semaphore name the container created, that an inheritable pipe
 reaches a child process, and that the named-pipe device DACL matches its
 pre-launch value after teardown. The probe publishes that semaphore name by
-renaming a finished file. A process the guest starts does not receive the
-isolation prefix, so the child's own semaphore call is not required. An
-ordinary `\\.\pipe\` open is printed by the probe and is not required. Win32k-disabled cases launch that native probe directly, without
+renaming a finished file. The probe also prints whether a process the
+guest starts can open that semaphore and create its own short name. Those
+two lines are not required. An ordinary `\\.\pipe\` open is printed by the
+probe and is not required. Win32k-disabled cases launch that native probe directly, without
 a shell; `WIN32K --win32k-query=true` reads the process mitigation policy instead
 of running the potentially blocking GUI-message probe.
 

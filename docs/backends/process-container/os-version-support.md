@@ -21,8 +21,9 @@ Each ProcessContainer launch passes a private BaseNamedObjects isolation
 prefix on `CreateProcessW`. Unqualified names passed to calls such as
 `CreateSemaphoreA` are created in that per-launch directory. The prefix is
 one path component and is not applied to the session directory's existing
-objects. A process the guest starts does not receive the prefix, so that
-process's own `CreateSemaphoreA` still uses the session directory.
+objects. While the creating process holds the semaphore, a host open of
+that short name fails with not found. A process the guest starts can open
+that name and create its own short name.
 
 When the child token has an AppContainer package SID, MXC adds one allow
 entry on the named-pipe device for that SID. `CreatePipe` requests those

@@ -27,9 +27,11 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     AclSizeInformation, AddAccessAllowedAceEx, AddAce, CopySid, EqualSid, GetAce,
-    GetAclInformation, GetLengthSid, GetTokenInformation, InitializeAcl, IsValidSid,
-    TokenAppContainerSid, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-    NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
+    GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
+    InitializeAcl, IsValidSid, TokenAppContainerSid, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::Storage::FileSystem::{
     LockFileEx, UnlockFileEx, FILE_CREATE_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
@@ -772,7 +774,7 @@ fn add_marker(sid: &PackageSid) -> Result<(), WIN32_ERROR> {
         return Ok(());
     }
     let new_acl = unsafe { rewrite_acl(security.dacl, sid.as_psid(), AclEdit::AddMarker) }?;
-    set_device_dacl(new_acl.as_ptr())
+    set_device_dacl(security.descriptor, new_acl.as_ptr())
 }
 
 fn revoke_recorded_sid(name: &str) -> Result<(), WIN32_ERROR> {
@@ -785,16 +787,27 @@ fn revoke_recorded_sid(name: &str) -> Result<(), WIN32_ERROR> {
         return Ok(());
     }
     let new_acl = unsafe { rewrite_acl(security.dacl, sid.0, AclEdit::RemoveOneMarker) }?;
-    set_device_dacl(new_acl.as_ptr())
+    set_device_dacl(security.descriptor, new_acl.as_ptr())
 }
 
-fn set_device_dacl(dacl: *const ACL) -> Result<(), WIN32_ERROR> {
+fn set_device_dacl(descriptor: PSECURITY_DESCRIPTOR, dacl: *const ACL) -> Result<(), WIN32_ERROR> {
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    // Keep SE_DACL_PROTECTED. Writing the DACL without it clears that bit and
+    // the restored descriptor no longer matches the device's original form.
+    unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }
+        .map_err(win32_from_error)?;
+    let information = if control & SE_DACL_PROTECTED.0 != 0 {
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
     let name = wide_pipe_device();
     let result = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(name.as_ptr()),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            information,
             None,
             None,
             Some(dacl),
