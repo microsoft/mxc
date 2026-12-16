@@ -19,10 +19,13 @@ use crate::mxc_common::models::{
 };
 use crate::mxc_common::mxc_error::MxcError;
 use crate::mxc_common::state_aware_request::MxcRequest;
+use crate::process_container_common::base_container_runner::BaseContainerRunner;
 
+mod minimization;
 mod paths;
 mod refinement;
-use paths::{file_status, local_literal, policy_path_key, FileStatus};
+pub use minimization::MinimizationStatus;
+use paths::{file_status, local_literal, policy_path_key};
 pub use refinement::{next_refinement, Refinement, Trial};
 
 /// This prototype accepts only complete captures, with the native decoder's unique-record limit.
@@ -34,6 +37,8 @@ pub struct ConfigProposal {
     pub baseline_source: &'static str,
     pub candidate: Value,
     pub observations: Vec<Observation>,
+    #[serde(skip)]
+    baseline: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +59,7 @@ pub struct Observation {
 pub enum Decision {
     ProposedReadOnly,
     ProposedReadWrite,
+    ProposedEnumerate,
     AlreadyCovered,
     NeedsReview,
 }
@@ -153,10 +159,18 @@ impl GenerationBaseline {
 
     /// Use current filesystem metadata: a live workload may have changed paths since capture began.
     pub fn propose(self, capture: &DenialsDocument) -> Result<ConfigProposal, MxcError> {
+        self.propose_with_prior_listings(capture, &BTreeSet::new())
+    }
+
+    fn propose_with_prior_listings(
+        self,
+        capture: &DenialsDocument,
+        generated_listings: &BTreeSet<String>,
+    ) -> Result<ConfigProposal, MxcError> {
         validate_capture(capture)?;
         let GenerationBaseline {
             source,
-            mut candidate,
+            candidate: baseline,
             request,
         } = self;
         let mut probe = FilesystemProbe::default();
@@ -168,11 +182,9 @@ impl GenerationBaseline {
             })?;
         let mut groups = BTreeMap::new();
         for row in &capture.denials {
-            // A trailing separator identifies a directory lookup, not its namesake file.
-            let literal = (row.resource_type == ResourceType::File
-                && !row.resource.ends_with('\\'))
-            .then(|| local_literal(&row.resource))
-            .flatten();
+            let literal = (row.resource_type == ResourceType::File)
+                .then(|| local_literal(&row.resource))
+                .flatten();
             let spelling = literal.as_deref().unwrap_or(&row.resource);
             let key = if literal.is_some() {
                 spelling.to_ascii_lowercase()
@@ -191,7 +203,9 @@ impl GenerationBaseline {
                     spellings: BTreeSet::new(),
                 });
             if literal.is_some() {
-                group.spellings.insert(spelling.to_owned());
+                // Group directory spellings with and without a trailing separator,
+                // but retain the original lookup for the metadata check.
+                group.spellings.insert(row.resource.clone());
             }
             if spelling < group.resource.as_str() {
                 group.resource = spelling.to_owned();
@@ -199,34 +213,25 @@ impl GenerationBaseline {
             group.access_types.insert(row.access_type);
             group.pids.insert(row.pid);
         }
+        let mut candidate = baseline.clone();
         let mut observations = Vec::with_capacity(groups.len());
         for ((kind, key), mut group) in groups {
             if kind == ResourceType::File {
                 (group.decision, group.reason) =
-                    coverage.decide(&key, &group, &system, &mut probe)?;
+                    coverage.decide(&key, &group, &system, generated_listings, &mut probe)?;
             } else if kind == ResourceType::Other
                 && key.to_ascii_uppercase().starts_with(r"\REGISTRY\")
             {
                 group.reason = "registry reads have no per-key grant";
             }
-            let field = match group.decision {
-                Decision::ProposedReadOnly => Some("readonlyPaths"),
-                Decision::ProposedReadWrite => Some("readwritePaths"),
-                _ => None,
-            };
-            if let Some(field) = field {
-                let list = &mut candidate["filesystem"][field];
-                if list.is_null() {
-                    *list = json!([]);
-                }
-                list.as_array_mut()
-                    .ok_or_else(|| MxcError::malformed_request("expected filesystem path list"))?
-                    .push(Value::String(group.resource.clone()));
+            if let Some(grant) = Trial::proposed(&group) {
+                grant.append_to(&mut candidate)?;
             }
             observations.push(group);
         }
         Ok(ConfigProposal {
             baseline_source: source,
+            baseline,
             candidate,
             observations,
         })
@@ -252,6 +257,7 @@ struct Coverage {
     write: BTreeSet<String>,
     deny: BTreeSet<String>,
     enumerate: BTreeSet<String>,
+    can_enumerate: bool,
 }
 
 fn ancestors(key: &str) -> impl Iterator<Item = &str> {
@@ -260,7 +266,11 @@ fn ancestors(key: &str) -> impl Iterator<Item = &str> {
 
 impl Coverage {
     fn new(policy: &ContainerPolicy, probe: &mut FilesystemProbe) -> Result<Self, MxcError> {
-        let mut coverage = Self::default();
+        let mut coverage = Self {
+            can_enumerate: !policy.least_privilege_mode
+                && BaseContainerRunner::supports_enumerate_paths(),
+            ..Self::default()
+        };
         for (paths, set) in [
             (&policy.readonly_paths, &mut coverage.read),
             (&policy.readwrite_paths, &mut coverage.write),
@@ -287,6 +297,7 @@ impl Coverage {
         key: &str,
         group: &Observation,
         windows: &str,
+        generated_listings: &BTreeSet<String>,
         probe: &mut FilesystemProbe,
     ) -> Result<(Decision, &'static str), MxcError> {
         use Decision::*;
@@ -307,12 +318,54 @@ impl Coverage {
         {
             return Ok((NeedsReview, "overlaps an explicit baseline deny"));
         }
-        if !write && !group.access_types.contains(&AccessType::Read) {
+        let read = group.access_types.contains(&AccessType::Read);
+        if !write && !read {
             return Ok((NeedsReview, "no observed read or write right"));
+        }
+        // Case folding alone must not combine rights on distinct files in a case-sensitive directory.
+        let mut identity = None;
+        for spelling in &group.spellings {
+            let Some(status) = probe
+                .run(spelling, file_status)
+                .map_err(MxcError::policy_validation)?
+            else {
+                return Ok((
+                    NeedsReview,
+                    "missing, aliased, or unverified path; no parent grant inferred",
+                ));
+            };
+            if identity.replace(status).is_some_and(|id| id != status) {
+                return Ok((
+                    NeedsReview,
+                    "equivalent-looking paths refer to different objects",
+                ));
+            }
         }
         // A volume-root content grant is not evidence of recursive coverage.
         let parents = || ancestors(key).filter(|p| p.len() > 3);
-        if ancestors(key).any(|p| self.enumerate.contains(p)) {
+        if identity.is_some_and(|s| s.is_directory) {
+            if !read {
+                return Ok((NeedsReview, "directory writes do not imply listing access"));
+            }
+            if parents().any(|p| {
+                self.enumerate.contains(p) || self.read.contains(p) || self.write.contains(p)
+            }) {
+                return Ok((AlreadyCovered, "directory listing covered by the baseline"));
+            }
+            if !self.can_enumerate {
+                return Ok((
+                    NeedsReview,
+                    "enumeration unavailable for this host or baseline",
+                ));
+            }
+            return Ok((
+                ProposedEnumerate,
+                "observed directory read; propose listing without file contents",
+            ));
+        }
+        // Preserve supplied listing-only restrictions. A listing we generated
+        // must not prevent a separately evidenced repair for a child file.
+        if ancestors(key).any(|p| self.enumerate.contains(p) && !generated_listings.contains(p)) {
             return Ok((
                 NeedsReview,
                 "enumeration and file-content access are distinct",
@@ -320,28 +373,6 @@ impl Coverage {
         }
         if write && ancestors(key).any(|p| self.read.contains(p)) {
             return Ok((NeedsReview, "would override a baseline read-only grant"));
-        }
-        // Case folding alone must not combine rights on distinct files in a case-sensitive directory.
-        let mut identity = None;
-        for spelling in &group.spellings {
-            let FileStatus::Ordinary { volume, index } = probe
-                .run(spelling, file_status)
-                .map_err(MxcError::policy_validation)?
-            else {
-                return Ok((
-                    NeedsReview,
-                    "missing, directory, aliased, or unverified file; no parent grant inferred",
-                ));
-            };
-            if identity
-                .replace((volume, index))
-                .is_some_and(|id| id != (volume, index))
-            {
-                return Ok((
-                    NeedsReview,
-                    "equivalent-looking paths refer to different files",
-                ));
-            }
         }
         if parents().any(|p| self.write.contains(p) || (!write && self.read.contains(p))) {
             Ok((
@@ -358,6 +389,46 @@ impl Coverage {
                 ProposedReadOnly,
                 "read may include metadata queries; review proposed exact-file content access",
             ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mxc_common::filesystem_canonical::{canonicalize_path, PathCanonical};
+    use crate::process_container_common::test_env::PolicyCapabilityGuard;
+
+    #[test]
+    fn directory_reads_require_enumeration_support_and_never_fall_back_to_content_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let PathCanonical::Canonical(dir) = canonicalize_path(temp.path().to_str().unwrap()) else {
+            panic!("cannot resolve test directory");
+        };
+        let capture = serde_json::from_value(json!({
+            "denials":[
+                {"resource":dir,"resourceType":"file","accessType":"read","pid":1,"filetime":"1"},
+                {"resource":format!("{dir}\\"),"resourceType":"file","accessType":"read","pid":2,"filetime":"2"}
+            ],
+            "summary":{"totalDenials":2,"deniedResourcesTruncated":false,"exitCode":0}
+        })).unwrap();
+        for (supported, least_privilege) in [(true, false), (false, false), (true, true)] {
+            let _host = PolicyCapabilityGuard::set(true, supported, true);
+            let mut expected = json!({
+                "version":"1.0.0", "containment":"processcontainer",
+                "process":{"commandLine":"unused.exe"},
+                "processContainer":{"leastPrivilege":least_privilege}
+            });
+            let proposal = generate_config(Some(&expected.to_string()), &[], &capture).unwrap();
+            assert_eq!(proposal.observations.len(), 1);
+            let decision = if supported && !least_privilege {
+                expected["processContainer"]["filesystem"]["enumeratePaths"] = json!([dir]);
+                Decision::ProposedEnumerate
+            } else {
+                Decision::NeedsReview
+            };
+            assert_eq!(proposal.observations[0].decision, decision);
+            assert_eq!(proposal.candidate, expected);
         }
     }
 }

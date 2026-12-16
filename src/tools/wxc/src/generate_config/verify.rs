@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -125,6 +125,7 @@ fn save_stream(mut stream: impl Read, mut file: File) -> io::Result<()> {
 
 fn enforced_attempt(
     candidate: &Value,
+    test_command: Option<&str>,
     check: Option<&HostCheck>,
     trial: Option<Trial>,
 ) -> Result<(Attempt, u32, DenialsDocument)> {
@@ -142,6 +143,9 @@ fn enforced_attempt(
     let stderr_log =
         File::create_new(dir.join("stderr.log")).map_err(io_error("create stderr log"))?;
     let mut request = candidate.clone();
+    if let Some(command) = test_command {
+        request["process"]["commandLine"] = json!(command);
+    }
     // Use the normal parser to inject deny-and-record; never copy the permissive request.
     let capture = &mut request["processContainer"]["captureDenials"];
     if capture["outputPath"].is_null() {
@@ -222,36 +226,63 @@ fn enforced_attempt(
 }
 
 fn approve_registry(trial: &Trial) -> Result<bool> {
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        return Ok(false);
-    }
-    eprint!("[generate-config] Failed lookup {:?}: registryRead permits registry reads beyond this key. Include it in the remaining enforced attempts and keep it only if verification passes? [y/N] ", trial.resource);
-    io::stderr()
-        .flush()
-        .map_err(io_error("show registry approval prompt"))?;
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(io_error("read registry approval"))?;
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    Ok(super::confirm_at_terminal(&format!(
+        "[generate-config] Failed lookup {:?}: registryRead permits registry reads beyond this key. Include it in the remaining enforced attempts and keep it only if verification passes? [y/N]",
+        trial.resource
+    ))?.unwrap_or(false))
 }
 
 pub(super) fn verify(
     proposal: &mut ConfigProposal,
+    test_command: Option<&str>,
     check: Option<&HostCheck>,
     max_retries: u32,
+    max_minimize_runs: u32,
 ) -> (Value, Result<i32>) {
     let mut attempts = Vec::new();
-    let (mut verification, code) = match run_trials(proposal, check, max_retries, &mut attempts) {
-        Ok((result, code)) => (result, Ok(code)),
-        Err(error) => (
-            json!({"status":"error","error":{"code":error.code.as_str(),"message":error.message}}),
-            Err(error),
-        ),
-    };
+    let (mut verification, mut code) =
+        match run_trials(proposal, test_command, check, max_retries, &mut attempts) {
+            Ok((result, code)) => (result, Ok(code)),
+            Err(error) => (json!({}), Err(error)),
+        };
+    if let Ok(0) = code {
+        let mut removals = Vec::new();
+        let mut removed = 0;
+        let result = proposal.minimize(
+            attempts.iter().filter_map(|a| a.trial.as_ref()),
+            max_minimize_runs,
+            |candidate, omitted| {
+                eprintln!(
+                    "[generate-config] Checking whether the test passes without {} generated permission(s).",
+                    omitted.len()
+                );
+                let (attempt, _, _) = enforced_attempt(candidate, test_command, check, None)?;
+                let accepted = attempt.code() == 0;
+                if accepted {
+                    removed += omitted.len();
+                }
+                let mut removal = json!(attempt);
+                removal["omitted"] = json!(omitted);
+                removal["accepted"] = json!(accepted);
+                removals.push(removal);
+                Ok(accepted)
+            },
+        );
+        verification["minimization"] = json!({
+            "maxRuns": max_minimize_runs,
+            "removedGrants": removed,
+            "attempts": removals,
+        });
+        verification["minimization"]["status"] = match &result {
+            Ok(status) => json!(status),
+            Err(_) => json!("error"),
+        };
+        code = result.map(|_| 0);
+    }
+    if let Err(error) = &code {
+        verification["status"] = json!("error");
+        verification["error"] = json!({"code":error.code.as_str(), "message":error.message});
+    }
     verification["maxRetries"] = json!(max_retries);
     verification["attempts"] = json!(attempts);
     verification["criterion"] = json!(if check.is_some() {
@@ -264,6 +295,7 @@ pub(super) fn verify(
 
 fn run_trials(
     proposal: &mut ConfigProposal,
+    test_command: Option<&str>,
     check: Option<&HostCheck>,
     mut retries_left: u32,
     attempts: &mut Vec<Attempt>,
@@ -271,7 +303,7 @@ fn run_trials(
     let mut candidate = proposal.candidate.clone();
     let mut trial = None;
     loop {
-        let (attempt, pid, evidence) = enforced_attempt(&candidate, check, trial)?;
+        let (attempt, pid, evidence) = enforced_attempt(&candidate, test_command, check, trial)?;
         let code = attempt.code();
         let from_check = attempt.check_exit_code.is_some();
         let diagnostic = (code != 0 && retries_left > 0).then(|| attempt.failure_diagnostic());

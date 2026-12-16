@@ -29,6 +29,7 @@ fn row(resource: &str, kind: &str, access: &str, pid: u32) -> Value {
 
 fn run(path: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_wxc-exec"))
+        .env("LOCALAPPDATA", path.parent().unwrap())
         .arg("--generate-config")
         .arg(path)
         .arg("--proposal-only")
@@ -37,13 +38,27 @@ fn run(path: &Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-fn success(out: std::process::Output) -> Value {
+fn read_proposal(out: std::process::Output) -> (Value, Value) {
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout).unwrap()
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["status"], "notRun");
+    assert_eq!(summary.get("policyPath"), Some(&Value::Null));
+    assert!(summary["message"].is_string());
+    assert_eq!(summary.as_object().unwrap().len(), 4);
+    let path = Path::new(summary["reportPath"].as_str().unwrap());
+    assert!(path.is_absolute() && path.ends_with("report.json"));
+    assert!(!path.with_file_name("policy.json").exists());
+    let report: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(report.get("candidate").is_none());
+    assert_eq!(report["verification"]["reason"], "proposalOnly");
+    let proposed = path.with_file_name("proposal.json");
+    assert_eq!(report["candidatePath"], json!(proposed));
+    let candidate = serde_json::from_slice(&fs::read(proposed).unwrap()).unwrap();
+    (report, candidate)
 }
 
 #[test]
@@ -72,15 +87,19 @@ fn generate_config_preserves_baseline_and_condenses_order_independently() {
     let doc = tmp.path().join("denials.json");
     let args = ["--config", base.to_str().unwrap()];
     capture(&doc, &rows, false);
-    let proposal = success(run(&doc, &args));
+    let (report, candidate) = read_proposal(run(&doc, &args));
     rows.reverse();
     capture(&doc, &rows, false);
-    assert_eq!(success(run(&doc, &args)), proposal);
+    let (second, second_candidate) = read_proposal(run(&doc, &args));
+    assert_ne!(second["candidatePath"], report["candidatePath"]);
+    assert_eq!(report["denialsPath"], json!(doc));
+    assert_eq!(second["observations"], report["observations"]);
+    assert_eq!(second_candidate, candidate);
     let mut expected = policy.clone();
     expected["filesystem"]["readonlyPaths"] = json!([input.with_file_name("Prices.txt")]);
-    assert_eq!(proposal["candidate"], expected);
+    assert_eq!(candidate, expected);
     assert_eq!(fs::read_to_string(base).unwrap(), policy.to_string());
-    let decisions = proposal["observations"].as_array().unwrap();
+    let decisions = report["observations"].as_array().unwrap();
     assert_eq!(decisions.len(), 3);
     assert!(decisions
         .iter()
@@ -99,12 +118,12 @@ fn generate_config_never_falls_back_from_invalid_input_or_runs_a_command() {
     let doc = tmp.path().join("denials.json");
     capture(&doc, &[], false);
     let args = ["--", "does-not-exist.exe", "two words"];
-    let p = success(run(&doc, &args));
-    assert_eq!(p["candidate"]["ui"]["disable"], false);
-    assert_eq!(p["candidate"]["network"]["egress"]["default"], "deny");
-    assert!(p["candidate"].get("filesystem").is_none());
+    let (_, mut baseline) = read_proposal(run(&doc, &args));
+    assert_eq!(baseline["ui"]["disable"], false);
+    assert_eq!(baseline["network"]["egress"]["default"], "deny");
+    assert!(baseline.get("filesystem").is_none());
     assert_eq!(
-        p["candidate"]["process"]["commandLine"],
+        baseline["process"]["commandLine"],
         r#"does-not-exist.exe "two words""#
     );
     assert!(!run(&doc, &[]).status.success());
@@ -115,7 +134,6 @@ fn generate_config_never_falls_back_from_invalid_input_or_runs_a_command() {
         .status
         .success());
     let base = tmp.path().join("baseline.json");
-    let mut baseline = p["candidate"].clone();
     fs::write(&base, baseline.to_string()).unwrap();
     for args in [
         vec!["--config", base.to_str().unwrap(), "--", "other.exe"],
@@ -137,7 +155,19 @@ fn generate_config_never_falls_back_from_invalid_input_or_runs_a_command() {
 }
 
 #[test]
-fn live_generation_requires_explicit_audit_and_valid_inputs_before_capture() {
+fn generation_does_not_advertise_unsaved_results() {
+    let tmp = fixture();
+    let doc = tmp.path().join("denials.json");
+    capture(&doc, &[], false);
+    fs::write(tmp.path().join("Microsoft"), b"not a directory").unwrap();
+    let out = run(&doc, &["--", "unused.exe"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot create"));
+}
+
+#[test]
+fn live_generation_requires_a_test_and_terminal_confirmation_before_capture() {
     let tmp = fixture();
     let base = tmp.path().join("baseline.json");
     let denied = tmp.path().join("denials.json");
@@ -152,7 +182,23 @@ fn live_generation_requires_explicit_audit_and_valid_inputs_before_capture() {
     for (args, reason) in [
         (
             vec!["--generate-config", "--", "does-not-exist.exe"],
-            "either a saved denials JSON path or --audit",
+            "requires confirmation in an interactive terminal",
+        ),
+        (
+            vec!["--generate-config", "--", r".\Test.ps1"],
+            "use -- powershell.exe",
+        ),
+        (
+            vec!["--generate-config"],
+            "requires a runnable test command after --",
+        ),
+        (
+            vec!["--generate-config", "--config", base.to_str().unwrap()],
+            "requires a runnable test command after --",
+        ),
+        (
+            vec!["--generate-config", "--audit", "--", "does-not-exist.exe"],
+            "cannot be used with",
         ),
         (
             vec![
@@ -162,17 +208,17 @@ fn live_generation_requires_explicit_audit_and_valid_inputs_before_capture() {
                 "--",
                 "does-not-exist.exe",
             ],
-            "but not both",
+            "cannot be used with",
         ),
-        (vec!["--generate-config", "--audit"], "provide a baseline"),
         (
             vec![
                 "--generate-config",
-                "--audit",
                 "--config",
                 base.to_str().unwrap(),
+                "--",
+                "does-not-exist.exe",
             ],
-            "--audit cannot be combined",
+            "live generation manages captureDenials",
         ),
         (
             vec!["--audit", "--", "does-not-exist.exe"],
@@ -181,39 +227,45 @@ fn live_generation_requires_explicit_audit_and_valid_inputs_before_capture() {
         (
             vec![
                 "--generate-config",
-                "--audit",
                 "--check",
                 "missing-check.ps1",
                 "--",
                 "does-not-exist.exe",
             ],
-            "cannot resolve --check",
+            "--check require saved denials",
         ),
         (
             vec![
                 "--generate-config",
-                "--audit",
                 "--proposal-only",
-                "--check",
-                "check.ps1",
+                "--",
+                "does-not-exist.exe",
             ],
-            "cannot be used with",
+            "--proposal-only and --check require saved denials",
         ),
         (vec!["--check", "check.ps1"], "--generate-config"),
         (vec!["--proposal-only"], "--generate-config"),
         (vec!["--max-retries", "0"], "--generate-config"),
+        (vec!["--max-minimize-runs", "1"], "--generate-config"),
         (
             vec![
                 "--generate-config",
-                "--audit",
                 "--proposal-only",
-                "--max-retries",
-                "2",
+                "--max-minimize-runs",
+                "0",
             ],
             "cannot be used with",
         ),
         (
-            vec!["--generate-config", "--audit", "--max-retries=-1"],
+            vec!["--generate-config", "--max-minimize-runs=-1"],
+            "invalid value",
+        ),
+        (
+            vec!["--generate-config", "--proposal-only", "--max-retries", "2"],
+            "cannot be used with",
+        ),
+        (
+            vec!["--generate-config", "--max-retries=-1"],
             "invalid value",
         ),
     ] {
@@ -265,8 +317,47 @@ fn generate_config_keeps_restrictions_and_does_not_infer_parent_write() {
         1,
     ));
     capture(&doc, &rows, false);
-    let p = success(run(&doc, &["--config", base.to_str().unwrap()]));
+    let (_, candidate) = read_proposal(run(&doc, &["--config", base.to_str().unwrap()]));
     let mut expected = policy;
     expected["filesystem"]["readwritePaths"] = json!([writable]);
-    assert_eq!(p["candidate"], expected);
+    assert_eq!(candidate, expected);
+}
+
+#[test]
+fn directory_proposals_respect_existing_grants_denies_and_lookup_kind() {
+    let tmp = fixture();
+    let listed = tmp.path().join("listed");
+    let readable = tmp.path().join("readable");
+    let denied = tmp.path().join("denied");
+    let write_only = tmp.path().join("write-only");
+    for path in [&listed, &readable, &denied, &write_only] {
+        fs::create_dir(path).unwrap();
+    }
+    let file = tmp.path().join("regular-file");
+    fs::write(&file, b"data").unwrap();
+    let listed_child = listed.join("listed-only.txt");
+    fs::write(&listed_child, b"data").unwrap();
+    let base = tmp.path().join("baseline.json");
+    let policy = json!({
+        "version":"1.0.0","process":{"commandLine":"unused.exe"},
+        "filesystem":{"readonlyPaths":[readable],"deniedPaths":[denied]},
+        "processContainer":{"filesystem":{"enumeratePaths":[listed]}}
+    });
+    fs::write(&base, policy.to_string()).unwrap();
+    let doc = tmp.path().join("denials.json");
+    let mut rows = [&listed, &readable, &denied, tmp.path(), &file]
+        .map(|p| row(&format!("{}\\", p.display()), "file", "read", 1))
+        .to_vec();
+    rows.push(row(write_only.to_str().unwrap(), "file", "write", 1));
+    rows.push(row(listed_child.to_str().unwrap(), "file", "read", 1));
+    capture(&doc, &rows, false);
+    let (report, candidate) = read_proposal(run(&doc, &["--config", base.to_str().unwrap()]));
+    assert_eq!(candidate, policy);
+    for path in [listed, readable] {
+        assert!(report["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["resource"] == json!(path) && o["decision"] == "alreadyCovered"));
+    }
 }

@@ -7,6 +7,7 @@ mod compatibility;
 mod config;
 mod config_inputs;
 
+pub(super) use compatibility::default_log_dir;
 use std::path::{Path, PathBuf};
 
 use mxc_sdk::learning_mode_core::DenialsDocument;
@@ -25,7 +26,7 @@ pub fn prepare_request(
     request: &mut ExecutionRequest,
     config_path: Option<PathBuf>,
 ) -> Result<(AuditContext, bool), String> {
-    let context = prepare_request_in(request, config_path, compatibility::default_log_dir())?;
+    let context = prepare_request_in(request, config_path, default_log_dir())?;
     let injected = super::apply_permissive_learning_mode(&mut request.policy.capabilities);
     Ok((context, injected))
 }

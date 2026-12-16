@@ -218,27 +218,28 @@ struct Cli {
     #[arg(long)]
     audit_verbose: bool,
 
-    /// Generate and test an enforced policy from saved denials or one permissive --audit run.
-    /// Supply --config BASELINE or workload argv after --.
+    /// Generate a policy from the test command after --. Confirm one run with sandbox
+    /// restrictions relaxed, then rerun under enforcement. A saved DENIALS_JSON skips capture.
+    /// Prints a JSON summary with the report path and, on success, the verified policy path.
     #[cfg(target_os = "windows")]
     #[arg(long, value_name = "DENIALS_JSON", num_args = 0..=1, conflicts_with_all = [
         "config_path", "config_base64", "debug", "experimental", "dry_run", "log_file",
         "operation", "setup_hyperlight", "setup_wslc", "probe", "telemetry_consent",
-        "force_reclaim", "audit_verbose"
+        "force_reclaim", "audit", "audit_verbose"
     ])]
     generate_config: Option<Option<String>>,
 
-    /// Generate a proposal without enforcement reruns. With --audit, capture still runs once.
+    /// Save an unverified proposal from saved denials without executing the workload.
     #[cfg(target_os = "windows")]
     #[arg(long, requires = "generate_config", conflicts_with = "check")]
     proposal_only: bool,
 
-    /// Run this trusted PowerShell script on the host after each successful enforced workload.
+    /// With saved denials, run this trusted host PowerShell check after a successful workload.
     #[cfg(target_os = "windows")]
     #[arg(long, value_name = "SCRIPT.ps1", requires = "generate_config")]
     check: Option<String>,
 
-    /// Maximum enforced retries after the initial test. Set to 0 to test once without refining.
+    /// Maximum retries to repair a failing policy. Independent of --max-minimize-runs.
     #[cfg(target_os = "windows")]
     #[arg(
         long,
@@ -248,6 +249,17 @@ struct Cli {
         conflicts_with = "proposal_only"
     )]
     max_retries: u32,
+
+    /// Maximum extra enforced runs to remove generated permissions after success. Set to 0 to skip.
+    #[cfg(target_os = "windows")]
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 6,
+        requires = "generate_config",
+        conflicts_with = "proposal_only"
+    )]
+    max_minimize_runs: u32,
 
     /// Command to run inside the container, overriding `process.commandLine`
     /// from the policy. The command must follow a `--` separator so normal
@@ -991,15 +1003,7 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     if let Some(path) = &cli.generate_config {
-        match generate_config::run(
-            path.as_deref(),
-            cli.audit,
-            cli.config.as_deref(),
-            &cli.command,
-            cli.proposal_only,
-            cli.check.as_deref(),
-            cli.max_retries,
-        ) {
+        match generate_config::run(path.as_deref(), &cli) {
             Ok(code) => process::exit(code),
             Err(error) => emit_mxc_error_exit(&error),
         }

@@ -812,8 +812,11 @@ if ($facts.nativeCaptureAvailable) {
     }
     $generated = & $WxcExec --generate-config $documents[0].FullName --proposal-only -- unused-fixture-command.exe
     if ($LASTEXITCODE -ne 0) { throw 'Could not generate a proposal from the native capture.' }
-    $proposal = $generated -join "`n" | ConvertFrom-Json
-    if (-not @($proposal.candidate.filesystem.readonlyPaths | Where-Object { $_ -like '*\unlisted\seed.txt' }).Count) {
+    $summary = $generated -join "`n" | ConvertFrom-Json
+    $report = Get-Content -LiteralPath $summary.reportPath -Raw | ConvertFrom-Json
+    $proposal = Get-Content -LiteralPath $report.candidatePath -Raw | ConvertFrom-Json
+    if ($summary.status -cne 'notRun' -or $null -ne $summary.policyPath -or
+        -not @($proposal.filesystem.readonlyPaths | Where-Object { $_ -like '*\unlisted\seed.txt' }).Count) {
         throw 'Expected a read-only proposal for the exact denied fixture file.'
     }
     $pointer = @($captureResult.Stderr -split "`r?`n" | Where-Object { $_ -match '^\{"type":"captureDenials"' } |

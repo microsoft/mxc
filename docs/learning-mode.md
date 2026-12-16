@@ -131,28 +131,76 @@ stays enforced:
 
 ### Generate and test a Windows ProcessContainer policy
 
-`wxc-exec --generate-config` builds a candidate from denial evidence, then runs
-the workload **under enforcement**. Use trusted, repeatable workloads and
-disposable inputs/outputs. Generation never resets your fixtures or overwrites
-the baseline. Choose `--proposal-only` if executing the workload again would have
-side effects you don't want.
+Pass a runnable test command after `--`. MXC asks before running it once with
+restrictions relaxed. Answer `y` or `yes` to continue; Enter, any other answer,
+or noninteractive stdin or stderr stops before the test starts. Stdout can
+still be redirected to save the JSON summary. After a successful capture and
+zero test exit, MXC generates a candidate and reruns the same command **under
+enforcement**. It can rerun the test to repair a failing policy and then to
+remove unnecessary permissions. A nonzero capture exit stops before enforcement.
 
-| Evidence | Default | With `--proposal-only` |
-| --- | --- | --- |
-| Saved `denials.json` | No permissive run; test the candidate under enforcement. | No workload execution. |
-| `--audit` | One **permissive** run, then test under enforcement if capture succeeds and the workload exits 0. | One permissive run only. |
+Use a trusted, repeatable test that exercises the real app and exits nonzero
+when the expected result is wrong. Give each run fresh inputs and outputs;
+MXC does not reset them. The test and the programs it launches run inside the
+container, including setup and cleanup. For PowerShell, pass the interpreter
+explicitly. An absolute script path avoids depending on the sandbox's working
+directory:
 
-During permissive capture, denied accesses may be allowed. The denials and trace
-are kept in the audit directory reported on stderr. A nonzero live capture exit
-is preserved; it isn't a reason to grant access. Standalone `--audit` still
-requires a config and produces its usual compatibility artifacts.
+```powershell
+$test = (Resolve-Path .\Test-OrderSummary.ps1).Path
+wxc-exec --generate-config -- powershell.exe -NoProfile -NonInteractive -File $test
+wxc-exec --generate-config --config baseline.json -- powershell.exe -NoProfile -NonInteractive -File $test
+```
+
+The test command overrides a supplied baseline's command **only for the test
+runs**; the saved policy retains the baseline's command. Without a
+baseline, the test command is the policy's command. The denials and trace
+are kept in the audit directory reported on stderr. Standalone `--audit` is
+unchanged and cannot be combined with `--generate-config`.
+
+**Using the result.** Stdout contains one JSON summary. On success, `policyPath`
+points to the complete MXC configuration, ready for `--config`. `reportPath`
+points to the details for troubleshooting. Both paths are absolute.
+
+```json
+{
+  "status": "passed",
+  "policyPath": "C:\\...\\policy.json",
+  "reportPath": "C:\\...\\report.json"
+}
+```
+
+```powershell
+$result = wxc-exec --generate-config --config baseline.json -- powershell.exe -NoProfile -NonInteractive -File $test |
+    ConvertFrom-Json
+if ($LASTEXITCODE -eq 0 -and $result.status -eq 'passed') {
+    wxc-exec --config $result.policyPath
+}
+```
+
+Only `passed` publishes `policy.json`. If the test fails or verification
+cannot finish, the summary has `status: "failed"`, a short `message`, and
+`policyPath: null`. `--proposal-only` returns `status: "notRun"` and also
+leaves `policyPath` null. In both cases, follow `candidatePath` in the saved
+report to inspect `proposal.json`. Invalid inputs, declined consent, or a
+failure to save the files produce an error on stderr instead of a summary.
+
+MXC saves each run under `%LOCALAPPDATA%\Microsoft\MXC\PLM\logs` (under the
+temporary directory if `LOCALAPPDATA` is unset). Live runs keep the files
+beside `denials.json`. Replaying saved denials uses a new directory and does
+not overwrite the previous results. Review the policy and report before
+sharing them: they can contain commands, environment settings, and local paths.
+
+If you already have saved `denials.json`, passing it explicitly skips the
+permissive run and its prompt. Use `--proposal-only` with saved denials to
+skip enforcement as well:
 
 ```text
 wxc-exec --generate-config denials.json --config baseline.json
 wxc-exec --generate-config denials.json --config baseline.json --max-retries 5
+wxc-exec --generate-config denials.json --config baseline.json --max-retries 0 --max-minimize-runs 0
 wxc-exec --generate-config denials.json --proposal-only -- OrderSummary.exe
-wxc-exec --generate-config --audit --config baseline.json --check .\Check-Report.ps1
-wxc-exec --generate-config --audit -- OrderSummary.exe
+wxc-exec --generate-config denials.json --config baseline.json --check .\Check-Report.ps1
 ```
 
 The prototype accepts Windows ProcessContainer create-and-run requests in the
@@ -164,7 +212,7 @@ with defaults. A permissive capture request is not an enforced baseline.
 Only the temporary audit request is permissive. Enforcement attempts use native
 deny-and-record; the generator's capture settings are not added to the candidate.
 
-**Optional functional check.** Without `--check`, success means only that the
+**Optional functional check for saved denials.** Without `--check`, success means only that the
 enforced workload exited 0. With `--check`, MXC additionally runs the named
 `.ps1` file after each successful enforced workload; the script must also exit 0.
 It runs in **Windows PowerShell on the host as the invoking user**, using the
@@ -188,17 +236,20 @@ only tests whether `report.txt` exists can pass on a report left by the audit.
 Likewise, to test registry access, have the **workload** perform the lookup and
 check its result; a successful host lookup says nothing about sandbox access.
 
-**Retry budget.** By default MXC tests the initial candidate and allows **3
-enforced retries** (4 enforced runs total). Set `--max-retries N` to a
-nonnegative integer to change that ceiling. `--max-retries 0` still tests the
-candidate once; `--proposal-only` skips enforcement entirely and cannot be
-combined with an explicit retry limit. The permissive `--audit` capture never
-consumes a retry.
+**Run limits.** After the first enforced test, MXC allows up to **3 repair
+retries** (`--max-retries N`) and **6 removal runs** (`--max-minimize-runs N`)
+by default. Each additional run repeats the workload and any applicable host
+check. The limits are independent: set either to `0` to skip that phase, or
+both to `0` for just one enforced test. The permissive capture counts against
+neither limit. `--proposal-only` skips enforcement and cannot be combined with
+either explicit limit.
 
 **When verification fails.** Each retry tests one change on top of the candidate
 that just ran. MXC considers a previously withheld resource only if the failed
 attempt records matching access by the workload process, and the failure names
-that resource. For example, the workload can report an access-denied error with
+that resource. For a test runner, retries match the directly launched process;
+a denial seen only in a child does not trigger an automatic retry. For
+example, the workload can report an access-denied error with
 the full path on stderr. A workload or failed check can also report a line such
 as `Required read: HKCU:\Environment` or `Required write: C:\work\out.txt`.
 A check should report that only when it has identified a missing *workload*
@@ -212,22 +263,55 @@ exposes a different withheld resource, MXC can test that next change even if
 the exit code is the same. It stops on success, a failure that still names a
 previously tried access, no single supported next change, denied approval, or
 an exhausted budget. All trial grants are provisional: if verification never
-passes, the report returns the original candidate without **any** of them.
+passes, `proposal.json` contains the original candidate without **any** of them.
 
-**Output and exit status.** Stdout is one JSON report: `candidate`,
-`baselineSource`, the initial `observations`, and `verification`. Only `passed`
-means the candidate met the stated `criterion`; `notRun`, `failed`, and `error`
-are distinct. `verification.maxRetries` gives the budget when verification ran.
-`verification.attempts` records completed attempts, workload and
+**After verification passes.** MXC tries removing only permissions it generated,
+including successful repairs. It groups files by directory branch and access
+type, largest group first, with ties broken by path. For example, a test that
+reads one required input and inspects 150 optional module files can lose all
+150 module grants in one run. Grouping never creates a directory grant. MXC
+tests an approved `registryRead` capability separately and leaves all baseline
+grants intact.
+
+Each removal must pass the same enforced test and optional check. A nonzero
+exit rejects that removal, not the whole policy. MXC tries the other groups
+before splitting rejected groups into smaller sets or individual files. It
+keeps the last passing candidate when it reaches the limit. This does not
+guarantee the smallest policy or cover behavior the test never exercises.
+
+**Detailed report and exit status.** `report.json` records `baselineSource`,
+`denialsPath`, `candidatePath`, the initial `observations`, and `verification`.
+`candidatePath` points to the saved configuration, not a copy embedded in the
+report. `verification.status` distinguishes `passed`, `failed`, `notRun`, and
+`error`. A nonzero live capture exit means generation failed but verification
+was `notRun`. `verification.maxRetries` gives the budget when verification ran.
+`verification.attempts` records the initial test and repair attempts, workload and
 check exit codes (`null` if no check ran), any trial, the denials path, and the
 directory containing `stdout.log`, `stderr.log`, and, when run, `check.log`.
 Each attempt has its own output directory under the user's temp directory.
 Workload output above 8 MiB per stream is a verification error, not a pass on
 partial output. A completed failure returns the workload or check's nonzero
-exit code. Review retained artifacts locally; they can contain sensitive data.
+exit code. `--proposal-only` exits zero on successful generation, not verification.
+
+After a pass, `verification.minimization` reports `maxRuns`, `removedGrants`,
+and separate `attempts` with the grants `omitted` in that run and whether the
+removal was `accepted`. Its `status` is `disabled`, `complete`, `limitReached`,
+or `error`. An error during removal stops generation and retains the last
+passing candidate as `proposal.json`. `observations` describes the initial
+proposal, not the final permissions in `policy.json`.
 
 Generation proposes exact reads or writes for verified existing local files.
-It inspects metadata on the generating host, not file contents. Use the same
+For a read on a verified local directory, MXC can propose
+`processContainer.filesystem.enumeratePaths` for that directory. This lets a
+test runner discover names without reading the files. Reading a discovered
+file still needs its own permission. MXC can repair a missing file read under
+a listing it generated, but leaves files under a supplied listing-only path
+for review. A metadata lookup can also look like a directory read, so
+minimization tests listing grants separately from file grants. If the host or
+baseline does not support enumeration, MXC leaves the directory for review
+rather than granting access to its contents.
+
+MXC inspects metadata on the generating host, not file contents. Use the same
 fixture paths and host as the capture; this is not a portable reconstruction of
 filesystem state. Missing files, directory creation, ambiguous paths, registry
 observations and writes under the Windows directory are not turned into grants.

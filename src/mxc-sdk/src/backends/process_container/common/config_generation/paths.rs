@@ -10,7 +10,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES,
 };
 
 use crate::mxc_common::filesystem_canonical::{
@@ -78,37 +79,39 @@ pub(super) fn policy_path_key(path: &str) -> Option<String> {
     }
 }
 
-pub(super) enum FileStatus {
-    Ordinary { volume: u32, index: u64 },
-    NotOrdinary,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileStatus {
+    volume: u32,
+    index: u64,
+    pub(super) is_directory: bool,
 }
 
-pub(super) fn file_status(path: &str) -> FileStatus {
+pub(super) fn file_status(spelling: &str) -> Option<FileStatus> {
+    let path = spelling.trim_end_matches('\\');
     if !ordinary_components(path, false)
         || !matches!(canonicalize_path(path), PathCanonical::Canonical(p) if p.eq_ignore_ascii_case(path))
     {
-        return FileStatus::NotOrdinary;
+        return None;
     }
-    let Ok(file) = fs::OpenOptions::new()
+    // Open directories as well as files, without requesting data or following a final link.
+    let file = fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES.0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
-    else {
-        return FileStatus::NotOrdinary;
-    };
+        .ok()?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // Metadata only: do not read contents, and withhold hard-linked files with another identity path.
-    if unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.is_ok()
-        && info.nNumberOfLinks == 1
-        && file
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    let metadata = file.metadata().ok()?;
+    // A directory lookup must never grant content access to a file of the same name.
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || (!metadata.is_dir()
+            && (!metadata.is_file() || info.nNumberOfLinks != 1 || spelling.ends_with('\\')))
     {
-        FileStatus::Ordinary {
-            volume: info.dwVolumeSerialNumber,
-            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        }
-    } else {
-        FileStatus::NotOrdinary
+        return None;
     }
+    Some(FileStatus {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        is_directory: metadata.is_dir(),
+    })
 }

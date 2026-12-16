@@ -9,27 +9,43 @@ use crate::mxc_common::mxc_error::MxcError;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{generate_config, Decision, Observation};
+use super::{prepare_baseline, Decision, Observation};
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum Grant {
+pub(super) enum Grant {
     ReadOnlyFile,
     ReadWriteFile,
+    EnumerateDirectory,
     RegistryRead,
 }
 
-/// One reversible change supported by fresh enforced denials and a named failed access.
+/// One generated permission, from either the initial proposal or an enforced retry.
 #[derive(Debug, Clone, Serialize)]
 pub struct Trial {
-    grant: Grant,
+    pub(super) grant: Grant,
     pub resource: String,
 }
 
 impl Trial {
+    pub(super) fn proposed(observation: &Observation) -> Option<Self> {
+        let grant = match observation.decision {
+            Decision::ProposedReadOnly => Grant::ReadOnlyFile,
+            Decision::ProposedReadWrite => Grant::ReadWriteFile,
+            Decision::ProposedEnumerate => Grant::EnumerateDirectory,
+            _ => return None,
+        };
+        Some(Self {
+            grant,
+            resource: observation.resource.clone(),
+        })
+    }
+
     fn access(&self) -> AccessType {
         match self.grant {
-            Grant::ReadOnlyFile | Grant::RegistryRead => AccessType::Read,
+            Grant::ReadOnlyFile | Grant::EnumerateDirectory | Grant::RegistryRead => {
+                AccessType::Read
+            }
             Grant::ReadWriteFile => AccessType::Write,
         }
     }
@@ -40,19 +56,31 @@ impl Trial {
 
     pub fn apply(&self, current: &Value) -> Result<Value, MxcError> {
         let mut candidate = current.clone();
-        let (section, field, value) = match self.grant {
-            Grant::ReadOnlyFile => ("filesystem", "readonlyPaths", self.resource.as_str()),
-            Grant::ReadWriteFile => ("filesystem", "readwritePaths", self.resource.as_str()),
-            Grant::RegistryRead => ("processContainer", "capabilities", "registryRead"),
+        self.append_to(&mut candidate)?;
+        Ok(candidate)
+    }
+
+    pub(super) fn append_to(&self, candidate: &mut Value) -> Result<(), MxcError> {
+        let path = self.resource.as_str();
+        let (list, value) = match self.grant {
+            Grant::ReadOnlyFile => (&mut candidate["filesystem"]["readonlyPaths"], path),
+            Grant::ReadWriteFile => (&mut candidate["filesystem"]["readwritePaths"], path),
+            Grant::EnumerateDirectory => (
+                &mut candidate["processContainer"]["filesystem"]["enumeratePaths"],
+                path,
+            ),
+            Grant::RegistryRead => (
+                &mut candidate["processContainer"]["capabilities"],
+                "registryRead",
+            ),
         };
-        let list = &mut candidate[section][field];
         if list.is_null() {
             *list = json!([]);
         }
         list.as_array_mut()
             .ok_or_else(|| MxcError::malformed_request("expected policy grant list"))?
             .push(json!(value));
-        Ok(candidate)
+        Ok(())
     }
 }
 
@@ -130,7 +158,7 @@ pub fn next_refinement<'a>(
     pid: u32,
     diagnostic: &str,
     host_check: bool,
-    mut tried: impl Iterator<Item = &'a Trial>,
+    tried: impl Iterator<Item = &'a Trial>,
 ) -> Result<Refinement, MxcError> {
     let diagnostic = diagnostic.to_ascii_lowercase();
     let lines: Vec<_> = diagnostic
@@ -142,17 +170,23 @@ pub fn next_refinement<'a>(
         return Ok(Refinement::NoMatch);
     }
     let user = current_user_sid();
-    if tried.any(|trial| {
-        names_failed_access(
+    let mut generated_listings: BTreeSet<_> = original
+        .iter()
+        .filter(|o| o.decision == Decision::ProposedEnumerate)
+        .map(|o| o.resource.to_ascii_lowercase())
+        .collect();
+    for trial in tried {
+        if names_failed_access(
             &lines,
             &resource_names(&trial.resource, user.as_deref()),
             trial.access(),
             host_check,
-        )
-    }) {
-        // The failure still identifies an access we already granted. Another grant
-        // is not evidence that the first change helped.
-        return Ok(Refinement::RepeatedFailure);
+        ) {
+            return Ok(Refinement::RepeatedFailure);
+        }
+        if trial.grant == Grant::EnumerateDirectory {
+            generated_listings.insert(trial.resource.to_ascii_lowercase());
+        }
     }
     let evidence_key = |kind: ResourceType, name: &str| {
         if kind == ResourceType::Other {
@@ -174,7 +208,8 @@ pub fn next_refinement<'a>(
         .collect();
     // Reuse normal coverage/alias/deny checks rather than guessing that a previously
     // withheld file has become safe to grant. Only try one identified resource.
-    let current = generate_config(Some(&candidate.to_string()), &[], enforced)?;
+    let current = prepare_baseline(Some(&candidate.to_string()), &[])?
+        .propose_with_prior_listings(enforced, &generated_listings)?;
     let has_registry = candidate["processContainer"]["capabilities"]
         .as_array()
         .is_some_and(|caps| {
@@ -205,6 +240,9 @@ pub fn next_refinement<'a>(
             (Decision::ProposedReadWrite, ResourceType::File, AccessType::Write) => {
                 Grant::ReadWriteFile
             }
+            (Decision::ProposedEnumerate, ResourceType::File, AccessType::Read) => {
+                Grant::EnumerateDirectory
+            }
             (Decision::NeedsReview, ResourceType::Other, AccessType::Read)
                 if !has_registry
                     && row.resource.to_ascii_lowercase().starts_with(r"\registry\") =>
@@ -229,6 +267,7 @@ pub fn next_refinement<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process_container_common::config_generation::generate_config;
 
     #[test]
     fn registry_trial_requires_repeated_read_and_attributed_failure() {
