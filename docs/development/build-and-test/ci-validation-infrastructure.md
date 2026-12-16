@@ -165,6 +165,28 @@ the workload never starts and the supervisor is reaped. The Linux build's
 `streaming_bubblewrap` suite checks the setup diagnostic and absence of workload
 file writes through SDK `run`, `spawn`, and `spawn_with_pty`.
 
+The Linux build runs the full `streaming_bubblewrap` suite in strict mode on
+x64 and ARM64. Its lifecycle regressions check that terminal `wait()` returns
+only after namespace descendants exit, both after SDK cancellation and after
+the launcher crashes. A descendant keeps a FIFO open, and the test requires
+EOF immediately after `wait()`, without a grace period.
+The suite also checks warning-only fallback when host policy denies both
+`close_range` and `pidfd_open` with `EPERM` or `EACCES`, or kills the pidfd
+helper with `SIGSYS`. The fallback must preserve workload exit code 42 and
+leave process-tree confirmation false. Under fatal policy, the test's own
+support probe must skip outside strict mode or fail clearly in strict mode,
+without killing the test runner.
+A separate timeout case denies confirmation polling after the workload times
+out; terminal wait must return a persistent cleanup error, not a timeout, and
+must not claim confirmation.
+
+The SDK library tests also verify that pidfd-helper preparation disables core
+dumps without changing the caller's dumpability. Scheduled Bubblewrap
+validation does not yet stage or run the `streaming_bubblewrap` binary, so
+these three unprivileged SDK lifecycle regressions currently run only in the
+Linux build. The scheduled CLI teardown checks allow a grace period and do
+not replace the SDK's immediate post-`wait()` FIFO assertion.
+
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 
 The standalone bundle builder publishes the .NET tests for `net10.0`.
@@ -541,7 +563,10 @@ The staged `mxc-filesystem-probe-tests` payload also runs the ignored
 case as root. It exercises public SDK pipes, PTY input/output and resizing,
 and verifies that the SDK host's identity, groups, and user namespace stay
 unchanged. It then repeats as a root caller whose primary GID is 1000 and
-whose standard input is closed. Both the build and scheduled validation
+whose standard input is closed. A further subprocess observes a real workload
+timeout, then denies `wait4` so the watchdog cannot confirm cleanup. Public
+SDK wait must retain the legacy `TimedOut` result with process-tree
+confirmation false. Both the build and scheduled validation
 require these cases; missing prerequisites do not count as passing coverage.
 The same payload runs `root_backend_hostname_pin_uses_mapped_identity` against
 private mount fixtures. It checks hostname pins from private supervisor storage
