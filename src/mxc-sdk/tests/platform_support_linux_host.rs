@@ -14,26 +14,81 @@ fn platform_support_reports_installed_linux_backends() {
         return;
     }
 
-    let Ok(scenario) = std::env::var("MXC_PLATFORM_SUPPORT_TEST_SCENARIO") else {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../sdk/linux-platform-support-host.sh"
+    );
+    let result = std::panic::catch_unwind(|| {
+        // Register cache-restored package files with APT before removing them.
         let status = Command::new("bash")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../tests/support/linux-platform-support-host.sh"
-            ))
-            .arg(std::env::current_exe().expect("locate the platform-support test executable"))
-            .args([
-                "--exact",
-                "platform_support_reports_installed_linux_backends",
-                "--nocapture",
-            ])
+            .arg(script)
+            .args(["true", "true", "true"])
             .status()
-            .expect("run the Linux platform-support package fixture");
+            .expect("register cached Linux containment packages with APT");
         assert!(
             status.success(),
-            "Linux platform-support fixture failed: {status}"
+            "Failed to register cached Linux containment packages with APT: {status}"
         );
+
+        for (scenario, packages) in [
+            ("neither", ["false", "false", "false"]),
+            ("bubblewrap", ["false", "true", "true"]),
+            ("lxc", ["true", "false", "false"]),
+            ("both", ["true", "true", "true"]),
+            ("missing-proxy-tools", ["false", "true", "false"]),
+        ] {
+            let status = Command::new("bash")
+                .arg(script)
+                .args(packages)
+                .status()
+                .expect("run the Linux platform-support package setup");
+            assert!(
+                status.success(),
+                "Linux platform-support package setup failed for {scenario}: {status}"
+            );
+
+            let status = Command::new(
+                std::env::current_exe().expect("locate the platform-support test executable"),
+            )
+            .args([
+                "--exact",
+                "platform_support_matches_linux_host_scenario",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MXC_PLATFORM_SUPPORT_TEST_SCENARIO", scenario)
+            .status()
+            .expect("run the Linux platform-support assertions");
+            assert!(
+                status.success(),
+                "Linux platform-support assertions failed for {scenario}: {status}"
+            );
+        }
+    });
+
+    let status = Command::new("bash")
+        .arg(script)
+        .args(["true", "true", "true"])
+        .status()
+        .expect("restore the installed Linux containment packages and LXC service");
+    assert!(
+        status.success(),
+        "Failed to restore the installed Linux containment packages and LXC service: {status}"
+    );
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+#[ignore]
+fn platform_support_matches_linux_host_scenario() {
+    if !linux_host_tests::enabled() {
         return;
-    };
+    }
+
+    let scenario = std::env::var("MXC_PLATFORM_SUPPORT_TEST_SCENARIO")
+        .expect("Linux platform-support assertions require a scenario");
 
     let expected: &[&str] = match scenario.as_str() {
         "neither" | "missing-proxy-tools" => &[],

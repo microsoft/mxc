@@ -206,9 +206,9 @@ jobs:
         working-directory: src
         env:
           MXC_LXC_TESTS_REQUIRE_EXECUTION: "1"
-          MXC_PLATFORM_SUPPORT_HOST_TESTS: "1"
+          ENABLE_HOST_CHANGING_TESTS: "1"
         run: |
-          sudo --preserve-env=MXC_LXC_TESTS_REQUIRE_EXECUTION,MXC_PLATFORM_SUPPORT_HOST_TESTS,PATH,HOME \
+          sudo --preserve-env=MXC_LXC_TESTS_REQUIRE_EXECUTION,ENABLE_HOST_CHANGING_TESTS,PATH,HOME \
             "$(command -v cargo)" test -p mxc-sdk \
             --test streaming_lxc --test platform_support
 

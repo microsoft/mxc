@@ -467,7 +467,7 @@ jobs:
 
       - name: Test Rust SDKs
         env:
-          MXC_PLATFORM_SUPPORT_HOST_TESTS: "1"
+          ENABLE_HOST_CHANGING_TESTS: "1"
         run: |
           set -euo pipefail
           cargo clean

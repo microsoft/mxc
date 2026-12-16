@@ -100,12 +100,12 @@ jobs:
       - name: Test default backend availability
         shell: pwsh
         env:
-          MXC_PLATFORM_SUPPORT_HOST_TESTS: ${{ matrix.os_label == 'linux' && '1' || '0' }}
+          ENABLE_HOST_CHANGING_TESTS: ${{ matrix.os_label == 'linux' && '1' || '0' }}
         run: |
           foreach ($framework in @('net8.0', 'net10.0')) {
             $log = Join-Path $env:RUNNER_TEMP "dotnet-test-$framework.log"
             if ($IsLinux) {
-              sudo '--preserve-env=MXC_PLATFORM_SUPPORT_HOST_TESTS,PATH,HOME,DOTNET_ROOT' `
+              sudo '--preserve-env=ENABLE_HOST_CHANGING_TESTS,PATH,HOME,DOTNET_ROOT' `
                 (Get-Command dotnet).Source test --solution Microsoft.Mxc.Sdk.slnx --framework $framework --no-build 2>&1 | Tee-Object -FilePath $log
             } else {
               dotnet test --solution Microsoft.Mxc.Sdk.slnx --framework $framework --no-build 2>&1 | Tee-Object -FilePath $log
