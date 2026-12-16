@@ -404,8 +404,9 @@ The console suite runs an interactive shell at a classic console through
 container, and the `attached_console_ffi` example, which calls the C ABI. The
 tests type into the shell and read the screen. The create-and-run test checks
 that the shell behaves as a terminal; the other two check typed input and the
-exit code. All three also check the console's modes while the shell runs and
-after the program exits. Each test runs in a copy of itself started through
+exit code. All three also check that the program turns off the console's
+cooked input modes while the shell runs and restores the console's modes when
+it exits. Each test runs in a copy of itself started through
 `conhost.exe`, so the shell's output reaches the log only through failure
 messages. The bundle stages `wxc-exec` and the example, built with
 `isosession-test-support,isosession-new`, beside the tests.
