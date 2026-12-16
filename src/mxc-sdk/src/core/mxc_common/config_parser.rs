@@ -1678,6 +1678,13 @@ fn normalize_common_request_ir(
     };
 
     let wslc = if let Some(cc) = cfg.wslc {
+        crate::mxc_common::models::reject_unnamed_image_tar(
+            cc.image.as_deref(),
+            cc.image_tar_path.as_deref(),
+            "wslc.image",
+            "wslc.imageTarPath",
+        )
+        .map_err(WxcError::ConfigParse)?;
         let mut config = WslcConfig::default();
         if let Some(os) = cc.target_os {
             config.target_os = os;
@@ -1788,6 +1795,15 @@ fn normalize_state_aware(
     logger: &mut Logger,
 ) -> Result<ParsedStateAwareRequest, WxcError> {
     let (common, operation) = input.into_parts();
+    if let StateAwareOperation::Provision(StateAwareProvision::Wslc(Some(config))) = &operation {
+        crate::mxc_common::models::reject_unnamed_image_tar(
+            config.image.as_deref(),
+            config.image_tar_path.as_deref(),
+            "wslc.provision.image",
+            "wslc.provision.imageTarPath",
+        )
+        .map_err(WxcError::ConfigParse)?;
+    }
     let request = normalize_state_aware_common(
         common,
         NormalizationContext {
@@ -1866,6 +1882,56 @@ mod tests {
 
     fn test_logger() -> Logger {
         Logger::new(Mode::Buffer)
+    }
+
+    #[test]
+    fn wslc_image_tar_without_an_image_name_is_rejected() {
+        let json = r#"{
+            "version": "1.0.0",
+            "containment": "wslc",
+            "process": {"commandLine": "echo hi"},
+            "wslc": {"imageTarPath": "C:\\images\\custom.tar"}
+        }"#;
+        let message = load_mxc(json).unwrap_err().message();
+        assert!(
+            message.contains("wslc.imageTarPath") && message.contains("wslc.image"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn wslc_image_tar_keeps_the_image_name_it_was_given() {
+        let json = r#"{
+            "version": "1.0.0",
+            "containment": "wslc",
+            "process": {"commandLine": "echo hi"},
+            "wslc": {"image": "custom/app:1", "imageTarPath": "C:\\images\\custom.tar"}
+        }"#;
+        let MxcRequest::OneShot(request) = load_mxc(json).expect("named tar import") else {
+            panic!("expected a one-shot request");
+        };
+        let wslc = request.wslc.expect("wslc config");
+        assert_eq!(wslc.image, "custom/app:1");
+        assert_eq!(
+            wslc.image_tar_path.as_deref(),
+            Some(r"C:\images\custom.tar")
+        );
+    }
+
+    #[test]
+    fn state_aware_wslc_image_tar_without_an_image_name_is_rejected() {
+        let json = r#"{
+            "version": "0.9.0-alpha",
+            "phase": "provision",
+            "containment": "wslc",
+            "wslc": {"provision": {"imageTarPath": "C:\\images\\custom.tar"}}
+        }"#;
+        let message = load_mxc(json).unwrap_err().message();
+        assert!(
+            message.contains("wslc.provision.imageTarPath")
+                && message.contains("wslc.provision.image"),
+            "{message}"
+        );
     }
 
     fn container_flag(value: &str) -> CliTargetId<'_> {

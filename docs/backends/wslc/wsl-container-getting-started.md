@@ -389,7 +389,7 @@ WSLC-specific settings go under `wslc` in the JSON config:
 | `memoryMb` | number | Host default | Memory limit in MB |
 | `gpu` | boolean | `false` | Enable GPU passthrough |
 | `storagePath` | string | System default | Host path for container storage (VHD). Create-and-run execution only |
-| `imageTarPath` | string | — | Path to a local tar file to import as the image |
+| `imageTarPath` | string | — | Path to a local tar imported under `image`. Required together with `image` |
 | `portMappings` | array | `[]` | Host→container TCP forwards; each entry takes `windowsPort` and `containerPort` |
 
 ### `containerId` names the WSL session
@@ -516,8 +516,10 @@ those out of band or supply a tar.
 ```
 
 Both `docker export` (rootfs) and `docker save` (image archive) formats are
-supported — the format is auto-detected. Tar import happens on first use;
-no separate `--setup-wslc` step is required.
+supported. The format is auto-detected. Tar import happens on first use;
+no separate `--setup-wslc` step is required. `image` is required with
+`imageTarPath`. Omitting it used to select `alpine:latest` and skip the tar
+when that name was already cached.
 
 ### Network configuration
 

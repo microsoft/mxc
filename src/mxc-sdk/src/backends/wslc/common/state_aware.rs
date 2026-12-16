@@ -825,6 +825,15 @@ fn build_provision_config(
     request: &ExecutionRequest,
     config: Option<WslcProvisionConfig>,
 ) -> Result<ProvisionConfig, MxcError> {
+    let supplied_image = config.as_ref().and_then(|c| c.image.as_deref());
+    let supplied_tar = config.as_ref().and_then(|c| c.image_tar_path.as_deref());
+    crate::mxc_common::models::reject_unnamed_image_tar(
+        supplied_image,
+        supplied_tar,
+        "wslc.provision.image",
+        "wslc.provision.imageTarPath",
+    )
+    .map_err(MxcError::policy_validation)?;
     let image = config
         .as_ref()
         .and_then(|c| c.image.clone())
@@ -1787,12 +1796,12 @@ mod tests {
             ),
             (
                 WslcProvisionConfig {
-                    image: None,
+                    image: Some("custom/app:1".to_string()),
                     image_tar_path: Some("C:\\images\\custom.tar".to_string()),
                     session_id: None,
                     port_mappings: None,
                 },
-                "alpine:latest",
+                "custom/app:1",
                 Some("C:\\images\\custom.tar"),
             ),
             (
@@ -1810,6 +1819,27 @@ mod tests {
             assert_eq!(cfg.image, expected_image);
             assert_eq!(cfg.image_tar_path.as_deref(), expected_tar_path);
         }
+    }
+
+    #[test]
+    fn build_provision_config_rejects_a_tar_that_has_no_image_name() {
+        let phase = WslcProvisionConfig {
+            image: None,
+            image_tar_path: Some("C:\\images\\custom.tar".to_string()),
+            session_id: None,
+            port_mappings: None,
+        };
+        let err = build_provision_config(&ExecutionRequest::default(), Some(phase)).unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::mxc_common::mxc_error::MxcErrorCode::PolicyValidation
+        );
+        assert!(
+            err.message.contains("wslc.provision.imageTarPath")
+                && err.message.contains("wslc.provision.image"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

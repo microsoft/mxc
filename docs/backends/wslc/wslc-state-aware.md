@@ -69,7 +69,9 @@ Version-specific adapters construct `mxc_common::models::WslcProvisionConfig` di
 `wslc.provision`. Conversion to the backend's typed configuration preserves an absent
 config, a present empty config, and supplied
 `image`/`imageTarPath`/`portMappings` values without reparsing JSON. An omitted
-image remains `None` until the backend chooses its default. Each version's JSON
+image remains `None` until the backend chooses its default. A non-empty
+`imageTarPath` with no image name is rejected before that default is applied.
+Each version's JSON
 request type is converted once by its adapter; the backend uses the runtime
 `WslcProvisionConfig` model rather than deserializing JSON again.
 
