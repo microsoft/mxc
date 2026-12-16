@@ -112,19 +112,7 @@ impl Directory {
                 if private_from == 0 {
                     super::initialization_gate("MXC_W365_TEST_STATE_DIRECTORY_CREATE_GATE")?;
                 }
-                // Restore owner bits masked by umask without changing the process-wide mask.
-                // The relative, no-follow chmod cannot follow a substituted symbolic link.
-                if unsafe {
-                    libc::fchmodat(
-                        directory.handle.as_raw_fd(),
-                        component.as_ptr(),
-                        0o700,
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
-                } != 0
-                {
-                    return Err(io_error(std::io::Error::last_os_error()));
-                }
+                Self::repair_mode(&directory.handle, &component)?;
                 #[cfg(feature = "test-support")]
                 if private_from != 0 {
                     if let Some(gate) = std::env::var_os("MXC_W365_TEST_STATE_ROOT_CREATE_GATE") {
@@ -201,6 +189,52 @@ impl Directory {
         Ok(Some(directory))
     }
 
+    fn repair_mode(parent: &File, component: &CString) -> Result<(), MxcError> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // O_PATH works even when umask removed owner read/search bits. Follow only
+            // this pinned descriptor via procfs, not the replaceable directory name.
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    component.as_ptr(),
+                    Self::directory_flags() | libc::O_PATH,
+                )
+            };
+            if fd < 0 {
+                return Err(io_error(std::io::Error::last_os_error()));
+            }
+            let handle = unsafe { File::from_raw_fd(fd) };
+            if handle.metadata().map_err(io_error)?.uid() != unsafe { libc::geteuid() } {
+                return Err(error(
+                    "routing_state_permissions",
+                    "new directory changed owner",
+                ));
+            }
+            std::fs::set_permissions(
+                format!("/proc/self/fd/{}", handle.as_raw_fd()),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .map_err(io_error)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if unsafe {
+                libc::fchmodat(
+                    parent.as_raw_fd(),
+                    component.as_ptr(),
+                    0o700,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(io_error(std::io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+    }
+
     fn can_create_in(directory: &File) -> Result<bool, MxcError> {
         if unsafe {
             libc::faccessat(
@@ -236,7 +270,7 @@ impl Directory {
             } else {
                 false
             };
-            if value == "1" || value == phase || matches_parent {
+            if value == "1" || value.split(',').any(|value| value == phase) || matches_parent {
                 return Err(error(
                     "routing_state_io",
                     format!("fixture {phase} directory sync failure"),
@@ -396,10 +430,19 @@ impl Directory {
         if result != 0 {
             return Err(io_error(std::io::Error::last_os_error()));
         }
+        self.confirm_publication()
+    }
+
+    pub(crate) fn confirm_publication(&self) -> Result<(), MxcError> {
         Self::sync(&self.handle, "publication")
     }
 
     pub(crate) fn remove(&self, value: &str) -> Result<(), MxcError> {
+        let phase = if value.starts_with("connection.") && value.ends_with(".tmp") {
+            "temporary cleanup"
+        } else {
+            "removal"
+        };
         let value = name(value.as_ref())?;
         if unsafe { libc::unlinkat(self.handle.as_raw_fd(), value.as_ptr(), 0) } != 0 {
             let e = std::io::Error::last_os_error();
@@ -407,7 +450,7 @@ impl Directory {
                 return Err(io_error(e));
             }
         }
-        Self::sync(&self.handle, "removal")
+        Self::sync(&self.handle, phase)
     }
 }
 

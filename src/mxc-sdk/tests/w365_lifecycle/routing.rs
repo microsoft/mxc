@@ -650,6 +650,22 @@ fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
         ),
     ];
     #[cfg(windows)]
+    let restricted = {
+        let ancestor = temporary.path().join("traverse-only");
+        std::fs::create_dir_all(ancestor.join("home")).unwrap();
+        let output = std::process::Command::new("icacls")
+            .arg(&ancestor)
+            .args(["/deny", "*S-1-1-0:(RD)"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            std::fs::read_dir(&ancestor).is_err(),
+            "fixture must deny enumeration"
+        );
+        ancestor
+    };
+    #[cfg(windows)]
     let scenarios = vec![
         (home_link.clone(), None::<std::path::PathBuf>, home.clone()),
         (
@@ -662,6 +678,7 @@ fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
             None,
             temporary.path().join("new-local-app-data"),
         ),
+        (restricted.join("home"), None, restricted.join("home")),
     ];
     for (home, xdg, base) in scenarios {
         let run = |phase: &str| {
@@ -741,6 +758,15 @@ fn user_data_directories(helper: &std::path::Path, fixture: &Fixture) {
         std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&private_home_parent, std::fs::Permissions::from_mode(0o700))
             .unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("icacls")
+            .arg(&restricted)
+            .args(["/remove:d", "*S-1-1-0"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
     }
 }
 
@@ -953,6 +979,81 @@ fn selection_deadline_fixture() {
         }
     }
     // Each probe owns a store and listener; delayed replies cannot affect the next probe.
+    {
+        let env = Environment::new();
+        let fixture = Fixture::new();
+        fixture.configure(&env);
+        let (listeners, port) = loopback_listeners().unwrap();
+        env.set("MXC_W365_TEST_PORT", &port.to_string());
+        env.set("MXC_W365_TEST_SELECTION_BUDGET_MS", "3000");
+        env.set("MXC_W365_TEST_CONNECT_DELAY_MS", "2400");
+        let (release, held) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Some(socket) = accept_loopback(&listeners).unwrap() {
+                    let _ = held.recv();
+                    drop(socket);
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        });
+        let started = Instant::now();
+        let result = invoke(&provision(), true);
+        let elapsed = started.elapsed();
+        drop(release);
+        assert!(
+            server.join().unwrap(),
+            "TCP must connect to the stalled TLS peer"
+        );
+        assert_eq!(
+            result.unwrap_err().details.unwrap()["code"],
+            "graph_transport"
+        );
+        assert!(
+            elapsed < Duration::from_millis(4200),
+            "TLS must not restart the budget already consumed by TCP: {elapsed:?}"
+        );
+        assert_eq!(fixture.count(), 0);
+    }
+    {
+        let env = Environment::new();
+        let fixture = Fixture::new();
+        fixture.configure(&env);
+        std::env::remove_var("MXC_W365_TEST_TIMEOUT_MS");
+        env.set("MXC_W365_TEST_SELECTION_BUDGET_MS", "1500");
+        let mut automatic = provision();
+        automatic["w365Agents"]["provision"]
+            .as_object_mut()
+            .unwrap()
+            .remove("poolId");
+        fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
+        fixture.graph_reply(200, graph_pool(POOL, 1));
+        std::thread::scope(|scope| {
+            let held = fixture.hold_reply("");
+            let (completed, result) = mpsc::channel();
+            let client = scope.spawn(move || completed.send(invoke(&automatic, true)).unwrap());
+            held.ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            let outcome = result.recv_timeout(Duration::from_secs(3));
+            drop(held);
+            client.join().unwrap();
+            let details = outcome
+                .expect("checkout must honor the remaining selection budget without a body timer")
+                .unwrap_err()
+                .details
+                .unwrap();
+            assert_eq!(details["code"], "checkout_transport");
+            assert_eq!(details["possiblySucceeded"], true);
+        });
+        assert_eq!(
+            fixture.count(),
+            1,
+            "deadline expiry must not replay checkout"
+        );
+        assert_eq!(fixture.graph_requests.lock().unwrap().len(), 2);
+    }
     for candidate_loop in [false, true] {
         let env = Environment::new();
         let fixture = Fixture::new();
@@ -1460,6 +1561,36 @@ fn store_entries(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 fn directory_publication(env: &Environment, fixture: &Fixture) {
     use std::os::unix::fs::DirBuilderExt;
 
+    {
+        let fresh = tempfile::tempdir().unwrap();
+        env.set("MXC_W365_TEST_STATE_ROOT", fresh.path().to_str().unwrap());
+        env.set(
+            "MXC_W365_TEST_STATE_SYNC_FAIL",
+            "publication,temporary cleanup",
+        );
+        fixture.reply(
+            200,
+            &json!({"sessionId":A,"status":"Succeeded","computerUrl":computer_url(A)}).to_string(),
+        );
+        let before = fixture.count();
+        let error = invoke(&provision(), true).unwrap_err();
+        assert_eq!(
+            error.details.as_ref().unwrap()["code"],
+            "routing_state_write"
+        );
+        assert!(
+            error.message.contains("service-operator cleanup"),
+            "failed publication and cleanup syncs must not count as durable recovery: {error:?}"
+        );
+        assert!(error.details.as_ref().unwrap()["routingError"]
+            .as_str()
+            .unwrap()
+            .contains("publication"));
+        assert_eq!(fixture.count(), before + 1);
+        std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
+        fixture.reply(204, "");
+        invoke(&request("deprovision", A), true).unwrap();
+    }
     for (concurrent, missing_base) in [(false, false), (true, false), (false, true), (true, true)] {
         let fresh = tempfile::tempdir().unwrap();
         let base = if missing_base {

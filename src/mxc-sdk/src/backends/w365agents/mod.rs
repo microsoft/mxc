@@ -6,6 +6,7 @@
 mod data_plane;
 mod discovery;
 mod exec;
+mod http_transport;
 mod routing;
 mod service;
 

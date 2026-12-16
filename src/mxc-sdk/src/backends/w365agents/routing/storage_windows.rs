@@ -218,4 +218,10 @@ impl Directory {
             Err(e) => Err(failure(e)),
         }
     }
+
+    pub(crate) fn confirm_publication(&self) -> Result<(), MxcError> {
+        // MoveFileExW above publishes with WRITE_THROUGH; there is no deferred
+        // directory-sync failure for a matching Windows record to recover from.
+        Ok(())
+    }
 }

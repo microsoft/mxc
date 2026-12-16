@@ -268,7 +268,7 @@ pub(super) fn save(
             ));
         }
         if previous.computer_url.is_some() || record.computer_url.is_none() {
-            return Ok(());
+            return directory.confirm_publication();
         }
     }
     let bytes = record.serialize()?;

@@ -182,6 +182,9 @@ New Unix directories and files retain usable owner-only modes (`0700` and
 `0600`) even when the caller uses a restrictive umask. Trusted data-directory
 links and missing trailing base directories are supported; links inside the
 protected store are not.
+Linux permission repair uses held directory descriptors through `/proc/self/fd`,
+which must be available; it does not require newer glibc support for no-follow
+`fchmodat`. Trusted Windows ancestors need not grant directory-listing access.
 On macOS, new state objects have inherited ACL entries removed; existing
 private directories and files with extended ACL entries are rejected.
 
@@ -480,7 +483,8 @@ for successful and CP-only routing, and a paused cross-process opener racing
 with retirement. Unknown-ID checks verify the store does not grow, and
 retirement checks include session and empty-pool directory reclamation.
 Windows subprocess scenarios cover a junction in the trusted data-directory
-base, including a missing tail, and an entirely new base path.
+base, including a missing tail, an entirely new base path, and an ancestor
+that permits traversal but denies directory listing.
 Links inside the protected store remain rejected on both platforms.
 Each fixture uses an
 isolated private state root and synthetic credentials; it must never read a

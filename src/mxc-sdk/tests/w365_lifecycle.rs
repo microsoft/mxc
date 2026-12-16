@@ -413,6 +413,7 @@ impl Environment {
                 "MXC_W365_TEST_CA",
                 "MXC_W365_TEST_PORT",
                 "MXC_W365_TEST_TIMEOUT_MS",
+                "MXC_W365_TEST_CONNECT_DELAY_MS",
                 "MXC_W365_TEST_READY_BUDGET_MS",
                 "MXC_W365_TEST_DNS_DELAY_MS",
                 "MXC_W365_TEST_EXEC_ELAPSED_MS",
@@ -439,6 +440,7 @@ impl Environment {
         environment.seed(A);
         environment.seed(B);
         std::env::remove_var("MXC_W365_TEST_TIMEOUT_MS");
+        std::env::remove_var("MXC_W365_TEST_CONNECT_DELAY_MS");
         std::env::remove_var("MXC_W365_TEST_READY_BUDGET_MS");
         std::env::remove_var("MXC_W365_TEST_DNS_DELAY_MS");
         std::env::remove_var("MXC_W365_TEST_EXEC_ELAPSED_MS");
@@ -1694,6 +1696,41 @@ fn lifecycle_contract_and_recovery_fixture() {
     }
     let unchanged = std::fs::read(env.record(discovered)).unwrap();
     for changed in [
+        format!("https://localhost/replacement/computers/{discovered}"),
+        format!("{}&route=replacement", computer_url(discovered)),
+    ] {
+        let calls = fixture.count();
+        fixture.graph_reply(200, {
+            let mut pool = graph_pool(POOL, 1);
+            pool["poolUrl"] = json!("https://localhost/sessions");
+            pool
+        });
+        fixture.reply(
+            200,
+            &json!({"sessionId":discovered,"status":"Succeeded","computerUrl":changed}).to_string(),
+        );
+        let error = invoke(&provision(), true).unwrap_err();
+        assert_eq!(
+            error.details.as_ref().unwrap()["code"],
+            "routing_state_write"
+        );
+        assert!(error.details.as_ref().unwrap()["routingError"]
+            .as_str()
+            .unwrap()
+            .contains("different destinations"));
+        assert_eq!(std::fs::read(env.record(discovered)).unwrap(), unchanged);
+        assert_eq!(fixture.count(), calls + 1);
+        assert!(fixture
+            .request(calls)
+            .starts_with("POST /sessions?api-version=3.0 "));
+        fixture.reply(200, r#"{"status":"Ready"}"#);
+        invoke(&request("start", discovered), true).unwrap();
+        assert!(fixture.request(calls + 1).starts_with(&format!(
+            "GET /computers/{discovered}/status?api-version=1.0 "
+        )));
+        assert!(!fixture.request(calls + 1).contains("replacement"));
+    }
+    for changed in [
         "https://localhost/different-checkout",
         "https://localhost/sessions?route=changed",
     ] {
@@ -1898,6 +1935,29 @@ fn lifecycle_contract_and_recovery_fixture() {
             .starts_with(&format!("POST /api/pools/{pool}/sessions?api-version=3.0 ")));
     }
     assert_eq!(fixture.graph_requests.lock().unwrap().len(), graphs + 3);
+
+    let calls = fixture.count();
+    fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
+    for (pool, status) in [(POOL, 403), (B, 401)] {
+        fixture.graph_reply(200, graph_pool(pool, 1));
+        fixture.reply(status, "{}");
+    }
+    let details = invoke(&automatic, true).unwrap_err().details.unwrap();
+    assert_eq!(details["code"], "auth_denied");
+    assert_eq!(details["httpStatus"], 401);
+    assert_eq!(details["poolId"], B);
+    let attempts = details["poolAttempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    for (offset, (pool, status)) in [(POOL, 403), (B, 401)].into_iter().enumerate() {
+        assert_eq!(attempts[offset]["poolId"], pool);
+        assert_eq!(attempts[offset]["httpStatus"], status);
+        assert_eq!(attempts[offset]["code"], "auth_denied");
+        assert_eq!(attempts[offset]["possiblySucceeded"], false);
+        assert!(fixture
+            .request(calls + offset)
+            .starts_with(&format!("POST /api/pools/{pool}/sessions?api-version=3.0 ")));
+    }
+    assert_eq!(fixture.count(), calls + 2);
 
     env.set("MXC_W365_TEST_CHECKOUT_EXPIRED", "1");
     for automatic_selection in [false, true] {

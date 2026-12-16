@@ -329,7 +329,7 @@ fn open_volume_root(path: &Path) -> Result<OwnedHandle, FilesystemSecurityError>
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
-            FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | SYNCHRONIZE.0,
+            FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | SYNCHRONIZE.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
@@ -378,10 +378,17 @@ fn open_relative_directory(
         status: 0,
         information: 0,
     };
+    // Trusted ancestors are opened by known name, never enumerated. Keep the
+    // existing listing access for the protected hierarchy and its ACL checks.
+    let listing_access = if descriptor.is_some() {
+        FILE_LIST_DIRECTORY.0
+    } else {
+        0
+    };
     let status = unsafe {
         NtCreateFile(
             &mut handle,
-            FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | SYNCHRONIZE.0,
+            listing_access | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | SYNCHRONIZE.0,
             &attributes,
             &mut io_status,
             ptr::null(),

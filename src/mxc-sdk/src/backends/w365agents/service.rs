@@ -169,7 +169,9 @@ impl Client {
     }
 
     pub(super) fn agent(&self, timeout: Duration) -> Result<(ureq::Agent, String), MxcError> {
+        use ureq::unversioned::transport::{Connector, NativeTlsConnector, TcpConnector};
         let timeout = timeout.min(transport_budget(timeout)?);
+        let deadline = Instant::now() + timeout;
         let tls = TlsConfig::builder()
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier);
@@ -192,7 +194,17 @@ impl Client {
             // Never send caller credentials through an ambient HTTP proxy.
             .proxy(None)
             .build();
-        Ok((config.into(), format!("https://{}:{port}", self.host())))
+        let connector = TcpConnector::default()
+            .chain(super::http_transport::DeadlineConnector(deadline))
+            .chain(NativeTlsConnector::default());
+        Ok((
+            ureq::Agent::with_parts(
+                config,
+                connector,
+                ureq::unversioned::resolver::DefaultResolver::default(),
+            ),
+            format!("https://{}:{port}", self.host()),
+        ))
     }
 
     pub(super) fn checkout(
