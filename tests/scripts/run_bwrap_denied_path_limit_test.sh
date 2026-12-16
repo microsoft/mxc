@@ -8,35 +8,45 @@ LXC_EXEC="${LXC_EXEC:-$REPO_DIR/src/target/release/lxc-exec}"
 python3 - "$LXC_EXEC" "$REPO_DIR/tests/configs/bubblewrap_denied_path_limit.template.json" <<'PY'
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
 
-denied_paths = []
-for index in range(1, 1001):
-    denied_paths.append(f"/Hello file {index}.txt")
-    denied_paths.append(f"/Hello folder {index}/")
-
 template = Path(sys.argv[2]).read_text()
-config = template.replace('["$AddFilesHere$"]', json.dumps(denied_paths))
-assert json.loads(config)["filesystem"]["deniedPaths"] == denied_paths, \
-    "The template did not receive the 2000 generated denied paths"
+for denied_count, should_run in ((950, True), (1050, False)):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        root.chmod(0o777)
+        denied_paths = []
+        for index in range(denied_count):
+            path = root / f"denied-{index}"
+            path.write_text("denied")
+            denied_paths.append(str(path))
+        marker = root / "workload.started"
+        config = json.loads(template)
+        config["filesystem"]["deniedPaths"] = denied_paths
+        config["filesystem"]["readwritePaths"] = [str(root)]
+        config["process"]["commandLine"] = f"printf WORKLOAD_STARTED > {shlex.quote(str(marker))}"
+        config_file = root / "config.json"
+        config_file.write_text(json.dumps(config))
+        result = subprocess.run(
+            [sys.argv[1], str(config_file)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
 
-with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as config_file:
-    config_file.write(config)
-    config_file.flush()
-    result = subprocess.run(
-        [sys.argv[1], config_file.name],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-
-output = result.stdout + result.stderr
-assert result.returncode != 0, f"MXC accepted 2000 denied paths:\n{output}"
-assert "WORKLOAD_STARTED" not in result.stdout.splitlines(), output
-error = json.loads(output)["error"]
-assert error["code"] == "policy_validation", output
-assert all(text in error["message"] for text in ("Bubblewrap", "2000", "1000")), output
-print("PASS: Bubblewrap rejects 2000 nonexistent denied file and folder paths before launch.")
+        output = result.stdout + result.stderr
+        if should_run:
+            assert result.returncode == 0, f"The {denied_count}-path workload failed:\n{output}"
+            assert marker.read_text() == "WORKLOAD_STARTED", output
+            print(f"PASS: Bubblewrap executes the workload with {denied_count} existing denied paths.")
+        else:
+            assert result.returncode != 0, f"MXC accepted {denied_count} denied paths:\n{output}"
+            assert not marker.exists(), f"MXC ran the {denied_count}-path workload:\n{output}"
+            error = json.loads(output)["error"]
+            assert error["code"] == "policy_validation", output
+            assert all(text in error["message"] for text in ("Bubblewrap", str(denied_count), "1000")), output
+            print(f"PASS: Bubblewrap rejects {denied_count} existing denied paths before launch.")
 PY

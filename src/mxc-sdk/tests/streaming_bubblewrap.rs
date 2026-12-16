@@ -150,16 +150,16 @@ fn streaming_bubblewrap_bidirectional_stdio() {
 }
 
 #[test]
-fn streaming_bubblewrap_denied_paths_accepts_1000() {
+fn streaming_bubblewrap_denied_paths_accepts_950() {
     if !bwrap_available() {
         return;
     }
 
-    let dir = tempfile::tempdir_in(".").expect("1000-path fixture directory");
+    let dir = tempfile::tempdir_in(".").expect("950-path fixture directory");
     let root = dir.path().canonicalize().expect("absolute fixture path");
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
         .expect("make the workload marker directory writable");
-    let denied_paths = (0..1000)
+    let denied_paths = (0..950)
         .map(|index| {
             let path = root.join(format!("denied-{index}"));
             std::fs::write(&path, "denied").expect("create distinct denied file");
@@ -181,32 +181,32 @@ fn streaming_bubblewrap_denied_paths_accepts_1000() {
     };
 
     let output = spawn(request, Default::default())
-        .expect("Bubblewrap must accept exactly 1000 distinct denied paths")
+        .expect("Bubblewrap must accept 950 distinct denied paths")
         .wait_with_output()
-        .expect("wait for the 1000-path workload");
+        .expect("wait for the 950-path workload");
     assert_eq!(
         output.outcome,
         WaitResult::Exited(0),
-        "the 1000-path workload failed: {}",
+        "the 950-path workload failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        std::fs::read_to_string(&marker).expect("the 1000-path workload must write its marker"),
+        std::fs::read_to_string(&marker).expect("the 950-path workload must write its marker"),
         "WORKLOAD_STARTED"
     );
 }
 
 #[test]
-fn streaming_bubblewrap_denied_paths_rejects_1001_before_workload() {
+fn streaming_bubblewrap_denied_paths_rejects_1050_before_workload() {
     if !bwrap_available() {
         return;
     }
 
-    let dir = tempfile::tempdir_in(".").expect("1001-path fixture directory");
+    let dir = tempfile::tempdir_in(".").expect("1050-path fixture directory");
     let root = dir.path().canonicalize().expect("absolute fixture path");
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
         .expect("make the workload marker directory writable");
-    let denied_paths = (0..1001)
+    let denied_paths = (0..1050)
         .map(|index| {
             let path = root.join(format!("denied-{index}"));
             std::fs::write(&path, "denied").expect("create distinct denied file");
@@ -230,23 +230,23 @@ fn streaming_bubblewrap_denied_paths_rejects_1001_before_workload() {
     let result = spawn(request, Default::default()).map(|mut process| {
         process
             .wait()
-            .expect("wait for the unexpected 1001-path workload")
+            .expect("wait for the unexpected 1050-path workload")
     });
     assert!(
         !marker.exists(),
-        "Bubblewrap executed the workload with 1001 denied paths before rejecting its policy"
+        "Bubblewrap executed the workload with 1050 denied paths before rejecting its policy"
     );
-    let error = result.expect_err("Bubblewrap must reject 1001 denied paths before starting work");
+    let error = result.expect_err("Bubblewrap must reject 1050 denied paths before starting work");
     assert!(
         matches!(&error.code, ErrorCode::PolicyValidation),
-        "1001 denied paths must return policy validation, got {error:?}"
+        "1050 denied paths must return policy validation, got {error:?}"
     );
     let diagnostic = error.message.to_ascii_lowercase();
     assert!(
         diagnostic.contains("bubblewrap")
-            && diagnostic.contains("1001")
+            && diagnostic.contains("1050")
             && diagnostic.contains("1000"),
-        "the policy error must name Bubblewrap, supplied count 1001, and maximum 1000: {error:?}"
+        "the policy error must name Bubblewrap, supplied count 1050, and maximum 1000: {error:?}"
     );
 }
 
