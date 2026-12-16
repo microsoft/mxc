@@ -13,7 +13,7 @@ import {
   UiCapabilitySupport,
 } from './types.js';
 import { diagLog } from '../diagnostic.js';
-import { readAvailableBackendsJson, readPlatformSupportJson } from '../bindings/probe.js';
+import { readAvailableBackendsJson, callPlatformSupportInMXC } from '../bindings/probe.js';
 import { MxcError } from './errors.js';
 
 const discoveryBackends: readonly ContainmentBackend[] = [
@@ -140,6 +140,9 @@ function isWindowsSandboxAvailable(): boolean {
   return windowsSandboxAvailableCache;
 }
 
+/**
+ * @returns a Platform Support object.
+ */
 export function getPlatformSupport(): PlatformSupport {
   if (cachedSupport !== null) {
     if (os.platform() === 'win32') {
@@ -290,7 +293,7 @@ function computeSupport(windowsProbe: ProbeRunner = probeRunner): { support: Pla
 
   if (platform === 'linux')
   {
-    const { isSupported, reason, availableMethods } = JSON.parse(readPlatformSupportJson()) as {
+      const { isSupported, reason, availableMethods } = JSON.parse(callPlatformSupportInMXC()) as {
       isSupported: boolean;
       reason: string | null;
       availableMethods: ContainmentBackend[];

@@ -587,6 +587,11 @@ export interface PlatformSupport {
   isolationTier?: IsolationTier;
   isolationWarnings?: string[];
   uiCapabilities?: UiCapabilitySupport;
+
+  /**
+   * @deprecated Use the Bubblewrap backend's `proxyEnforcement` capability and
+   * `warnings` from `getAvailableBackends()` instead.
+   */
   bubblewrapNetwork?: BubblewrapNetworkSupport;
 }
 ```

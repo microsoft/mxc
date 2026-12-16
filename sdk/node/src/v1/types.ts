@@ -763,5 +763,10 @@ export interface PlatformSupport {
    * determine them, including on Linux and macOS today.
    */
   uiCapabilities?: UiCapabilitySupport;
+
+  /**
+   * @deprecated Use the Bubblewrap backend's `proxyEnforcement` capability and
+   * `warnings` from `getAvailableBackends()` instead.
+   */
   bubblewrapNetwork?: BubblewrapNetworkSupport;
 }
