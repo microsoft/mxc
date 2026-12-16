@@ -817,6 +817,14 @@ pub fn build_args_classified(
     )
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct BwrapArgs {
+    pub args: Vec<String>,
+    pub readwrite_argument_count: usize,
+    pub readonly_argument_count: usize,
+    pub denied_argument_count: usize,
+}
+
 /// `grant_links` receives the mount arguments emitted before the grant links
 /// and returns the arguments that recreate those links.
 #[allow(clippy::too_many_arguments)]
@@ -832,8 +840,38 @@ pub(crate) fn build_args_classified_with_mode(
     private_tmp: bool,
     grant_links: impl FnOnce(&[String]) -> Vec<String>,
 ) -> Vec<String> {
+    build_args_with_counts(
+        request,
+        proxy_address,
+        denied_files,
+        network_mode,
+        seccomp_fd,
+        baseline_links,
+        resolver_args,
+        mounts,
+        private_tmp,
+        grant_links,
+    )
+    .args
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_args_with_counts(
+    request: &ExecutionRequest,
+    proxy_address: Option<&ProxyAddress>,
+    denied_files: &HashSet<String>,
+    network_mode: ResolvedNetworkMode,
+    seccomp_fd: Option<i32>,
+    baseline_links: &[BaselineLink],
+    resolver_args: &[String],
+    mounts: &[PolicyMount],
+    private_tmp: bool,
+    grant_links: impl FnOnce(&[String]) -> Vec<String>,
+) -> BwrapArgs {
+    let mut bwrap_args = BwrapArgs::default();
+    let args = &mut bwrap_args.args;
+
     // -- Namespace isolation (all unshared by default) ---------------------
-    let mut args = Vec::new();
     if !network_mode.uses_external_userns() {
         args.push("--unshare-user".into());
     }
@@ -909,6 +947,7 @@ pub(crate) fn build_args_classified_with_mode(
     // are already collapsed to the strictest intent.
     let mut denied_directories = Vec::new();
     for mount in mounts {
+        let mount_arg_start = args.len();
         match mount.intent {
             // Read-write: override the base ro-bind and any standard mount.
             FsIntent::ReadWrite => {
@@ -950,17 +989,25 @@ pub(crate) fn build_args_classified_with_mode(
                 }
             }
         }
+        let argument_count = args.len() - mount_arg_start;
+        match mount.intent {
+            FsIntent::ReadWrite => bwrap_args.readwrite_argument_count += argument_count,
+            FsIntent::ReadOnly => bwrap_args.readonly_argument_count += argument_count,
+            FsIntent::Denied => bwrap_args.denied_argument_count += argument_count,
+        }
     }
 
     // Links are recreated after the policy mounts, which could otherwise hide
     // them, and before the masks they may sit in become read-only.
-    let grant_link_args = grant_links(&args);
+    let grant_link_args = grant_links(args);
     args.extend(grant_link_args);
 
     // Child mounts need their mountpoints created before the masks become read-only.
+    let denied_remount_arg_start = args.len();
     for destination in denied_directories {
         args.extend(["--remount-ro".into(), destination.clone()]);
     }
+    bwrap_args.denied_argument_count += args.len() - denied_remount_arg_start;
 
     // -- Working directory -------------------------------------------------
     if let Some(dir) = start_directory(request) {
@@ -1004,7 +1051,7 @@ pub(crate) fn build_args_classified_with_mode(
     args.extend(COMMAND_TAIL.iter().map(|arg| arg.to_string()));
     args.push(request.script_code.clone());
 
-    args
+    bwrap_args
 }
 
 #[cfg(test)]

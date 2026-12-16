@@ -690,7 +690,7 @@ impl BubblewrapScriptRunner {
             }
         };
         let mut unavailable_links = Vec::new();
-        let mut args = bwrap_command::build_args_classified_with_mode(
+        let bwrap_args = bwrap_command::build_args_with_counts(
             request,
             proxy_address,
             denied_files,
@@ -706,6 +706,7 @@ impl BubblewrapScriptRunner {
                 plan.args
             },
         );
+        let mut args = bwrap_args.args;
         for link in &unavailable_links {
             logger.warning_line(&format!(
                 "WARNING: Bubblewrap: a filesystem grant is named through {}, \
@@ -743,10 +744,25 @@ impl BubblewrapScriptRunner {
         };
         if args.len() >= BWRAP_ARGUMENT_LIMIT {
             stop_proxy_network(&mut proxy_network, logger);
+            let other_argument_count = args.len()
+                - bwrap_args.readwrite_argument_count
+                - bwrap_args.readonly_argument_count
+                - bwrap_args.denied_argument_count;
             return Err(ScriptResponse::rejected(&format!(
                 "Bubblewrap: expanded argument count {} must be less than \
-                 {BWRAP_ARGUMENT_LIMIT}. Reduce filesystem paths or environment entries.",
-                args.len()
+                 {BWRAP_ARGUMENT_LIMIT}.  Filesystem policy: \
+                 readwritePaths={} paths ({} arguments), \
+                 readonlyPaths={} paths ({} arguments), \
+                 deniedPaths={} paths ({} arguments).  \
+                 Other arguments: {other_argument_count}.  \
+                 Reduce filesystem paths or environment entries.",
+                args.len(),
+                request.policy.readwrite_paths.len(),
+                bwrap_args.readwrite_argument_count,
+                request.policy.readonly_paths.len(),
+                bwrap_args.readonly_argument_count,
+                request.policy.denied_paths.len(),
+                bwrap_args.denied_argument_count,
             )));
         }
         let _ = writeln!(
