@@ -1290,6 +1290,25 @@ mod tests {
             }),
             ..ContainerRequest::new(command)
         };
+        const TIMEOUT_FIXTURE: &str = "MXC_BWRAP_ROOT_TIMEOUT_FIXTURE";
+        if std::env::var_os(TIMEOUT_FIXTURE).is_some() {
+            let mut timeout_request = request("sleep 60");
+            timeout_request.timeout_ms = Some(50);
+            let mut process =
+                spawn(timeout_request, Default::default()).expect("root timeout launch");
+            observe_workload_timeout(&mut process);
+
+            // SAFETY: this changes only the re-executed timeout fixture.
+            let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+            assert_eq!(result, 0, "{}", io::Error::last_os_error());
+            deny_syscall(libc::SYS_wait4);
+            assert_eq!(
+                process.wait().expect("legacy root timeout"),
+                WaitResult::TimedOut
+            );
+            assert!(!process.process_tree_exit_confirmed());
+            return;
+        }
         const GID_FIXTURE: &str = "MXC_BWRAP_ROOT_GID_FIXTURE";
         if std::env::var_os(GID_FIXTURE).is_some() {
             // The Rust runtime reopens a closed stdin at startup, so close it here.
@@ -1347,37 +1366,6 @@ mod tests {
         assert_eq!(nix::unistd::getgid(), gid);
         assert_eq!(nix::unistd::getgroups().unwrap(), groups);
         assert_eq!(std::fs::read_link("/proc/self/ns/user").unwrap(), namespace);
-        let children = || {
-            std::fs::read_to_string("/proc/thread-self/children")
-                .unwrap()
-                .split_whitespace()
-                .map(|pid| pid.parse::<u32>().unwrap())
-                .collect::<Vec<_>>()
-        };
-        let previous_children = children();
-        let mut timeout_request = request("sleep 60");
-        timeout_request.timeout_ms = Some(50);
-        let mut process = spawn(timeout_request, Default::default()).expect("root timeout launch");
-        let helpers: Vec<_> = children()
-            .into_iter()
-            .filter(|&pid| pid != process.id() && !previous_children.contains(&pid))
-            .collect();
-        assert_eq!(
-            helpers.len(),
-            1,
-            "expected only the root watchdog: {helpers:?}"
-        );
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(libc::pid_t::try_from(helpers[0]).unwrap()),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-        .expect("terminate this process's watchdog");
-        assert_eq!(
-            process.wait().expect("legacy root timeout"),
-            WaitResult::TimedOut
-        );
-        assert!(!process.process_tree_exit_confirmed());
-
         if std::env::var_os(GID_FIXTURE).is_none() {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -1387,6 +1375,16 @@ mod tests {
                 ])
                 .env(GID_FIXTURE, "1")
                 .gid(WORKLOAD_ID)
+                .output()
+                .unwrap();
+            assert_one_test_passed(output);
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "root_sdk_streaming_and_pty_use_mapped_identity",
+                    "--nocapture",
+                ])
+                .env(TIMEOUT_FIXTURE, "1")
                 .output()
                 .unwrap();
             assert_one_test_passed(output);
@@ -1538,17 +1536,7 @@ mod tests {
             return;
         }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match process.try_wait() {
-                Err(error) if error.kind() == ErrorKind::TimedOut => break,
-                Ok(None) => {
-                    assert!(Instant::now() < deadline, "workload did not time out");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                result => panic!("expected a workload timeout, got {result:?}"),
-            }
-        }
+        observe_workload_timeout(&mut process);
         assert!(!process.process_tree_exit_confirmed());
 
         // Deny only in this fixture, after startup and timeout have succeeded.
@@ -1575,6 +1563,20 @@ mod tests {
         assert_eq!(repeated.kind(), error.kind());
         assert_eq!(repeated.to_string(), error.to_string());
         assert!(!process.process_tree_exit_confirmed());
+    }
+
+    fn observe_workload_timeout(process: &mut crate::v1::MxcProcess) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match process.try_wait() {
+                Err(error) if error.kind() == ErrorKind::TimedOut => return,
+                Ok(None) => {
+                    assert!(Instant::now() < deadline, "workload did not time out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => panic!("expected a workload timeout, got {result:?}"),
+            }
+        }
     }
 
     fn deny_syscall(syscall: libc::c_long) {
