@@ -28,9 +28,10 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Console::{
     GetConsoleMode, GetConsoleScreenBufferInfo, ReadConsoleOutputAttribute,
-    ReadConsoleOutputCharacterW, SetConsoleOutputCP, SetConsoleScreenBufferSize,
+    ReadConsoleOutputCharacterW, SetConsoleMode, SetConsoleOutputCP, SetConsoleScreenBufferSize,
     SetConsoleWindowInfo, SetStdHandle, CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, COORD,
-    ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, SMALL_RECT, STD_ERROR_HANDLE,
+    ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WRAP_AT_EOL_OUTPUT, SMALL_RECT, STD_ERROR_HANDLE,
     STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Threading::{
@@ -72,6 +73,10 @@ const SHELL: &str = "cmd.exe /d /k prompt $G";
 
 /// The input modes that turn keys into edited lines and Ctrl+C into a signal.
 const COOKED_INPUT: u32 = ENABLE_PROCESSED_INPUT.0 | ENABLE_LINE_INPUT.0 | ENABLE_ECHO_INPUT.0;
+
+/// A classic console's default output modes, which a host setting can change
+/// for new consoles.
+const DEFAULT_OUTPUT: u32 = ENABLE_PROCESSED_OUTPUT.0 | ENABLE_WRAP_AT_EOL_OUTPUT.0;
 
 /// Prints the console's size as `MXC_<rows>x<columns>`.
 const CONSOLE_SIZE: &str = "powershell -NoProfile -Command \"Write-Host ('{0}_{1}x{2}' -f \
@@ -284,7 +289,9 @@ fn start_in_a_classic_console(
 }
 
 fn create_and_run() {
-    let console = Console::open();
+    // VT processing starts off, so the checks see the program turn it on and
+    // back off.
+    let console = Console::open(DEFAULT_OUTPUT);
     // Non-ASCII output needs the UTF-8 code page (#1983).
     console.set_output_code_page(65001);
     let modes = console.modes();
@@ -398,7 +405,7 @@ fn create_and_run() {
 }
 
 fn exec_in_a_container() {
-    let console = Console::open();
+    let console = Console::open(DEFAULT_OUTPUT);
     let modes = console.modes();
     let container = std::env::var(CONTAINER_VARIABLE).expect("the test names the container");
     let request = serde_json::json!({
@@ -418,7 +425,9 @@ fn exec_in_a_container() {
 }
 
 fn attached_console_ffi() {
-    let console = Console::open();
+    // VT processing starts on, as in Windows Terminal, so the restore check
+    // sees the program keep it on.
+    let console = Console::open(DEFAULT_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING.0);
     let modes = console.modes();
     let mut command = Command::new(program());
     command.args([SHELL, &PROCESS_TIMEOUT_MS.to_string()]);
@@ -588,7 +597,8 @@ struct Console {
 }
 
 impl Console {
-    fn open() -> Self {
+    /// Opens the console and sets its output modes to `output`.
+    fn open(output: u32) -> Self {
         let open = |name| {
             std::fs::OpenOptions::new()
                 .read(true)
@@ -596,10 +606,14 @@ impl Console {
                 .open(name)
                 .unwrap_or_else(|error| panic!("open {name}: {error}"))
         };
-        Self {
+        let console = Self {
             input: open("CONIN$"),
             output: open("CONOUT$"),
-        }
+        };
+        // SAFETY: a plain call on this process's console.
+        unsafe { SetConsoleMode(console.output_handle(), CONSOLE_MODE(output)) }
+            .expect("set the output modes");
+        console
     }
 
     fn output_handle(&self) -> HANDLE {
