@@ -932,8 +932,11 @@ workloads, always with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`.
 They share `tests/scripts/lib/processcontainer_policy_probe.ps1`; Python and
 Node are not prerequisites for any of them. The timeout grandchild is a
 uniquely named copy of Windows PowerShell with its matching configuration.
-Global-atom calls use the shipped `wxc-ui-probe` rather than compiling C# inside
-the container. Win32k-disabled cases launch that native probe directly, without
+Global-atom calls and the native `CreatePipe`, `CreateSemaphoreA`, and
+`CreateEventA` case use the shipped `wxc-ui-probe` rather than compiling C#
+inside the container. The kernel-object case also checks that the host cannot
+open the semaphore name the container created. An ordinary `\\.\pipe\` open is
+printed by the probe and is not required. Win32k-disabled cases launch that native probe directly, without
 a shell; `WIN32K --win32k-query=true` reads the process mitigation policy instead
 of running the potentially blocking GUI-message probe.
 

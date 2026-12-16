@@ -62,6 +62,11 @@ struct ProbeArgs {
     clipboard_token: Option<String>,
     mouse_speed: Option<u32>,
     query_win32k: bool,
+    /// File that receives the semaphore name once CreateSemaphoreA has returned
+    /// a handle. Absent when the probe should exit after the calls.
+    object_ready_file: Option<String>,
+    /// File the host creates after it has tried to open that semaphore name.
+    object_release_file: Option<String>,
 }
 
 #[repr(C)]
@@ -191,6 +196,46 @@ extern "system" {
     fn SetLastError(error: Dword);
     fn GetModuleHandleW(name: LpcWstr) -> Hmodule;
     fn GetCurrentProcessId() -> Dword;
+    fn GetTickCount() -> Dword;
+    fn CreatePipe(
+        read: *mut *mut c_void,
+        write: *mut *mut c_void,
+        attributes: *const SecurityAttributes,
+        size: u32,
+    ) -> Bool;
+    fn CreateSemaphoreA(
+        attributes: *const SecurityAttributes,
+        initial: i32,
+        maximum: i32,
+        name: *const u8,
+    ) -> *mut c_void;
+    fn CreateEventA(
+        attributes: *const SecurityAttributes,
+        manual_reset: Bool,
+        initial_state: Bool,
+        name: *const u8,
+    ) -> *mut c_void;
+    fn CreateNamedPipeA(
+        name: *const u8,
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        out_buffer: u32,
+        in_buffer: u32,
+        default_timeout: u32,
+        attributes: *const SecurityAttributes,
+    ) -> *mut c_void;
+    fn CreateFileA(
+        name: *const u8,
+        access: u32,
+        share: u32,
+        attributes: *const SecurityAttributes,
+        disposition: u32,
+        flags: u32,
+        template: *mut c_void,
+    ) -> *mut c_void;
+    fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> Bool;
+    fn CloseHandle(handle: *mut c_void) -> Bool;
     fn GetCurrentProcess() -> *mut c_void;
     fn GetProcessMitigationPolicy(
         process: *mut c_void,
@@ -1400,6 +1445,154 @@ fn probe_win32k(user32: Hmodule) {
     emit_fail("WIN32K");
 }
 
+fn probe_kernel_objects(probe_args: &ProbeArgs) -> i32 {
+    let pipe_ok = create_inheritable_pipe();
+    let semaphore_name = kernel_object_name();
+    let semaphore = create_named_semaphore(&semaphore_name);
+    let event_ok = create_unnamed_event();
+    println!("CREATEPIPE={}", if pipe_ok { "OK" } else { "FAIL" });
+    println!(
+        "CREATESEMAPHORE={}",
+        if semaphore.is_null() { "FAIL" } else { "OK" }
+    );
+    println!("CREATEEVENT={}", if event_ok { "OK" } else { "FAIL" });
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    report_ordinary_named_pipe();
+    let succeeded = pipe_ok && !semaphore.is_null() && event_ok;
+    if succeeded {
+        if let (Some(ready), Some(release)) = (
+            probe_args.object_ready_file.as_deref(),
+            probe_args.object_release_file.as_deref(),
+        ) {
+            // The semaphore handle stays open so the host can see whether the
+            // short name was created in the host namespace.
+            if std::fs::write(ready, &semaphore_name).is_err() {
+                eprintln!("KERNELOBJECTS ready file was not written");
+                close_kernel_handle(semaphore);
+                return 1;
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !Path::new(release).exists() {
+                if Instant::now() >= deadline {
+                    eprintln!("KERNELOBJECTS release file was not created");
+                    close_kernel_handle(semaphore);
+                    return 1;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    close_kernel_handle(semaphore);
+    if succeeded {
+        0
+    } else {
+        1
+    }
+}
+
+fn kernel_object_name() -> String {
+    format!("mxc{:x}{:x}", unsafe { GetCurrentProcessId() }, unsafe {
+        GetTickCount()
+    })
+}
+
+fn create_inheritable_pipe() -> bool {
+    let sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: std::ptr::null_mut(),
+        b_inherit_handle: 1,
+    };
+    let mut read = std::ptr::null_mut();
+    let mut write = std::ptr::null_mut();
+    let ok = unsafe { CreatePipe(&mut read, &mut write, &sa, 0) };
+    if ok == 0 {
+        eprintln!("CreatePipe gle={}", unsafe { GetLastError() });
+        return false;
+    }
+    let inheritable = handle_is_inheritable(read) && handle_is_inheritable(write);
+    unsafe {
+        let _ = CloseHandle(read);
+        let _ = CloseHandle(write);
+    }
+    if !inheritable {
+        eprintln!("CreatePipe returned handles that are not inheritable");
+    }
+    inheritable
+}
+
+fn handle_is_inheritable(handle: *mut c_void) -> bool {
+    let mut flags = 0u32;
+    let ok = unsafe { GetHandleInformation(handle, &mut flags) };
+    ok != 0 && flags & 1 != 0
+}
+
+fn create_named_semaphore(name: &str) -> *mut c_void {
+    let mut bytes: Vec<u8> = name.bytes().collect();
+    bytes.push(0);
+    let handle = unsafe { CreateSemaphoreA(std::ptr::null(), 1, 1, bytes.as_ptr()) };
+    if handle.is_null() {
+        eprintln!("CreateSemaphoreA gle={}", unsafe { GetLastError() });
+    }
+    handle
+}
+
+fn close_kernel_handle(handle: *mut c_void) {
+    if !handle.is_null() && handle != invalid_handle() {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+fn create_unnamed_event() -> bool {
+    let handle = unsafe { CreateEventA(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if handle.is_null() {
+        eprintln!("CreateEventA gle={}", unsafe { GetLastError() });
+        return false;
+    }
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    true
+}
+
+fn report_ordinary_named_pipe() {
+    let name = format!("\\\\.\\pipe\\{}", kernel_object_name());
+    let mut bytes: Vec<u8> = name.bytes().collect();
+    bytes.push(0);
+    let server = unsafe { CreateNamedPipeA(bytes.as_ptr(), 0x3, 0, 1, 0, 0, 0, std::ptr::null()) };
+    if server.is_null() || server == invalid_handle() {
+        eprintln!("NAMEDPIPE_OPEN=FAIL gle={}", unsafe { GetLastError() });
+        return;
+    }
+    let client = unsafe {
+        CreateFileA(
+            bytes.as_ptr(),
+            0x8000_0000 | 0x4000_0000,
+            0,
+            std::ptr::null(),
+            3,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if client.is_null() || client == invalid_handle() {
+        eprintln!("NAMEDPIPE_OPEN=FAIL gle={}", unsafe { GetLastError() });
+    } else {
+        eprintln!("NAMEDPIPE_OPEN=OK");
+        unsafe {
+            let _ = CloseHandle(client);
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(server);
+    }
+}
+
+fn invalid_handle() -> *mut c_void {
+    (-1isize) as *mut c_void
+}
+
 fn run_probe(tag: &str, user32: Option<Hmodule>, probe_args: &ProbeArgs) {
     match tag {
         "GLOBALATOMS" => probe_globalatoms(probe_args),
@@ -1499,6 +1692,10 @@ fn parse_args(raw: Vec<String>) -> (Vec<String>, ProbeArgs) {
             Some(("clipboard-token", value)) => args.clipboard_token = Some(value.to_string()),
             Some(("mouse-speed", value)) => args.mouse_speed = value.parse::<u32>().ok(),
             Some(("win32k-query", "true")) => args.query_win32k = true,
+            Some(("object-ready-file", value)) => args.object_ready_file = Some(value.to_string()),
+            Some(("object-release-file", value)) => {
+                args.object_release_file = Some(value.to_string())
+            }
             Some(_) => {} // unknown flag: ignore
             None => tags.push(arg),
         }
@@ -1515,11 +1712,15 @@ fn main() {
         }
         return;
     }
+    if tags == ["KERNELOBJECTS"] {
+        std::process::exit(probe_kernel_objects(&probe_args));
+    }
     if tags.is_empty() {
         eprintln!(
             "usage: wxc-ui-probe <TAG>... (or MXC_UI_PROBE_TAGS=TAG,TAG); \
              valid tags: GLOBALATOMS READCLIPBOARD WRITECLIPBOARD SYSTEMPARAMETERS \
-             DISPLAYSETTINGS DESKTOP EXITWINDOWS HANDLES INJECTION WIN32K SERVICES. \
+             DISPLAYSETTINGS DESKTOP EXITWINDOWS HANDLES INJECTION WIN32K SERVICES \
+             KERNELOBJECTS. \
              GLOBALATOMS accepts --atom-host-name=, --atom-guest-name=, \
              --atom-ready-file=, --atom-release-file= for the host/guest \
              isolation handshake; HANDLES accepts --handle-hwnd=, --handle-pid= \

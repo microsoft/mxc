@@ -506,6 +506,18 @@ if ($hostPrivileges.Count) {
 }
 Add-Type @'
 using System;
+using System.Runtime.InteropServices;
+public static class MxcKernelObjects {
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    public static extern IntPtr OpenSemaphoreA(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")]
+    public static extern void SetLastError(uint error);
+}
+'@
+Add-Type @'
+using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 public static class MxcPolicyAtoms {
@@ -604,6 +616,50 @@ function Invoke-HostUiControl {
     Set-Content -LiteralPath (Join-Path $ScratchRoot "$Name.stdout.txt") -Value $output
     return @{ ExitCode = $code; Stdout = $output }
 }
+$hostKernel = Invoke-HostUiControl -Name 'kernel-objects-host' -Arguments @('KERNELOBJECTS')
+if ($hostKernel.ExitCode -ne 0 -or
+    $hostKernel.Stdout -notmatch '(?m)^CREATEPIPE=OK\r?$' -or
+    $hostKernel.Stdout -notmatch '(?m)^CREATESEMAPHORE=OK\r?$' -or
+    $hostKernel.Stdout -notmatch '(?m)^CREATEEVENT=OK\r?$') {
+    throw "Host kernel-object control failed: exit=$($hostKernel.ExitCode); output=$($hostKernel.Stdout)"
+}
+$script:Passed++
+Write-Host 'PASSED: kernel-objects-host'
+$kernelReady = Join-Path $ScratchRoot 'rw\kernel-objects.ready'
+$kernelRelease = Join-Path $ScratchRoot 'rw\kernel-objects.release'
+$kernelRequest = New-UiPolicyRequest -Arguments @(
+    'KERNELOBJECTS',
+    "--object-ready-file=$kernelReady",
+    "--object-release-file=$kernelRelease"
+)
+$observeKernelObjects = {
+    param($Process)
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    while (-not (Test-Path -LiteralPath $kernelReady)) {
+        if ($Process.HasExited) { return }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw 'Kernel-object probe did not publish its semaphore name.'
+        }
+        Start-Sleep -Milliseconds 20
+    }
+    $semaphoreName = (Get-Content -LiteralPath $kernelReady -Raw).Trim()
+    if ($semaphoreName -notmatch '^[A-Za-z0-9]+$') {
+        throw "Kernel-object probe published an unexpected semaphore name."
+    }
+    [MxcKernelObjects]::SetLastError(0)
+    $opened = [MxcKernelObjects]::OpenSemaphoreA(0x100000, $false, $semaphoreName)
+    $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($opened -ne [IntPtr]::Zero) {
+        [void][MxcKernelObjects]::CloseHandle($opened)
+        throw "Host opened the container semaphore."
+    }
+    if ($openError -ne 2) {
+        throw "Host semaphore open returned Win32 $openError; expected not found."
+    }
+    Set-Content -LiteralPath $kernelRelease -Value 'release' -NoNewline
+}
+Invoke-PolicyCase -Name 'native-kernel-objects' -Request $kernelRequest -Observe $observeKernelObjects `
+    -ExpectedOutputPattern '(?s)CREATEPIPE=OK.*CREATESEMAPHORE=OK.*CREATEEVENT=OK'
 $script:UiGrantable = @{}
 function Invoke-UiPolicyMatrixCase {
     param(

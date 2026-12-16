@@ -15,6 +15,21 @@ Meeting the Session Isolation build does not guarantee that isolation sessions
 are available; see
 [IsolationSession availability](../isolation-session/availability.md).
 
+## Named kernel objects
+
+Each ProcessContainer launch passes a private BaseNamedObjects isolation
+prefix on `CreateProcessW`. Unqualified names passed to calls such as
+`CreateSemaphoreA` are created in that per-launch directory. The prefix is
+one path component and is not applied to the session directory's existing
+objects.
+
+When the child token has an AppContainer package SID, that SID is granted
+pipe-instance creation on the named-pipe device until the sandbox handle is
+torn down. A token without a package SID does not change the device. The
+session object directory is not modified. `CreatePipe` still uses the
+`Win32Pipes` name kernel32 generates. A package-SID grant does not change
+how the file system translates `\\.\pipe\LOCAL\`.
+
 ## Merged output pipes
 
 The Rust V1 `spawn_with_extended_options` and
