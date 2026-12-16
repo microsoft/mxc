@@ -159,7 +159,10 @@ fn streaming_bubblewrap_argument_limit_accepts_large_config() {
         Default::default(),
     )
     .expect("the under-limit Bubblewrap call must succeed");
-    process.wait().expect("wait for Bubblewrap");
+    assert_eq!(
+        process.wait().expect("wait for Bubblewrap"),
+        WaitResult::Exited(0)
+    );
 }
 
 #[test]
