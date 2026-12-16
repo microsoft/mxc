@@ -136,11 +136,11 @@ function Invoke-ProcessContainerTests {
 # stderr is read apart from stdout: wxc-exec can report host cleanup there
 # before the probe's JSON.
 function Get-IsolationSessionProbe {
-    param([string[]]$IsoSessionArgs)
+    param([string[]]$IsoSessionArgs, [string]$WxcExePath = $wxc)
     $errFile = [System.IO.Path]::GetTempFileName()
     $ErrorActionPreference = 'Continue'
     try {
-        $stdout = (& $wxc @IsoSessionArgs --probe 2>$errFile) | Out-String
+        $stdout = (& $WxcExePath @IsoSessionArgs --probe 2>$errFile) | Out-String
         $exitCode = $LASTEXITCODE
         $stderr = Get-Content -LiteralPath $errFile -Raw
     }
@@ -177,11 +177,15 @@ function Invoke-LoggedNative {
 }
 
 function Invoke-ScriptSuite {
-    param([Parameter(Mandatory)][string]$Name, [hashtable]$Arguments = @{})
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [hashtable]$Arguments = @{},
+        [string]$WxcExePath = $wxc
+    )
 
     $skipped = $null
     $global:LASTEXITCODE = 0
-    & (Join-Path $testScriptRoot $Name) -WxcExePath $wxc @Arguments 6>&1 | ForEach-Object {
+    & (Join-Path $testScriptRoot $Name) -WxcExePath $WxcExePath @Arguments 6>&1 | ForEach-Object {
         if ($_.MessageData -is [System.Management.Automation.HostInformationMessage]) {
             if ($_.MessageData.Message -match '^SKIPPED:') { $skipped = $_.MessageData.Message }
             Write-Host $_.MessageData.Message -NoNewline:$_.MessageData.NoNewLine
@@ -499,7 +503,9 @@ function Invoke-IsolationSessionSuites {
     }
 
     $isoSessionArgs = @(if ($useNew) { '--experimental', '--use-new-isosession' })
-    $probe = Get-IsolationSessionProbe -IsoSessionArgs $isoSessionArgs
+    $executor = if ($useNew) { Join-Path $binaryDirectoryPath 'isolation-session-new\wxc-exec.exe' } else { $wxc }
+    Assert-File -Path $executor
+    $probe = Get-IsolationSessionProbe -IsoSessionArgs $isoSessionArgs -WxcExePath $executor
     if ($probe.Status -eq 'unavailable') {
         throw 'wxc-exec --probe reports isolationSessionAvailable=false.'
     }
@@ -508,8 +514,8 @@ function Invoke-IsolationSessionSuites {
     }
 
     $suites = [ordered]@{
-        'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
-        'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
+        'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' -WxcExePath $executor -Arguments @{ UseNewIsoSession = $useNew } }
+        'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' -WxcExePath $executor -Arguments @{ UseNewIsoSession = $useNew } }
         'probe implementation selection' = {
             $testExecutor = Join-Path $binaryDirectoryPath 'telemetry-test\wxc-exec.exe'
             $run = Invoke-LoggedNative -FilePath $testExecutor -ArgumentList (@('--probe') + $isoSessionArgs) -LogName 'isolation-session-probe.log'
@@ -536,14 +542,22 @@ function Invoke-IsolationSessionSuites {
         'Node' = {
             Invoke-NodeIntegrationSuite -Bundle $bundle -Name 'isolation-session' -TestFile 'isolation-session-state-aware.test.js' `
                 -RequiredTests @('V1.Dev preserves lifecycle responses, captured exec, pipes, PTY, and caller ownership',
-                    'V1.Dev captured timeout returns partial output despite descendant-held pipes')
+                    'V1.Dev captured timeout returns partial output despite descendant-held pipes',
+                    'spawnInContainerWithPty behaves as a terminal',
+                    'spawnWithPty supports interactive input',
+                    'spawnWithPty reports a timeout',
+                    'V1.Dev spawnWithPtyJson supports interactive input')
         }
         'Rust' = {
             Get-LibtestFailure -Run (Invoke-LoggedNative -FilePath $inProcTests -ArgumentList @('--test-threads=1', '--show-output') -LogName 'isolation-session-rust.log') `
                 -RequiredTests @('dev_json_one_shot_pty_supports_interactive_input',
                     'dev_json_lifecycle_preserves_execution_and_caller_ownership',
                     'relayed_pipe_and_file_stdin_reach_eof_with_redirected_stdout',
-                    'a_workload_reading_stdin_to_eof_terminates_when_the_writer_drops')
+                    'a_workload_reading_stdin_to_eof_terminates_when_the_writer_drops',
+                    'typed_pty_in_an_existing_container_behaves_as_a_terminal',
+                    'typed_one_shot_pty_supports_interactive_input',
+                    'typed_one_shot_pty_reports_a_timeout',
+                    'typed_one_shot_pty_killed_for_timeout_reports_a_timeout')
         }
         'Rust SDK helpers' = {
             Get-LibtestFailure (Invoke-LoggedNative -FilePath $helperTests -ArgumentList '--test-threads=1' -LogName 'isolation-session-rust-helpers.log')
@@ -551,7 +565,10 @@ function Invoke-IsolationSessionSuites {
         'C#' = {
             Invoke-XunitClasses -Bundle $bundle -Name 'isolation-session' -Classes 'MxcContainerIsolationSessionE2ETests', 'MxcLifecycleE2ETests' `
                 -RequiredMethods @('DevJson_PtySupportsInteractiveInputAndExitStatus',
-                    'DevJson_LifecyclePreservesResponsesExecutionAndCallerOwnership')
+                    'DevJson_LifecyclePreservesResponsesExecutionAndCallerOwnership',
+                    'SpawnInContainerWithPty_BehavesAsATerminal',
+                    'SpawnWithPty_SupportsInteractiveInput',
+                    'SpawnWithPty_ReportsATimeout')
         }
         'apartment probe' = {
             $modes = [ordered]@{
@@ -610,6 +627,18 @@ function Invoke-IsolationSessionTests {
         $env:MXC_ISO_TESTS_REQUIRED = '1'
         Remove-Item Env:MXC_SKIP_OS_BUILD_DEPENDENT_TESTS, Env:MXC_FFI_DIR,
             Env:MXC_TEST_USE_NEW_ISOSESSION, Env:MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL -ErrorAction SilentlyContinue
+        $null = New-Item -ItemType Directory -Force -Path $root
+        $gateLog = Join-Path $root 'build-feature-rejection.log'
+        try {
+            Invoke-TestScript -Path (Join-Path $testScriptRoot 'test_isolation_session_build_gate.ps1') `
+                -Arguments @{ WxcExePath = $wxc } *>&1 |
+                Tee-Object -FilePath $gateLog | Out-Host
+        }
+        catch {
+            $failure = "build feature rejection: $($_.Exception.Message)"
+            $failure | Tee-Object -FilePath $gateLog -Append | Out-Host
+            $failures += $failure
+        }
         foreach ($implementation in 'legacy', 'new') {
             $env:MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL = $implementation
             # The executor must honor the command line even when the library default disagrees.

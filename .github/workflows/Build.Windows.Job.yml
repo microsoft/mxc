@@ -145,11 +145,15 @@ jobs:
             -BinaryDirectory 'src/target/${{ matrix.target }}/release' `
             -Features '${{ matrix.features }}'
 
+      - name: Test new IsolationSession rejection for build without isosession-new feature
+        shell: pwsh
+        run: ..\tests\scripts\test_isolation_session_build_gate.ps1 -WxcExePath target\${{ matrix.target }}\release\wxc-exec.exe
+
       - name: Build debug executor for isolated telemetry smoke tests
         env:
           MXC_TELEMETRY_COMPONENT_PATH: ''
           MXC_TELEMETRY_TEST_KEYWORDS: '1'
-        run: cargo build --locked -p wxc --features "test-support isosession-test-support"
+        run: cargo build --locked -p wxc --features "test-support isosession-test-support isosession-new"
 
       - name: Test telemetry ETW assertions, lifecycle requests and consent fixtures
         shell: pwsh
@@ -203,6 +207,23 @@ jobs:
             src/target/${{ matrix.target }}/release/nvx-e2e-tests.exe
             src/target/${{ matrix.target }}/release/mxc-filesystem-probe-tests.exe
             src/target/${{ matrix.target }}/release/aci-edge-sandboxes/
+          if-no-files-found: error
+          retention-days: 1
+
+      # Publish the default binaries before rebuilding wxc-exec with the opt-in feature.
+      - name: Build release executor for new IsolationSession command tests
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }} -p wxc --no-default-features --features "${{ matrix.features }} isosession-new"
+          if ($LASTEXITCODE -ne 0) { throw 'Building the new IsolationSession executor failed.' }
+          & target\${{ matrix.target }}\release\wxc-exec.exe --experimental --use-new-isosession --probe | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'The new IsolationSession executor failed its build-feature probe.' }
+
+      - name: Upload new IsolationSession command executor
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: isolation-session-new-executor-${{ matrix.target }}
+          path: src/target/${{ matrix.target }}/release/wxc-exec.exe
           if-no-files-found: error
           retention-days: 1
 
