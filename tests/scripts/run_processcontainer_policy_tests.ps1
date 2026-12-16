@@ -506,6 +506,7 @@ if ($hostPrivileges.Count) {
 }
 Add-Type @'
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 public static class MxcKernelObjects {
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
@@ -514,6 +515,37 @@ public static class MxcKernelObjects {
     public static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll")]
     public static extern void SetLastError(uint error);
+}
+public static class MxcPipeDevice {
+    const int SeFileObject = 1;
+    const uint DaclSecurityInformation = 0x4;
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetNamedSecurityInfo(
+        string objectName, int objectType, uint securityInfo,
+        out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl,
+        out IntPtr securityDescriptor);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool ConvertSecurityDescriptorToStringSecurityDescriptor(
+        IntPtr securityDescriptor, uint revision, uint securityInfo,
+        out IntPtr sddl, out uint length);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr memory);
+    public static string DaclSddl() {
+        IntPtr owner, group, dacl, sacl, descriptor;
+        uint error = GetNamedSecurityInfo(@"\\.\pipe", SeFileObject, DaclSecurityInformation,
+            out owner, out group, out dacl, out sacl, out descriptor);
+        if (error != 0) throw new Win32Exception((int)error);
+        try {
+            IntPtr sddl;
+            uint length;
+            if (!ConvertSecurityDescriptorToStringSecurityDescriptor(
+                descriptor, 1, DaclSecurityInformation, out sddl, out length)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            try { return Marshal.PtrToStringUni(sddl); }
+            finally { LocalFree(sddl); }
+        } finally { LocalFree(descriptor); }
+    }
 }
 '@
 Add-Type @'
@@ -658,8 +690,20 @@ $observeKernelObjects = {
     }
     Set-Content -LiteralPath $kernelRelease -Value 'release' -NoNewline
 }
+function Get-NamedPipeDeviceDacl {
+    try { return [MxcPipeDevice]::DaclSddl() }
+    catch {
+        throw "Named-pipe device DACL could not be read. The policy host needs READ_CONTROL on \\.\pipe. $($_.Exception.Message)"
+    }
+}
+$pipeDaclBefore = Get-NamedPipeDeviceDacl
 Invoke-PolicyCase -Name 'native-kernel-objects' -Request $kernelRequest -Observe $observeKernelObjects `
-    -ExpectedOutputPattern '(?s)CREATEPIPE=OK.*CREATESEMAPHORE=OK.*CREATEEVENT=OK'
+    -ExpectedOutputPattern '(?s)CREATEPIPE=OK.*CREATESEMAPHORE=OK.*CREATEEVENT=OK.*CHILDPIPE=OK'
+$pipeDaclAfter = Get-NamedPipeDeviceDacl
+if ($pipeDaclBefore -cne $pipeDaclAfter) {
+    $script:Passed--
+    throw "native-kernel-objects left the named-pipe device DACL changed.`nBefore: $pipeDaclBefore`nAfter: $pipeDaclAfter"
+}
 $script:UiGrantable = @{}
 function Invoke-UiPolicyMatrixCase {
     param(

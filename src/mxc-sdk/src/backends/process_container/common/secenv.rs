@@ -296,7 +296,8 @@ const PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT: usize = 35 | 0x0002_0000;
 /// `ProcThreadAttributeBnoIsolation` (enum value 19), input-only. The windows
 /// crate metadata does not declare this attribute. CreateProcess creates
 /// `\Sessions\<session>\BaseNamedObjects\<prefix>` and kernel32 sends
-/// unqualified named objects there.
+/// unqualified named objects there. A process the guest starts does not
+/// inherit the attribute.
 const PROC_THREAD_ATTRIBUTE_BNO_ISOLATION: usize = 19 | 0x0002_0000;
 
 /// Win32 `PROC_THREAD_BNOISOLATION_ATTRIBUTE`. The prefix buffer stays owned
