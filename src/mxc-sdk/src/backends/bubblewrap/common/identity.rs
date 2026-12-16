@@ -584,7 +584,7 @@ impl IdentityChild {
             if pid == 0 {
                 let entered = close_child_descriptors(fd)
                     .and_then(|()| arm_parent_death(parent_pid))
-                    .and_then(|()| enter_identity(&operation, parent_pid));
+                    .and_then(|()| prepare_child_operation(&operation, parent_pid));
                 let status = match entered {
                     Ok(()) => run_child_operation(&operation, fd),
                     Err(setup_error) => {
@@ -834,7 +834,7 @@ unsafe fn close_child_descriptors(keep: i32) -> Result<(), i32> {
     for (first, last) in [(0, keep as u32), (keep as u32 + 1, u32::MAX)] {
         if first < last && libc::syscall(libc::SYS_close_range, first, last - 1, 0_u32) != 0 {
             let error = *libc::__errno_location();
-            if error != libc::ENOSYS {
+            if !matches!(error, libc::ENOSYS | libc::EPERM | libc::EACCES) {
                 return Err(error);
             }
             supported = false;
@@ -847,8 +847,8 @@ unsafe fn close_child_descriptors(keep: i32) -> Result<(), i32> {
     }
 }
 
-// Kernels before 5.9 lack close_range, so close what /proc/self/fd lists rather
-// than every number up to the descriptor limit.
+// Older kernels and host policy can deny close_range. Enumerate live descriptors
+// rather than every number up to the descriptor limit.
 unsafe fn close_listed_descriptors(keep: i32) -> Result<(), i32> {
     #[repr(C, align(8))]
     struct Listing([u8; 1024]);
@@ -930,16 +930,21 @@ unsafe fn arm_parent_death(parent: libc::pid_t) -> Result<(), i32> {
     Ok(())
 }
 
-unsafe fn enter_identity(operation: &ChildOperation, parent: libc::pid_t) -> Result<(), i32> {
-    if !matches!(operation, ChildOperation::OpenProcess { .. })
-        && libc::setgroups(0, std::ptr::null()) != 0
-    {
-        return Err(*libc::__errno_location());
-    }
+unsafe fn prepare_child_operation(
+    operation: &ChildOperation,
+    parent: libc::pid_t,
+) -> Result<(), i32> {
     let (uid, gid) = match operation {
-        ChildOperation::OpenProcess { .. } => return terminate_on_alarm(),
+        ChildOperation::OpenProcess { .. } => {
+            // A fatal seccomp policy must not dump the forked SDK host's memory.
+            if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                return Err(*libc::__errno_location());
+            }
+            return terminate_on_alarm();
+        }
         ChildOperation::Namespace => {
-            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+            if libc::setgroups(0, std::ptr::null()) != 0 || libc::unshare(libc::CLONE_NEWUSER) != 0
+            {
                 return Err(*libc::__errno_location());
             }
             return Ok(());
@@ -948,7 +953,10 @@ unsafe fn enter_identity(operation: &ChildOperation, parent: libc::pid_t) -> Res
         | ChildOperation::Open { uid, gid, .. }
         | ChildOperation::Watch { uid, gid, .. } => (*uid, *gid),
     };
-    if libc::setresgid(gid, gid, gid) != 0 || libc::setresuid(uid, uid, uid) != 0 {
+    if libc::setgroups(0, std::ptr::null()) != 0
+        || libc::setresgid(gid, gid, gid) != 0
+        || libc::setresuid(uid, uid, uid) != 0
+    {
         return Err(*libc::__errno_location());
     }
 
@@ -1194,6 +1202,44 @@ mod tests {
         assert_eq!(getuid(), uid);
         assert_eq!(nix::unistd::getgid(), gid);
         assert_eq!(nix::unistd::getgroups().unwrap(), groups);
+    }
+
+    #[test]
+    fn pidfd_helper_preparation_disables_dumping_without_changing_the_caller() {
+        // SAFETY: this reads the current process's dumpability.
+        let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+        assert!(dumpable >= 0, "{}", io::Error::last_os_error());
+        let parent = nix::unistd::getpid().as_raw();
+        let operation = ChildOperation::OpenProcess { pid: parent };
+        let no_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+
+        // SAFETY: the child uses only syscall wrappers and preallocated values before _exit.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                let prepared = libc::setrlimit(libc::RLIMIT_CORE, &no_core) == 0
+                    && libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) == 0
+                    && prepare_child_operation(&operation, parent).is_ok()
+                    && libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) == 0;
+                libc::_exit(i32::from(!prepared));
+            }
+        }
+        assert!(pid > 0, "{}", io::Error::last_os_error());
+        let mut status = 0;
+        // SAFETY: pid is this test's unreaped child.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "pidfd helper preparation did not disable dumping: {status:#x}"
+        );
+        // SAFETY: this reads the caller, which child preparation must not change.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) },
+            dumpable
+        );
     }
 
     #[test]

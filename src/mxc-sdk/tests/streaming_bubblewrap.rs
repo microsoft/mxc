@@ -846,7 +846,7 @@ fn streaming_bubblewrap_kill_reaps_the_child() {
 fn streaming_bubblewrap_wait_retires_namespace_after_kill_or_launcher_crash() {
     use nix::sys::signal::{kill, Signal};
     use nix::sys::stat::Mode;
-    use nix::unistd::{close, getpid, mkfifo, Pid, Uid};
+    use nix::unistd::{mkfifo, Pid, Uid};
     use std::fs::OpenOptions;
     use std::io::{ErrorKind, Read};
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -855,25 +855,18 @@ fn streaming_bubblewrap_wait_retires_namespace_after_kill_or_launcher_crash() {
         return;
     }
 
-    // SAFETY: pidfd_open takes no pointers and targets this test process.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, getpid().as_raw(), 0_u32) };
-    if fd < 0 {
-        let error = io::Error::last_os_error();
-        assert!(
-            matches!(
-                error.raw_os_error(),
-                Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
-            ),
-            "pidfd_open: {error}"
-        );
+    let mut probe =
+        spawn(bwrap_request("true", 10_000), Default::default()).expect("pidfd support probe");
+    assert_eq!(probe.wait().expect("probe wait"), WaitResult::Exited(0));
+    if !probe.process_tree_exit_confirmed() {
+        let warnings = probe.warnings();
         assert!(
             !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
-            "strict mode: pidfd_open is required to verify namespace retirement: {error}"
+            "strict mode: pidfd_open is required to verify namespace retirement: {warnings:?}"
         );
-        println!("SKIPPED: pidfd_open is unavailable: {error}");
+        println!("SKIPPED: pidfd_open is unavailable: {warnings:?}");
         return;
     }
-    close(i32::try_from(fd).expect("pidfd")).expect("close test process pidfd");
 
     for crash_launcher in [false, true] {
         let directory = tempfile::tempdir_in("/tmp").expect("test directory");
@@ -928,7 +921,7 @@ fn streaming_bubblewrap_pidfd_policy_preserves_unprivileged_spawn() {
         return;
     }
     if std::env::var_os(FIXTURE).is_none() {
-        for policy in ["errno", "kill"] {
+        for policy in ["eperm", "eacces", "kill", "probe-kill", "probe-kill-strict"] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -936,9 +929,36 @@ fn streaming_bubblewrap_pidfd_policy_preserves_unprivileged_spawn() {
                     "--nocapture",
                 ])
                 .env(FIXTURE, policy)
+                .env(
+                    "MXC_BWRAP_TESTS_REQUIRE_EXECUTION",
+                    if policy == "probe-kill" { "0" } else { "1" },
+                )
                 .output()
                 .unwrap();
-            lifecycle::assert_one_test_passed(output);
+            if policy == "probe-kill-strict" {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(
+                    output.status.code(),
+                    Some(101),
+                    "strict probe must fail without a fatal signal: {}\n{stdout}\n{stderr}",
+                    output.status
+                );
+                assert!(
+                    stderr.contains("strict mode: pidfd_open is required"),
+                    "{stdout}\n{stderr}"
+                );
+            } else {
+                if policy == "probe-kill" {
+                    assert!(
+                        String::from_utf8_lossy(&output.stdout)
+                            .contains("SKIPPED: pidfd_open is unavailable"),
+                        "{}",
+                        String::from_utf8_lossy(&output.stdout)
+                    );
+                }
+                lifecycle::assert_one_test_passed(output);
+            }
         }
         return;
     }
@@ -952,13 +972,17 @@ fn streaming_bubblewrap_pidfd_policy_preserves_unprivileged_spawn() {
     // SAFETY: the isolated fixture installs its own seccomp filter.
     let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     assert_eq!(result, 0, "{}", io::Error::last_os_error());
-    match std::env::var(FIXTURE).as_deref() {
-        Ok("errno") => lifecycle::deny_syscall(libc::SYS_pidfd_open),
-        Ok("kill") => {
-            lifecycle::filter_syscall(libc::SYS_pidfd_open, libc::SECCOMP_RET_KILL_PROCESS)
-        }
+    let policy = std::env::var(FIXTURE).expect("pidfd policy fixture");
+    let action = match policy.as_str() {
+        "eperm" => libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        "eacces" => libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
+        "kill" | "probe-kill" | "probe-kill-strict" => libc::SECCOMP_RET_KILL_PROCESS,
         policy => panic!("unexpected pidfd policy fixture: {policy:?}"),
+    };
+    if action != libc::SECCOMP_RET_KILL_PROCESS {
+        lifecycle::filter_syscall(libc::SYS_close_range, action);
     }
+    lifecycle::filter_syscall(libc::SYS_pidfd_open, action);
     let mut process = spawn(bwrap_request("exit 42", 10_000), Default::default())
         .expect("legacy spawn under pidfd denial");
     assert_eq!(process.wait().expect("wait"), WaitResult::Exited(42));
@@ -967,6 +991,9 @@ fn streaming_bubblewrap_pidfd_policy_preserves_unprivileged_spawn() {
         .warnings()
         .iter()
         .any(|warning| warning.contains("pidfd_open")));
+    if policy.starts_with("probe-") {
+        streaming_bubblewrap_wait_retires_namespace_after_kill_or_launcher_crash();
+    }
 }
 
 #[test]

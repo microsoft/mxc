@@ -203,8 +203,10 @@ When the kernel does not provide `pidfd_open` or host policy denies it, MXC
 warns that it cannot confirm namespace exit and retains the existing
 parent-death cleanup. A successful wait on these hosts does not certify
 process-tree exit. This fallback also applies when host seccomp policy kills
-the exit-handle helper with `SIGSYS`; the SDK host stays running. Other
-exit-handle acquisition failures prevent the workload from starting.
+the exit-handle helper with `SIGSYS`; the helper disables core dumps before
+acquisition, and the SDK host stays running. Other exit-handle acquisition
+failures, including failure to disable helper core dumps, prevent the workload
+from starting.
 
 ### Host tool lookup
 
