@@ -36,8 +36,8 @@ fn platform_support_reports_installed_linux_backends() {
     };
 
     let expected: &[&str] = match scenario.as_str() {
-        "neither" => &[],
-        "bubblewrap" | "missing-proxy-tools" => &["bubblewrap"],
+        "neither" | "missing-proxy-tools" => &[],
+        "bubblewrap" => &["bubblewrap"],
         "lxc" => &["lxc"],
         "both" => &["bubblewrap", "lxc"],
         _ => panic!("unknown platform-support scenario: {scenario}"),
@@ -64,8 +64,13 @@ fn platform_support_reports_installed_linux_backends() {
     }
     assert_eq!(
         reason.contains("(bwrap) is not installed"),
-        !expected.contains(&"bubblewrap"),
+        matches!(scenario.as_str(), "neither" | "lxc"),
         "Incorrect missing-Bubblewrap diagnostic for {scenario}: {support:?}"
+    );
+    assert_eq!(
+        reason.contains("slirp4netns"),
+        scenario == "missing-proxy-tools",
+        "Incorrect missing-proxy-tools diagnostic for {scenario}: {support:?}"
     );
     assert_eq!(
         reason.contains("lxc-ls"),

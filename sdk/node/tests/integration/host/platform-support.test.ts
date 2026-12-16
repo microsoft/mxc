@@ -30,23 +30,23 @@ it('reports native Linux backend availability and diagnostics through the SDK', 
   }
 
   const nativeBinding = new URL('../bindings/probe.js', import.meta.resolve('@microsoft/mxc-sdk/v1'));
-  const { readPlatformSupportJson } = await import(nativeBinding.href) as
+  const { callPlatformSupportInMXC } = await import(nativeBinding.href) as
     typeof import('../node_modules/@microsoft/mxc-sdk/dist/bindings/probe.js');
-  const { isSupported, reason, availableMethods } = JSON.parse(readPlatformSupportJson());
+  const { isSupported, reason, availableMethods } = JSON.parse(callPlatformSupportInMXC());
   const support = getPlatformSupport();
   assert.deepStrictEqual(support, { isSupported, reason: reason ?? '', availableMethods },
     `The SDK must return the native Linux report for ${scenario}`);
 
-  const installedBackends: Record<string, string[]> = {
+  const supportedBackends: Record<string, string[]> = {
     neither: [],
     bubblewrap: ['bubblewrap'],
     lxc: ['lxc'],
     both: ['bubblewrap', 'lxc'],
-    'missing-proxy-tools': ['bubblewrap'],
+    'missing-proxy-tools': [],
   };
-  assert.deepStrictEqual([...support.availableMethods].sort(), installedBackends[scenario],
-    `Unexpected installed backends for ${scenario}`);
-  assert.strictEqual(support.isSupported, installedBackends[scenario].length > 0,
+  assert.deepStrictEqual([...support.availableMethods].sort(), supportedBackends[scenario],
+    `Unexpected supported backends for ${scenario}`);
+  assert.strictEqual(support.isSupported, supportedBackends[scenario].length > 0,
     `Unexpected support flag for ${scenario}`);
 
   if (scenario === 'neither')

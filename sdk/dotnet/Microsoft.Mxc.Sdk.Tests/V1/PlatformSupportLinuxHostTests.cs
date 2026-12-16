@@ -35,8 +35,8 @@ public class PlatformSupportLinuxHostTests
 
         ContainmentBackend[] expectedMethods = scenario switch
         {
-            "neither" => [],
-            "bubblewrap" or "missing-proxy-tools" => [ContainmentBackend.Bubblewrap],
+            "neither" or "missing-proxy-tools" => [],
+            "bubblewrap" => [ContainmentBackend.Bubblewrap],
             "lxc" => [ContainmentBackend.Lxc],
             "both" => [ContainmentBackend.Bubblewrap, ContainmentBackend.Lxc],
             _ => throw new InvalidOperationException($"Unknown platform-support scenario: {scenario}"),
@@ -53,8 +53,11 @@ public class PlatformSupportLinuxHostTests
             Assert.Equal(string.Empty, reason);
         }
         Assert.Equal(
-            !expectedMethods.Contains(ContainmentBackend.Bubblewrap),
+            scenario is "neither" or "lxc",
             reason.Contains("(bwrap) is not installed", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(
+            scenario == "missing-proxy-tools",
+            reason.Contains("slirp4netns", StringComparison.OrdinalIgnoreCase));
         Assert.Equal(
             !expectedMethods.Contains(ContainmentBackend.Lxc),
             reason.Contains("lxc-ls", StringComparison.OrdinalIgnoreCase));

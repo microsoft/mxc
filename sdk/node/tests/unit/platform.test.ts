@@ -7,6 +7,7 @@ import * as os from 'os';
 import osDefault from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
 import * as path from 'path';
+import koffi from 'koffi';
 import {
   getPlatformSupport,
   getAvailableBackends,
@@ -23,7 +24,7 @@ import {
 import {
   _setProbeNativeDependencies,
   readAvailableBackendsJsonWithNative,
-  readPlatformSupportJson,
+  callPlatformSupportInMXC,
 } from '../../src/bindings/probe.js';
 import { MxcError } from '../../src/v1/errors.js';
 
@@ -226,7 +227,8 @@ describe('native Linux platform support', () =>
     nativeJson = JSON.stringify(cleanReport);
     nativePointer = resultPointer;
     events = [];
-    _setProbeNativeDependencies(loadNative as never, bindNative as never, decodeNative);
+    mock.method(koffi, 'decode', decodeNative);
+    _setProbeNativeDependencies(loadNative as never, bindNative as never);
     _setPlatformDiagnosticLogger(() => {});
   });
 
@@ -275,14 +277,14 @@ describe('native Linux platform support', () =>
   it('loads and releases a native handle for every direct report read', () =>
   {
     const load = mock.fn(loadNative);
-    _setProbeNativeDependencies(load as never, bindNative as never, decodeNative);
+    _setProbeNativeDependencies(load as never, bindNative as never);
 
     for (const availableMethods of [['lxc', 'bubblewrap'], ['bubblewrap']])
     {
       events = [];
       nativeJson = JSON.stringify({ ...cleanReport, availableMethods });
 
-      assert.strictEqual(readPlatformSupportJson(), nativeJson, `Native report: ${nativeJson}`);
+      assert.strictEqual(callPlatformSupportInMXC(), nativeJson, `Native report: ${nativeJson}`);
       assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'],
         `Each direct read must release its native resources before returning: ${nativeJson}`);
     }
@@ -362,7 +364,6 @@ describe('native Linux platform support', () =>
       _setProbeNativeDependencies(
         load as never,
         bind as never,
-        decodeNative,
       );
 
       assert.throws(() => getPlatformSupport(), new RegExp(failure.message), boundary);
@@ -391,9 +392,9 @@ describe('native Linux platform support', () =>
       }
       return nativeFunction;
     });
-    _setProbeNativeDependencies(loadNative as never, bind as never, decodeNative);
+    _setProbeNativeDependencies(loadNative as never, bind as never);
 
-    assert.throws(() => readPlatformSupportJson(), (error: unknown) => error === failure,
+    assert.throws(() => callPlatformSupportInMXC(), (error: unknown) => error === failure,
       `Native invocation error must propagate: ${failure.message}`);
     assert.deepStrictEqual(events, ['report', 'unload'],
       `Native invocation failure must unload without decoding or freeing a result: ${failure.message}`);
@@ -431,14 +432,12 @@ describe('native Linux platform support', () =>
     {
       _resetPlatformSupportCache();
       events = [];
-      const decodeResult = mock.fn(decodeNative);
+      const decodeResult = mock.method(koffi, 'decode', decodeNative);
       decodeResult.mock.mockImplementationOnce((pointer: unknown) =>
       {
         decodeNative(pointer);
         return decode();
       });
-      _setProbeNativeDependencies(loadNative as never, bindNative as never, decodeResult);
-
       assert.throws(() => getPlatformSupport(), name);
       assert.deepStrictEqual(events, ['report', 'decode', 'free', 'unload'], name);
       assert.strictEqual(getPlatformSupport().isSupported, true, name);
