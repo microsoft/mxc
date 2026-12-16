@@ -16,6 +16,24 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE: u64 = 1024 * 1024;
 pub(super) const USER_AGENT: &str = concat!("mxc/", env!("CARGO_PKG_VERSION"), " (w365_agents)");
 
+fn normalized_retry_after(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 128 {
+        return None;
+    }
+    if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse::<u64>().ok().map(|delay| delay.to_string());
+    }
+    [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%a %b %e %H:%M:%S %Y",
+    ]
+    .iter()
+    .find_map(|format| chrono::NaiveDateTime::parse_from_str(value, format).ok())
+    .map(|date| date.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+}
+
 pub(super) fn transport_budget(default: Duration) -> Result<Duration, MxcError> {
     #[cfg(feature = "test-support")]
     if let Some(value) = std::env::var_os("MXC_W365_TEST_TIMEOUT_MS") {
@@ -365,10 +383,7 @@ impl Client {
                     .headers()
                     .get("retry-after")
                     .and_then(|value| value.to_str().ok())
-                    .filter(|value| {
-                        value.len() <= 128
-                            && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
-                    })
+                    .and_then(normalized_retry_after)
                 {
                     error
                         .message

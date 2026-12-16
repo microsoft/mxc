@@ -1996,18 +1996,47 @@ fn lifecycle_contract_and_recovery_fixture() {
     }
     std::env::remove_var("MXC_W365_TEST_CHECKOUT_EXPIRED");
 
-    let before_throttle = fixture.count();
-    fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
-    fixture.graph_reply(200, graph_pool(POOL, 1));
-    fixture.replies.lock().unwrap().push_back(FixtureReply::Complete(
-        "HTTP/1.1 429 Fixture\r\nRetry-After: 17\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into(),
-    ));
-    let error = invoke(&automatic, true).unwrap_err();
-    assert!(error.message.contains("retryAfter=17"));
-    assert_eq!(fixture.count(), before_throttle + 1);
-    assert_eq!(error.details.as_ref().unwrap()["retryAfter"], "17");
-    assert_eq!(error.details.as_ref().unwrap()["httpStatus"], 429);
-    assert!(error.details.as_ref().unwrap().get("sandboxId").is_none());
+    for (header, expected) in [
+        ("17", Some("17")),
+        ("00017", Some("17")),
+        (
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+        ),
+        (
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+        ),
+        (
+            "Sun Nov  6 08:49:37 1994",
+            Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+        ),
+        ("Bearer fixture-secret", None),
+        ("17; ticket=fixture-secret", None),
+        ("-1", None),
+        ("18446744073709551616", None),
+    ] {
+        let before_throttle = fixture.count();
+        fixture.graph_reply(200, json!({"value":[{"id":POOL},{"id":B}]}));
+        fixture.graph_reply(200, graph_pool(POOL, 1));
+        fixture.replies.lock().unwrap().push_back(FixtureReply::Complete(
+            format!("HTTP/1.1 429 Fixture\r\nRetry-After: {header}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+        ));
+        let error = invoke(&automatic, true).unwrap_err();
+        let details = error.details.as_ref().unwrap();
+        assert_eq!(fixture.count(), before_throttle + 1);
+        assert_eq!(details["httpStatus"], 429);
+        assert!(details.get("sandboxId").is_none());
+        if let Some(expected) = expected {
+            assert_eq!(details["retryAfter"], expected);
+            assert!(error.message.contains(&format!("retryAfter={expected}")));
+        } else {
+            assert!(details.get("retryAfter").is_none());
+            assert!(!error.message.contains("retryAfter="));
+        }
+        assert!(!error.message.contains("fixture-secret"));
+        assert!(!details.to_string().contains("fixture-secret"));
+    }
 
     for (status, response, write_failure) in [
         (403, json!({"sessionId":A}), false),

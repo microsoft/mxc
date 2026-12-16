@@ -123,9 +123,10 @@ checkout in list order, stopping at the first successful checkout whose routing
 was saved. It advances only after a definitive HTTP 4xx checkout rejection
 (excluding 408 and 429) with `possiblySucceeded=false` and no allocated session ID.
 This includes pool-specific 401/403 rejections. Checkout 429 stops selection,
-returns an available `Retry-After` header in `error.details.retryAfter` and
-the diagnostic message (including SDKs that expose only message text), and
-does not sleep, retry or try another pool.
+returns a valid `Retry-After` delay or HTTP date in normalized form in
+`error.details.retryAfter` and the diagnostic message (including SDKs that
+expose only message text), and
+does not sleep, retry or try another pool. Invalid header values are omitted.
 Reporting may wait up to the response-body budget to recover a cleanup ID;
 an unreadable or malformed body is not proof that no reservation was allocated.
 If every pool is rejected, the error retains the last failure and `poolAttempts`
