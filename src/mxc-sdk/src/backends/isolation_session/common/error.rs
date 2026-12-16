@@ -172,6 +172,8 @@ pub(super) enum LifecycleFailure {
 /// Categorised errors from the IsolationSession backend.
 #[derive(Debug)]
 pub(super) enum IsolationSessionError {
+    /// The runner observed a cancellation request before it had a workload result.
+    Cancelled,
     /// Caller-supplied container policy carries a field this backend does
     /// not support (filesystem rules, network rules, proxy). Raised by MXC
     /// before any API call, so it carries no structured components.
@@ -199,6 +201,7 @@ impl IsolationSessionError {
     /// stale-id failure to a generic backend error.
     pub(super) fn with_context(mut self, context: &str) -> Self {
         let message = match &mut self {
+            Self::Cancelled => return self,
             Self::Policy(message) => message,
             Self::ServiceUnavailable(failure) | Self::Stale(failure) => &mut failure.message,
             Self::Lifecycle(LifecycleFailure::Api(failure)) => &mut failure.message,
@@ -213,6 +216,7 @@ impl IsolationSessionError {
 impl std::fmt::Display for IsolationSessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("execution cancelled"),
             Self::Policy(msg) => write!(f, "Isolation Session policy error: {}", msg),
             Self::ServiceUnavailable(failure) => {
                 write!(
@@ -400,6 +404,7 @@ pub(super) fn unreadable_code_failure(
 
 pub(super) fn map_lifecycle_error(err: IsolationSessionError) -> MxcError {
     match err {
+        IsolationSessionError::Cancelled => MxcError::backend_error(err.to_string()),
         IsolationSessionError::Policy(msg) => MxcError::policy_validation(msg),
         IsolationSessionError::ServiceUnavailable(failure) => {
             failure.into_mxc_error(MxcErrorCode::BackendUnavailable)

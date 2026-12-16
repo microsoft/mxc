@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::process_util::{OwnedHandle, PipeReadCanceller};
 use crate::mxc_common::sandbox_process::StreamCloser;
+use crate::mxc_common::script_runner::RunCancellation;
 use crate::mxc_common::state_aware_backend::{ExecHandle, ExecOutcome};
 
 use crate::isolation_session_bindings::bindings::{
@@ -439,6 +440,7 @@ impl IsolationSessionManager for IsolationSessionManagerLegacy {
         &self,
         options: &ProcessOptions,
         logger: Option<&mut Logger>,
+        cancellation: Option<&RunCancellation>,
     ) -> Result<ExecOutcome, IsolationSessionError> {
         owned_thread::call(&self.impersonation, || {
             // Everything fallible that does not need the workload runs first, so no
@@ -495,14 +497,10 @@ impl IsolationSessionManager for IsolationSessionManagerLegacy {
                 None
             };
 
-            // Install a console Ctrl handler that signals `stdin_stop_owned`
-            // on Ctrl-C or terminal-close events, so the relay loops drain
-            // cleanly instead of being terminated by the OS default
-            // `ExitProcess`. Interactive mode only — non-interactive mode
-            // wants the default behavior so the parent can terminate
-            // wxc-exec via Ctrl-C. Installed after the workload starts: the
-            // event is manual-reset and never cleared, so an earlier Ctrl-C
-            // would stop the stdin relay for the session's lifetime.
+            // In interactive mode, Ctrl+C and console-close events signal the input
+            // relay to stop. Install the handler after launch: once set, the stop
+            // event stays set for the rest of the run.
+            // In non-interactive create-and-run calls, the executor handles Ctrl+C.
             let _ctrl_guard = if options.interactive {
                 Some(CtrlHandlerGuard::install(stdin_stop_owned.get()))
             } else {
@@ -597,7 +595,8 @@ impl IsolationSessionManager for IsolationSessionManagerLegacy {
                 scope.stdin_canceller = canceller;
             }
 
-            let outcome = started.wait(options.timeout_ms, &mut || scope.stop_stdin())?;
+            let outcome =
+                started.wait(options.timeout_ms, cancellation, &mut || scope.stop_stdin())?;
             scope.finish()?;
 
             Ok(outcome)

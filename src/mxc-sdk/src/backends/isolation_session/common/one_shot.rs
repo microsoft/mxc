@@ -10,13 +10,14 @@ use std::io::IsTerminal;
 
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::models::{ExecutionRequest, FailurePhase, ScriptResponse};
-use crate::mxc_common::script_runner::ScriptRunner;
+use crate::mxc_common::script_runner::{RunCancellation, ScriptRunner};
 use crate::mxc_common::state_aware_backend::ExecOutcome;
 use crate::mxc_common::validator::{validate_network_policy_support, NetworkPolicySupport};
 
-use super::manager::{self, log_sandbox_torn_down, TeardownOutcome};
+use super::error::IsolationSessionError;
+use super::manager::{self, log_sandbox_torn_down, IsolationSessionManager, TeardownOutcome};
 use super::policy::{reject_unhonorable_environment, validate_provision_policy};
-use super::process_options::build_process_options;
+use super::process_options::{build_process_options, ProcessOptions};
 use super::IsolationSessionRunner;
 
 /// Refuses the `lifecycle` settings the backend cannot honor.
@@ -53,6 +54,10 @@ fn reject_unsupported_lifecycle(request: &ExecutionRequest) -> Result<(), Script
 }
 
 impl ScriptRunner for IsolationSessionRunner {
+    fn cancellation(&self) -> Option<RunCancellation> {
+        Some(self.cancellation.clone())
+    }
+
     fn validate_runner(&self, request: &ExecutionRequest) -> Result<(), ScriptResponse> {
         // One-shot runs the full provision → start → exec → stop →
         // deprovision lifecycle in a single process, so provision-phase
@@ -72,6 +77,22 @@ impl ScriptRunner for IsolationSessionRunner {
     }
 
     fn execute(&mut self, request: &ExecutionRequest, logger: &mut Logger) -> ScriptResponse {
+        self.cancellation.begin();
+        let response = self.create_user_and_run_session(request, logger);
+        self.cancellation.complete();
+        response
+    }
+}
+
+impl IsolationSessionRunner {
+    fn create_user_and_run_session(
+        &self,
+        request: &ExecutionRequest,
+        logger: &mut Logger,
+    ) -> ScriptResponse {
+        if self.cancellation.check().is_err() {
+            return IsolationSessionError::Cancelled.into();
+        }
         // Detect at runtime whether wxc-exec's stdout is a TTY. This flips
         // the backend into ConPTY mode (`InteractiveConsole = true`) and
         // adjusts the redirect flags (no separate stderr in ConPTY mode —
@@ -107,61 +128,71 @@ impl ScriptRunner for IsolationSessionRunner {
             Err(e) => return e.into(),
         };
 
-        if let Err(e) = manager.start_session() {
-            // Provision succeeded; start did not. Clean up. stop_session
-            // is a no-op on an unstarted session.
-            let stopped = manager.stop_session().is_ok();
-            let deprovisioned = manager.deprovision_agent_user().is_ok();
-            log_sandbox_torn_down(
-                logger,
-                "one_shot",
-                TeardownOutcome {
-                    session_stopped: Some(stopped),
-                    agent_user_deprovisioned: Some(deprovisioned),
-                },
-            );
-            return e.into();
+        match run_session(&*manager, &options, &self.cancellation, logger) {
+            Ok(outcome) => completed_response(outcome, options.timeout_ms),
+            Err(error) => error.into(),
         }
-
-        let exec_outcome = match manager.create_process(&options, Some(logger)) {
-            Ok(exec_outcome) => exec_outcome,
-            Err(e) => {
-                let stopped = manager.stop_session().is_ok();
-                let deprovisioned = manager.deprovision_agent_user().is_ok();
-                log_sandbox_torn_down(
-                    logger,
-                    "one_shot",
-                    TeardownOutcome {
-                        session_stopped: Some(stopped),
-                        agent_user_deprovisioned: Some(deprovisioned),
-                    },
-                );
-                return e.into();
-            }
-        };
-
-        let mut outcome = TeardownOutcome::default();
-        match manager.stop_session() {
-            Ok(()) => outcome.session_stopped = Some(true),
-            Err(e) => {
-                outcome.session_stopped = Some(false);
-                let _ = writeln!(logger, "Warning: stop_session failed: {}", e);
-            }
-        }
-        match manager.deprovision_agent_user() {
-            Ok(()) => outcome.agent_user_deprovisioned = Some(true),
-            Err(e) => {
-                outcome.agent_user_deprovisioned = Some(false);
-                let _ = writeln!(logger, "Warning: deprovision_agent_user failed: {}", e);
-            }
-        }
-        log_sandbox_torn_down(logger, "one_shot", outcome);
-
-        // Output already streamed live to wxc-exec's stdio via relay
-        // threads in `create_process` — captured fields intentionally
-        // empty (same pattern as AppContainer).
-        completed_response(exec_outcome, options.timeout_ms)
     }
+}
+
+// Runs start -> exec -> stop -> deprovision, checking for Ctrl-C 
+// cancellation between each step.
+fn run_session(
+    manager: &dyn IsolationSessionManager,
+    options: &ProcessOptions,
+    cancellation: &RunCancellation,
+    logger: &mut Logger,
+) -> Result<ExecOutcome, IsolationSessionError> {
+    // Checks if Ctrl+C has been fired. We want to clean up if this returns
+    // an error.
+    let check_cancellation = || {
+        cancellation
+            .check()
+            .map_err(|_| IsolationSessionError::Cancelled)
+    };
+
+    let pre_start_cancel_check = check_cancellation();
+    let session_start_attempted = pre_start_cancel_check.is_ok();
+
+    let result = pre_start_cancel_check.and_then(|()| {
+        manager.start_session()?;
+        check_cancellation()?;
+        
+        manager.create_process(options, Some(logger), Some(cancellation))
+    });
+
+    cleanup_agent_resources(manager, session_start_attempted, logger);
+    result
+}
+
+// Stops the session (if a start was attempted) and deprovisions the agent 
+// user.
+fn cleanup_agent_resources(
+    manager: &dyn IsolationSessionManager,
+    session_start_attempted: bool,
+    logger: &mut Logger,
+) {
+    let session_stopped = session_start_attempted.then(|| {
+        let result = manager.stop_session();
+        if let Err(e) = &result {
+            let _ = writeln!(logger, "Warning: stop_session failed: {}", e);
+        }
+        result.is_ok()
+    });
+
+    let agent_user_deprovisioned = manager.deprovision_agent_user();
+    if let Err(e) = &agent_user_deprovisioned {
+        let _ = writeln!(logger, "Warning: deprovision_agent_user failed: {}", e);
+    }
+    
+    log_sandbox_torn_down(
+        logger,
+        "one_shot",
+        TeardownOutcome {
+            session_stopped,
+            agent_user_deprovisioned: Some(agent_user_deprovisioned.is_ok()),
+        },
+    );
 }
 
 /// The response for a completed run, so a workload that failed or timed out is
@@ -186,10 +217,139 @@ fn completed_response(outcome: ExecOutcome, timeout_ms: u32) -> ScriptResponse {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{error::lifecycle_err, process::ClosingProcess};
     use super::*;
+    use crate::mxc_common::logger::Mode;
     use crate::mxc_common::models::{
         ContainerPolicy, LifecycleConfig, NetworkAction, NetworkEgressPolicy, NetworkIngressPolicy,
     };
+    use crate::mxc_common::state_aware_backend::ExecHandle;
+    use std::{cell::RefCell, sync::Arc};
+
+    struct TestManager {
+        signal: RunCancellation,
+        interrupt_at: &'static str,
+        start_and_stop_fail: bool,
+        steps: RefCell<Vec<&'static str>>,
+    }
+
+    impl TestManager {
+        fn step(&self, name: &'static str) {
+            self.steps.borrow_mut().push(name);
+            if self.interrupt_at == name {
+                self.signal.request();
+            }
+        }
+    }
+
+    impl IsolationSessionManager for TestManager {
+        fn start_session(&self) -> Result<(), IsolationSessionError> {
+            self.step("start");
+            if self.start_and_stop_fail {
+                Err(lifecycle_err("start failed"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn create_process(
+            &self,
+            _: &ProcessOptions,
+            _: Option<&mut Logger>,
+            cancellation: Option<&RunCancellation>,
+        ) -> Result<ExecOutcome, IsolationSessionError> {
+            self.step("exec");
+            cancellation
+                .unwrap()
+                .check()
+                .map_err(|_| IsolationSessionError::Cancelled)?;
+            Ok(ExecOutcome::Exited(3))
+        }
+
+        fn stop_session(&self) -> Result<(), IsolationSessionError> {
+            self.step("stop");
+            if self.start_and_stop_fail {
+                Err(lifecycle_err("stop failed"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn deprovision_agent_user(&self) -> Result<(), IsolationSessionError> {
+            self.step("remove");
+            Ok(())
+        }
+
+        fn pty_process(
+            &self,
+            _: &ProcessOptions,
+            _: Option<&Logger>,
+        ) -> Result<Arc<ClosingProcess>, IsolationSessionError> {
+            unreachable!()
+        }
+
+        fn piped_exec_handle(
+            &self,
+            _: &ProcessOptions,
+            _: u32,
+            _: Option<&Logger>,
+        ) -> Result<ExecHandle, IsolationSessionError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn interruptions_clean_up_in_order_without_replacing_a_known_result() {
+        let options = build_process_options(&ExecutionRequest::default(), false);
+        for (interrupt_at, start_and_stop_fail, expected, observed) in [
+            ("provision", false, &["remove"][..], true),
+            ("start", false, &["start", "stop", "remove"], true),
+            ("exec", false, &["start", "exec", "stop", "remove"], true),
+            ("stop", false, &["start", "exec", "stop", "remove"], false),
+            ("start", true, &["start", "stop", "remove"], false),
+        ] {
+            let manager = TestManager {
+                signal: RunCancellation::default(),
+                interrupt_at,
+                start_and_stop_fail,
+                steps: RefCell::default(),
+            };
+            if interrupt_at == "provision" {
+                manager.signal.request();
+            }
+            let mut logger = Logger::new(Mode::Buffer);
+            let result = run_session(&manager, &options, &manager.signal, &mut logger);
+            assert_eq!(
+                manager.steps.into_inner(),
+                expected,
+                "interrupt at {interrupt_at}"
+            );
+            assert_eq!(manager.signal.was_cancelled(), observed);
+            if start_and_stop_fail {
+                assert!(result.unwrap_err().to_string().contains("start failed"));
+                assert!(logger.get_buffer().contains("stop failed"));
+            } else if observed {
+                assert!(matches!(result, Err(IsolationSessionError::Cancelled)));
+            } else {
+                assert_eq!(result.unwrap(), ExecOutcome::Exited(3));
+            }
+        }
+    }
+
+    #[test]
+    fn request_before_provision_needs_no_windows_session() {
+        let mut runner = IsolationSessionRunner::new();
+        let signal = runner.cancellation().unwrap();
+        signal.request();
+        let request = ExecutionRequest {
+            script_code: "cmd.exe /c exit 0".into(),
+            ..canonical_request()
+        };
+        let response = runner.run(&request, &mut Logger::new(Mode::Buffer));
+        assert_eq!(response.error_message, "execution cancelled");
+        assert!(signal.was_cancelled());
+        assert!(!signal.request(), "run did not complete");
+    }
 
     #[test]
     fn completed_runs_distinguish_exit_from_timeout() {

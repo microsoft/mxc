@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::mxc_common::audit::{AuditEvent, AuditEventName, TeardownStatus};
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::process_util::{OwnedHandle, PipeReadCanceller};
+use crate::mxc_common::script_runner::RunCancellation;
 use crate::mxc_common::state_aware_backend::{ExecHandle, ExecOutcome};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -194,6 +195,7 @@ pub(super) trait IsolationSessionManager: Send {
         &self,
         options: &ProcessOptions,
         logger: Option<&mut Logger>,
+        cancellation: Option<&RunCancellation>,
     ) -> Result<ExecOutcome, IsolationSessionError>;
     fn piped_exec_handle(
         &self,

@@ -9,8 +9,10 @@ use super::process::{
 use crate::isolation_session_bindings::bindings::IsoSessionProcess;
 use crate::mxc_common::audit::{AuditEvent, AuditEventName, KillMethod};
 use crate::mxc_common::logger::Logger;
+use crate::mxc_common::script_runner::RunCancellation;
 use crate::mxc_common::state_aware_backend::ExecOutcome;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// A process started inside an isolation session but **not yet awaited**.
 ///
@@ -213,25 +215,10 @@ impl StartedProcess for StartedProcessLegacy {
     fn wait(
         &self,
         timeout_ms: u32,
+        cancellation: Option<&RunCancellation>,
         before_shutdown: &mut dyn FnMut() -> Result<bool, IsolationSessionError>,
     ) -> Result<ExecOutcome, IsolationSessionError> {
-        // `WaitForExit` is a Win32 `WaitForSingleObject` on a kernel handle —
-        // no COM round-trip. On timeout it returns -1; the ladder below then
-        // decides what to do about a process that is still running.
-        let waited = self
-            .process
-            .WaitForExit(timeout_ms)
-            .map_err(|e| transport_err(op::RUN_PROCESS, "WaitForExit failed", &e))?;
-
-        // Sampled before the ladder, which kills a survivor and so destroys the
-        // evidence. `?`-propagated for the same reason the ladder propagates its
-        // first query: a failure here means the kernel handle is broken, and
-        // guessing "it exited" would report a fabricated outcome.
-        let plan = plan_wait(timeout_ms, waited, || {
-            self.process
-                .ExitCode()
-                .map_err(|e| transport_err(op::RUN_PROCESS, "get ExitCode failed", &e))
-        })?;
+        let plan = wait_for_process(&self.process, timeout_ms, cancellation)?;
 
         match plan {
             // An exited process must skip shutdown: the ladder cannot
@@ -362,6 +349,95 @@ impl StartedProcess for StartedProcessLegacy {
     }
 }
 
+/// Wait on the process handle and resolve ambiguous exits before shutdown can change the exit code.
+fn wait_for_process(
+    process: &IsoSessionProcess,
+    timeout_ms: u32,
+    cancellation: Option<&RunCancellation>,
+) -> Result<WaitPlan, IsolationSessionError> {
+    // WaitForExit uses WaitForSingleObject on a kernel handle, without a round trip
+    // to the session service. It returns -1 on timeout, but -1 is also a valid exit code.
+    let wait = |wait_ms| {
+        process
+            .WaitForExit(wait_ms)
+            .map_err(|e| transport_err(op::RUN_PROCESS, "WaitForExit failed", &e))
+    };
+
+    // Read the exit code before shutdown: terminating a survivor would change it.
+    // Propagate a failed read rather than guessing that the process exited.
+    let exit_code = || {
+        process
+            .ExitCode()
+            .map_err(|e| transport_err(op::RUN_PROCESS, "get ExitCode failed", &e))
+    };
+
+    match cancellation {
+        None => plan_wait(timeout_ms, wait(timeout_ms)?, exit_code),
+        Some(cancellation_signal) => {
+            let start = Instant::now();
+            wait_with_cancellation(
+                timeout_ms,
+                cancellation_signal,
+                || start.elapsed(),
+                wait,
+                exit_code,
+            )
+        }
+    }
+}
+
+/// Wait in short intervals so cancellation can be observed even without a workload deadline.
+fn wait_with_cancellation(
+    timeout_ms: u32,
+    cancellation_signal: &RunCancellation,
+    elapsed: impl Fn() -> Duration,
+    mut wait: impl FnMut(u32) -> Result<i32, IsolationSessionError>,
+    mut exit_code: impl FnMut() -> Result<i32, IsolationSessionError>,
+) -> Result<WaitPlan, IsolationSessionError> {
+    const INTERVAL_MS: u32 = 150;
+    loop {
+        let remaining = (timeout_ms != 0)
+            .then(|| timeout_ms.saturating_sub(elapsed().as_millis().min(u32::MAX as u128) as u32));
+
+        // Check if we have reached the overall timeout deadline.
+        if remaining == Some(0) {
+            return plan_wait(timeout_ms, WAIT_FOR_EXIT_TIMEOUT, exit_code);
+        }
+
+        // Wait on the process for min(remaining ms, INTERVAL_MS)
+        let interval = remaining.unwrap_or(INTERVAL_MS).min(INTERVAL_MS);
+        let waited = wait(interval)?;
+
+        // This wait used the remaining time as its limit. Let plan_wait distinguish exit from timeout.
+        if remaining == Some(interval) {
+            return plan_wait(timeout_ms, waited, exit_code);
+        }
+
+        // Any wait result other than -1 is the workload's exit code, so we return.
+        if waited != WAIT_FOR_EXIT_TIMEOUT {
+            return Ok(WaitPlan::Exited(waited));
+        }
+
+        // A -1 wait result could mean the interval expired. Read the process exit code separately:
+        // anything other than STILL_ACTIVE confirms an exit, including a real exit code of -1.
+        let code = exit_code()?;
+        if code != STILL_ACTIVE {
+            return Ok(WaitPlan::Exited(code));
+        }
+
+        // No exit was confirmed. A short wait can resume past the workload deadline;
+        // if it did, handle the timeout rather than checking cancellation or waiting again.
+        if timeout_ms != 0 && elapsed() >= Duration::from_millis(timeout_ms.into()) {
+            return Ok(WaitPlan::KillThenReportTimeout);
+        }
+
+        // If the workload hasn't exited or timed out, check for cancellation.
+        cancellation_signal
+            .check()
+            .map_err(|_| IsolationSessionError::Cancelled)?;
+    }
+}
+
 /// Three-tier graceful shutdown for an `IsoSessionProcess` that's still
 /// running after `WaitForExit(timeout_ms)` returns. Tier 1 asks the platform
 /// to close stdin, tier 2 tries `SendCtrlClose` (ConPTY-only; `E_NOTIMPL`
@@ -426,4 +502,90 @@ fn wait_with_graceful_shutdown(
     // here on a 259 read would turn a workload that legitimately exited with
     // 259 into a backend error on the CLI.
     Ok((process.ExitCode().unwrap_or(-1), terminate_error))
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_exit_wins_over_pending_cancel_even_without_a_deadline() {
+        for (waited, sampled, expected) in [(0, 259, 0), (259, 259, 259), (-1, -1, -1), (-1, 3, 3)]
+        {
+            let signal = RunCancellation::default();
+            signal.request();
+            let plan = wait_with_cancellation(
+                0,
+                &signal,
+                || Duration::ZERO,
+                |ms| {
+                    assert!(ms > 0);
+                    Ok(waited)
+                },
+                || Ok(sampled),
+            )
+            .unwrap();
+            assert_eq!(plan, WaitPlan::Exited(expected));
+            assert!(!signal.was_cancelled());
+        }
+    }
+
+    #[test]
+    fn intermediate_expiry_observes_cancellation_without_reporting_timeout() {
+        let signal = RunCancellation::default();
+        let result = wait_with_cancellation(
+            0,
+            &signal,
+            || Duration::ZERO,
+            |ms| {
+                assert_eq!(ms, 150);
+                signal.request();
+                Ok(-1)
+            },
+            || Ok(STILL_ACTIVE),
+        );
+        assert!(matches!(result, Err(IsolationSessionError::Cancelled)));
+        assert!(signal.was_cancelled());
+    }
+
+    #[test]
+    fn intervals_do_not_restart_the_workload_deadline() {
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut waits = Vec::new();
+        let plan = wait_with_cancellation(
+            340,
+            &RunCancellation::default(),
+            || clock.get(),
+            |ms| {
+                waits.push(ms);
+                clock.set(clock.get() + Duration::from_millis(u64::from(ms) + 10));
+                Ok(-1)
+            },
+            || Ok(STILL_ACTIVE),
+        )
+        .unwrap();
+        assert_eq!(waits, [150, 150, 20]);
+        assert_eq!(plan, WaitPlan::KillThenReportTimeout);
+    }
+
+    #[test]
+    fn elapsed_deadline_wins_over_pending_cancel_after_a_delayed_interval() {
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let signal = RunCancellation::default();
+        let plan = wait_with_cancellation(
+            200,
+            &signal,
+            || clock.get(),
+            |ms| {
+                assert_eq!(ms, 150);
+                clock.set(Duration::from_millis(210));
+                signal.request();
+                Ok(WAIT_FOR_EXIT_TIMEOUT)
+            },
+            || Ok(STILL_ACTIVE),
+        )
+        .unwrap();
+        assert_eq!(plan, WaitPlan::KillThenReportTimeout);
+        assert!(!signal.was_cancelled());
+    }
 }

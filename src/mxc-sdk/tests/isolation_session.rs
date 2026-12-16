@@ -10,6 +10,9 @@
 
 #![cfg(all(target_os = "windows", feature = "isolation_session"))]
 
+#[path = "isolation_session/console_interrupt.rs"]
+mod console_interrupt;
+
 use mxc_sdk::v1::ErrorCode;
 use mxc_sdk::v1::{
     ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,

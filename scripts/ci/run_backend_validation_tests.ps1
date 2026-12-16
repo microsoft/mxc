@@ -508,6 +508,22 @@ function Invoke-IsolationSessionSuites {
 
     $suites = [ordered]@{
         'one-shot' = { Invoke-ScriptSuite 'run_isolation_session_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
+        'one-shot: console interrupt cleanup' = {
+            $previousExecutor = $env:MXC_ISO_INTERRUPT_EXECUTOR
+            $previousSelector = $env:MXC_ISO_INTERRUPT_NEW
+            try {
+                $env:MXC_ISO_INTERRUPT_EXECUTOR = $wxc
+                $env:MXC_ISO_INTERRUPT_NEW = if ($useNew) { '1' } else { '0' }
+                $case = 'console_interrupt::executor_cleans_up_after_interrupt'
+                $run = Invoke-LoggedNative -FilePath $inProcTests -ArgumentList @('--ignored', '--exact', $case) `
+                    -LogName "isolation-session-$Implementation-console-interrupt.log"
+                Get-LibtestFailure -Run $run -RequiredTests $case
+            }
+            finally {
+                $env:MXC_ISO_INTERRUPT_EXECUTOR = $previousExecutor
+                $env:MXC_ISO_INTERRUPT_NEW = $previousSelector
+            }
+        }
         'state-aware' = { Invoke-ScriptSuite 'run_isolation_session_state_aware_tests.ps1' -Arguments @{ UseNewIsoSession = $useNew } }
         'probe implementation selection' = {
             $testExecutor = Join-Path $binaryDirectoryPath 'telemetry-test\wxc-exec.exe'

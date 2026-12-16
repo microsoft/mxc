@@ -66,21 +66,16 @@ fn use_new_implementation(selection: Option<bool>) -> bool {
     selection.unwrap_or(false)
 }
 
-/// Stateless marker type. Trait impls live in `one_shot` (`ScriptRunner`)
-/// and `state_aware` (`StatefulSandboxBackend`).
+/// Runs workloads and manages isolation sessions.
 #[cfg(target_os = "windows")]
-pub struct IsolationSessionRunner;
+#[derive(Default)]
+pub struct IsolationSessionRunner {
+    cancellation: crate::mxc_common::script_runner::RunCancellation,
+}
 
 #[cfg(target_os = "windows")]
 impl IsolationSessionRunner {
     pub fn new() -> Self {
-        Self
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Default for IsolationSessionRunner {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }

@@ -320,7 +320,7 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
 
                 let mut logger = Logger::inherit_thread_diagnostic_sink();
                 let outcome = manager
-                    .create_process(&options, Some(&mut logger))
+                    .create_process(&options, Some(&mut logger), None)
                     .map_err(map_lifecycle_error)?;
                 let exit_code = relayed_exit_code(outcome);
 

@@ -6,6 +6,7 @@
 use super::error::IsolationSessionError;
 use super::manager::MtaReference;
 use super::owned_thread::{self, Impersonation};
+use crate::mxc_common::script_runner::RunCancellation;
 use crate::mxc_common::state_aware_backend::ExecOutcome;
 
 /// Stream handles belong to the process. Duplicate them before handing them to a caller.
@@ -20,6 +21,7 @@ pub(super) trait StartedProcess: Send + Sync {
     fn wait(
         &self,
         timeout_ms: u32,
+        cancellation: Option<&RunCancellation>,
         before_shutdown: &mut dyn FnMut() -> Result<bool, IsolationSessionError>,
     ) -> Result<ExecOutcome, IsolationSessionError>;
     /// Reports whether Windows accepted termination, not whether the process exited.
@@ -79,7 +81,7 @@ impl ClosingProcess {
         timeout_ms: u32,
     ) -> Result<ExecOutcome, IsolationSessionError> {
         owned_thread::call(&self.impersonation, || {
-            self.wait(timeout_ms, &mut || Ok(true))
+            self.wait(timeout_ms, None, &mut || Ok(true))
         })
     }
 
