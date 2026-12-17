@@ -263,8 +263,8 @@ impl IoContext {
             OutputMode::Stream(StdioMode::Pty(_)) => {
                 unreachable!("PTY mode is rejected before WSLC I/O setup")
             }
-            OutputMode::Stream(StdioMode::MergedPipes) => {
-                unreachable!("merged stdio is rejected before WSLC I/O setup")
+            OutputMode::Stream(StdioMode::MergedPipes | StdioMode::OverlappedPipes) => {
+                unreachable!("unsupported pipe modes are rejected before WSLC I/O setup")
             }
         };
         (

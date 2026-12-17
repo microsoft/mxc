@@ -748,6 +748,13 @@ execution markers. The fixtures do not start VMs.
 
 ### ProcessContainer SDK streaming
 
+The scheduled `processcontainer_overlapped_pipes_support_async_io` case
+checks that unrelated Tokio blocking work completes with both output reads
+pending and a two-thread blocking pool. It exercises stdin EOF, normal
+output drain and cancellation through the Rust typed and JSON APIs.
+The Seatbelt and Bubblewrap streaming suites run the same I/O checks with
+nonblocking Unix output descriptors.
+
 Every scheduled `process` job downloads the architecture-matched Windows SDK
 test bundle. The bundle contains native test executables, self-contained .NET
 tests, and the Node SDK with its Node 24.21.0 runtime; validation hosts do not

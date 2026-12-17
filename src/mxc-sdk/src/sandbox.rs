@@ -21,7 +21,7 @@ use crate::mxc_common::state_aware_backend::ExecOutcome;
 use crate::mxc_common::state_aware_operation::StateAwareOperation;
 use crate::options::{
     DeprovisionOptions, ProvisionOptions, SpawnInContainerOptions, SpawnInContainerWithPtyOptions,
-    StartOptions, StopOptions,
+    SpawnStdio, StartOptions, StopOptions,
 };
 use crate::state_aware_sdk::{
     lifecycle_sdk_input, ContainerId, ExecutionRequest, LifecycleResult, ProvisionRequest,
@@ -207,9 +207,7 @@ fn exec_in_attached(
 
 /// The outcome of waiting on a [`MxcProcess`] (see [`MxcProcess::wait`]).
 ///
-/// An ordinary exit and a timeout are both represented here as success
-/// outcomes; [`MxcProcess::wait`] reserves its `Err` for an actual OS / wait
-/// failure.
+/// [`MxcProcess::wait`] reports both ordinary exits and timeouts as outcomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitResult {
     /// The process exited with this code. On Unix a process terminated by a
@@ -258,8 +256,8 @@ pub struct ExecutionResult {
 /// and [`spawn_in_container`](crate::v1::container::spawn_in_container).
 ///
 /// Stream the child's stdio with the `take_*` accessors, wait for it, or kill
-/// it. No pty is allocated; the streams are ordinary pipes. Any stdout/stderr
-/// the caller does not `take_*` is drained and discarded by [`wait`](Self::wait).
+/// it. With ordinary pipes, [`wait`](Self::wait) drains and discards any
+/// untaken output. With Windows overlapped pipes, take the native endpoints first.
 pub struct MxcProcess {
     inner: Box<dyn SandboxProcess>,
     stdio_access: StdioAccess,
@@ -270,6 +268,8 @@ enum StdioAccess {
     /// No stdio ownership has been transferred from the container process.
     #[default]
     Untouched,
+    #[cfg(windows)]
+    NativeRequired,
     /// One or more Rust streams were taken; remaining streams may be taken individually.
     Individual,
     /// All available native endpoints were transferred; individual access is disabled.
@@ -278,9 +278,20 @@ enum StdioAccess {
 
 impl MxcProcess {
     pub(crate) fn new(inner: Box<dyn SandboxProcess>) -> Self {
+        Self::with_stdio(inner, SpawnStdio::Pipes)
+    }
+
+    pub(crate) fn with_stdio(inner: Box<dyn SandboxProcess>, stdio: SpawnStdio) -> Self {
+        let stdio_access = match stdio {
+            #[cfg(windows)]
+            SpawnStdio::OverlappedPipes => StdioAccess::NativeRequired,
+            SpawnStdio::Pipes | SpawnStdio::Inherit | SpawnStdio::MergedPipes => {
+                StdioAccess::Untouched
+            }
+        };
         Self {
             inner,
-            stdio_access: StdioAccess::Untouched,
+            stdio_access,
         }
     }
 
@@ -333,7 +344,21 @@ impl MxcProcess {
         stream
     }
 
-    #[doc(hidden)]
+    /// Take all available native endpoints together, before taking any individual
+    /// stream. Returns `Ok(None)` if unavailable or already transferred, and an
+    /// error after individual access or if the backend cannot transfer ownership.
+    ///
+    /// For ordinary Seatbelt and Bubblewrap pipes, stdout and stderr are
+    /// nonblocking file descriptors. Set stdin nonblocking before using it with
+    /// a readiness-based writer. On Windows, only `SpawnStdio::OverlappedPipes`
+    /// supplies connected overlapped pipe servers. Do not use synchronous file
+    /// I/O on them.
+    ///
+    /// After transfer, close stdin to signal EOF and drain both outputs
+    /// concurrently with [`wait`](Self::wait), through EOF on normal exit.
+    /// You must cancel pending I/O and close the endpoints on abandonment;
+    /// MXC stream closers cannot cancel native reads. Keep this process for
+    /// termination and waiting.
     pub fn take_native_stdio(&mut self) -> std::io::Result<Option<NativeStdio>> {
         match self.stdio_access {
             StdioAccess::Individual => {
@@ -342,6 +367,8 @@ impl MxcProcess {
                 ));
             }
             StdioAccess::Native => return Ok(None),
+            #[cfg(windows)]
+            StdioAccess::NativeRequired => {}
             StdioAccess::Untouched => {}
         }
         let stdio = self.inner.take_native_stdio()?;
@@ -405,8 +432,17 @@ impl MxcProcess {
     ///
     /// Returns [`WaitResult::Exited`] with the exit code, or
     /// [`WaitResult::TimedOut`] if the request's `scriptTimeout` elapsed. `Err`
-    /// is reserved for an actual OS / wait failure.
+    /// reports a wait failure or, for untaken Windows overlapped pipes,
+    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput). In that case take
+    /// the native endpoints and retry.
     pub fn wait(&mut self) -> std::io::Result<WaitResult> {
+        #[cfg(windows)]
+        if self.stdio_access == StdioAccess::NativeRequired {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "call take_native_stdio before waiting with OverlappedPipes",
+            ));
+        }
         match self.inner.wait() {
             Ok(code) => Ok(WaitResult::Exited(code)),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(WaitResult::TimedOut),
@@ -416,14 +452,8 @@ impl MxcProcess {
 
     /// Wait for the child to finish while preserving structured backend failures.
     pub fn wait_detailed(&mut self) -> Result<WaitResult, Error> {
-        match self.inner.wait() {
-            Ok(code) => Ok(WaitResult::Exited(code)),
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(WaitResult::TimedOut),
-            Err(error) => Err(detailed_wait_error(
-                error,
-                "waiting for the sandbox process failed",
-            )),
-        }
+        self.wait()
+            .map_err(|error| detailed_wait_error(error, "waiting for the sandbox process failed"))
     }
 
     /// Wait for the child to exit, capturing its stdout and stderr.
@@ -437,6 +467,7 @@ impl MxcProcess {
     /// as [`ExecutionResult`] with `outcome: WaitResult::TimedOut` and whatever each
     /// stream captured before cancellation. Timeout and wait failures cancel
     /// outstanding reads so descendants retaining pipe ends cannot block capture.
+    /// Untaken Windows overlapped pipes cause an error and consume the process.
     pub fn wait_with_output(self) -> std::io::Result<ExecutionResult> {
         self.wait_with_output_impl(|process| process.wait(), |_, error| error)
     }

@@ -117,6 +117,9 @@ impl SandboxBackend for IsolationSessionRunner {
             StdioMode::MergedPipes => Err(ScriptResponse::rejected(
                 "IsolationSession does not support merged-stdio spawning",
             )),
+            StdioMode::OverlappedPipes => Err(ScriptResponse::rejected(
+                "IsolationSession does not support overlapped-stdio spawning",
+            )),
             StdioMode::Pty(size) => {
                 spawn_one_shot_pty(request, logger, size).map_err(|error| match error {
                     OneShotSpawnFailure::Refused(response) => response,

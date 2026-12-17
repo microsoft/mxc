@@ -625,15 +625,86 @@ pub fn read_from_pipe(pipe: HANDLE) -> String {
     result
 }
 
+fn inheritable_pipe_attributes() -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        bInheritHandle: BOOL::from(true),
+        lpSecurityDescriptor: std::ptr::null_mut(),
+    }
+}
+
+/// Like [`create_std_pipes`], but the non-inherited end supports overlapped I/O.
+pub(crate) fn create_overlapped_std_pipes(
+    host_reads: bool,
+) -> Result<(OwnedHandle, OwnedHandle), WxcError> {
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+        PIPE_ACCESS_OUTBOUND,
+    };
+    use windows::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    let name = string_util::to_wide(&format!(r"\\.\pipe\mxc-stdio-{}", uuid::Uuid::new_v4()));
+    let (direction, access) = if host_reads {
+        (
+            PIPE_ACCESS_INBOUND,
+            GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0,
+        )
+    } else {
+        (PIPE_ACCESS_OUTBOUND, GENERIC_READ.0)
+    };
+    // SAFETY: name is NUL-terminated and live for both calls. The sole server
+    // instance is non-inheritable; a competing open makes our client open fail.
+    let server = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(name.as_ptr()),
+            direction | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            4096,
+            4096,
+            0,
+            None,
+        )
+    };
+    if server.is_invalid() {
+        return Err(WxcError::Process(format!(
+            "CreateNamedPipeW failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let host = OwnedHandle::new(server);
+    let sa = inheritable_pipe_attributes();
+    // SAFETY: sa and name remain valid through the synchronous open. Opening
+    // the client connects the pair before either handle leaves this function.
+    let child = unsafe {
+        CreateFileW(
+            PCWSTR(name.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Some(&sa),
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+    }
+    .map(OwnedHandle::new)
+    .map_err(|error| WxcError::Process(format!("opening child pipe failed: {error}")))?;
+    Ok(if host_reads {
+        (host, child)
+    } else {
+        (child, host)
+    })
+}
+
 /// Create a pair of pipe handles (read, write) with appropriate inheritance.
 /// If `no_inherit_read` is true, the read end is made non-inheritable;
 /// otherwise the write end is made non-inheritable.
 pub fn create_std_pipes(no_inherit_read: bool) -> Result<(OwnedHandle, OwnedHandle), WxcError> {
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        bInheritHandle: BOOL::from(true),
-        lpSecurityDescriptor: std::ptr::null_mut(),
-    };
+    let sa = inheritable_pipe_attributes();
     let mut h_read = HANDLE::default();
     let mut h_write = HANDLE::default();
 

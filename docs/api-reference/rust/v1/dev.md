@@ -303,6 +303,11 @@ rather than switching to another I/O mode. `spawn_with_extended_options_json`
 with `SpawnStdio::Inherit` attaches the workload to the calling process's
 stdin, stdout, and stderr and supports ProcessContainer, Bubblewrap, and Seatbelt.
 
+On Windows, `spawn_with_extended_options_json` accepts
+`SpawnStdio::OverlappedPipes` for ProcessContainer. As with the typed API,
+call [`take_native_stdio()`](types.md#mxc_sdkv1nativestdio) before waiting.
+The mode is a Rust launch option, not a field in MXC request JSON.
+
 `SpawnStdio::MergedPipes` is ProcessContainer-only. It creates writable stdin
 and a shared stdout/stderr pipe read through `take_stdout()`; `take_stderr()`
 returns `None`. This is a launch option, not an MXC request JSON field, and

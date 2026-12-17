@@ -79,6 +79,11 @@ impl SandboxBackend for WSLContainerRunner {
                 "WSLC does not support merged-stdio spawning",
             ));
         }
+        if stdio == StdioMode::OverlappedPipes {
+            return Err(ScriptResponse::rejected(
+                "WSLC does not support overlapped-stdio spawning",
+            ));
+        }
         // The run-to-completion path gets these through `ScriptRunner::run`;
         // the streaming path bypasses that, so — like every other
         // `SandboxBackend` — apply them here. Beyond rejecting an empty

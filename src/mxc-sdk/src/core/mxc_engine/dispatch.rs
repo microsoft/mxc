@@ -155,14 +155,16 @@ pub fn spawn_with_stdio_runner(
         StdioMode::Pipes => return spawn_runner(request, logger, true),
         StdioMode::Pty(size) => return spawn_pty_runner(request, logger, size),
         StdioMode::Inherit => "inherited-stdio",
-        StdioMode::MergedPipes => {
-            crate::mxc_engine::experimental::require_experimental_optin(
-                &request.containment,
-                request.experimental_enabled,
-            )?;
-            "merged-stdio"
-        }
+        #[cfg(windows)]
+        StdioMode::OverlappedPipes => "overlapped-stdio",
+        StdioMode::MergedPipes => "merged-stdio",
     };
+    if stdio != StdioMode::Inherit {
+        crate::mxc_engine::experimental::require_experimental_optin(
+            &request.containment,
+            request.experimental_enabled,
+        )?;
+    }
     ensure_host_supported()?;
     if request.dry_run {
         return Err(MxcError::malformed_request(format!(

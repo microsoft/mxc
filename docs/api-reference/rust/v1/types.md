@@ -347,6 +347,12 @@ after process admission. The existing methods retain their `std::io::Error`
 contracts and render the same message text. A cached terminal failure is
 replayed on later waits and does not prove that the process exited.
 
+`take_native_stdio()` transfers all available endpoints together. Call it
+before taking any individual stream. It returns an error after individual
+access and `Ok(None)` if no endpoints are available or you already took them.
+After a transfer, individual stream accessors return `None`. See
+[`NativeStdio`](#mxc_sdkv1nativestdio) for cancellation and cleanup.
+
 
 ## `mxc_sdk::v1::MxcPtyProcess`
 
@@ -400,6 +406,44 @@ impl Default for MxcPtySize {
 }
 ```
 
+
+## `mxc_sdk::v1::NativeStdio`
+
+```rust
+#[cfg(unix)]
+pub type OwnedPipe = std::os::fd::OwnedFd;
+#[cfg(windows)]
+pub type OwnedPipe = std::os::windows::io::OwnedHandle;
+
+pub struct NativeStdio {
+  pub stdin: Option<OwnedPipe>,
+  pub stdout: Option<OwnedPipe>,
+  pub stderr: Option<OwnedPipe>,
+}
+
+impl NativeStdio {
+  pub fn is_empty(&self) -> bool;
+}
+```
+
+Write to stdin and read stdout and stderr. An absent stream is `None`.
+For ordinary Seatbelt and Bubblewrap pipes, stdout and stderr have
+`O_NONBLOCK` set. Register them with a readiness-based reader and handle
+`WouldBlock`. Set stdin nonblocking before using a readiness-based writer.
+
+For Windows ProcessContainer, select `SpawnStdio::OverlappedPipes` at spawn
+time to obtain connected, overlapped named-pipe server handles. Use an
+overlapped I/O adapter, such as Tokio's `NamedPipeServer`, for each handle.
+Do not wrap these handles in `std::fs::File`. Default and merged pipes use
+synchronous handles.
+
+Keep the `MxcProcess` for termination and waiting. Close stdin when done
+writing. Drain both outputs concurrently with `wait()` so a full pipe cannot
+block the child. On normal exit, continue reading through EOF to collect
+buffered data. If you abandon a stream, cancel its pending I/O and close its
+endpoint. A descendant can keep the write end open after the child exits.
+MXC stream closers, including any you obtained before the transfer, do not
+cancel reads on the transferred pipes.
 
 ## `mxc_sdk::v1::NetworkAction`, `mxc_sdk::v1::policy::NetworkAction`
 
@@ -793,8 +837,15 @@ pub enum SpawnStdio {
   Pipes, // default
   Inherit,
   MergedPipes,
+  #[cfg(windows)]
+  OverlappedPipes,
 }
 ```
+
+`OverlappedPipes` is a Rust-only ProcessContainer option. It requires
+[`take_native_stdio()`](#mxc_sdkv1nativestdio) before waiting. Individual
+streams and stream closers are unavailable. The .NET and Node SDKs do not
+expose this native handle mode.
 
 `MergedPipes` is supported only by ProcessContainer. Stdin is writable and
 stdout and stderr share one pipe. `MxcProcess::take_stdout()` reads that pipe;

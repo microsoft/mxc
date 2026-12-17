@@ -43,6 +43,12 @@ pub enum SpawnStdio {
     /// interleaved output keeps its order; `take_stderr` returns `None`.
     /// Supported by the ProcessContainer backend only.
     MergedPipes,
+    /// ProcessContainer only: connected, overlapped named-pipe servers for the
+    /// caller and synchronous standard handles for the child. Call
+    /// [`MxcProcess::take_native_stdio`](crate::v1::MxcProcess::take_native_stdio)
+    /// before waiting. Individual streams and stream closers are unavailable.
+    #[cfg(windows)]
+    OverlappedPipes,
 }
 
 impl From<SpawnStdio> for crate::mxc_common::sandbox_process::StdioMode {
@@ -51,6 +57,8 @@ impl From<SpawnStdio> for crate::mxc_common::sandbox_process::StdioMode {
             SpawnStdio::Pipes => Self::Pipes,
             SpawnStdio::Inherit => Self::Inherit,
             SpawnStdio::MergedPipes => Self::MergedPipes,
+            #[cfg(windows)]
+            SpawnStdio::OverlappedPipes => Self::OverlappedPipes,
         }
     }
 }

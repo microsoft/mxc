@@ -280,6 +280,27 @@ mod tests {
     }
 
     #[test]
+    fn native_output_stays_nonblocking_and_independent_of_the_stream_closer() {
+        let (reader, write_end) = reader_with_writer();
+        let closer = reader.canceller();
+        let mut output = std::fs::File::from(reader.try_clone_owned_fd().unwrap());
+        drop(reader);
+        closer.close();
+
+        let mut writer = std::fs::File::from(write_end);
+        let mut byte = [0];
+        assert_eq!(
+            output.read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        writer.write_all(b"x").unwrap();
+        drop(writer);
+        output.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+        assert_eq!(output.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
     fn reads_data_then_eof_on_writer_close() {
         let (mut reader, write_end) = reader_with_writer();
         let mut writer = std::fs::File::from(write_end);

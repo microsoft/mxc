@@ -330,6 +330,10 @@ keeping its monitor and namespace init in the same process group.
 Cancellation can therefore terminate that group even before Bubblewrap
 enables its parent-death cleanup. CLI execution uses `--new-session` instead.
 
+Rust callers can take [native pipes](../../api-reference/rust/v1/types.md#mxc_sdkv1nativestdio)
+for readiness-based stdout and stderr reads. The caller then owns stream
+cancellation and cleanup.
+
 CLI execution still inherits its standard input, output, and error
 descriptors, but the workload cannot reopen the host terminal through
 `/dev/tty` or use it for terminal job control. SDK inherited-stdio execution

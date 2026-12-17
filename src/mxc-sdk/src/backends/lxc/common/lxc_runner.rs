@@ -1150,6 +1150,12 @@ impl LxcScriptRunner {
                     "LXC does not support merged-stdio spawning",
                 ));
             }
+            #[cfg(windows)]
+            StdioMode::OverlappedPipes => {
+                return Err(ScriptResponse::rejected(
+                    "LXC does not support overlapped-stdio spawning",
+                ));
+            }
             StdioMode::Pty(_) | StdioMode::Pipes => {}
         }
         validate_common(request)?;

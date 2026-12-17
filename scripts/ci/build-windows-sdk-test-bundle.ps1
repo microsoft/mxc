@@ -397,6 +397,7 @@ Assert-Discovery 'SDK helper tests' '(?m)^[1-9][0-9]* tests, 0 benchmarks\r?$' {
 & (Join-Path $PSScriptRoot 'test-policy-preparation-test-results.ps1')
 $requiredProcessContainerTests = @(
     'streaming_processcontainer_bidirectional_stdio'
+    'processcontainer_overlapped_pipes_support_async_io'
     'dev_json_processcontainer_capture_and_pipes'
     'dev_json_processcontainer_policy_feedback_restricts_current_request'
     'inherited_stdio_processcontainer_uses_caller_stdio'

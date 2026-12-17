@@ -15,6 +15,14 @@ Meeting the Session Isolation build does not guarantee that isolation sessions
 are available; see
 [IsolationSession availability](../isolation-session/availability.md).
 
+## Overlapped host pipes
+
+Rust callers can select `SpawnStdio::OverlappedPipes` with the normal
+ProcessContainer prerequisites. The child inherits synchronous standard
+handles. The host receives connected, local byte-mode named-pipe servers
+through [`MxcProcess::take_native_stdio()`](../../api-reference/rust/v1/types.md#mxc_sdkv1nativestdio).
+The default anonymous pipes and the C ABI remain synchronous.
+
 ## Merged output pipes
 
 The Rust V1 `spawn_with_extended_options` and
