@@ -18,6 +18,11 @@ $UiProbe = Join-Path (Resolve-Path -LiteralPath $BinDir).Path 'wxc-ui-probe.exe'
 if (-not (Test-Path -LiteralPath $UiProbe -PathType Leaf)) {
     throw "Native HANDLES validation requires the published artifact: $UiProbe"
 }
+if (-not $ServicesOnly -and (
+        [string]::IsNullOrWhiteSpace($DllInitProbe) -or
+        -not (Test-Path -LiteralPath $DllInitProbe -PathType Leaf))) {
+    throw "DLL-init diagnostic coverage requires the staged fixture: $DllInitProbe"
+}
 $ScratchRoot = Join-Path $env:TEMP ("mxc-native-policy-" + [guid]::NewGuid().ToString('N'))
 $FixtureDirectories = @(
     '', 'rw', 'rw\blocked', 'rw\child', 'rw\conflict', 'rw\denied-long-directory',
@@ -967,9 +972,6 @@ if ($facts.nativeCaptureAvailable) {
 }
 # Signed process exit code for 0xC0000142 (STATUS_DLL_INIT_FAILED).
 $dllInitExit = -1073741502
-if ([string]::IsNullOrWhiteSpace($DllInitProbe) -or -not (Test-Path -LiteralPath $DllInitProbe -PathType Leaf)) {
-    throw "DLL-init diagnostic coverage requires the staged fixture: $DllInitProbe"
-}
 $ordinaryExe = Join-Path $ScratchRoot 'rw\ordinary\tool.exe'
 $msysLikeExe = Join-Path $ScratchRoot 'rw\git-bash\bin\bash.exe'
 New-Item -ItemType Directory -Path (Split-Path -Parent $ordinaryExe) -Force | Out-Null

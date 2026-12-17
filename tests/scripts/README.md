@@ -116,10 +116,13 @@ remote ProcessContainer proxies, and retired `defaultPolicy`. Each version
 also launches a valid network-policy control; these cases require no external
 connectivity. Parser/contract tests remain in the build jobs as well.
 
-Scheduled jobs pass the prebuilt final-path probe from the Windows SDK
-test bundle through `-FinalPathProbe`; missing artifacts fail rather than
-triggering compilation on validation hosts. Direct local policy runs compile
-that small fixture with the inbox .NET Framework compiler when no probe is supplied.
+Scheduled jobs pass the prebuilt final-path probe and the DLL-init fixture
+from the Windows SDK test bundle through `-FinalPathProbe` and
+`-DllInitProbe`. A missing DLL-init fixture fails before the policy cases.
+Validation hosts do not compile it. Direct local policy runs compile the
+final-path fixture with the inbox .NET Framework compiler when no probe is
+supplied. The DLL-init fixture has no local compiler fallback, so a direct
+run passes `-DllInitProbe` as well. `-ServicesOnly` does not use that fixture.
 
 Run the restored application workloads explicitly:
 

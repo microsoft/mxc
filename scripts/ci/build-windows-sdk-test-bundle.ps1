@@ -227,7 +227,7 @@ $dllInitSource = Join-Path $repoRoot 'tests\regression_tests\test_cases\data\Dll
 $rustc = Get-Command rustc -ErrorAction SilentlyContinue
 if (-not $rustc) { throw 'The SDK test bundle requires rustc to stage mxc-dll-init-exit.exe.' }
 Invoke-Checked 'Building the DLL-init exit fixture' {
-    & $rustc.Source --edition 2021 -C opt-level=0 --out-dir $inproc $dllInitSource
+    & $rustc.Source --edition 2021 -C opt-level=0 -C target-feature=+crt-static --target $triple --out-dir $inproc $dllInitSource
 }
 $dllInitBuilt = Join-Path $inproc 'DllInitExit.exe'
 if (-not (Test-Path -LiteralPath $dllInitBuilt -PathType Leaf)) {
