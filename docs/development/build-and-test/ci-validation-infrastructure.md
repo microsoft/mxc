@@ -165,120 +165,91 @@ the workload never starts and the supervisor is reaped. The Linux build's
 `streaming_bubblewrap` suite checks the setup diagnostic and absence of workload
 file writes through SDK `run`, `spawn`, and `spawn_with_pty`.
 
-The Linux build runs the full `streaming_bubblewrap` suite in strict mode on
-x64 and ARM64. Its lifecycle regressions check that terminal `wait()` returns
-only after namespace descendants exit, both after SDK cancellation and after
-the launcher crashes, through pipes and the PTY API. A descendant keeps a FIFO
-open, and the test requires EOF immediately after `wait()`, without a grace period.
-The suite also checks warning-only fallback when host policy denies both
-`close_range` and `pidfd_open` with `EPERM` or `EACCES`, or kills the pidfd
-helper with `SIGSYS`. The fallback must preserve workload exit code 42 and
-leave process-tree confirmation false. Under fatal policy, the test's own
-support probe must skip outside strict mode or fail clearly in strict mode,
-without killing the test runner.
-Fatal descriptor-cleanup policy must reject startup without running the
-workload. Denying only `close_range` must preserve the confirmation handle
-through descriptor cleanup and still confirm exit.
-These cases also fatally deny positive-PID `kill` only in the SDK caller after
-initializing the launcher thread. Acquisition, fallback, setup errors and
-confirmation must not terminate the host during helper cleanup.
-Dumpable-parent cases deny `PR_SET_DUMPABLE` with both an errno and fatal policy;
-they must preserve exit code 42, confirmation, and the parent's dumpability.
-Their core limit is 1, which also suppresses Linux piped core collection without
-masking the dumpable-parent condition.
-Confirmation cases suspend the native observer's polling through seccomp
-notifications until a workload times out or `try_wait` observes normal
-launcher exit, then inject `EPERM` or fatal `SIGSYS`. Both the pipes and PTY
-APIs must return a persistent cleanup error, not a timeout or exit code,
-without killing the SDK host or claiming confirmation.
-Separate cases deny `socketpair` and polling or exhaust the caller's file
-descriptors after launcher exit. Terminal wait must still return exit code 42
-and confirm namespace exit using its preallocated resources.
+### Bubblewrap lifecycle validation
 
-Scheduled Bubblewrap validation runs the same three lifecycle scenarios from
-the already-staged `mxc-filesystem-probe-tests` SDK library payload, not a
-separate streaming executable. The streaming tests and ignored
-`unprivileged_sdk_*` library cases share their scenario implementations.
-The dispatcher selects each ignored case by exact name as an unprivileged
-user, with `MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1`; it does not run the full
-streaming suite. Missing binaries, missing tests, and unavailable prerequisites
-fail the lane.
+The Linux build runs `streaming_bubblewrap` in strict mode on x64 and ARM64.
+Scheduled validation runs the same shared scenarios from the staged
+`mxc-filesystem-probe-tests` SDK library binary. Its three ignored entrypoints,
+under `backend_modules::bubblewrap::common::identity::tests`, are:
 
-The existing namespace-retirement entrypoint also runs the concurrent-image
-and fresh-image/bounded-drop scenarios in the staged SDK binary. Strict mode
-therefore requires these scenarios rather than allowing their availability
-guards to skip them.
+| Entrypoint | Coverage |
+|------------|----------|
+| `unprivileged_sdk_wait_retires_the_namespace` | Namespace retirement, concurrent probes, fresh images and bounded drop. |
+| `unprivileged_sdk_pidfd_policy_preserves_spawn` | Optional fallback, mandatory preparation, workload authorization and host-policy compatibility. |
+| `unprivileged_sdk_pidfd_confirmation_failure_remains_an_error` | Persistent confirmation errors, late resource exhaustion and shared-TMPDIR isolation. |
 
-The SDK library tests inspect the running probe's mappings and environment to
-verify that it does not retain the SDK executable or environment. Dropping a
-probe blocked on its living caller must return within two seconds under the
-positive-PID kill policy. Errno and fatal timer or parent-death setup failures
-must remain errors rather than enable optional-pidfd fallback.
-Concurrent probe launches must retain pidfd confirmation without `ETXTBSY`
-failures caused by fork-inherited writable executable descriptors.
-The SDK creates the bootstrap with `O_TMPFILE | O_EXCL`, so its inode never has
-a filename and cannot be linked into the filesystem. It closes the writer
-before executing the pinned, read-only descriptor. Kernel executable write
-exclusion protects that inode during bootstrap. The fresh
-native image, never the SDK host, creates and seals an executable memfd, then
-executes it before preparing observation. Errno or fatal denial of the actual
-memfd flags preserves ordinary execution with a warning and no confirmation;
-failure to seal the image is a startup error. The image seals must prevent
-writes both during observation and after helper exit. No second Bubblewrap
-bootstrap or sandbox-writable executable pathname is used. The shared
-TMPDIR regression replaces helper-shaped files from a running sandbox,
-replaces TMPDIR itself, and denies further image creation before terminal
-wait; confirmation must still succeed without executing a replacement.
-It also watches the shared directory during public SDK startup and rejects
-even a transient regular-file creation. Unsupported anonymous-file creation
-must use the explicit warning fallback, not reject ordinary execution.
+**Prerequisites.** The dispatcher runs each entrypoint by exact name as an
+unprivileged user with `MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1`. The host needs
+Bubblewrap, enabled unprivileged user namespaces, `/proc`, a shell and coreutils,
+plus working seccomp notifications, pidfds, anonymous temporary files and sealed
+memfds for fault injection and confirmation. Missing binaries, undiscovered tests
+and unavailable prerequisites fail strict validation rather than skip coverage.
+The Linux build embeds the native observer and preload-constructor fixture;
+staged execution requires neither a compiler nor development headers.
 
-The observer execs with an empty environment and acknowledges mandatory
-preparation and exit-handle acquisition separately. It needs no private
-process group. A control pipe cancels observation without numeric-PID
-signalling; its owner retains process creation, IPC and the child until
-eventual reaping, including when a host supervisor suspends a syscall.
-The shared SDK scenarios hold native execution or timer installation past
-the startup deadline, require bounded failure, then release the held operation
-and verify that the direct SDK child is reaped. Another scenario verifies
-that native preparation makes no `setpgid` call. Denying native execution
-with `EACCES`, `ENOENT`, `ENOEXEC` or `SIGSYS` must preserve exit code 42 with
-a warning and no confirmation. Native timer expiry must return a timeout
-reply rather than racing EOF.
+**Required assertions:**
 
-Failed workload startup also retains a launcher that misses its two-second
-reap deadline. A public-API scenario stops that launcher, denies its
-termination and fails observer preparation, then resumes it after startup
-returns and verifies eventual reaping without stealing the owner's wait.
-The caller's dumpability stays unchanged; mapping and environment checks
-verify that fatal optional operations run only in a fresh process image.
-Fatal `fchmod` confirmation policy must also preserve exit code 42 and
-confirmation; probe startup performs no permission changes in a fork-only child.
+- **Namespace retirement:** cancellation and launcher crashes must retire every
+  descendant before terminal `wait()` returns, through both pipes and PTY.
+  A descendant-held FIFO must report EOF immediately, without a grace period.
+  Polling interrupted by `EINTR` must resume observation.
 
-Workload startup holds the mandatory seccomp program in a separate pipe.
-After releasing Bubblewrap's readiness gate, authorization publishes the
-complete filter in one atomic pipe write. Abort closes an empty pipe, so
-Bubblewrap rejects the empty filter before executing any requested image.
-No shell guard or extra shell path is required. The shared SDK policy scenario
-requires bounded failure with no workload or preload-constructor writes when
-group signalling is denied and positive-PID kill is fatal. A separately granted
-PATH shell must work with `/bin/sh` denied, for unprivileged and root callers.
-Fatal policy for the actual `MFD_CLOEXEC | MFD_ALLOW_SEALING` flags must preserve
-SDK spawn with a warning and no confirmation, with caller-only and
-thread-synchronized filters. Denying the unused `MFD_EXEC` flag must leave
-confirmation intact; `EPERM` and `EACCES` image-creation cases must warn and
-leave confirmation false. These cases grant the resolver input directly so
-they do not exercise its pre-existing snapshot-memfd requirement. Suspending
-any new exec after launcher exit must not block terminal wait.
+- **Admission:** failed preparation or authorization must reject startup without
+  workload or preload-constructor writes, even when group termination is denied
+  and caller positive-PID `kill` is fatal. Readiness and seccomp authorization use
+  separate pipes with retained readers, preventing SIGPIPE even after the child
+  exits. Authorization publishes one complete filter as the final atomic write;
+  its size must fit `PIPE_BUF` and Bubblewrap 0.5's 4079-byte initial read.
+  Closing an unauthorized channel must reject exec. No shell guard is required,
+  and a separately granted PATH shell must work with `/bin/sh` denied.
+  Startup must neither query pending signals nor restore a signal mask after
+  publishing authorization, including when a concurrent waiter consumes a
+  process-pending SIGPIPE. Caller-only fatal `socketpair` and `sendto` policies
+  must preserve ordinary execution and confirmation.
 
-The C probe supplies guarded syscall numbers for x86-64 and AArch64 when old
-Linux headers lack `SYS_close_range` or `SYS_pidfd_open`. Its compiler regression
-removes those definitions before compiling the production source.
-The embedded binary must not reference glibc 2.38's C23 `strtol` symbol.
-Linux SDK builds compile and embed the probe and preload-constructor fixture
-with the existing C compiler toolchain. A successful control run verifies the
-constructor before testing denied startup. Staged lifecycle tests require
-neither a compiler nor development headers on the runtime host.
+- **Fallback versus failure:** unavailable anonymous staging, denied observer
+  execution (`EACCES`, `EPERM`, `ENOENT`, `ENOEXEC`, `SIGSYS`), denied actual memfd
+  creation flags, and unavailable pidfd acquisition must preserve exit code 42,
+  warn and leave confirmation false. Mandatory sealing, descriptor cleanup,
+  timer and parent-death preparation failures must reject startup. Pidfd opening
+  and subsequent timer disarm are acknowledged separately, so a fatal disarm
+  cannot become optional fallback. Denying only `close_range`, or unused
+  `MFD_EXEC`, must preserve confirmation.
+
+- **Host isolation:** fatal observer policies must not kill the SDK host or
+  expose its copied memory. The observer executes with an empty environment and
+  must not change descriptor flags before replacing SDK memory. Mapping and
+  environment checks verify the fresh image. Dumpable-parent cases preserve
+  the parent's dumpability with core limit 1, which also suppresses piped core
+  collection. A prepared observer must survive the host's `SIGHUP`, `SIGINT`,
+  `SIGQUIT` and `SIGTERM` handling without requiring a private process group.
+
+- **Ownership and deadlines:** the owner retains process creation, channels and
+  eventual reaping across suspended native calls. Startup must return within its
+  deadline before held exec or timer operations are released; the released direct
+  child must then be reaped. Dropping a probe blocked on its living caller must
+  return within two seconds. Failed startup must also retain a launcher stopped
+  beyond its two-second reap deadline and reap it after resumption.
+
+- **Image and terminal resources:** bootstrap creation uses `O_TMPFILE | O_EXCL`
+  and must never publish even a transient filename. Its read-only descriptor is
+  executed before a fresh native image creates, seals and executes the memfd.
+  Seals prevent writes during observation and after helper exit. Concurrent
+  launches must retain confirmation despite fork-inherited writer aliases.
+  Replacing shared TMPDIR contents or TMPDIR itself must not replace the observer.
+  Terminal wait must use preallocated resources when image creation, socketpair,
+  polling or file-descriptor allocation is subsequently denied.
+
+- **Confirmation errors:** injected `EPERM` or `SIGSYS` during observation after
+  normal launcher exit or workload timeout must produce a persistent cleanup
+  error through pipes and PTY, never an exit code, timeout result or confirmed
+  tree. The support probe must report unsupported fatal policy safely rather than
+  kill the test runner.
+
+Build-time checks also compile the production C source without newer syscall
+definitions and reject a dependency on glibc 2.38's C23 `strtol` symbol. The
+embedded preload fixture has a successful control run before denied-startup
+assertions.
 
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 

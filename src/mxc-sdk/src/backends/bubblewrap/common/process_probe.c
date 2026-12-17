@@ -164,6 +164,16 @@ static int set_deadline(int timeout_ms) {
 
 static int prepare(int timeout_ms) {
     pid_t parent = getppid();
+    struct sigaction ignored = {.sa_handler = SIG_IGN};
+    const int terminal_signals[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+    if (sigemptyset(&ignored.sa_mask) != 0) {
+        return errno;
+    }
+    for (size_t i = 0; i < sizeof(terminal_signals) / sizeof(terminal_signals[0]); ++i) {
+        if (sigaction(terminal_signals[i], &ignored, NULL) != 0) {
+            return errno;
+        }
+    }
     struct sigaction action = {.sa_handler = timed_out};
     sigset_t unblocked;
     if (sigemptyset(&action.sa_mask) != 0 ||
@@ -220,6 +230,9 @@ int main(int argc, char **argv) {
         reply(0, errno);
         _exit(0);
     }
+    if (!reply(0, 0)) {
+        _exit(0);
+    }
     error = set_deadline(0);
     if (error != 0) {
         reply(error, 0);
@@ -232,7 +245,10 @@ int main(int argc, char **argv) {
         {.fd = file, .events = POLLIN | POLLHUP},
         {.fd = STDIN_FILENO, .events = POLLIN | POLLHUP},
     };
-    int ready = poll(process, 2, -1);
+    int ready;
+    do {
+        ready = poll(process, 2, -1);
+    } while (ready < 0 && errno == EINTR);
     if (ready < 0) {
         error = errno;
     } else if ((process[0].revents & (POLLERR | POLLNVAL)) != 0) {

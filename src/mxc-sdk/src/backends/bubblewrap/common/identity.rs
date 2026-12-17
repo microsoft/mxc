@@ -676,7 +676,7 @@ fn own_process_probe(
             Err(error) => {
                 let error = if matches!(
                     error.raw_os_error(),
-                    Some(libc::EACCES | libc::ENOENT | libc::ENOEXEC)
+                    Some(libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOEXEC)
                 ) {
                     ProbeStartError::Unavailable(error)
                 } else {
@@ -702,6 +702,8 @@ fn own_process_probe(
         stage = ProbeStage::Preparing;
         read_probe_reply(&mut replies)?;
         stage = ProbeStage::Opening;
+        read_probe_reply(&mut replies)?;
+        stage = ProbeStage::Preparing;
         read_probe_reply(&mut replies)?;
         stage = ProbeStage::Confirming;
         let _ = ready.send(Ok(pid));
@@ -734,7 +736,7 @@ fn own_process_probe(
         ProbeStage::Executing => {
             matches!(
                 error.raw_os_error(),
-                Some(libc::EACCES | libc::ENOENT | libc::ENOEXEC)
+                Some(libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOEXEC)
             ) || (error.kind() == ErrorKind::UnexpectedEof && probe_signaled(&status, libc::SIGSYS))
         }
         ProbeStage::CreatingImage => {
@@ -973,8 +975,10 @@ fn prepare_process_probe(
         proxy_network::above_stdio(File::open(format!("/proc/self/fd/{}", source.as_raw_fd()))?)
             .map_err(io::Error::from)?;
     drop(source);
+    let stderr = proxy_network::above_stdio(OpenOptions::new().write(true).open("/dev/null")?)
+        .map_err(io::Error::from)?;
     // The executing filesystem inode excludes writers. Only the fresh native
-    // bootstrap creates the sealed image; it never inherits the SDK's memory.
+    // bootstrap creates the sealed image. ELF resolution precedes CLOEXEC.
     let mut command = Command::new(format!("/proc/self/fd/{}", image.as_raw_fd()));
     command
         .arg0("mxc-process-probe")
@@ -983,8 +987,7 @@ fn prepare_process_probe(
         .env_clear()
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(output))
-        .stderr(Stdio::null());
-    proxy_network::inherit_descriptors(&mut command, vec![image.as_raw_fd()]);
+        .stderr(Stdio::from(stderr));
     Ok((command, image))
 }
 
@@ -1399,6 +1402,85 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/support/bubblewrap_lifecycle.rs"
         ));
+
+        pub(super) fn assert_startup_preserves_concurrent_sigpipe() {
+            use nix::sys::signal::{kill, pthread_sigmask, SigSet, SigmaskHow, Signal};
+            use nix::unistd::Pid;
+            use std::sync::mpsc;
+
+            assert!(prepare_seccomp_fixture(false));
+            let mut blocked = SigSet::empty();
+            pthread_sigmask(SigmaskHow::SIG_BLOCK, None, Some(&mut blocked)).unwrap();
+            assert!(blocked.contains(Signal::SIGPIPE));
+            // SAFETY: every thread inherited the blocked mask in this isolated fixture.
+            assert_ne!(
+                unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) },
+                libc::SIG_ERR
+            );
+            let mut startup =
+                super::super::proxy_network::BwrapStartup::configure(&mut Vec::new()).unwrap();
+            startup.child_spawned();
+            let (permit_tx, permit_rx) = mpsc::sync_channel(1);
+            let (consumed_tx, consumed_rx) = mpsc::sync_channel(1);
+            let waiter = std::thread::spawn(move || {
+                permit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let mut pipe_signal = SigSet::empty();
+                pipe_signal.add(Signal::SIGPIPE);
+                assert_eq!(pipe_signal.wait().unwrap(), Signal::SIGPIPE);
+                consumed_tx.send(()).unwrap();
+            });
+            kill(Pid::this(), Signal::SIGPIPE).unwrap();
+            let (listener_tx, listener_rx) = mpsc::sync_channel(1);
+            let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                // SAFETY: gettid has no pointer arguments.
+                let caller = u32::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap();
+                listener_tx
+                    .send((
+                        SyscallListener::install(&[libc::SYS_write, libc::SYS_sendto]),
+                        caller,
+                    ))
+                    .unwrap();
+                let result = startup.release();
+                let mut pending = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                // SAFETY: sigpending initializes the set before sigismember reads it.
+                let pending = unsafe {
+                    assert_eq!(libc::sigpending(pending.as_mut_ptr()), 0);
+                    libc::sigismember(pending.as_ptr(), libc::SIGPIPE)
+                };
+                assert_ne!(pending, -1);
+                finished_tx.send((result, pending != 0)).unwrap();
+            });
+            let (listener, caller) = listener_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut intercepted = false;
+            let (result, pending) = loop {
+                match finished_rx.try_recv() {
+                    Ok(result) => break result,
+                    Err(mpsc::TryRecvError::Disconnected) => panic!("startup writer exited"),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "concurrent signal-waiter deadline"
+                );
+                let Some(notification) = listener.receive() else {
+                    continue;
+                };
+                if notification.pid == caller && notification.data.args[2] == 1 {
+                    assert!(!intercepted, "one readiness write");
+                    intercepted = true;
+                    permit_tx.send(()).unwrap();
+                    consumed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                listener.respond(&notification, None);
+            };
+            worker.join().unwrap();
+            waiter.join().unwrap();
+            assert!(intercepted, "the startup write was not intercepted");
+            result.expect("pinned readers keep abandoned startup writes signal-safe");
+            assert!(!pending, "the write left a new thread-pending SIGPIPE");
+        }
     }
     use lifecycle::{assert_one_test_passed, observe_workload_timeout};
 
@@ -1421,10 +1503,35 @@ mod tests {
     #[test]
     #[ignore = "requires unprivileged Bubblewrap; scheduled validation runs in strict mode"]
     fn unprivileged_sdk_pidfd_policy_preserves_spawn() {
-        lifecycle::assert_pidfd_policy_preserves_unprivileged_spawn(concat!(
+        use std::os::unix::process::CommandExt;
+
+        const CONCURRENT: &str = "MXC_BWRAP_CONCURRENT_SIGPIPE_FIXTURE";
+        const TEST: &str = concat!(
             "backend_modules::bubblewrap::common::identity::tests::",
             "unprivileged_sdk_pidfd_policy_preserves_spawn"
-        ));
+        );
+        if std::env::var_os(CONCURRENT).is_some() {
+            lifecycle::assert_startup_preserves_concurrent_sigpipe();
+            return;
+        }
+        lifecycle::assert_pidfd_policy_preserves_unprivileged_spawn(TEST);
+        if std::env::var_os("MXC_BWRAP_PIDFD_POLICY_FIXTURE").is_some() {
+            return;
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--ignored", "--exact", TEST, "--nocapture"])
+            .env(CONCURRENT, "1");
+        // SAFETY: block before exec so every fixture thread inherits this mask.
+        unsafe {
+            command.pre_exec(|| {
+                let mut pipe_signal = SigSet::empty();
+                pipe_signal.add(Signal::SIGPIPE);
+                pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&pipe_signal), None)
+                    .map_err(io::Error::from)
+            });
+        }
+        assert_one_test_passed(command.output().unwrap());
     }
 
     #[test]
@@ -1488,7 +1595,6 @@ mod tests {
                 "group-kill",
                 "seal-errno",
                 "seal-kill",
-                "socketpair-emfile",
                 "image-enospc",
                 "bootstrap-unsupported",
             ] {
@@ -1517,11 +1623,6 @@ mod tests {
             lifecycle::filter_syscall(
                 libc::SYS_openat,
                 libc::SECCOMP_RET_ERRNO | libc::EOPNOTSUPP as u32,
-            );
-        } else if policy == "socketpair-emfile" {
-            lifecycle::filter_syscall(
-                libc::SYS_socketpair,
-                libc::SECCOMP_RET_ERRNO | libc::EMFILE as u32,
             );
         } else if policy == "image-enospc" {
             lifecycle::filter_syscall_argument_at(

@@ -204,7 +204,7 @@ warns that it cannot confirm namespace exit and retains the existing
 parent-death cleanup. A successful wait on these hosts does not certify
 process-tree exit. The same warning fallback applies if host policy stops
 exit-handle acquisition after initialization or prevents execution of MXC's
-embedded observer (`ENOENT`, `ENOEXEC`, `EACCES` or fatal execution policy).
+embedded observer (`ENOENT`, `ENOEXEC`, `EACCES`, `EPERM` or fatal execution policy).
 No separate helper installation is required. Confirmation needs an executable
 host temporary filesystem with anonymous-file support and executable memfd
 support. If the filesystem, kernel or host policy prevents these capabilities,
