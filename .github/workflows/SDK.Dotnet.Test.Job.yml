@@ -362,3 +362,9 @@ jobs:
         shell: pwsh
         run: |
           & (Join-Path $env:GITHUB_WORKSPACE 'scripts\ci\test-dotnet-package.ps1')
+
+      # MXC_FFI_DIR is honored only by Debug builds of the SDK.
+      - name: Test packed Debug .NET SDK native override
+        shell: pwsh
+        run: |
+          & (Join-Path $env:GITHUB_WORKSPACE 'scripts\ci\test-dotnet-package.ps1') -Configuration Debug

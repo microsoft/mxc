@@ -58,9 +58,9 @@ try
         Console.WriteLine($"warnings: {string.Join(", ", backend.Warnings)}");
     }
 }
-catch (DllNotFoundException) when (expectMissing)
+catch (DllNotFoundException ex) when (expectMissing)
 {
-    Console.WriteLine("Missing native library rejected.");
+    Console.WriteLine($"Missing native library rejected: {ex.Message}");
     return 0;
 }
 if (expectMissing)
@@ -92,9 +92,9 @@ return 0;
             $nativeFiles | Remove-Item -Force
             $consumerDll = Join-Path $consumer "bin\Release\$framework\Consumer.dll"
             $assertMissing = {
-                param([string]$case)
+                param([string]$case, [string]$reason = '')
                 $output = & dotnet $consumerDll 2>&1 | Out-String
-                if ($LASTEXITCODE -ne 0 -or $output -notmatch 'Missing native library rejected\.') {
+                if ($LASTEXITCODE -ne 0 -or $output -notmatch "Missing native library rejected: .*$reason") {
                     throw "$framework consumer did not reject a missing native library ($case): $output"
                 }
             }
@@ -119,6 +119,22 @@ return 0;
                         Push-Location $plant
                         try { & $assertMissing 'working directory' } finally { Pop-Location }
                     }
+                } else {
+                    $env:MXC_TEST_EXPECT_MISSING_NATIVE = ''
+                    $env:MXC_FFI_DIR = $plant
+                    $output = & dotnet $consumerDll 2>&1 | Out-String
+                    if ($LASTEXITCODE -ne 0) { throw "$framework Debug consumer did not load an absolute MXC_FFI_DIR: $output" }
+                    $env:MXC_TEST_EXPECT_MISSING_NATIVE = '1'
+                    # Each value would resolve to the planted copy from $root if it were accepted.
+                    $relative = @(Split-Path -Leaf $plant)
+                    if ($IsWindows) { $relative += $plant.Substring(2), ($plant.Substring(0, 2) + (Split-Path -Leaf $plant)) }
+                    Push-Location $root
+                    try {
+                        foreach ($value in $relative) {
+                            $env:MXC_FFI_DIR = $value
+                            & $assertMissing "relative MXC_FFI_DIR '$value'" 'MXC_FFI_DIR must be an absolute path'
+                        }
+                    } finally { Pop-Location }
                 }
             } finally {
                 $env:MXC_TEST_EXPECT_MISSING_NATIVE = $originalMissing
@@ -129,7 +145,7 @@ return 0;
         }
     }
 
-    if ($IsWindows -and [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64') {
+    if (($NvxOnly -or $Configuration -eq 'Release') -and $IsWindows -and [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64') {
         $nvx = Join-Path $root 'nvx'
         . (Join-Path $repoRoot '.azure-pipelines\scripts\get-nvx-bundle-inventory.ps1')
         $files = @(Get-NvxBundleInventory) + @('guest/deep/provenance.txt')

@@ -162,7 +162,8 @@ function isWindowsSandboxAvailable(): boolean {
  *
  * **Synchronous.** Successful platform probes are cached, but Windows native
  * backend discovery is refreshed on each call. Failed Windows probes are
- * reported in `unavailableReasons` and retried.
+ * reported in `unavailableReasons` and retried. A failed macOS native probe
+ * is reported in `reason` and retried.
  *
  * `bubblewrapNetwork` is the one field whose subject can change under a
  * running process, so a cached `proxyEnforcement: 'supported'` can go stale.
@@ -447,7 +448,7 @@ function computeSupport(windowsProbe: ProbeRunner = probeRunner): { support: Pla
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       support.reason = `Seatbelt availability could not be read from the native probe: ${message}`;
-      return { support, transientFailure: false };
+      return { support, transientFailure: true };
     }
     if (backends.some((entry) => entry.backend === 'seatbelt')) {
       support.isSupported = true;

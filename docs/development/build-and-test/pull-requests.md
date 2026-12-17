@@ -157,7 +157,9 @@ require an available containment backend. Each consumer also checks that
 execution fails when its packaged native library is removed. In Release, it
 must still fail when a copy is available only through `MXC_FFI_DIR` or an
 enclosing checkout's `src/target/release`, or on Windows only on `PATH` or in
-the working directory.
+the working directory. The job also runs the script with a Debug package, where
+an absolute `MXC_FFI_DIR` must load and relative values (on Windows, also
+root-relative and drive-relative ones) must fail with `DllNotFoundException`.
 
 From `sdk/dotnet`, run:
 

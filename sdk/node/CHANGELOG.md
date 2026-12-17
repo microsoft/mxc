@@ -68,6 +68,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reading a process's `warnings` or output metadata no longer corrupts the
   native heap and crashes Node when the native side returns a value.
 
+- On macOS, `getPlatformSupport()` retries after the native probe fails
+  instead of reporting Seatbelt as unsupported for the rest of the process.
+
 ### Security
 
 - `MXC_FFI_DIR` must be a fully qualified path; any other value fails native
