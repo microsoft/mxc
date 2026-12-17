@@ -214,27 +214,32 @@ container stops, as for loopback mappings today.
 ## Acceptance criteria and validation plan
 
 Hosts: the nightly WSLC hosts (Windows x64, WSL 3.0.5 or later) running
-`tests/scripts/run_wslc_all_tests.ps1` (Network Tests) and
+`tests/scripts/run_wslc_all_tests.ps1` (Built-in Proxy Tests) and
 `tests/scripts/run_wslc_state_aware_tests.ps1` from
 `Validation.Tests.Scheduled.yml`. Tests use the host's first non-loopback,
 non-link-local IPv4 address and connect from the same host. Configs that
 need it are written at test time with that address.
 
+`Send-WslcMappedPort` and `Invoke-WslcMappedRun` take endpoints of address,
+Windows port and expected container port. Omitted and loopback mappings keep
+the LAN-unreachable check.
+
 | Scenario | Expected result | Test |
 |---|---|---|
-| Proxied, `ingress.default: allow`, egress deny, mapping on host IPv4 | Reached on the host address; not on `127.0.0.1`; workload egress denied | Extend Network Tests |
-| `BRIDGED`, mapping on `0.0.0.0` | Reached on `127.0.0.1` and the host address | Extend Network Tests |
-| One `windowsPort` and `containerPort` on `127.0.0.1` and the host address, bridged and proxied | Payload received through both | Extend Network Tests |
-| `::1`, and `0.0.0.0` with `::1` on one port, bridged and proxied | Payload received through each address | Extend Network Tests |
+| Proxied, `ingress.default: allow`, egress deny, mapping on host IPv4 | Reached on the host address; not on `127.0.0.1`; workload egress denied | Extend Built-in Proxy Tests |
+| `BRIDGED`, mapping on `0.0.0.0` | Reached on `127.0.0.1` and the host address | Extend Built-in Proxy Tests |
+| One `windowsPort` on `127.0.0.1` and the host address to different container ports, bridged and proxied | Each address returns its own container port's payload | Extend Built-in Proxy Tests |
+| One `windowsPort` and `containerPort` on `127.0.0.1` and the host address, bridged and proxied | Payload received through both | Extend Built-in Proxy Tests |
+| `::1`, and `0.0.0.0` with `::1` on one port, bridged and proxied | Payload received through each address | Extend Built-in Proxy Tests |
 | Host address, `0.0.0.0` or `::ffff:` host address with `ingress.default: deny` or omitted | `policy_validation` error; no container created | New rejection configs; `provision` rejection in `run_wslc_state_aware_tests.ps1` |
 | `127.0.0.2`, `224.0.0.1`, `255.255.255.255`, `::`, `2001:db8::1`, hostname | Rejected before creation | Rejection configs and parser/validator unit tests |
 | Overlap: `0.0.0.0` and omitted address on one port; same address twice, including an `::ffff:` spelling | Rejected; same port on two non-wildcard addresses, or `0.0.0.0` and `::1`, accepted | Validator unit tests; update the existing duplicate rejection config |
-| Valid address on no interface (`192.0.2.1`), proxied | WSLC error naming the mapping; no controller, workload or networks remain; next run succeeds | Extend Network Tests |
+| Valid address on no interface (`192.0.2.1`), proxied | WSLC error naming the mapping; no controller, workload or networks remain; next run succeeds | Extend Built-in Proxy Tests |
 | Same, bridged lifecycle | `start` fails naming the mapping; deprovision succeeds | Extend `run_wslc_state_aware_tests.ps1` |
 | Lifecycle provision on host IPv4, exec a server, deprovision, re-provision the same address and port | Reached during the sandbox; the port is reusable afterward | Extend `run_wslc_state_aware_tests.ps1` |
 | Bridged lifecycle on host IPv4: `start`, `stop`, `start` | Payload received after each `start`; port free while stopped | Extend `run_wslc_state_aware_tests.ps1` |
 | Second sandbox on the same port: wildcard then loopback, wildcard then LAN, and each reversed | Matches the measured [shadowing](#design-and-security) results | Extend the lifecycle CQ collision scenario |
-| Sandbox A maps `0.0.0.0`; proxied sandbox B with `egress.default: allow`, then with a deny entry for the host address | B reaches A's port through the host address; with the deny entry, refused | Extend Network Tests |
+| Sandbox A maps `0.0.0.0`; proxied sandbox B with `egress.default: allow`, then with a deny entry for the host address | B reaches A's port through the host address; with the deny entry, refused | Extend Built-in Proxy Tests |
 | Configs valid today | Unchanged results; no ingress warning | Existing tests |
 | Policy identity, create-and-run and lifecycle | Omitted, `127.0.0.1` and `::ffff:127.0.0.1` hash as today; loopback, LAN and `0.0.0.0` hash differently | Unit tests |
 
@@ -257,6 +262,8 @@ need it are written at test time with that address.
     lifecycle CQ collision test already shows bridged bind failures at `start`.
   - Cross-container wildcard results are under
     [shadowing](#design-and-security).
+  - The implementation PR re-runs these on WSL 3.0.5 and records the
+    results. If they differ, the supported version is narrowed.
 
 - **Not testable in CI:** connections from another machine, Windows Firewall
   prompts and rules, and an address disappearing after creation.
