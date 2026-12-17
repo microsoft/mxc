@@ -176,6 +176,14 @@ caller already set up; the returned `MxcProcess` has no streams to take, and
 ProcessContainer, Bubblewrap, and Seatbelt support it. The options and the
 enum are `#[non_exhaustive]`: start from `Default::default()` and assign fields.
 
+`SpawnStdio::MergedPipes` creates a stdin pipe and a shared stdout/stderr pipe
+on ProcessContainer. Read both output streams from `take_stdout()`;
+`take_stderr()` returns `None`. The child writes both streams to the same pipe
+rather than combining independently buffered readers. Application-level
+buffering still determines when writes reach that pipe. Other backends reject
+this mode before creating a container. It uses the normal ProcessContainer
+host prerequisites and needs no newer Windows API.
+
 ```rust,no_run
 use mxc_sdk::v1::{self, SpawnStdio, SpawnExtendedOptions};
 
@@ -187,8 +195,10 @@ process.wait()?;
 ```
 
 For host discovery, use
-`mxc_sdk::v1::platform_support` and `mxc_sdk::v1::available_backends`. Errors are
-returned as `mxc_sdk::v1::Error` with an `ErrorCode`.
+`mxc_sdk::v1::platform_support` and `mxc_sdk::v1::available_backends`.
+On Linux, `platform_support().reason` explains which backends failed and why,
+even when the host is supported.  SDK errors are returned as
+`mxc_sdk::v1::Error` with an `ErrorCode`.
 Telemetry and policy helpers are also under `v1`. The
 [launch-choice table](https://github.com/microsoft/mxc/blob/main/docs/api-reference/rust/v1/api.md#choosing-a-launch-operation)
 compares captured, piped, and terminal execution.

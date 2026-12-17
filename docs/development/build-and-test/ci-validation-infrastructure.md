@@ -6,9 +6,9 @@ How MXC runs its backend end-to-end suites across real operating systems, what
 each job covers today, and what to change when you need to add, remove, or
 retire something.
 
-This document describes the GitHub Actions validation matrix only. PR-time
-build/lint/SDK validation is covered by [`pull-requests.md`](pull-requests.md);
-the individual local test scripts are documented in
+This document describes the GitHub Actions validation matrix and CI-only Linux
+platform-support tests.  Other PR-time build/lint/SDK validation is covered by
+[`pull-requests.md`](pull-requests.md); the individual local test scripts are documented in
 [`tests/scripts/README.md`](../../../tests/scripts/README.md).
 Offline TLS fixture coverage in GitHub Actions and Azure build/SDK jobs is
 also noted below.
@@ -25,10 +25,6 @@ preserve compatibility with the older supported host.
   and MicroVM the Windows SDK bundle from `Package.WindowsSdk.TestBundle.Job.yml`,
   in the same workflow run, so what gets tested is exactly what got built.
 
-- IsolationSession also downloads `telemetry-test-executor-<target>`, a separate
-  local-only debug executor with `test-support` and `isolation_session`. Shipping
-  release binaries never enable the consent/policy test overrides.
-
 - The matrix is **declarative**. `scripts/ci/validation-test-matrix.json` is the
   only file you edit to change *what runs where*;
   `scripts/ci/resolve-validation-test-matrix.mjs` validates it and expands a
@@ -37,24 +33,70 @@ preserve compatibility with the older supported host.
 
 ### Offline TLS fixtures
 
-W365 fixtures run against loopback TLS services in GitHub Actions and Azure
-build/SDK jobs. Native engine and execution-example coverage runs on Windows,
-Linux and macOS; Windows also tests fresh executor processes and console input.
-The .NET and Node suites cover the public Dev JSON APIs. The scheduled workflow
-reuses these build jobs.
+W365 fixtures run against loopback TLS services. In GitHub Actions,
+`W365.Fixture.Test.Job.yml` runs native engine and execution-example coverage
+independently of binary production on Windows x64/ARM64, Ubuntu 24.04 and 26.04
+x64/ARM64, and macOS 15 ARM64. Both `Build.yml` and the scheduled validation
+workflow call it after the feed check. It requires ten scenarios on Windows
+and nine on Linux/macOS, including explicitly enabled ignored cases. Every
+required case must be discovered and pass; failure, cancellation or skips fail
+the aggregate. Packaging and backend validation do not wait for it; see
+[required status checks](pull-requests.md#required-status-checks).
 
-GitHub Actions requires nine native fixtures on Windows and eight on Linux/macOS.
-Azure executes them on native Windows/Linux x64 and macOS arm64 hosts, not
-cross-compiled Windows/Linux ARM64 jobs.
+Windows covers fresh executor processes and console input. Its independent
+release workspace suites also retain their W365 cases. Azure runs native
+fixtures in Windows/Linux x64 and macOS ARM64 build jobs, not cross-compiled
+ARM64 jobs. The .NET and Node suites cover public Dev JSON APIs.
 
-The `w365_lifecycle` integration target requires `test-support`. Fixture native
-libraries, executors and examples use isolated Cargo target directories and
-never replace shipping artifacts. Node selects its fixture library through
-`scripts/ci/run-w365-node-fixture.ps1`; packaged-artifact tests still use shipping
-libraries. Fixtures retain TLS verification and need no live tenant, but do not
-establish live-service compatibility. See the
+Rust, Node and .NET services listen on IPv4 and IPv6 loopback at one port and
+verify certificate trust and the `localhost` hostname through both families.
+Both .NET target frameworks execute the TLS checks. Fixtures need no live
+tenant and do not establish live-service compatibility.
+
+Native fixtures require `test-support` and the OpenSSL CLI on `PATH` or selected
+by `MXC_W365_TEST_OPENSSL`. Libraries, executors and examples use isolated Cargo
+output directories; they never replace shipping artifacts. Native debug jobs
+cache `src/target/w365-fixture` separately from production output.
+
+For Windows Node integration, `W365.Node.Fixture.Build.Job.yml` builds one
+same-run Debug `test-support` DLL on `windows-latest`. Both Node versions use
+`run-w365-node-fixture.ps1 -NativeDirectory` with that DLL; an unsuccessful
+producer or missing library fails the job without rebuilding. Rerun the whole
+workflow to recreate missing artifacts. Unix lanes retain native compilation.
+The helper's `-BuildOnly` mode produces the isolated library; its default mode
+still builds and runs fixtures locally and in Azure.
+
+Run `node --test scripts/tests/w365-fixtures.test.js` for workflow and result-gate
+regressions, also required by repository-consistency CI. See the
 [W365 backend guide](../../backends/w365agents/w365agents-backend.md#offline-functional-fixtures)
-for coverage, local commands and prerequisites.
+for local fixture commands.
+
+### Shared Windows builds
+
+`Build.Windows.Shared.Job.yml` produces one Cargo snapshot per native
+architecture. Artifact validation and the unfiltered release workspace suites
+restore it before invoking Cargo. The suites build their module-lifetime example,
+require its DLL and PDB, then run the x64 minimal-feature NVX gate. Unsuccessful
+production results fail the workspace aggregate even with retained artifacts.
+The x64 producer regenerates `hyperlight-host` assets after restoring dependencies
+so warm caches do not leave missing surrogate files.
+
+Workspace and artifact consumers keep separate target-scoped caches of compiled
+external dependencies, not workspace crates or test executables. They restore
+these before the production snapshot to retain test-only and minimal-feature
+dependency variants. Packaged-crate verification extracts source separately
+while retaining Cargo's workspace output directory.
+
+Snapshots live one day. The Zstandard-compressed PAX archive preserves source
+and build-output timestamps; its JSON metadata binds it to a SHA-256 checksum.
+Restore validates the checksum and matching Git inputs before extracting.
+It restores watched Git timestamps only for matching contents, never replacing
+Git references or configuration. Upload does not recompress the archive.
+
+Run `node --test scripts/tests/cargo-build-snapshot.test.js`; `tar` must support
+Zstandard. The regression requires Cargo to reuse a restored build and checks
+that a mismatched checkout or corrupt archive is rejected before overwriting
+source or Git inputs. Repository-consistency CI runs it as well.
 
 ## Moving parts
 
@@ -62,6 +104,10 @@ for coverage, local commands and prerequisites.
 |------|------|
 | `.github/workflows/Validation.Tests.Scheduled.yml` | Scheduled entry point. Builds artifacts, then calls the matrix job. |
 | `.github/workflows/Validation.Tests.Matrix.Job.yml` | `workflow_call`-only. Resolves the plan and runs the per-family test jobs. |
+| `.github/workflows/W365.Fixture.Test.Job.yml` | `workflow_call`-only. Runs native W365 loopback TLS fixtures independently of binary production and aggregates the host results. |
+| `.github/workflows/Test.Windows.Job.yml` | `workflow_call`-only. Builds and runs the unfiltered Windows release workspace suites on x64 and ARM64 independently of artifact production. Called by PR and scheduled workflows. |
+| `.github/workflows/Build.Windows.Shared.Job.yml` | Builds the production Windows workspace once per architecture and publishes a same-run Cargo snapshot consumed by Windows artifact validation and workspace tests. |
+| `scripts/ci/cargo-build-snapshot.ps1` | Transfers tracked sources, native/host release outputs, and Cargo fingerprints in a compressed PAX archive with checksum-bound metadata. Validates before a single extraction and restores watched Git timestamps only when their contents match, without copying Git references or configuration. |
 | `.github/workflows/Package.WindowsSdk.TestBundle.Job.yml` | `workflow_call`-only. Builds the Windows SDK test bundle natively on x64 and arm64 and uploads it as `windows-sdk-test-bundle-<target>`. |
 | `scripts/ci/build-windows-sdk-test-bundle.ps1` | Builds the IsolationSession, ProcessContainer, and WSLC SDK test payloads and checks that each payload discovers its tests. |
 | `scripts/ci/stage-isolation-session-test-helpers.ps1` | Inspects staged suites and copies the known helpers they dot-source; a required helper missing from the selected checkout fails packaging. |
@@ -71,7 +117,7 @@ for coverage, local commands and prerequisites.
 | `scripts/ci/resolve-validation-test-matrix.mjs` | Matrix validator + plan expander. Emits the GitHub Actions matrices. |
 | `scripts/ci/prepare-windows-host.ps1` | Per-backend Windows host preparation / prerequisite assertions, plus the `winget` repair and the workload-tooling install. Runs in Windows PowerShell, because it installs the `pwsh` the steps after it use. |
 | `scripts/ci/prepare-linux-host.sh` | Per-backend Linux package install and service startup (distro-aware), plus the workload-interpreter inventory. |
-| `scripts/ci/bwrap-root-ids.py` | Temporarily reserves root subordinate UID/GID ranges on disposable Bubblewrap CI hosts and restores their original configuration. |
+| `scripts/ci/bwrap-root-ids.py` | Prepares and restores root UID/GID ranges and optional LXC mappings on disposable CI hosts. |
 | `scripts/ci/prepare-macos-host.sh` | Per-backend macOS host preparation / prerequisite assertions. |
 | `scripts/ci/run_backend_validation_tests.ps1` | Windows dispatcher: backend id → existing backend suite. Also points `TEMP` at the directory CI passes as `-TempDirectory`, so logs get collected. |
 | `scripts/ci/run_backend_validation_tests.sh` | Linux/macOS dispatcher: backend id → existing backend suite. |
@@ -81,7 +127,11 @@ for coverage, local commands and prerequisites.
 ```
 Validation.Tests.Scheduled.yml
   └─ dependency-feed-check
-      ├─ windows / linux / macos    →  Build.*.Job.yml  (upload artifacts)
+      ├─ windows-build             →  Build.Windows.Shared.Job.yml (shared Cargo snapshot)
+      │    ├─ windows              →  Build.Windows.Job.yml (validate and upload artifacts)
+      │    └─ windows-workspace-tests → Test.Windows.Job.yml (parallel release suites)
+      ├─ linux / macos             →  Build.*.Job.yml (upload artifacts)
+      ├─ w365-fixture-tests        →  W365.Fixture.Test.Job.yml (parallel debug suites)
       ├─ windows-sdk-bundle         →  Package.WindowsSdk.TestBundle.Job.yml  (upload bundle)
       └─ test-nightly / test-weekly →  Validation.Tests.Matrix.Job.yml
             └─ resolve  →  resolve-validation-test-matrix.mjs --plan <plan>
@@ -100,8 +150,10 @@ test jobs only ever `download-artifact`.
 | Job | What it does |
 |-----|--------------|
 | `dependency-feed-check` | Resolves the locked crate graph through the public `MxcDependencies` feed. Gates the builds. |
-| `windows` | `Build.Windows.Job.yml` — x64 + arm64 release build, unit tests, uploads `wxc-binaries-<target>` and the separate `telemetry-test-executor-<target>`. The x64 release artifact also includes SDK MicroVM tests and the complete signed NVX bundle staged by `aci_edge_sandboxes`. |
-| `linux` | `Build.Linux.Job.yml` — x64 + arm64 release build, unit tests including Bubblewrap seccomp, argument generation, host tool lookup, and version checks, native Bubblewrap filesystem-policy and denied-path masking suites, Bubblewrap SDK streaming/PTY tests, `wxc_e2e_tests`, Bubblewrap proxy-networking, workload-capability, and user-namespace-denial CLI tests, uploads `lxc-binaries-<target>`. |
+| `windows-build` | `Build.Windows.Shared.Job.yml` — x64 + arm64 production builds and same-run Cargo snapshots. Downstream jobs restore tracked source timestamps and release outputs before invoking Cargo. |
+| `windows` | `Build.Windows.Job.yml` — restores shared builds, runs filesystem-probe tests and telemetry smoke tests, uploads `wxc-binaries-<target>` and the separate `telemetry-test-executor-<target>`. Then builds and checks the release `isolation-session-new-executor-<target>` for new-implementation command suites. Parallel telemetry-component jobs run default-feature release consent/policy tests. The `Windows validation` aggregate requires both groups to pass. The x64 release artifact also includes SDK MicroVM tests and the complete signed NVX bundle staged by `aci_edge_sandboxes`. |
+| `windows-workspace-tests` | `Test.Windows.Job.yml` — requires the production build, then runs parallel x64 + arm64 unfiltered release workspace suites that build the module-lifetime fixture, with the required minimal-feature NVX module-lifetime scenario afterward. |
+| `linux` | `Build.Linux.Job.yml` — x64 + arm64 release build, unit tests including Bubblewrap seccomp, argument generation, host tool lookup, version checks, and probe subprocess cleanup, native Bubblewrap filesystem-policy and denied-path masking suites, Bubblewrap SDK streaming/PTY tests, `wxc_e2e_tests`, Bubblewrap proxy-networking, workload-capability, and user-namespace-denial CLI tests, uploads `lxc-binaries-<target>`. |
 | `macos` | `Build.MacOS.Job.yml` — arm64 release build, unit tests, Seatbelt SDK streaming/PTY tests, `wxc_e2e_tests`, uploads `mxc-binaries-aarch64-apple-darwin`. |
 | `windows-sdk-bundle` | `Package.WindowsSdk.TestBundle.Job.yml` — uploads `windows-sdk-test-bundle-<target>` for x64 + arm64. |
 | `test-nightly` | Calls the matrix job with `plan: nightly`. Runs on every schedule tick and on a `nightly` dispatch. |
@@ -146,9 +198,27 @@ stopped container.
 
 Per-job display name: `<platform id>, <architecture>, <backend>` (macOS omits
 the architecture). Job timeout 180 min; host prep 15 min (20 on Windows); the
-test step 45 min on Linux and 60 on Windows and macOS, so a hung backend fails
+test step 45 min on Linux, 120 for Windows IsolationSession, and 60 on other
+Windows jobs and macOS, so a hung backend fails
 while the log is still useful. Logs are
 uploaded either way — see [Log collection](#log-collection).
+
+## CI-only Linux platform-support tests
+
+Linux Rust test jobs run the SDK and FFI suites without elevation, with
+`MXC_PLATFORM_SUPPORT_HOST_TESTS=1` on the normal test command.
+A temporary per-user LXC configuration uses the runner's subordinate UID/GID
+ranges, and the SDK command runs in a delegated user scope.  The original
+configuration and home permissions are restored when the command exits,
+including on failure.
+System-LXC networking fixtures remain in the privileged LXC E2E jobs.
+The package fixture elevates itself to run scenarios that install and remove
+backend packages and proxy tools.  Test builds remain separate from published
+binary outputs.
+The .NET Linux SDK test job also enables those package scenarios through its
+existing test command.
+
+Do not enable these tests on a development host.
 
 ## The catalog
 
@@ -206,6 +276,11 @@ acceptance, strict creation with read-only enforcement, an unrelated writable
 control, and changed-request reuse with the original inferred working directory.
 The test supplies its own observations; injected native outcomes in the backend
 tests cover refusal capture and native-attempt counts.
+The Rust merged-pipes scenario covers typed and JSON extended spawning,
+alternating stdout/stderr write order, stdin EOF, caller-owned native pipe
+transfer, and output EOF while the process handle remains live. The bundle
+builder requires discovery and the ProcessContainer dispatcher requires execution.
+Unsupported-backend rejection runs in the same suite before any workload launch.
 The network and policy suites delegate their focused loopback and enumeration
 checks to standalone native runners. These retain the host controls and
 enforcement assertions; enumeration also checks live request-probe agreement
@@ -230,6 +305,35 @@ injection, system parameters, display-settings validation, and desktop control,
 alongside the existing handle and atom isolation cases. Inconclusive host
 operations are reported as skips, not passing policy assertions.
 
+Service-enumeration cases check published-contract preservation and omitted,
+empty, false, and true development policies. PSEC 1.3 hosts must allow listing
+only for explicit true and deny management in every sandbox; older hosts must
+reject any present services section before execution. Request-aware CLI probes
+check each explicit shape's PSEC 1.3 gate, preserve host facts on rejection,
+and launch no workload; they do not prove feature enablement or creation approval.
+
+The published native access probe opens enumeration and management handles
+without changing services. Management denial requires successful unsandboxed
+SCM create and BITS configuration/start/stop access controls under the same
+elevated identity, then `ERROR_ACCESS_DENIED` (5) inside. Missing tools or BITS,
+other errors, and failed controls are not passing denial evidence.
+
+Separate library regressions inject creation failure after accepting a services
+PSEC 1.3 request and require HRESULT propagation without workload or retry.
+They also check unchanged JSON for empty-observation preparation without host
+serviceability, separately from nonempty candidate validation. Scheduled Node
+V1.Dev tests cover executor-backed PTY refusal via output and exit status after
+startup.
+
+Record each real-host build, version-query result, and enforcement result.
+Pre-1.3 hosts cannot establish positive enforcement; delivery requires a
+services-enabled PSEC 1.3 run on an OS-team image. Feature-disabled coverage
+remains unverified until the OS team supplies an image or supported provisioning
+procedure. On that host, `-ServicesFeatureDisabled` requires explicit true to
+fail creation despite advertised 1.3 support; it does not configure the host.
+Neither skips nor injected failures prove OS enforcement. Use `-ServicesOnly`
+for local services-only validation.
+
 `tests/scripts/run_processcontainer_workload_tests.ps1` restores the application
 workloads for manual native-PSEC use only. It is not included in this matrix or
 called by the native policy suite.
@@ -247,9 +351,66 @@ Before the Node lifecycle and .NET suites, the dispatcher stops every
 session left by an earlier suite cannot hold its store. CI passes
 `-AllowMachineMutation` to allow this; without it, both suites are skipped.
 
+Every scheduled `isolation-session` job runs the same suites twice:
+first with the legacy implementation, then with the new implementation.
+The legacy command suites use the production executor; the new command suites
+and their initial probe use the release `wxc-exec.exe` under `isolation-session-new`,
+built with the production features plus `isosession-new` and no test controls.
+A build-time `--experimental --use-new-isosession --probe` check verifies that
+the feature is present. Telemetry and explicit implementation-selection checks
+use the separate debug executor under `telemetry-test`; it prints extra warnings,
+so the command suites do not use it.
+Both passes run even if a suite fails in the first pass. Each pass
+checks the set of local accounts before and after the suites. The uploaded
+`mxc-test-temp/legacy` and `mxc-test-temp/new` directories contain separate
+validation logs, SDK test results, and lifecycle telemetry traces.
+
+The second pass adds `--experimental --use-new-isosession` to workload,
+lifecycle, and probe commands, but not telemetry consent commands. The in-process Rust, .NET,
+Node, and apartment tests use native payloads built with
+`isosession-test-support,isosession-new`.
+`isosession-test-support` enables the backend and its test controls without
+enabling shared `test-support`. The combined native test library and telemetry
+test executor also enable `test-support`. `isosession-new` separately permits
+selection of the new implementation; test support alone does not permit it.
+Production release builds do not enable the test-only consent and policy overrides.
+In those tests and the telemetry test executor, each concrete manager checks
+`MXC_TEST_EXPECT_ISOLATION_SESSION_IMPL` (`legacy` or `new`) when it activates.
+Direct library tests set `MXC_TEST_USE_NEW_ISOSESSION=1` only in the new pass.
+The command-line tests do the opposite: the legacy pass sets the variable but omits
+the flag, and the new pass supplies the flag with the variable unset. This checks
+that the executable's choice wins for `--probe`, create-and-run, and lifecycle operations.
+Each pass's initial `--probe` check confirms that isolation sessions are
+available. It cannot show which probe ran because both probes currently give
+the same answer. Each pass therefore also runs `--probe` with the test executor
+and requires exactly one line naming the expected probe.
+The create-and-run workload must also return its expected exit code, 42.
+
+The production executor stays built without `isosession-new`.
+`tests/scripts/test_isolation_session_build_gate.ps1` verifies that it rejects
+new-implementation probing, create-and-run execution, provisioning, and dry runs
+of create-and-run and all supported lifecycle operations with a
+missing-build-feature error. This check runs in both Windows build jobs and
+once before the scheduled IsolationSession passes, even if the host cannot
+run isolation sessions. Its output is saved in `build-feature-rejection.log`
+under the validation results directory. A failed check is reported without
+preventing either implementation pass from running.
+
 The IsolationSession command-line suite also checks that piped and file stdin
 reach the workload when stdout is a console. A workload reads one line and
 returns a distinct exit code only if the line matches.
+
+The console suite runs an interactive shell at a classic console through
+`wxc-exec` with a create-and-run request, `wxc-exec` executing in an existing
+container, and the `attached_console_ffi` example, which calls the C ABI. The
+tests type into the shell and read the screen. The create-and-run test checks
+that the shell behaves as a terminal; the other two check typed input and the
+exit code. All three also check that the program turns off the console's
+cooked input modes while the shell runs and restores the console's modes when
+it exits. Each test runs in a copy of itself started through
+`conhost.exe`, so the shell's output reaches the log only through failure
+messages. The bundle stages `wxc-exec` and the example, built with
+`isosession-test-support,isosession-new`, beside the tests.
 
 The Rust suite's `relayed_pipe_and_file_stdin_reach_eof_with_redirected_stdout`
 test covers finite pipe/file stdin with stdout redirected to a file, through
@@ -273,7 +434,7 @@ for about 30 seconds. The test requires every line, both final markers, and
 workload exit code 42. The streaming smoke test, by contrast, checks output
 while the workload is still running.
 
-Bubblewrap, LXC, and WSLC also run the prebuilt
+Bubblewrap, LXC, Seatbelt, and WSLC also run the prebuilt
 `mxc-filesystem-probe-tests` executable from their build artifact. These public
 SDK regressions block each policy probe in a subprocess, require a bounded
 path-specific rejection, and check that no workload ran. They cover both shared
@@ -296,6 +457,10 @@ upload the recent `lxc-net` and dnsmasq journals. While one reservation keeps
 receiving a wrong lease duration, the regression requires another container to
 reserve an address, run its workload, and release its reservation without
 waiting for the first reservation's activation deadline.
+
+A network-manager fixture models a pending MAC rewrite for DHCP acquisition
+interfaces created without an explicit MAC address. The reservation must
+activate and the workload must run despite that host initialization behavior.
 
 The PR LXC workflow captures DHCP/ARP packets and samples published reservations,
 dnsmasq arguments and leases, container MAC/address settings, and host networking
@@ -416,8 +581,10 @@ cases that use private mounts, run as PID 1 of their own PID namespace, so any
 process they leave behind ends with them.
 
 ProcessContainer's required V1.Dev cases cover capture and bidirectional
-pipes in Rust, .NET, and Node, plus Node's executor-backed PTY. Rust and .NET
-direct PTY cases run in IsolationSession. Node's `dev.test.js` also runs
+pipes in Rust, .NET, and Node, plus Node's executor-backed PTY. The Node
+public PTY case also checks that `wxc-exec`'s command line carries no request
+and that the workload cannot see `MXC_CONFIG_BASE64`. Rust, .NET, and
+Node direct PTY cases run in IsolationSession. Node's `dev.test.js` also runs
 against Bubblewrap and Seatbelt in Linux and macOS PR integration jobs.
 
 Inherited-stdio cases run the SDK in a child process and check that the
@@ -429,7 +596,10 @@ case in their streaming suites and the Node case in `dev.test.js`.
 IsolationSession and WSLC require V1.Dev lifecycle, captured/piped exec,
 validation, and cleanup cases. IsolationSession also covers existing-container
 PTYs; its Rust and Node cases check partial capture on timeout with
-descendant-held pipes. WSLC also requires its stdin cases in Rust, .NET, and
+descendant-held pipes. Its typed PTY cases in Rust, .NET, and Node check that
+a shell in an existing container behaves as a terminal, and that a
+create-and-run PTY takes input and reports its exit code and timeout.
+WSLC also requires its stdin cases in Rust, .NET, and
 Node: spawn gives the command a writable stdin pipe, and run gives it
 end-of-file, for new and existing containers. Bundle discovery and runtime
 result gates require the named scenarios to pass. A skipped Node suite lists no
@@ -487,7 +657,7 @@ get fixed or wired.
 | Bubblewrap | ✅ Good | The scheduled CLI suite checks controlling-terminal isolation with private PTY fixtures, including redirected stdio. Private resolver fixtures check host IPC isolation, descriptor-backed snapshots, symlink layouts, filesystem-policy precedence, and nonregular-file rejection. The Linux build explicitly runs the resolver safety unit tests. It also checks SDK pipes under a controlling terminal, cancellation without parent-death protection, and private-PTY input/output and resizing. These checks do not require enabling legacy TIOCSTI. The scheduled CLI suite and the Linux build check that workloads cannot create user namespaces in isolated, firewall, and proxy modes, while threads and child processes still start. The proxy, firewall, and version-gate suites also run with host tools missing from `PATH`, so tool discovery and launch must find them in the standard system directories. |
 | LXC | ✅ Good | Some networking tests fail on distros other than Ubuntu 24.04; seems to be an issue with MXC. The in-process streaming handle is covered at PR time by `lxc-e2e.yml` instead, because this matrix runs prebuilt binaries. |
 | WSLC | ✅ Good | Might have to retry hung jobs - this is an issue with overzealous agent reclaiming. |
-| IsolationSession | ✅ Good | Runs the one-shot and state-aware suites, isolated lifecycle ETW capture, the Rust SDK in-process and helper tests, the C# end-to-end tests, the Node SDK suite and the COM apartment probe. Fails when the host cannot run isolation sessions, when a suite executes nothing, or when the run changes the set of local accounts. |
+| IsolationSession | ✅ Good | Runs the one-shot, state-aware and console suites, isolated lifecycle ETW capture, the Rust SDK in-process and helper tests, the C# end-to-end tests, the Node SDK suite and the COM apartment probe. Fails when the host cannot run isolation sessions, when a suite executes nothing, or when the run changes the set of local accounts. |
 | Windows Sandbox | ⛔ Blocked | Images don't support `Containers-DisposableClientVM` opt. feature |
 | MicroVM | Experimental | Windows 25H2 x64 nightly; see [MicroVM validation](#microvm-validation). |
 | Seatbelt | ✅ Good | Failures are genuine MXC bugs. |
@@ -585,7 +755,11 @@ tests, and the Node SDK with its Node 24.21.0 runtime; validation hosts do not
 compile or restore SDK dependencies.
 
 The dispatcher explicitly runs the ignored Rust bidirectional-stdio and
-V1.Dev creation/preparation tests. The preparation case
+V1.Dev creation/preparation tests. It also requires
+`merged_pipes_processcontainer_keeps_other_output_handle_open`, which runs
+the existing test executable as the sandbox workload, closes stdout or stderr,
+and verifies that the other handle still writes to the combined pipe and reaches
+EOF before sandbox cleanup. The preparation case
 `dev_json_processcontainer_policy_feedback_restricts_current_request`
 must pass and emit `MXC_POLICY_PREPARATION_STRICT_CREATE_OK:<version>` for
 `0.9.0-alpha`, `1.0.0` and `1.1.0-alpha`. `--show-output` exposes those captured
@@ -604,6 +778,19 @@ writes. The original read-only scenarios remain required on every PSEC host.
 The dispatcher enables `MXC_E2E_PSEC_CAPABLE_HOST` for the .NET
 `MxcProcessTests` and `DevEntryPointTests` and runs the Node public `run`,
 `spawn`, and tool-discovery filesystem integration cases.
+Bundle discovery and scheduled results require
+`NativeMergedPipes_PreservesOrderAndStdinEof` in the existing .NET suite.
+It calls the C ABI with merged stdio, transfers native pipe handles, checks
+that stderr has no separate handle, verifies alternating stdout/stderr order
+and stdin EOF, reads output EOF before waiting or freeing the sandbox, and
+checks the exit code. Missing, skipped or failed execution fails validation;
+the ignored Rust C ABI case is supplemental.
+The same gates require
+`SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof` to exercise
+the public .NET typed API and both supported JSON contracts with
+`SpawnStdio.MergedPipes`. The managed test checks combined output, absent
+stderr, stdin/output EOF, and exit status; undefined enum values and
+unsupported backends are also rejected through both public entry points.
 The .NET prepared-filesystem scenario creates an owner-only workspace beneath
 a parent with inheritable AppContainer write access, so ambient grants cannot
 bypass its read-only assertions during strict `run` and `spawn`.
@@ -651,7 +838,8 @@ and deprovision three times, once per `0.9.0-alpha`, `1.0.0`, and
 ETW trace must contain one matching ExecutionStart/ExecutionEnd pair per
 recorded PID, correct phase/backend/mode attribution, one session ID and CV
 root throughout each lifecycle, and unique session IDs and roots across all
-three lifecycles after cleanup. Successful
+three lifecycles after cleanup. The test keeps every executor's process handle
+open until it has checked the trace, so no two executors share a PID. Successful
 deprovision must remove the isolated correlation records. Missing privileges,
 unsupported hosts, incomplete scenarios and missing events fail the job.
 
@@ -741,11 +929,23 @@ denial capture verify enforcement when advertised and fail-closed rejection
 otherwise. Deterministic Rust tests also force each unsupported-capability
 decision through selection, dispatch, and probing under the shared test lock.
 
-The two native suites use Windows PowerShell 5.1 from
+`run_processcontainer_filesystem_matrix_test.ps1` runs last and covers filesystem
+policy combinations: single-file grants, nested and duplicate read-only,
+read-write, denied, and enumerate grants, Unicode/trailing-separator/case/long
+path forms, absent grant targets, junctions and symbolic links to unlisted
+targets, moves and deletes across grants, volume-root metadata, and a read-only
+working directory. Every case runs before the suite reports its failures. CI
+passes `-RequireSymlink`, so the host must be able to create symbolic links
+(elevated or Developer Mode); local runs skip that check otherwise. CI also
+passes `-RequireDeniedPaths` and `-RequireEnumeratePaths`, so a host whose PSEC
+lacks denied-path or enumeration-only support fails those cases; local runs
+skip them and list them in the summary.
+
+The native network, policy, and filesystem matrix suites use Windows PowerShell 5.1 from
 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` for their contained
 workloads, always with `-NoProfile -NonInteractive -ExecutionPolicy Bypass`.
 They share `tests/scripts/lib/processcontainer_policy_probe.ps1`; Python and
-Node are not prerequisites for either suite. The timeout grandchild is a
+Node are not prerequisites for any of them. The timeout grandchild is a
 uniquely named copy of Windows PowerShell with its matching configuration.
 Global-atom calls use the shipped `wxc-ui-probe` rather than compiling C# inside
 the container. Win32k-disabled cases launch that native probe directly, without
@@ -757,7 +957,8 @@ container run, including rejected requests. It also covers overlapping path
 grants with a deny-free sibling control. The main filesystem and
 compatibility-consent workloads pause at a ready/release handshake so their
 SDDL can also be checked while they are alive. It covers
-learning-mode enforcement, explicit capture paths and warnings, multiple
+learning-mode enforcement, explicit capture paths and warnings, expiry of
+week-old retained ETLs, multiple
 capabilities, environment/cwd/exit propagation, and timeout cleanup of a
 ready-signalled grandchild. It independently queries Learning Mode NETWORK
 source support. When the option-aware start export is present but NETWORK
@@ -1031,57 +1232,22 @@ dispatcher still refuses non-x64.
 
 ## Testing Your Changes to the Validation Infrastructure
 
-1. Pick a pre-existing trigger or make a custom trigger with the tests you plan 
-   to run in `scripts/ci/validation-test-matrix.json`. 
-2. Create a workflow file in your branch with the following code, replacing the 
-   branch name and plan name with your branch name and trigger name respectively.
-3. Push your changes.
+1. Select the tests in `scripts/ci/validation-test-matrix.json`. For a new plan,
+   also update the workflow's dispatch choices and job conditions as described
+   in [Add a new plan](#add-a-new-plan).
+2. Push the branch containing your changes.
+3. In **Actions > Scheduled Validation Tests > Run workflow**, select that
+   branch and plan. Alternatively, with the GitHub CLI authenticated, replace
+   `YOUR_BRANCH` below with the pushed branch:
 
-```yml
-name: Validation Infrastructure Testing
-
-on:
-  push:
-    branches:
-      - # BRANCH NAME HERE
-
-concurrency:
-  group: validation-infra-pr-tests-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  actions: read
-  contents: read
-
-jobs:
-  dependency-feed-check:
-    uses: ./.github/workflows/Dependency.Feed.Check.Job.yml
-
-  windows:
-    needs: dependency-feed-check
-    uses: ./.github/workflows/Build.Windows.Job.yml
-
-  linux:
-    needs: dependency-feed-check
-    uses: ./.github/workflows/Build.Linux.Job.yml
-
-  macos:
-    needs: dependency-feed-check
-    uses: ./.github/workflows/Build.MacOS.Job.yml
-
-  windows-sdk-bundle:
-    needs: dependency-feed-check
-    uses: ./.github/workflows/Package.WindowsSdk.TestBundle.Job.yml
-
-  test:
-    needs: [windows, linux, macos, windows-sdk-bundle]
-    if: >-
-      ${{ !cancelled() && needs.windows.result == 'success' && needs.linux.result == 'success'
-      && needs.macos.result == 'success' }}
-    uses: ./.github/workflows/Validation.Tests.Matrix.Job.yml
-    with:
-      plan: # YOUR PLAN HERE
+```powershell
+gh workflow run Validation.Tests.Scheduled.yml --repo microsoft/mxc `
+  --ref YOUR_BRANCH -f plan=nightly
 ```
+
+The existing entry point owns production snapshots, telemetry and artifact
+gates, and the SDK bundle used by backend validation. Branch testing therefore
+uses the same dependencies and result checks as scheduled runs.
 
 ## Important to Note
 

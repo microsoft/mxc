@@ -25,7 +25,7 @@ export interface CaptureDenials {
    */
   outputPath?: string;
   /**
-   * Whether to retain the sealed ETL trace after analysis. Retained traces can contain sensitive resource paths and identifiers; callers are responsible for deleting them.
+   * Whether to retain the sealed ETL trace after analysis. Retained traces can contain sensitive resource paths and identifiers. When any later capture starts, MXC may delete retained traces that are 7 or more days old; move a trace elsewhere to keep it longer.
    */
   retainEtl?: boolean;
 }
@@ -635,6 +635,10 @@ export interface ProcessContainer {
    */
   network?: ProcessContainerNetwork;
   /**
+   * Optional service enumeration policy for native Windows ProcessContainer.
+   */
+  services?: ProcessContainerServices;
+  /**
    * Optional ProcessContainer-specific user-interface policy.
    */
   ui?: ProcessContainerUi;
@@ -660,6 +664,16 @@ export interface ProcessContainerNetwork {
    * Optional loopback peer the contained process may reach in addition to the configured runtime proxy. Requires `runtimeConfig.networkProxy`.
    */
   allowedProxyPeer?: string;
+}
+
+/**
+ * Native Windows ProcessContainer service enumeration policy.
+ */
+export interface ProcessContainerServices {
+  /**
+   * Allow enumeration of services visible to the sandbox. Only explicit true adds permission; omitted and false do not.
+   */
+  enumerateVisible?: boolean;
 }
 
 /**

@@ -234,6 +234,26 @@ foreach ($manifestCase in @(
     if (-not $rejected) { throw "$($manifestCase.Name) should fail." }
     Write-Host "PASS: $($manifestCase.Name)"
 }
+$sharedProcessId = $invocations[0].ProcessId
+$failure = $null
+try {
+    Assert-DistinctExecutorProcessIds -Invocations @($invocations; [pscustomobject]@{ ProcessId = $sharedProcessId })
+} catch { $failure = $_.Exception.Message }
+if ($failure -notmatch "process ID $sharedProcessId\b") {
+    throw "A process ID that two executors shared was not named: '$failure'."
+}
+Write-Host 'PASS: shared executor process ID is named'
+$heldProcessIds = @($invocations | ForEach-Object ProcessId)
+Assert-ExecutorsHeld -Invocations $invocations -HeldProcessIds $heldProcessIds
+$unheldProcessId = $heldProcessIds[-1]
+$failure = $null
+try {
+    Assert-ExecutorsHeld -Invocations $invocations -HeldProcessIds ($heldProcessIds | Select-Object -SkipLast 1)
+} catch { $failure = $_.Exception.Message }
+if ($failure -notmatch "not held until the trace was checked: $unheldProcessId\b") {
+    throw "An executor that was not held was not named: '$failure'."
+}
+Write-Host 'PASS: executor that was not held is named'
 
 # Exercise the same fixture writer as release CI without running its machine mutations.
 $releaseTest = Join-Path $PSScriptRoot 'run_telemetry_consent_release_test.ps1'

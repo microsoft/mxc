@@ -1,0 +1,53 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+parameters:
+- name: isOfficialBuild
+  type: boolean
+
+jobs:
+- job: build_dotnet_test_native
+  displayName: Build .NET test-support native library
+  timeoutInMinutes: 240
+  pool:
+    name: Azure-Pipelines-1ESPT-ExDShared
+    image: windows-latest
+    os: windows
+  variables:
+    targetTriple: x86_64-pc-windows-msvc
+    CARGO_TARGET_DIR: c:/t/dotnet-test-support
+    workingDirectory: $(Build.SourcesDirectory)/src
+    configTomlPath: $(Build.SourcesDirectory)/.cargo/config.toml
+  templateContext:
+    outputs:
+    - output: pipelineArtifact
+      targetPath: $(Build.ArtifactStagingDirectory)/dotnet-test-support
+      artifactName: mxc-dotnet-test-support-$(targetTriple)
+    ${{ if eq(parameters.isOfficialBuild, true) }}:
+      rust:
+        rustToolchain:
+          toolchainFeed: https://microsoft.pkgs.visualstudio.com/Dart/_packaging/Mxc-Azure-Feed/nuget/v3/index.json
+          version: 'ms-prod-1.93'
+          additionalTargets: $(targetTriple)
+        workingDirectory: $(workingDirectory)
+        authenticateOptions:
+          configFile: $(configTomlPath)
+        installOptions:
+          configFile: $(configTomlPath)
+        cacheOptions:
+          enabled: false
+          enableTargetCache: false
+  steps:
+  - checkout: self
+  - template: Rust.Setup.Steps.yml@self
+    parameters:
+      isOfficialBuild: ${{ parameters.isOfficialBuild }}
+      targetTriple: $(targetTriple)
+  - script: cargo build --locked -p mxc_ffi --features "test-support isolation_session wslc" --target $(targetTriple)
+    displayName: Build debug-only native test seams
+    workingDirectory: $(workingDirectory)
+  - task: CopyFiles@2
+    inputs:
+      sourceFolder: $(CARGO_TARGET_DIR)/$(targetTriple)/debug
+      contents: mxc_ffi.dll
+      targetFolder: $(Build.ArtifactStagingDirectory)/dotnet-test-support

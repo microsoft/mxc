@@ -47,3 +47,6 @@ pub mod proxy_network;
 pub(crate) mod resolver_file;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod seccomp_filter;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod bwrap_container;

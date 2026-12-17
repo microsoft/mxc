@@ -146,6 +146,16 @@ pub struct ProcessContainer {
     pub filesystem: Option<ProcessContainerFilesystem>,
     /// ProcessContainer-specific network configuration.
     pub network: Option<ProcessContainerNetwork>,
+    /// Native Windows ProcessContainer service enumeration policy.
+    pub services: Option<ProcessContainerServices>,
+}
+
+/// Native Windows ProcessContainer service enumeration policy.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessContainerServices {
+    /// Whether to enumerate services visible to the sandbox.
+    pub enumerate_visible: Option<bool>,
 }
 
 /// ProcessContainer-specific filesystem configuration.
@@ -197,8 +207,9 @@ pub struct CaptureDenials {
     /// Retention requires a terminal wait; abandoning the process handle
     /// deletes the internal trace. If post-seal analysis fails, the failure and
     /// retained path are exposed through `captureDenialsError` output metadata.
-    /// Retained traces can contain sensitive resource paths and identifiers;
-    /// callers are responsible for deleting them.
+    /// Retained traces can contain sensitive resource paths and identifiers.
+    /// When any later capture starts, MXC tries to delete retained traces that
+    /// are 7 or more days old; move a trace elsewhere to keep it longer.
     pub retain_etl: Option<bool>,
 }
 

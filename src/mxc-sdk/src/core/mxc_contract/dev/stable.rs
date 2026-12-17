@@ -181,8 +181,9 @@ pub struct CaptureDenials {
     #[serde(default)]
     pub output_path: OptionalField<String>,
     /// Whether to retain the sealed ETL trace after analysis. Retained traces
-    /// can contain sensitive resource paths and identifiers; callers are
-    /// responsible for deleting them.
+    /// can contain sensitive resource paths and identifiers. When any later
+    /// capture starts, MXC may delete retained traces that are 7 or more days
+    /// old; move a trace elsewhere to keep it longer.
     #[serde(default)]
     pub retain_etl: OptionalField<bool>,
 }
@@ -317,6 +318,19 @@ pub struct ProcessContainer {
     /// Optional ProcessContainer-specific network settings.
     #[serde(default)]
     pub network: OptionalField<ProcessContainerNetwork>,
+    /// Optional service enumeration policy for native Windows ProcessContainer.
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
+    pub services: OptionalField<ProcessContainerServices>,
+}
+
+/// Native Windows ProcessContainer service enumeration policy.
+#[derive(Debug, serde::Deserialize)]
+#[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessContainerServices {
+    /// Allow enumeration of services visible to the sandbox. Only explicit true adds permission; omitted and false do not.
+    #[serde(default)]
+    pub enumerate_visible: OptionalField<bool>,
 }
 
 /// ProcessContainer-specific filesystem policy.

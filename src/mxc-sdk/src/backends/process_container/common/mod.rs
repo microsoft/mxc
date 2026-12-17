@@ -80,5 +80,6 @@ mod tests {
         );
         assert!(super::validate_process_container_stdio(StdioMode::Pipes).is_ok());
         assert!(super::validate_process_container_stdio(StdioMode::Inherit).is_ok());
+        assert!(super::validate_process_container_stdio(StdioMode::MergedPipes).is_ok());
     }
 }

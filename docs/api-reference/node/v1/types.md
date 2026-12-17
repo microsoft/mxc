@@ -643,7 +643,10 @@ export interface ProbeOutput {
 
 ## `@microsoft/mxc-sdk/v1::ProcessContainerConfig`
 
-ProcessContainer configuration for the Windows process-level backend.
+ProcessContainer configuration for the Windows process-level backend. A
+retained ETL (`captureDenials.retainEtl`) 7 or more days old may be deleted when
+any later ProcessContainer capture starts, including one without `retainEtl`.
+Move a trace elsewhere to keep it longer.
 
 ```typescript
 export interface ProcessContainerConfig {
@@ -850,6 +853,9 @@ How `spawnWithExtendedOptions` connects the workload's standard streams.
 export type SpawnStdio = 'pipes' | 'inherit';
 ```
 
+Node V1 does not expose the merged-output pipe mode available in the Rust and
+.NET SDKs and the C ABI. Use `'pipes'` for separate standard streams or
+`'inherit'` for the calling process's streams.
 
 ## `@microsoft/mxc-sdk/v1::SpawnExtendedOptions`
 

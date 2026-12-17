@@ -10,6 +10,8 @@
 //! - **Host discovery** — [`mxc_available_backends_json`] reports every
 //!   host-available backend, while [`mxc_platform_support_json`] reports the
 //!   subset this SDK can launch.
+//!   Keep the library loaded until process exit after [`mxc_platform_support_json`]
+//!   to retain its native worker threads.
 //! - **Windows request probe** — `mxc_probe_request_json_with_error` evaluates
 //!   an exact ProcessContainer config and preserves structured failure detail.
 //! - **Streaming** (`streaming` module) — [`mxc_spawn_json`] accepts the same
@@ -87,6 +89,9 @@ use mxc_sdk::v1::{probe, ProbeOutput};
 use mxc_sdk::v1::{ExecutionResult, WaitResult};
 
 mod error_detail;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../mxc-sdk/tests/support/linux_host_tests.rs"]
+mod linux_host_tests;
 #[cfg(test)]
 mod policy_preparation_tests;
 mod pty;
@@ -229,6 +234,10 @@ pub const MXC_STATUS_CONSENT_WRITE_FAILED: i32 = 103;
 pub const MXC_SPAWN_STDIO_PIPES: i32 = 0;
 /// `stdio` value for [`mxc_spawn_extended_json`]: the calling process's own stdin, stdout, and stderr.
 pub const MXC_SPAWN_STDIO_INHERIT: i32 = 1;
+/// `stdio` value for [`mxc_spawn_extended_json`]: new pipes with stderr merged
+/// into stdout, preserving write order. The native stderr handle is absent.
+/// ProcessContainer only; other backends refuse it.
+pub const MXC_SPAWN_STDIO_MERGED_PIPES: i32 = 2;
 
 /// Map an [`ErrorCode`] to its stable FFI status code.
 pub(crate) fn status_from_error_code(code: ErrorCode) -> i32 {
@@ -1375,6 +1384,11 @@ mod tests {
 
     #[test]
     fn platform_support_returns_owned_camel_case_json() {
+        #[cfg(target_os = "linux")]
+        if !crate::linux_host_tests::enabled() {
+            return;
+        }
+
         let mut p = mxc_platform_support_json();
         assert!(!p.is_null());
         // SAFETY: the discovery entry point returns a valid owned C string.

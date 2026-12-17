@@ -82,6 +82,10 @@ extends:
             targetPath: '$(Pipeline.Workspace)/packages'
 
         steps:
+        - template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self
+          parameters:
+            requireReleaseTag: ${{ eq(parameters.publishTarget, 'NuGet.org') }}
+
         - task: PowerShell@2
           displayName: Select NuGet packages
           inputs:

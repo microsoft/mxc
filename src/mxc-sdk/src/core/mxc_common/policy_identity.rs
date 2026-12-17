@@ -41,6 +41,7 @@
 //! | `network_proxy.original_url` | A proxy URL can embed `user:password@`. The host and port *are* hashed. |
 //! | `capture_denials.output_path` | Only decides where the diagnostic JSON deliverable is written; not enforcement. `capture_denials.mode` remains hashed. |
 //! | `dry_run` | Invocation mode, not policy. |
+//! | `use_new_isosession` | Selects the IsolationSession backend implementation, not the sandbox policy. |
 //! | `experimental_enabled` | Authorizes selecting an experimental backend; it does not change the selected backend's enforcement. |
 //! | `source_contract` | Contract attribution used only for diagnostics and telemetry. |
 //! | `requested_sandbox_kind` | Caller-requested containment used only for telemetry attribution. |
@@ -270,6 +271,7 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         test_feature: _excluded_test_feature,
         // Backend selection authorization is not an enforcement decision.
         experimental_enabled: _excluded_experimental_authorization,
+        use_new_isosession: _,
         // --- deliberately excluded; see the module docs ---
         // The command line is what runs, not the policy it runs under, and it
         // routinely embeds credentials.
@@ -582,6 +584,50 @@ mod tests {
     #[test]
     fn identical_policies_hash_identically() {
         assert_eq!(policy_hash(&request()), policy_hash(&request()));
+    }
+
+    #[test]
+    fn services_policy_changes_identity_without_changing_omitted_projection() {
+        let mut request = request();
+        let baseline = policy_hash(&request);
+        assert!(policy_projection(&request)["policy"]
+            .get("services")
+            .is_none());
+        request.policy.services = Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+            enumerate_visible: None,
+        });
+        let empty = policy_hash(&request);
+        request.policy.services.as_mut().unwrap().enumerate_visible = Some(false);
+        let disabled = policy_hash(&request);
+        request.policy.services.as_mut().unwrap().enumerate_visible = Some(true);
+        let enabled = policy_hash(&request);
+        assert_ne!(baseline, disabled);
+        assert_ne!(baseline, enabled);
+        assert_ne!(empty, enabled);
+        assert_ne!(disabled, enabled);
+    }
+
+    #[test]
+    fn services_omission_preserves_identity_across_contracts() {
+        let mut hashes = Vec::new();
+        for version in ["0.9.0-alpha", "1.0.0", "1.1.0-alpha"] {
+            let json = format!(
+                r#"{{"version":"{version}","containment":"processcontainer","process":{{"commandLine":"echo hi"}}}}"#
+            );
+            let crate::mxc_common::state_aware_request::MxcRequest::OneShot(request) =
+                crate::mxc_common::config_parser::load_mxc_request_from_json(
+                    &json,
+                    &mut crate::mxc_common::logger::Logger::new(
+                        crate::mxc_common::logger::Mode::Buffer,
+                    ),
+                )
+                .unwrap()
+            else {
+                panic!("expected create-and-run request")
+            };
+            hashes.push(policy_hash(&request));
+        }
+        assert!(hashes.windows(2).all(|pair| pair[0] == pair[1]));
     }
 
     #[test]
@@ -943,6 +989,7 @@ mod tests {
         let baseline = policy_hash(&request());
         let mut changed = request();
         changed.dry_run = true;
+        changed.use_new_isosession = Some(true);
         changed.experimental_enabled = true;
         assert_eq!(baseline, policy_hash(&changed));
     }

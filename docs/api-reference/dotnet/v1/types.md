@@ -97,7 +97,10 @@ public sealed class CaptureDenialsResult
 
 ## `Microsoft.Mxc.Sdk.V1.CaptureDenialsPolicy`
 
-Windows ProcessContainer denial-capture settings.
+Windows ProcessContainer denial-capture settings. A retained ETL (`RetainEtl`) 7
+or more days old may be deleted when any later ProcessContainer capture starts,
+including one with `RetainEtl` set to `false`. Move a trace elsewhere to keep it
+longer.
 
 ```csharp
 public sealed class CaptureDenialsPolicy
@@ -953,6 +956,9 @@ public sealed class ExecutionMetadata
 
 Support for the containment backends the public SDK can launch.
 
+On Linux, `Reason` explains why each unavailable backend failed its check,
+even when another backend works.  It is an empty string when both checks pass.
+
 ```csharp
 public sealed class PlatformSupport
 {
@@ -1322,9 +1328,17 @@ public enum SpawnStdio
 {
     Pipes = 0,
     Inherit = 1,
+    MergedPipes = 2,
 }
 ```
 
+`MergedPipes` is ProcessContainer-only and combines stdout and stderr into
+`MxcProcess.StandardOutput`; `StandardError` is null. Output follows pipe-write
+order, not application calls that may buffer output. Stdin and process ownership
+are unchanged. `WaitForExitWithOutputAsync` returns combined stdout bytes and an
+empty stderr array. Unsupported backends are rejected before container creation;
+JSON calls check experimental authorization first.
+Undefined enum values throw `MxcException` with `ErrorCode.MalformedRequest`.
 
 ## `Microsoft.Mxc.Sdk.V1.SpawnExtendedOptions`
 

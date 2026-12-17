@@ -17,14 +17,15 @@ use crate::learning_mode_windows::{
     EtlDenialAnalyzer, LearningModeApi, LearningModeError, LearningModeTraceSources,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_CALL_NOT_IMPLEMENTED, E_NOTIMPL, HANDLE,
-    HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, GetLastError, SetHandleInformation, DUPLICATE_SAME_ACCESS,
+    ERROR_CALL_NOT_IMPLEMENTED, E_NOTIMPL, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    CreateProcessW, GetCurrentProcess, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
     EXTENDED_STARTUPINFO_PRESENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOW,
 };
@@ -153,6 +154,8 @@ const PSEC_BASELINE_UNSUPPORTED_MSG: &str =
      the BaseContainer backend cannot be provided";
 const CREATE_PROCESS_IN_SECURITY_ENVIRONMENT_API: &str =
     "CreateProcessW(PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT)";
+const RETAINED_CAPTURE_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
 fn log_base_network_policy_audit(
     request: &ExecutionRequest,
@@ -262,6 +265,7 @@ pub(crate) enum BaseContainerRequestDecision {
     PolicyIncompatible,
     DeniedPathsUnsupported,
     EnumeratePathsUnsupported,
+    ServicesPolicyUnsupported,
     NativeCaptureUnavailable,
 }
 
@@ -290,6 +294,8 @@ impl BaseContainerRequestDecision {
                 "Windows ProcessContainer requires native PSEC enumeration-only access support for this request",
             Self::NativeCaptureUnavailable =>
                 "Windows ProcessContainer requires native Learning Mode capture support for this request",
+            Self::ServicesPolicyUnsupported =>
+                "Windows ProcessContainer requires PSEC 1.3 service enumeration support for processContainer.services",
         };
         Some(message.to_owned())
     }
@@ -464,6 +470,9 @@ impl BaseContainerRunner {
             version =
                 version.max(SecurityEnvironmentSupport::FileSystemEnumerate.required_version());
         }
+        if request.policy.services.is_some() {
+            version = version.max(SecurityEnvironmentVersion::V1_3);
+        }
 
         version
     }
@@ -479,7 +488,9 @@ impl BaseContainerRunner {
             // SDK v2: unavailable (backend_unavailable). See docs/development/plans/sdk-v2-error-codes.md.
             return ScriptResponse::rejected(PSEC_BASELINE_UNSUPPORTED_MSG);
         }
-        ScriptResponse::rejected(if !request.policy.enumerate_paths.is_empty() {
+        ScriptResponse::rejected(if request.policy.services.is_some() {
+            "Windows ProcessContainer requires PSEC 1.3 service enumeration support for processContainer.services"
+        } else if !request.policy.enumerate_paths.is_empty() {
             PSEC_ENUMERATE_PATHS_UNSUPPORTED_MSG
         } else {
             "the required Process Security Environment schema version is not supported"
@@ -524,6 +535,14 @@ impl BaseContainerRunner {
         }
         if !request.policy.denied_paths.is_empty() && !Self::supports_native_denied_paths() {
             return BaseContainerRequestDecision::DeniedPathsUnsupported;
+        }
+        if request.policy.services.is_some()
+            && !matches!(
+                secenv::supports_version(SecurityEnvironmentVersion::V1_3),
+                Ok(true)
+            )
+        {
+            return BaseContainerRequestDecision::ServicesPolicyUnsupported;
         }
 
         BaseContainerRequestDecision::Serviceable
@@ -648,15 +667,15 @@ impl BaseContainerRunner {
 
     /// Set up and launch the BaseContainer child, returning a [`BaseChild`] the
     /// caller runs to completion (blocking) or wraps in a streaming handle. When
-    /// `capture` is set the child's stdio is wired to pipes the caller drives
-    /// (the streaming path); otherwise the child inherits the parent's std
-    /// handles / console (the run-to-completion path).
+    /// stdio is piped the caller drives the streams; otherwise the child
+    /// inherits the parent's standard handles / console.
     fn spawn_base(
         &mut self,
         request: &ExecutionRequest,
         logger: &mut Logger,
-        capture: bool,
+        stdio: StdioMode,
     ) -> Result<BaseChild, ScriptResponse> {
+        let capture = matches!(stdio, StdioMode::Pipes | StdioMode::MergedPipes);
         let _ = writeln!(
             logger,
             "{EMOJI_SECTION} SECTION: Backend runner 'BaseContainer'"
@@ -763,7 +782,7 @@ impl BaseContainerRunner {
 
         // Capture pipe read-ends (parent side) kept alive until after the wait;
         // child-side ends kept alive until after process creation.
-        let mut capture_reads: Option<(OwnedHandle, OwnedHandle)> = None;
+        let mut capture_reads: Option<(OwnedHandle, Option<OwnedHandle>)> = None;
         let mut capture_child_ends: Vec<OwnedHandle> = Vec::new();
         // Parent's stdin write-end; in capture mode it is handed to the caller
         // so they can write to the child.
@@ -779,18 +798,45 @@ impl BaseContainerRunner {
                     Ok(p) => p,
                     Err(e) => return Err(ScriptResponse::error(&format!("stdout pipe: {e}"))),
                 };
-                let (stderr_read, stderr_write) = match create_std_pipes(true) {
-                    Ok(p) => p,
-                    Err(e) => return Err(ScriptResponse::error(&format!("stderr pipe: {e}"))),
-                };
-
                 h_stdin = stdin_read.get();
                 h_stdout = stdout_write.get();
-                h_stderr = stderr_write.get();
+                // Share the pipe, not the handle: the child may close either
+                // output handle while continuing to write through the other.
+                let stderr_read = if stdio == StdioMode::MergedPipes {
+                    let mut duplicate = HANDLE::default();
+                    // SAFETY: stdout_write keeps the source live, and duplicate
+                    // receives a new inheritable handle owned below.
+                    if let Err(e) = unsafe {
+                        DuplicateHandle(
+                            GetCurrentProcess(),
+                            h_stdout,
+                            GetCurrentProcess(),
+                            &mut duplicate,
+                            0,
+                            true,
+                            DUPLICATE_SAME_ACCESS,
+                        )
+                    } {
+                        return Err(ScriptResponse::error(&format!(
+                            "stderr pipe duplication: {e}"
+                        )));
+                    }
+                    let stderr_write = OwnedHandle::new(duplicate);
+                    h_stderr = stderr_write.get();
+                    capture_child_ends.push(stderr_write);
+                    None
+                } else {
+                    let (stderr_read, stderr_write) = match create_std_pipes(true) {
+                        Ok(p) => p,
+                        Err(e) => return Err(ScriptResponse::error(&format!("stderr pipe: {e}"))),
+                    };
+                    h_stderr = stderr_write.get();
+                    capture_child_ends.push(stderr_write);
+                    Some(stderr_read)
+                };
 
                 capture_child_ends.push(stdin_read);
                 capture_child_ends.push(stdout_write);
-                capture_child_ends.push(stderr_write);
                 captured_stdin_write = Some(stdin_write);
                 capture_reads = Some((stdout_read, stderr_read));
             } else {
@@ -1095,7 +1141,7 @@ impl BaseContainerRunner {
         capture_child_ends.clear();
 
         let (stdout_read, stderr_read) = match capture_reads {
-            Some((out, err)) => (Some(out), Some(err)),
+            Some((out, err)) => (Some(out), err),
             None => (None, None),
         };
 
@@ -1359,10 +1405,7 @@ impl SandboxBackend for BaseContainerRunner {
         validate_common(request)?;
         self.validate(request)?;
 
-        // Pipes → capture pipes the caller drives; Inherit → the child inherits
-        // the binary's own std handles / console (a TTY when the binary has one).
-        let capture = stdio == StdioMode::Pipes;
-        let child = self.spawn_base(request, logger, capture)?;
+        let child = self.spawn_base(request, logger, stdio)?;
         Ok(Box::new(BaseContainerSandboxProcess::from_child(
             child, logger,
         )))
@@ -2065,6 +2108,25 @@ impl Drop for ManagedCapturePath {
 }
 
 fn managed_capture_output_path(retain_etl: bool) -> Result<ManagedCapturePath, ScriptResponse> {
+    let capture_root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .map(|profile| profile.join("AppData").join("Local"))
+        })
+        .map(|local_app_data| {
+            local_app_data
+                .join("Microsoft")
+                .join("MXC")
+                .join("capture-denials")
+        });
+    if let Some(root) = &capture_root {
+        remove_expired_retained_captures(
+            &root.join(crate::process_container_common::capture_output::RETAINED_CAPTURE_DIR_NAME),
+        );
+    }
+
     if !retain_etl {
         return managed_capture_output_path_in(
             &std::env::temp_dir(),
@@ -2073,24 +2135,62 @@ fn managed_capture_output_path(retain_etl: bool) -> Result<ManagedCapturePath, S
         );
     }
 
-    let local_app_data = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .map(|profile| profile.join("AppData").join("Local"))
-        })
-        .ok_or_else(|| {
-            ScriptResponse::error(
-                "captureDenials could not resolve LOCALAPPDATA for protected ETL storage",
-            )
-        })?;
-    let root = local_app_data
-        .join("Microsoft")
-        .join("MXC")
-        .join("capture-denials")
-        .join("working");
-    managed_capture_output_path_in(&root, "", true)
+    let root = capture_root.ok_or_else(|| {
+        ScriptResponse::error(
+            "captureDenials could not resolve LOCALAPPDATA for protected ETL storage",
+        )
+    })?;
+    managed_capture_output_path_in(&root.join("working"), "", true)
+}
+
+fn remove_expired_retained_captures(retained_root: &Path) {
+    if let Ok(false) = retained_root.try_exists() {
+        return;
+    }
+    let warn = |path: &Path, error: &dyn std::fmt::Display| {
+        write_stderr_line_best_effort(format_args!(
+            "captureDenials could not expire retained ETLs at {}: {error}",
+            path.display()
+        ));
+    };
+    let retained_root = match crate::mxc_common::filesystem_security::lock_owner_only_directory_path(
+        retained_root,
+        &[],
+        0,
+    ) {
+        Ok(root) => root,
+        Err(error) => return warn(retained_root, &error),
+    };
+    let entries = match std::fs::read_dir(retained_root.path()) {
+        Ok(entries) => entries,
+        Err(error) => return warn(retained_root.path(), &error),
+    };
+    let expired = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= RETAINED_CAPTURE_MAX_AGE)
+    };
+    for entry in entries.flatten() {
+        if !expired(&entry.path().join("capture.etl")) {
+            continue;
+        }
+        let Ok(run) = crate::mxc_common::filesystem_security::lock_owner_only_directory_path(
+            retained_root.path(),
+            &[entry.file_name().as_os_str()],
+            0,
+        ) else {
+            continue;
+        };
+        let etl = run.path().join("capture.etl");
+        if expired(&etl) {
+            match std::fs::remove_file(&etl) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => warn(&etl, &error),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn promote_capture_for_retention(
@@ -2482,6 +2582,101 @@ mod tests {
             std::fs::read(retained_etl).expect("read retained ETL"),
             b"fake etl"
         );
+    }
+
+    fn set_age(path: &Path, days: u64) {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .access_mode(windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES.0)
+            .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+            .expect("open for timestamp")
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60),
+            )
+            .expect("set age");
+    }
+
+    fn seed_aged_etl(etl: &Path, days: u64) {
+        seed_unprotected_aged_etl(etl, days);
+        crate::mxc_common::filesystem_security::set_owner_only_dacl(etl.parent().unwrap(), true)
+            .expect("protect run directory");
+    }
+
+    fn seed_unprotected_aged_etl(etl: &Path, days: u64) {
+        std::fs::create_dir_all(etl.parent().unwrap()).expect("run directory");
+        std::fs::write(etl, b"fake etl").expect("seed ETL");
+        set_age(etl, days);
+    }
+
+    #[test]
+    fn expired_retained_captures_are_removed() {
+        let retained_root = tempfile::tempdir().expect("retained root");
+        let expired = retained_root
+            .path()
+            .join("1234_expired")
+            .join("capture.etl");
+        let kept = retained_root.path().join("1234_kept").join("capture.etl");
+        seed_aged_etl(&expired, 8);
+        seed_aged_etl(&kept, 6);
+        let report = expired.with_file_name("denials.json");
+        std::fs::write(&report, b"{}").expect("seed report");
+        let lone = retained_root.path().join("1234_lone").join("capture.etl");
+        seed_aged_etl(&lone, 8);
+        let empty = retained_root.path().join("1234_empty");
+        std::fs::create_dir(&empty).expect("empty run directory");
+        set_age(&empty, 8);
+        let unprotected = retained_root
+            .path()
+            .join("1234_unprotected")
+            .join("capture.etl");
+        seed_unprotected_aged_etl(&unprotected, 8);
+
+        remove_expired_retained_captures(retained_root.path());
+
+        assert!(!expired.exists());
+        assert!(report.is_file());
+        assert!(!lone.exists());
+        assert!(lone.parent().unwrap().is_dir());
+        assert!(empty.is_dir());
+        assert!(unprotected.is_file());
+        assert_eq!(std::fs::read(kept).expect("read kept ETL"), b"fake etl");
+    }
+
+    #[test]
+    fn expired_capture_cleanup_does_not_follow_junctions() {
+        let parent = tempfile::tempdir().expect("temp parent");
+        let outside = parent.path().join("outside");
+        let outside_etl = outside.join("1234_expired").join("capture.etl");
+        seed_aged_etl(&outside_etl, 30);
+        let junction = |link: &Path, target: &Path| {
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("run mklink");
+            assert!(
+                output.status.success(),
+                "junction fixture failed: {output:?}"
+            );
+        };
+        let retained_root = parent.path().join("retained");
+        let real_etl = retained_root.join("1234_real").join("capture.etl");
+        seed_aged_etl(&real_etl, 30);
+        junction(
+            &retained_root.join("1234_junction"),
+            &outside.join("1234_expired"),
+        );
+        junction(&real_etl.with_file_name("nested"), &outside);
+        let junctioned_root = parent.path().join("junctioned");
+        junction(&junctioned_root, &outside);
+
+        remove_expired_retained_captures(&retained_root);
+        remove_expired_retained_captures(&junctioned_root);
+
+        assert!(!real_etl.exists());
+        assert!(outside_etl.is_file());
     }
 
     #[test]
@@ -3465,6 +3660,89 @@ mod tests {
             assert_eq!(
                 BaseContainerRunner::choose_min_required_psec_version_for_request(&request),
                 SecurityEnvironmentVersion::V1_0
+            );
+        }
+    }
+
+    #[test]
+    fn services_policy_serializes_as_psec_v1_3_without_named_capability() {
+        for services in [None, Some(None), Some(Some(false)), Some(Some(true))] {
+            let mut request = ExecutionRequest::default();
+            request.policy.services = services.map(|enumerate_visible| {
+                crate::mxc_common::models::ProcessContainerServicesPolicy { enumerate_visible }
+            });
+            request.policy.capabilities = vec!["registryRead".to_string()];
+            let version =
+                BaseContainerRunner::choose_min_required_psec_version_for_request(&request);
+            assert_eq!(
+                version,
+                if services.is_some() {
+                    SecurityEnvironmentVersion::V1_3
+                } else {
+                    SecurityEnvironmentVersion::V1_0
+                },
+            );
+            let bytes = build_psec_v1_security_environment_spec(&request, version, false);
+            let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
+            assert_eq!(
+                spec.services().map(|services| services.enumerate_visible()),
+                services.map(|value| value.unwrap_or(false))
+            );
+            assert_eq!(spec.capabilities(), Some("registryRead"));
+
+            request.policy.enumerate_paths = vec!["C:\\tools".to_string()];
+            let version =
+                BaseContainerRunner::choose_min_required_psec_version_for_request(&request);
+            assert_eq!(
+                version,
+                if services.is_some() {
+                    SecurityEnvironmentVersion::V1_3
+                } else {
+                    SecurityEnvironmentVersion::V1_1
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn services_omission_never_grants_enumeration_on_newer_hosts() {
+        for version in [
+            SecurityEnvironmentVersion::V1_0,
+            SecurityEnvironmentVersion::V1_1,
+            SecurityEnvironmentVersion::V1_3,
+        ] {
+            let bytes = build_psec_v1_security_environment_spec(
+                &ExecutionRequest::default(),
+                version,
+                false,
+            );
+            let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
+            assert!(spec.services().is_none());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "processContainer.services requires PSEC 1.3")]
+    fn services_policy_cannot_be_serialized_under_legacy_psec_version() {
+        let mut request = ExecutionRequest::default();
+        request.policy.services = Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+            enumerate_visible: Some(true),
+        });
+        build_psec_v1_security_environment_spec(&request, SecurityEnvironmentVersion::V1_1, false);
+    }
+
+    #[test]
+    fn services_policy_rejects_unavailable_basecontainer() {
+        let _guard =
+            crate::process_container_common::test_env::CaptureCapabilityGuard::set(false, false);
+        for enumerate_visible in [None, Some(false), Some(true)] {
+            let mut request = ExecutionRequest::default();
+            request.policy.services =
+                Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+                    enumerate_visible,
+                });
+            assert!(
+                !BaseContainerRunner::can_backend_service_request(&request).can_service_request()
             );
         }
     }

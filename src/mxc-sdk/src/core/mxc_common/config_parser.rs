@@ -23,6 +23,7 @@ use crate::mxc_common::state_aware_request::{
 use crate::mxc_common::wire;
 use crate::mxc_contract::dev::{probe_phase, Phase as ContractPhase};
 use crate::mxc_contract::{probe_version, supported_versions, ContractVersion, VersionProbeError};
+use std::ffi::OsString;
 use std::fs;
 
 /// Categorised error from `load_mxc_request`. The `wxc-exec` driver uses the
@@ -1037,6 +1038,41 @@ pub fn decode_request_input_classified(
     }
 }
 
+/// Environment variable that carries a base64-encoded request for an
+/// executor's `--config-env` input. Unlike the command line, a process
+/// environment is not recorded by process-creation auditing.
+pub const REQUEST_ENV_VAR: &str = "MXC_CONFIG_BASE64";
+
+/// Removes [`REQUEST_ENV_VAR`] from this process and returns its prior value,
+/// so the request is not inherited by any process the executor launches.
+///
+/// # Safety
+///
+/// No other thread may read or write the process environment during the call.
+/// Executors call this at the start of `main`, before starting any thread.
+#[doc(hidden)]
+pub unsafe fn take_request_env_var() -> Option<OsString> {
+    let value = std::env::var_os(REQUEST_ENV_VAR);
+    std::env::remove_var(REQUEST_ENV_VAR);
+    value
+}
+
+/// Decode a request value returned by [`take_request_env_var`].
+#[doc(hidden)]
+pub fn decode_request_env_input(value: Option<OsString>) -> Result<String, RequestInputError> {
+    let value = value.ok_or_else(|| {
+        RequestInputError::Source(WxcError::ConfigParse(format!(
+            "--config-env requires the {REQUEST_ENV_VAR} environment variable"
+        )))
+    })?;
+    let value = value.into_string().map_err(|_| {
+        RequestInputError::Decode(WxcError::ConfigParse(
+            "Failed to decode base64 configuration".to_string(),
+        ))
+    })?;
+    decode_request_input_classified(&value, true)
+}
+
 // ---------- Cross-field validation ----------
 
 fn validate_filesystem_paths(policy: &ContainerPolicy) -> Result<(), WxcError> {
@@ -1632,6 +1668,12 @@ fn normalize_common_request_ir(
         }
 
         process_container_network = ac.network;
+        policy.services =
+            ac.services.map(
+                |services| crate::mxc_common::models::ProcessContainerServicesPolicy {
+                    enumerate_visible: services.enumerate_visible,
+                },
+            );
     }
 
     // Filesystem section
@@ -1771,6 +1813,7 @@ fn normalize_common_request_ir(
         microvm_image: cfg.microvm.map(|config| config.image),
         microvm_memory_mib,
         experimental_enabled: false,
+        use_new_isosession: None,
         dry_run: false,
     })
 }
@@ -2837,6 +2880,34 @@ mod tests {
         let error =
             load_mxc_request(missing.to_str().unwrap(), &mut test_logger(), false).unwrap_err();
         assert!(matches!(error, ParseError::Decode(_)));
+    }
+
+    // Environment mutation during parallel tests is only thread-safe on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn request_env_input_is_removed_from_the_process() {
+        let json = r#"{"version":"1.0.0","process":{"commandLine":"cmd"}}"#;
+        std::env::set_var(REQUEST_ENV_VAR, base64_encode(json.as_bytes()));
+        // SAFETY: Windows environment access is synchronized, and no other test uses REQUEST_ENV_VAR.
+        let value = unsafe { take_request_env_var() };
+        assert!(std::env::var_os(REQUEST_ENV_VAR).is_none());
+        assert_eq!(decode_request_env_input(value).unwrap(), json);
+    }
+
+    #[test]
+    fn request_env_input_is_decoded() {
+        let json = r#"{"version":"1.0.0","process":{"commandLine":"cmd"}}"#;
+        let value = Some(base64_encode(json.as_bytes()).into());
+        assert_eq!(decode_request_env_input(value).unwrap(), json);
+
+        assert!(matches!(
+            decode_request_env_input(None),
+            Err(RequestInputError::Source(_))
+        ));
+        assert!(matches!(
+            decode_request_env_input(Some("!!!".into())),
+            Err(RequestInputError::Decode(_))
+        ));
     }
 
     #[test]
@@ -4814,6 +4885,70 @@ mod tests {
         assert!(!message.contains('\u{1b}'), "got: {message}");
         assert!(!message.contains('\n'), "got: {message}");
         assert!(message.contains("Unsupported contract version"));
+    }
+
+    #[test]
+    fn services_policy_normalizes_without_exposing_capability() {
+        for (section, expected) in [
+            ("{}", None),
+            (r#"{"services":{}}"#, Some(None)),
+            (
+                r#"{"services":{"enumerateVisible":false}}"#,
+                Some(Some(false)),
+            ),
+            (
+                r#"{"services":{"enumerateVisible":true}}"#,
+                Some(Some(true)),
+            ),
+        ] {
+            let json = format!(
+                r#"{{"version":"1.1.0-alpha","process":{{"commandLine":"echo hi"}},"containment":"processcontainer","processContainer":{section}}}"#
+            );
+            let MxcRequest::OneShot(request) =
+                load_mxc_request_from_json(&json, &mut test_logger()).unwrap()
+            else {
+                panic!("expected one-shot request");
+            };
+            assert_eq!(
+                request
+                    .policy
+                    .services
+                    .as_ref()
+                    .map(|services| services.enumerate_visible),
+                expected
+            );
+            assert!(request.policy.capabilities.is_empty());
+        }
+    }
+
+    #[test]
+    fn services_omission_is_preserved_in_all_contracts() {
+        for (version, containment) in [
+            ("1.1.0-alpha", "processcontainer"),
+            ("1.0.0", "processcontainer"),
+            ("0.9.0-alpha", "processcontainer"),
+            ("1.0.0", "process"),
+        ] {
+            let json = format!(
+                r#"{{"version":"{version}","process":{{"commandLine":"echo hi"}},"containment":"{containment}"}}"#
+            );
+            let MxcRequest::OneShot(request) =
+                load_mxc_request_from_json(&json, &mut test_logger()).unwrap()
+            else {
+                panic!("expected one-shot request");
+            };
+            assert!(request.policy.services.is_none(), "{version} {containment}");
+        }
+    }
+
+    #[test]
+    fn services_policy_is_not_accepted_in_published_contracts() {
+        for version in ["0.9.0-alpha", "1.0.0"] {
+            let json = format!(
+                r#"{{"version":"{version}","process":{{"commandLine":"echo hi"}},"containment":"processcontainer","processContainer":{{"services":{{"enumerateVisible":true}}}}}}"#
+            );
+            assert!(load_mxc_request_from_json(&json, &mut test_logger()).is_err());
+        }
     }
 
     #[test]

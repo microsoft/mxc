@@ -360,6 +360,7 @@ public static class MxcContainer
     {
         ArgumentNullException.ThrowIfNull(request);
         var requestBuf = ToNullTerminatedUtf8(SerializeRequest(request, options?.Telemetry));
+        var stdio = (options?.Stdio ?? SpawnStdio.Pipes).ToNative();
 
         unsafe
         {
@@ -368,7 +369,7 @@ public static class MxcContainer
                 NativeSandbox* handle = null;
                 MxcErrorDetail error = default;
                 var status = NativeMethods.mxc_spawn_extended_json(
-                    requestPtr, 0, (int)(options?.Stdio ?? SpawnStdio.Pipes), &handle, &error);
+                    requestPtr, 0, stdio, &handle, &error);
                 if (status != (int)ErrorCode.Success)
                 {
                     try

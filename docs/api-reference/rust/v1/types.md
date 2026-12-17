@@ -534,6 +534,9 @@ pub struct ExecutionMetadata {
 
 Platform support information — the Rust analogue of the SDK PlatformSupport type.
 
+On Linux, `reason` explains why each unavailable backend failed its check,
+even when another backend works.  It is an empty string when both checks pass.
+
 ```rust
 pub struct PlatformSupport {
   pub is_supported: bool,
@@ -789,8 +792,21 @@ This enum is `#[non_exhaustive]` so it can gain modes in V1.
 pub enum SpawnStdio {
   Pipes, // default
   Inherit,
+  MergedPipes,
 }
 ```
+
+`MergedPipes` is supported only by ProcessContainer. Stdin is writable and
+stdout and stderr share one pipe. `MxcProcess::take_stdout()` reads that pipe;
+`take_stderr()` returns `None`. Output follows the order of writes to the
+shared pipe, not the order of application calls that may buffer output.
+Other backends are rejected before creating a container. JSON calls check
+experimental authorization before stdio support: an experimental backend without
+opt-in returns `ErrorCode::BackendUnavailable`; otherwise an unsupported backend
+returns `ErrorCode::UnsupportedContainment`.
+Unlike PTY output, this is an ordinary pipe with no terminal processing.
+The .NET V1 SDK exposes the same mode as `SpawnStdio.MergedPipes`; Node V1
+stdio options remain separate pipes or inherited streams.
 
 
 ## `mxc_sdk::v1::SpawnExtendedOptions`
@@ -912,7 +928,10 @@ pub enum WaitResult {
 
 ## `mxc_sdk::v1::configs::CaptureDenials`
 
-ProcessContainer denial-capture settings.
+ProcessContainer denial-capture settings. A retained ETL (`retain_etl`) 7 or
+more days old may be deleted when any later ProcessContainer capture starts,
+including one with `retain_etl` set to `false`. Move a trace elsewhere to keep
+it longer.
 
 ```rust
 pub struct CaptureDenials {

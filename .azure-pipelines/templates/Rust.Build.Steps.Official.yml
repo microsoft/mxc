@@ -22,16 +22,11 @@ parameters:
   default: 'true'
 
 steps:
-  # Must run before 1ES.Build.Rust.Setup@1 so the merged config.toml
-  # exists at templateContext.rust.{authenticate,install}Options.configFile.
-  # 1ES.Build.Rust.Setup authenticates, so skip CargoAuthenticate here.
-  - template: Cargo.Setup.Private.yml@self
+  - template: Rust.Setup.Steps.yml@self
     parameters:
-      authenticate: false
-
-  - task: 1ES.Build.Rust.Setup@1
-
-  - task: 1ES.Build.Rust.Restore@1
+      isOfficialBuild: true
+      targetTriple: ${{ parameters.targetTriple }}
+      useVirtualRestore: true
 
   - task: 1ES.Build.Rust.Run@1
     displayName: Build

@@ -93,6 +93,11 @@ extends:
             ob_sdl_codeSignValidation_excludes: '-|**\isolation_session_test_bundle\**'
 
           steps:
+            - template: /.azure-pipelines/templates/Release.Validate.Source.Build.Steps.yml@self
+              parameters:
+                requireReleaseTag: false
+                requireMatchingCommit: false
+
             - task: PowerShell@2
               displayName: Set vpack version
               inputs:
@@ -188,6 +193,9 @@ extends:
                           if (@($manifest.features) -notcontains $feature) {
                               throw "$package test bundle does not declare required feature '$feature'."
                           }
+                      }
+                      if ($package -eq 'main' -and @($manifest.features) -notcontains 'isosession-test-support') {
+                          throw 'Main test bundle is missing isosession-test-support.'
                       }
                   }
 

@@ -27,6 +27,11 @@ jobs:
     name: Azure-Pipelines-1ESPT-ExDShared
     image: ubuntu-latest
     os: linux
+  templateContext:
+    outputs:
+    - output: pipelineArtifact
+      targetPath: $(outputDirectory)/packages
+      artifactName: $(artifactBaseName)
   variables:
     outputDirectory: $(Build.SourcesDirectory)/out
     sdkDirectory: $(Build.SourcesDirectory)/sdk/node
@@ -137,9 +142,3 @@ jobs:
         sourceFolder: $(Build.SourcesDirectory)/.azure-pipelines/scripts
         contents: select-npm-packages.ps1
         targetFolder: '$(outputDirectory)/packages'
-
-    - task: 1ES.PublishPipelineArtifact@1
-      displayName: Upload SDK as pipeline artifact
-      inputs:
-        path: '$(outputDirectory)/packages'
-        artifactName: $(artifactBaseName)
