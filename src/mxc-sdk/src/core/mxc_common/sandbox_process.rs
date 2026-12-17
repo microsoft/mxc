@@ -53,7 +53,8 @@ pub type PtyReaderWithCloser = (PtyReader, Option<Box<dyn StreamCloser>>);
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct NativeStdio {
-    /// Write to the child. Drop this endpoint to send end-of-file.
+    /// Write to the child. Drop this endpoint when done. IsolationSession
+    /// requires host behavior version 2 or later to deliver stdin EOF.
     pub stdin: Option<OwnedPipe>,
     /// Read the child's standard output.
     pub stdout: Option<OwnedPipe>,

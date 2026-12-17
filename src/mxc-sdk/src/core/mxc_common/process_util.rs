@@ -640,8 +640,8 @@ pub(crate) fn create_overlapped_std_pipes(
     use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
-        PIPE_ACCESS_OUTBOUND,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+        PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
     };
     use windows::Win32::System::Pipes::{
         CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -654,7 +654,11 @@ pub(crate) fn create_overlapped_std_pipes(
             GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0,
         )
     } else {
-        (PIPE_ACCESS_OUTBOUND, GENERIC_READ.0)
+        // SetNamedPipeHandleState requires attribute writes on a read-only client.
+        (
+            PIPE_ACCESS_OUTBOUND,
+            GENERIC_READ.0 | FILE_WRITE_ATTRIBUTES.0,
+        )
     };
     // SAFETY: name is NUL-terminated and live for both calls. The sole server
     // instance is non-inheritable; a competing open makes our client open fail.

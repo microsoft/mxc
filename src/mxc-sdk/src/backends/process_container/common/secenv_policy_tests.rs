@@ -268,7 +268,18 @@ fn with_pipe_fixture(stdio: StdioMode, check: impl FnOnce(Box<dyn SandboxProcess
         ),
         StdioMode::OverlappedPipes => (
             COMMAND,
-            runner.with_process_launcher(|launch| launch_trusted_fixture(launch, COMMAND)),
+            runner.with_process_launcher(|launch| {
+                use windows::Win32::System::Pipes::{
+                    SetNamedPipeHandleState, PIPE_NOWAIT, PIPE_WAIT,
+                };
+
+                let stdin = launch.startup.startup_info().StartupInfo.hStdInput;
+                for mode in [PIPE_NOWAIT, PIPE_WAIT] {
+                    // SAFETY: The runner owns stdin and the child has not started.
+                    unsafe { SetNamedPipeHandleState(stdin, Some(&mode), None, None) }?;
+                }
+                launch_trusted_fixture(launch, COMMAND)
+            }),
         ),
         _ => panic!("unexpected fixture mode: {stdio:?}"),
     };

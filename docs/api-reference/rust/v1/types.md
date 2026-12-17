@@ -439,7 +439,9 @@ Do not wrap these handles in `std::fs::File`. Default and merged pipes use
 synchronous handles.
 
 Keep the `MxcProcess` for termination and waiting. Close stdin when done
-writing. Drain both outputs concurrently with `wait()` so a full pipe cannot
+writing. On IsolationSession, stdin EOF requires `IsoSessionOps::BehaviorVersion()`
+to return 2 or higher. On older hosts, a child that waits for EOF can time out.
+Drain both outputs concurrently with `wait()` so a full pipe cannot
 block the child. On normal exit, continue reading through EOF to collect
 buffered data. If you abandon a stream, cancel its pending I/O and close its
 endpoint. A descendant can keep the write end open after the child exits.

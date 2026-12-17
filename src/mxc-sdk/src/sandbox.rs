@@ -356,6 +356,7 @@ impl MxcProcess {
     ///
     /// After transfer, close stdin to signal EOF and drain both outputs
     /// concurrently with [`wait`](Self::wait), through EOF on normal exit.
+    /// IsolationSession requires host behavior version 2 or later for stdin EOF.
     /// You must cancel pending I/O and close the endpoints on abandonment;
     /// MXC stream closers cannot cancel native reads. Keep this process for
     /// termination and waiting.
