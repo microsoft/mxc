@@ -342,6 +342,13 @@ impl MxcProcess {
 ```
 
 
+`kill()` requests termination of the process and its tree where supported.
+In an existing IsolationSession, `kill()` targets only MXC's `cmd.exe` wrapper.
+The requested command and its children may continue running after the wrapper exits.
+For a create-and-run IsolationSession, `kill()` also stops the session MXC created
+for the command.
+`kill_for_timeout()` has the same termination scope.
+
 The detailed wait methods preserve structured backend failures that occur
 after process admission. The existing methods retain their `std::io::Error`
 contracts and render the same message text. A cached terminal failure is
@@ -351,6 +358,10 @@ replayed on later waits and does not prove that the process exited.
 ## `mxc_sdk::v1::MxcPtyProcess`
 
 A live container process attached to a caller-controlled pseudo-terminal.
+
+`kill()` and `kill_for_timeout()` have the same limits as on
+[`MxcProcess`](#mxc_sdkv1mxcprocess): in an existing IsolationSession the
+requested command and its children may continue running.
 
 ```rust
 pub struct MxcPtyProcess {

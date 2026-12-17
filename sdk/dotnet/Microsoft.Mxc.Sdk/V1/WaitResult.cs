@@ -12,8 +12,11 @@ public readonly struct WaitResult
     public int ExitCode { get; init; }
 
     /// <summary>
-    /// True if the run hit its <see cref="ContainerRequest.TimeoutMs"/> and the
-    /// process (and its tree) were killed before exiting normally.
+    /// True when MXC reports that the execution timed out. The timeout comes from
+    /// <see cref="ContainerRequest.TimeoutMs"/> or <see cref="ExecutionRequest.TimeoutMs"/>.
+    /// In an existing IsolationSession, termination targets only MXC's <c>cmd.exe</c>
+    /// wrapper. The requested command and its children may continue running after
+    /// the wrapper exits.
     /// </summary>
     public bool TimedOut { get; init; }
 }
