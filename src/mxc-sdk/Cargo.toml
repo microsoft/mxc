@@ -142,10 +142,6 @@ name = "policy_feedback"
 test = true
 
 [[example]]
-name = "isolation_session_console"
-required-features = ["isolation_session"]
-
-[[example]]
 name = "sta_probe"
 required-features = ["isolation_session"]
 
