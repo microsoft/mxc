@@ -89,6 +89,45 @@ functions take NUL-terminated UTF-8 JSON strings. The schemas specify fields
 and values; backend validation checks whether the requested policy can run.
 For full lifecycle examples, see [container lifecycle JSON requests](#container-lifecycle-json-requests).
 
+### Service enumeration (development contract only)
+
+Version `1.1.0-alpha` supports native Windows ProcessContainer service enumeration:
+
+```json
+{
+    "version": "1.1.0-alpha",
+    "containment": "processcontainer",
+    "process": { "commandLine": "sc.exe query type= service state= all" },
+    "processContainer": {
+        "services": { "enumerateVisible": true }
+    }
+}
+```
+
+Only explicit `enumerateVisible: true` grants enumeration of visible services,
+not creation, configuration, or control. MXC uses PSEC 1.3, not a caller-visible
+capability name. Omission, `{}`, and `false` add no permission and do not revoke
+independent grants.
+
+Any present `services` section requires native Windows ProcessContainer and
+PSEC 1.3; unsupported hosts and other backends reject it before creation.
+Omission preserves existing behavior and version requirements. Published
+contracts and typed V1 inputs neither expose the setting nor gain an implicit
+grant; V1.Dev JSON APIs accept it in development-contract requests.
+
+Policy preparation preserves services policy and checks candidate compatibility
+when observations are nonempty. Empty observations return valid, authorized
+JSON unchanged, even on unsupported hosts; this does not approve execution.
+Request-aware `wxc-exec --probe <config>` uses creation's PSEC 1.3 gate for
+present services sections. Host-only probes do not check this policy, and
+omitted services retain existing probe behavior. Probing does not approve OS
+creation; launch rechecks the selected PSEC version.
+
+Direct native in-process PTY is unsupported. Node V1.Dev `spawnWithPtyJson`
+enforces the policy through `wxc-exec` under ConPTY. Its Promise resolves at
+executor startup; later refusal produces terminal output and a nonzero exit,
+not a rejected startup Promise.
+
 ### Directional networking (supported contracts)
 
 Supported contracts from `0.9.0-alpha` use explicit egress and ingress policy
@@ -192,7 +231,9 @@ Every complete request that carries a process requires a non-empty
 that field when the command is supplied after `--`; `wxc-exec.exe` inserts or
 replaces `process.commandLine` before schema and typed request validation. That
 entry-point transform does not make the unmodified template a complete request
-that can be executed independently.
+that can be executed independently. See
+[`wxc-exec` command arguments](#wxc-exec-command-arguments) for how those
+arguments are quoted.
 
 ### Full Schema
 
@@ -394,6 +435,40 @@ subject to this removal. Do not add the workaround quotes for these
 operations; they can break otherwise valid commands. Ordinary execution
 through `wxc-exec` can still be affected even when attached to a console.
 
+### `wxc-exec` Command Arguments
+
+When you put a command after `--`, `wxc-exec.exe` joins the arguments with
+spaces to build `process.commandLine`, quoting each argument for the backend
+that runs it:
+
+- WSLC and MicroVM run the command with `/bin/sh -c`. Arguments that need
+  quoting are wrapped in single quotes, so the shell treats them as literal
+  text.
+- Other Windows backends wrap arguments that contain spaces or quotes in
+  double quotes. IsolationSession, Windows Sandbox, and W365Agents also quote
+  arguments that contain `cmd` operators such as `&` and `|`. W365Agents
+  starts the command without `cmd.exe`.
+
+IsolationSession and Windows Sandbox run the result with `cmd.exe /c`, and
+quoting does not stop `cmd` from interpreting some text. These effects can
+change any argument in the command, not only the one that contains the
+character:
+
+- `%NAME%` expands, even inside quotes; `!NAME!` expands when delayed
+  expansion is enabled.
+- An embedded `"` (written as `\"`) ends `cmd`'s quoted text, so `&`, `|`,
+  `<`, `>`, or `^` later in the command, including in later arguments, act as
+  shell syntax.
+- When the command starts with a quote, `cmd` can remove its first and last
+  quotes (see [above](#isolationsession-command-line-quoting)), which can
+  expose those operators in any quoted argument.
+
+Escaping a value for `cmd` first does not help: `wxc-exec.exe` quotes the
+escaped value again, so `a^&b` reaches the program as `a^&b`. On these
+backends, check values you don't control, such as user-supplied file names,
+against a strict allowlist (for example letters, digits, spaces, and
+`-_.:\/`) before passing them after `--`.
+
 ### Working Directory
 
 `process.cwd` is optional. When it is set, it is passed to the backend
@@ -527,14 +602,15 @@ child, remove its grant or add the child itself to `deniedPaths`.
 
 #### Filesystem probe timeouts
 
-Bubblewrap, LXC, and WSLC check filesystem policy just before enforcement.
-Listed aliases of the same object are tightened to the most restrictive intent
-(`denied` > `readonly` > `readwrite`), then delegation checks require read access
-for read-only grants and read/write access for writable grants. Missing paths
-are skipped; other access-check failures reject the request. Object identities
-that cannot be determined reject the request when denied paths are present,
-and otherwise produce a warning. These checks do not eliminate races between
-validation and mounting.
+Bubblewrap, LXC, WSLC, and Seatbelt check filesystem policy just before
+enforcement. Listed aliases of the same object are tightened to the most
+restrictive intent (`denied` > `readonly` > `readwrite`). Bubblewrap, LXC, and
+WSLC then run delegation checks that require read access for read-only grants
+and read/write access for writable grants. Missing paths are skipped; other
+access-check failures reject the request. Object identities that cannot be
+determined reject the request when denied paths are present, and otherwise
+produce a warning. These checks do not eliminate races between validation and
+mounting.
 
 Each policy-path probe has a **five-second deadline**, including time waiting
 for a worker. This also covers the parser's advisory existence probes on all

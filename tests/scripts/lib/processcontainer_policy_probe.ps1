@@ -35,9 +35,72 @@ function Assert-Blocked {
 function Read-Spec {
     [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($ProbeArguments[0])) | ConvertFrom-Json
 }
+function Test-AccessDenied {
+    param([Exception]$Failure)
+    while ($Failure) {
+        if ($Failure -is [UnauthorizedAccessException] -or $Failure.HResult -eq -2147024891) { return $true }
+        $Failure = $Failure.InnerException
+    }
+    return $false
+}
+function Invoke-MatrixOperation {
+    param($Check)
+    $path = $Check.path
+    switch ($Check.op) {
+        'read' {
+            $content = [IO.File]::ReadAllText($path)
+            if ($Check.content -and $content -cne $Check.content) { throw "read returned unexpected content: $content" }
+        }
+        'write' {
+            $stream = [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write)
+            try { $stream.Write([byte[]](0x6D, 0x78, 0x63), 0, 3) } finally { $stream.Dispose() }
+        }
+        'create' { [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose() }
+        'delete' {
+            if (-not [IO.File]::Exists($path)) { throw 'delete target is not visible' }
+            [IO.File]::Delete($path)
+        }
+        'move' { [IO.File]::Move($path, $Check.target) }
+        'list' {
+            $names = @([IO.Directory]::GetFileSystemEntries($path) | ForEach-Object { [IO.Path]::GetFileName($_) })
+            foreach ($entry in @($Check.entries)) {
+                if ($entry -and $names -notcontains $entry) { throw "list is missing $entry (got: $($names -join ', '))" }
+            }
+        }
+        'mkdir' {
+            if ([IO.Directory]::Exists($path)) { throw 'mkdir target already exists' }
+            [void][IO.Directory]::CreateDirectory($path)
+        }
+        'cwd' {
+            $current = [Environment]::CurrentDirectory.TrimEnd('\')
+            if ($current -ne $path.TrimEnd('\')) { throw "working directory is $current" }
+        }
+        'cd' { [IO.Directory]::SetCurrentDirectory($path) }
+        'attributes' { [void][IO.File]::GetAttributes($path) }
+        'volume' { [void][IO.DriveInfo]::new($path).VolumeLabel }
+        default { throw "Unknown matrix operation: $($Check.op)" }
+    }
+}
 Assert-Probe ([bool]$SecurityReady -eq [bool]$SecurityRelease) 'Security handshake requires ready and release paths'
 
 switch ($Mode) {
+    'services' {
+        Assert-Probe (-not [string]::IsNullOrWhiteSpace($UiProbe)) 'Services require the published native access probe'
+        $enabled = [bool][int]$ProbeArguments[0]
+        $output = @(& $UiProbe SERVICES)
+        Assert-Probe ($LASTEXITCODE -eq 0) "Service access probe failed: $output"
+        $enumeration = if ($enabled) { 'ALLOW' } else { 'DENY' }
+        $expected = @("SERVICES_ENUMERATE=$enumeration", 'SERVICES_CREATE=DENY',
+            'SERVICES_CONFIG=DENY', 'SERVICES_START=DENY', 'SERVICES_STOP=DENY')
+        Assert-Probe (($output -join "`n") -ceq ($expected -join "`n")) "Unexpected service rights: $output"
+        $listing = & "$env:SystemRoot\System32\sc.exe" query type= service state= all | Out-String
+        $listingExitCode = $LASTEXITCODE
+        if ($enabled) {
+            Assert-Probe ($listingExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($listing)) 'Enabled service listing failed'
+        } else {
+            Assert-Probe ($listingExitCode -eq 5) "Service listing was not denied: exit=$listingExitCode; output=$listing"
+        }
+    }
     'denied-file' {
         if ([int]$ProbeArguments[0]) {
             Assert-Blocked { [IO.File]::ReadAllText('secret.txt') }
@@ -92,6 +155,21 @@ switch ($Mode) {
         $file = Join-Path $Root 'rw\allowed.txt'
         [IO.File]::WriteAllText($file, 'allowed')
         Assert-Probe ([IO.File]::ReadAllText($file) -ceq 'allowed') 'Allowed operation failed'
+    }
+    'matrix' {
+        $mismatches = @()
+        foreach ($check in (Read-Spec).checks) {
+            try {
+                Invoke-MatrixOperation $check
+                $actual = 'allow'
+            } catch {
+                $actual = if (Test-AccessDenied $_.Exception) { 'deny' } else { "error ($($_.Exception.Message.Trim()))" }
+            }
+            $line = "$($check.op) $($check.path)$(if ($check.target) { " -> $($check.target)" }): expected $($check.expect), got $actual"
+            [Console]::Error.WriteLine("MATRIX: $line")
+            if ($actual -cne $check.expect) { $mismatches += $line }
+        }
+        Assert-Probe ($mismatches.Count -eq 0) "$($mismatches.Count) filesystem matrix mismatch(es); see MATRIX lines above."
     }
     'denial' {
         Assert-Blocked { [IO.File]::ReadAllText((Join-Path $Root 'unlisted\seed.txt')) }

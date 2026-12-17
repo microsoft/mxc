@@ -151,6 +151,16 @@ pub fn validate_common(request: &ExecutionRequest) -> Result<(), ScriptResponse>
         return Err(ScriptResponse::error("Script content must not be empty."));
     }
 
+    if request.policy.services.is_some()
+        && (!cfg!(target_os = "windows")
+            || request.containment
+                != crate::mxc_common::models::ContainmentBackend::ProcessContainer)
+    {
+        return Err(ScriptResponse::rejected(
+            "processContainer.services is supported only by the native Windows ProcessContainer backend",
+        ));
+    }
+
     if !request.policy.enumerate_paths.is_empty()
         && request.containment != crate::mxc_common::models::ContainmentBackend::ProcessContainer
     {
@@ -345,6 +355,33 @@ mod tests {
                 "{containment:?}: {}",
                 error.error_message
             );
+        }
+    }
+
+    #[test]
+    fn services_policy_rejects_non_process_container_backends() {
+        for containment in [
+            crate::mxc_common::models::ContainmentBackend::Bubblewrap,
+            crate::mxc_common::models::ContainmentBackend::Lxc,
+            crate::mxc_common::models::ContainmentBackend::Wslc,
+            crate::mxc_common::models::ContainmentBackend::WindowsSandbox,
+        ] {
+            for enumerate_visible in [None, Some(false), Some(true)] {
+                let request = ExecutionRequest {
+                    script_code: "echo hello".to_string(),
+                    containment: containment.clone(),
+                    policy: crate::mxc_common::models::ContainerPolicy {
+                        services: Some(crate::mxc_common::models::ProcessContainerServicesPolicy {
+                            enumerate_visible,
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let error =
+                    validate_common(&request).expect_err("backend cannot ignore services policy");
+                assert!(error.error_message.contains("processContainer.services"));
+            }
         }
     }
 

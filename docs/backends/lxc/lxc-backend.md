@@ -34,6 +34,9 @@ of forcing an exit.  Stop and destroy commands retain their 120-second limits;
 the startup timer does not interrupt cleanup.  A successfully started workload
 has no one-minute runtime limit.
 
+If platform discovery cannot destroy its test container, the warning names the
+container and its storage directory.  Remove that container manually if it still exists.
+
 ## Prerequisites
 
 - Linux kernel >= 2.6.32, or >= 3.12 to run unprivileged
@@ -121,6 +124,9 @@ a reservation on a later networked run.
 If reservation support is not enabled, MXC enables it and restarts the shared
 `lxc-net` service.  Later reservations reload dnsmasq without restarting
 the bridge.
+
+Temporary DHCP interfaces receive the container's MAC address when they are
+created, avoiding a race with host-generated persistent MAC addresses.
 
 MXC retries reservation reload and verification for up to 30 seconds. Startup
 fails if DHCP does not confirm both the reserved address and its lease

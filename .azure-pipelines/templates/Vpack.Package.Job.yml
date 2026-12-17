@@ -194,6 +194,9 @@ extends:
                               throw "$package test bundle does not declare required feature '$feature'."
                           }
                       }
+                      if ($package -eq 'main' -and @($manifest.features) -notcontains 'isosession-test-support') {
+                          throw 'Main test bundle is missing isosession-test-support.'
+                      }
                   }
 
                   $actualMainCommit = "$($manifests.main.commit_sha)".ToLowerInvariant()

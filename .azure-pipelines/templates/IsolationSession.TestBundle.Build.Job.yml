@@ -3,7 +3,7 @@
 #
 # Parameterized "package isolation_session test bundle" job used by
 # 1ES.IsolationSession.TestBundle.yml. Builds wxc-exec with
-# --features isolation_session from the given source repo resource and
+# --features isolation_session,isosession-new from the source repo and
 # publishes the bundle under the given pipeline artifact name. Artifacts
 # produced by this job are intended for OS vpack consumption so that wxc-exec
 # can be invoked from the IsoEnvBroker (IsolationSession) APIs on Windows 11 targets
@@ -48,6 +48,7 @@ jobs:
     npmrcPath: '$(Agent.TempDirectory)/mxc.npmrc'
     NPM_CONFIG_USERCONFIG: '$(npmrcPath)'
     sourceRepositoryRef: $[ resources.repositories.${{ parameters.checkoutRepo }}.ref ]
+    isolationSessionFeatures: isolation_session,isosession-new
 
   templateContext:
     rust:
@@ -96,7 +97,7 @@ jobs:
     parameters:
       targetTriple: $(triplet)
       workingDirectory: $(workingDirectory)
-      cargoFeatures: isolation_session
+      cargoFeatures: $(isolationSessionFeatures)
       enableTest: 'false'
 
   - powershell: |
@@ -104,8 +105,17 @@ jobs:
       $probeMessagesPath = Join-Path $env:AGENT_TEMPDIRECTORY "mxc-sta-probe-build.jsonl"
       Push-Location "$(workingDirectory)"
       try {
+          # Only enable the test controls when the checked-out source declares them.
+          $metadata = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read Cargo features from the checked-out source.' }
+          $sdk = ($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'mxc-sdk'
+          $isoFeatures = '$(isolationSessionFeatures)'
+          if ($sdk.features.PSObject.Properties.Name -contains 'isosession-test-support') {
+              $isoFeatures += ',isosession-test-support'
+          }
+          Write-Host "##vso[task.setvariable variable=isoFeatures]$isoFeatures"
           & cargo test --locked --release --target "$(triplet)" `
-              -p mxc-sdk --features isolation_session `
+              -p mxc-sdk --features $isoFeatures `
               --test isolation_session --no-run --message-format=json `
               > $messagesPath
           if ($LASTEXITCODE -ne 0) {
@@ -113,7 +123,7 @@ jobs:
           }
 
           & cargo build --locked --release --target "$(triplet)" `
-              -p mxc-sdk --features isolation_session `
+              -p mxc-sdk --features $isoFeatures `
               --example sta_probe --message-format=json `
               > $probeMessagesPath
           if ($LASTEXITCODE -ne 0) {
@@ -169,7 +179,7 @@ jobs:
       Push-Location "$(workingDirectory)"
       try {
           & cargo build --locked --release --target "$(triplet)" `
-              -p mxc_ffi --features isolation_session
+              -p mxc_ffi --features '$(isoFeatures)'
           if ($LASTEXITCODE -ne 0) {
               throw "Building the Node SDK native library failed with exit code $LASTEXITCODE"
           }
@@ -234,7 +244,7 @@ jobs:
 
       $nativeTarget = Join-Path $env:AGENT_TEMPDIRECTORY 'mxc-dotnet-test-native'
       & cargo build --locked --target "$(triplet)" --target-dir $nativeTarget `
-          -p mxc_ffi --features 'dotnetsdk,test-support,isolation_session' `
+          -p mxc_ffi --features 'dotnetsdk,test-support,$(isoFeatures)' `
           --manifest-path "$(workingDirectory)/Cargo.toml"
       if ($LASTEXITCODE -ne 0) {
           throw "Building the .NET test-support native library failed with exit code $LASTEXITCODE"
@@ -315,7 +325,7 @@ jobs:
           Write-Host "  -> test_scripts/$s"
       }
 
-      # Optional until every bundled branch carries it (the feature bundle builds an older branch).
+      # Optional until every bundled branch carries it.
       $optionalScripts = @('run_isolation_session_network_test.ps1')
       foreach ($s in $optionalScripts) {
           $src = "$(Build.SourcesDirectory)/tests/scripts/$s"
@@ -396,9 +406,9 @@ jobs:
           triplet        = "x86_64-pc-windows-msvc"
           package        = "${{ parameters.packageName }}"
           features       = @(
-              'isolation_session',
-              'dotnetsdk',
-              'test-support',
+              '$(isoFeatures)' -split ','
+              'dotnetsdk'
+              'test-support'
               'node-sdk-integration'
           )
       }
@@ -450,6 +460,13 @@ jobs:
             "Parameters": {}
           }
         ]
+
+  - powershell: |
+      & "$(outputDirectory)/bin/x64/wxc-exec.exe" --experimental --use-new-isosession --probe | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+          throw 'The packaged executor failed its new IsolationSession build-feature probe.'
+      }
+    displayName: 'Validate packaged new IsolationSession support'
 
   # Load the packaged entry point with the packaged runtime and verify that
   # its tests are discoverable. The tests themselves require an

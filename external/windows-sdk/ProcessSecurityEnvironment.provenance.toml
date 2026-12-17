@@ -17,8 +17,9 @@
 repository = "Windows OS (internal Azure DevOps)"
 # The PSEC schema is a Windows OS containment contract. Record the source change
 # and the Windows build used for the MXC end-to-end validation.
+# Baseline validation only; service enumeration still requires a PSEC 1.3 host.
 validated_windows_build = "10.0.26690.0"
-source_pull_request = 16528893
+source_pull_request = 17662109
 # Azure DevOps PR 16307987 is the RELATED Learning Mode trace ABI change — it is
 # NOT the pull request that introduced or last modified this PSEC schema.
 # Recorded for traceability only; do not represent it as the schema's origin.
@@ -28,7 +29,7 @@ related_trace_abi_pull_request = 16307987
 # SHA-256 of external/windows-sdk/ProcessSecurityEnvironment.fbs, computed over
 # the LF-normalized (git-blob) content so it is checkout-independent regardless
 # of autocrlf. Verified by regenerate.ps1 and the CI drift gate.
-sha256 = "736cacef37a6c97a0cb97c7132da462a3b51811fca8f1e4076cac51085dfa516"
+sha256 = "0daa0f8894e25bd43ab95abbe24aa5acacdef9b17e546e5d1d37dd031d9c50a1"
 
 [policy_result]
 # ExperimentalProcessSecurityEnvironmentPolicyResult.fbs uses the same pinned
@@ -44,7 +45,7 @@ sha256 = "faa6a4e83fb334ffef27e3869139a3736a1859a5659840ba6f8b4b1e0242fa7d"
 # (added in Rust 1.89).
 flatc_version = "25.12.19"
 flatc_release = "https://github.com/google/flatbuffers/releases/tag/v25.12.19"
-generated_date = "2026-09-14"
+generated_date = "2026-11-23"
 
 # Exact GitHub release assets for flatc 25.12.19. The CI drift gate downloads the
 # platform asset, verifies its SHA-256 against these values, unzips it, and
