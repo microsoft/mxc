@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, IoSliceMut, Read, Write};
+use std::io::{self, ErrorKind, IoSliceMut, Read};
 use std::mem::offset_of;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -559,6 +559,41 @@ enum ProcessOperation {
     Confirm(OwnedFd),
 }
 
+fn write_process_probe(path: &CStr) -> Result<(), i32> {
+    // SAFETY: the path and embedded image are valid buffers, and this function
+    // owns the descriptor. Only async-signal-safe operations run after fork.
+    unsafe {
+        let fd = libc::open(
+            path.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o700 as libc::mode_t,
+        );
+        if fd < 0 {
+            return Err(*libc::__errno_location());
+        }
+        let file = OwnedFd::from_raw_fd(fd);
+        let mut image: &[u8] = include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE"));
+        while !image.is_empty() {
+            let written = libc::write(file.as_raw_fd(), image.as_ptr().cast(), image.len());
+            if written < 0 {
+                let error = *libc::__errno_location();
+                if error == libc::EINTR {
+                    continue;
+                }
+                return Err(error);
+            }
+            if written == 0 {
+                return Err(libc::EIO);
+            }
+            image = &image[written as usize..];
+        }
+        if libc::fchmod(file.as_raw_fd(), 0o700) != 0 {
+            return Err(*libc::__errno_location());
+        }
+        Ok(())
+    }
+}
+
 struct IdentityChild {
     pid: libc::pid_t,
     channel: UnixStream,
@@ -616,14 +651,12 @@ impl IdentityChild {
     }
 
     fn start_process_probe(operation: ProcessOperation) -> io::Result<Self> {
-        let mut executable = tempfile::Builder::new()
+        let directory = tempfile::Builder::new()
             .prefix("mxc-process-probe-")
-            .tempfile()?;
-        executable.write_all(include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE")))?;
-        executable
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o700))?;
-        let executable = executable.into_temp_path();
+            .tempdir()?;
+        let executable = directory.path().join("probe");
+        let path = CString::new(executable.as_os_str().as_bytes())
+            .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
         let (parent, child) = UnixStream::pair()?;
         parent.set_read_timeout(Some(PROBE_TIMEOUT))?;
         let mut command = Command::new(&executable);
@@ -632,6 +665,12 @@ impl IdentityChild {
             .stdin(Stdio::from(OwnedFd::from(child)))
             .stderr(Stdio::null())
             .process_group(0);
+        // The parent must never hold a writable image FD that another fork can inherit.
+        // SAFETY: the callback uses a prebuilt path, static bytes and async-signal-safe I/O.
+        unsafe {
+            command
+                .pre_exec(move || write_process_probe(&path).map_err(io::Error::from_raw_os_error));
+        }
         match operation {
             ProcessOperation::Open(pid) => {
                 command
@@ -1386,6 +1425,49 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("namespace init exit"), "{error}");
+    }
+
+    #[test]
+    fn process_probes_survive_concurrent_forks() {
+        let pid = std::process::id();
+        if let RetirementAvailability::Unavailable(reason) =
+            NamespaceRetirement::for_unprivileged_init(pid).expect("probe availability")
+        {
+            assert!(
+                !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
+                "strict mode: concurrent process probes are required: {reason}",
+            );
+            println!("SKIPPED: process probes are unavailable: {reason}");
+            return;
+        }
+        std::thread::scope(|scope| {
+            let workers = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..32 {
+                            match NamespaceRetirement::for_unprivileged_init(pid)
+                                .expect("concurrent process probe")
+                            {
+                                RetirementAvailability::Available(NamespaceRetirement::PidFd(
+                                    _,
+                                )) => {}
+                                RetirementAvailability::Available(
+                                    NamespaceRetirement::Watchdog(_),
+                                ) => {
+                                    panic!("unexpected privileged watchdog")
+                                }
+                                RetirementAvailability::Unavailable(reason) => {
+                                    panic!("concurrent process probe became unavailable: {reason}")
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            for worker in workers {
+                worker.join().expect("concurrent probe thread");
+            }
+        });
     }
 
     #[test]

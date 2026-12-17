@@ -205,6 +205,8 @@ verify that it does not retain the SDK executable or environment. Dropping a
 probe blocked on its living caller must return within two seconds under the
 positive-PID kill policy. Errno and fatal timer or parent-death setup failures
 must remain errors rather than enable optional-pidfd fallback.
+Concurrent probe launches must retain pidfd confirmation without `ETXTBSY`
+failures caused by fork-inherited writable executable descriptors.
 Linux SDK builds compile and embed the probe with the existing C compiler
 toolchain; the staged SDK test payload remains self-contained.
 
