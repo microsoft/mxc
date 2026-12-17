@@ -55,6 +55,35 @@ pub fn assert_one_test_passed(output: std::process::Output) {
     );
 }
 
+pub fn prepare_seccomp_fixture(dumpable: bool) -> bool {
+    // Unlike zero, Linux's special limit of 1 also suppresses piped cores.
+    let no_core = libc::rlimit {
+        rlim_cur: 1,
+        rlim_max: 1,
+    };
+    // SAFETY: these settings affect only the re-executed fixture and its children.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) } != 0 {
+        let error = io::Error::last_os_error();
+        assert!(
+            !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
+            "strict mode: pipe-safe core suppression is required: {error}",
+        );
+        println!("SKIPPED: pipe-safe core suppression is unavailable: {error}");
+        return false;
+    }
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, i32::from(dumpable), 0, 0, 0) },
+        0
+    );
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
+    true
+}
+
 pub fn deny_syscall(syscall: libc::c_long) {
     filter_syscall(syscall, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32);
 }
@@ -82,7 +111,10 @@ pub fn syscall_filter(syscall: libc::c_long, action: u32) -> [libc::sock_filter;
 }
 
 pub fn filter_syscall(syscall: libc::c_long, action: u32) {
-    install_filter(&syscall_filter(syscall, action));
+    install_filter(
+        &syscall_filter(syscall, action),
+        libc::SECCOMP_FILTER_FLAG_TSYNC,
+    );
 }
 
 pub fn filter_syscall_argument(syscall: libc::c_long, argument: u32, action: u32) {
@@ -99,10 +131,36 @@ pub fn filter_syscall_argument(syscall: libc::c_long, argument: u32, action: u32
         instruction(libc::BPF_RET | libc::BPF_K, 0, action),
         instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
     ];
-    install_filter(&program);
+    install_filter(&program, libc::SECCOMP_FILTER_FLAG_TSYNC);
 }
 
-fn install_filter(program: &[libc::sock_filter]) {
+pub fn forbid_caller_positive_pid_kill() {
+    let program = [
+        instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            4,
+            libc::SYS_kill as u32,
+        ),
+        instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 16),
+        instruction(
+            libc::BPF_JMP | libc::BPF_JGT | libc::BPF_K,
+            1,
+            i32::MAX as u32,
+        ),
+        instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+        instruction(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, 0),
+        instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+        instruction(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            libc::SECCOMP_RET_KILL_PROCESS,
+        ),
+    ];
+    install_filter(&program, 0);
+}
+
+fn install_filter(program: &[libc::sock_filter], flags: libc::c_ulong) {
     let filter = libc::sock_fprog {
         len: program.len() as u16,
         filter: program.as_ptr().cast_mut(),
@@ -113,7 +171,7 @@ fn install_filter(program: &[libc::sock_filter]) {
         libc::syscall(
             libc::SYS_seccomp,
             libc::SECCOMP_SET_MODE_FILTER,
-            libc::SECCOMP_FILTER_FLAG_TSYNC,
+            flags,
             &filter as *const libc::sock_fprog,
         )
     };
@@ -198,6 +256,7 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
     }
     if std::env::var_os(FIXTURE).is_none() {
         for policy in [
+            "caller-kill",
             "eperm",
             "eacces",
             "close-range-eperm",
@@ -243,20 +302,17 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         return;
     }
 
-    let no_core = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: this changes only the fixture process and its future helper.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) }, 0);
-    // Piped core handlers can ignore RLIMIT_CORE, including in an unfixed helper.
-    assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
-    // SAFETY: the isolated fixture installs its own seccomp filter.
-    let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    if !prepare_seccomp_fixture(false) {
+        return;
+    }
+    let mut warmup = spawn(bwrap_request("true", 10_000), Default::default())
+        .expect("initialize the launcher thread before caller-only policy");
+    assert_eq!(warmup.wait().expect("warmup wait"), WaitResult::Exited(0));
     let policy = std::env::var(FIXTURE).expect("pidfd policy fixture");
+    println!("pidfd policy fixture: {policy}");
     if policy == "close-range-kill" {
-        filter_syscall_argument(libc::SYS_close_range, 0, libc::SECCOMP_RET_KILL_PROCESS);
+        filter_syscall_argument(libc::SYS_close_range, 2, libc::SECCOMP_RET_KILL_PROCESS);
+        forbid_caller_positive_pid_kill();
         let directory = tempfile::tempdir_in("/tmp").expect("test directory");
         let marker = directory.path().join("workload-ran");
         let error = match spawn(
@@ -274,18 +330,20 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         return;
     }
     let action = match policy.as_str() {
+        "caller-kill" => libc::SECCOMP_RET_ALLOW,
         "eperm" | "close-range-eperm" => libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
         "eacces" => libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
         "kill" | "probe-kill" | "probe-kill-strict" => libc::SECCOMP_RET_KILL_PROCESS,
         policy => panic!("unexpected pidfd policy fixture: {policy:?}"),
     };
-    if action != libc::SECCOMP_RET_KILL_PROCESS {
+    if action != libc::SECCOMP_RET_KILL_PROCESS && action != libc::SECCOMP_RET_ALLOW {
         filter_syscall(libc::SYS_close_range, action);
     }
-    let confirmed = policy == "close-range-eperm";
+    let confirmed = matches!(policy.as_str(), "close-range-eperm" | "caller-kill");
     if !confirmed {
         filter_syscall(libc::SYS_pidfd_open, action);
     }
+    forbid_caller_positive_pid_kill();
     let mut process = spawn(bwrap_request("exit 42", 10_000), Default::default())
         .expect("legacy spawn under pidfd denial");
     assert_eq!(process.wait().expect("wait"), WaitResult::Exited(42));
@@ -310,7 +368,14 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
         return;
     }
     if std::env::var_os(FIXTURE).is_none() {
-        for policy in ["timeout-errno", "timeout-kill", "exit-errno", "exit-kill"] {
+        for policy in [
+            "timeout-errno",
+            "timeout-kill",
+            "exit-errno",
+            "exit-kill",
+            "dumpable-parent-errno",
+            "dumpable-parent-kill",
+        ] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--include-ignored", "--exact", test_name, "--nocapture"])
                 .env(FIXTURE, policy)
@@ -321,6 +386,7 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
         return;
     }
     let policy = std::env::var(FIXTURE).expect("pidfd confirmation fixture");
+    let dumpable_parent = policy.starts_with("dumpable-parent-");
     let timeout = policy.starts_with("timeout-");
     let request = if timeout {
         bwrap_request("sleep 60", 50)
@@ -362,15 +428,23 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
     }
     assert!(!process.process_tree_exit_confirmed());
 
-    let no_core = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: these calls affect only the isolated fixture and future helpers.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) }, 0);
-    assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
-    let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    if !prepare_seccomp_fixture(dumpable_parent) {
+        return;
+    }
+    if dumpable_parent {
+        let action = if policy.ends_with("-kill") {
+            libc::SECCOMP_RET_KILL_PROCESS
+        } else {
+            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32
+        };
+        filter_syscall_argument(libc::SYS_prctl, libc::PR_SET_DUMPABLE as u32, action);
+        forbid_caller_positive_pid_kill();
+        assert_eq!(process.wait().expect("wait"), WaitResult::Exited(42));
+        assert!(process.process_tree_exit_confirmed());
+        // SAFETY: this reads the fixture, whose setting must remain unchanged.
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 1);
+        return;
+    }
     // glibc implements poll through ppoll on targets without a poll syscall.
     let syscalls = [
         #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
@@ -384,6 +458,7 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
             deny_syscall(syscall);
         }
     }
+    forbid_caller_positive_pid_kill();
 
     let error = process.wait().expect_err("confirmation must fail");
     assert_eq!(error.kind(), ErrorKind::Other);

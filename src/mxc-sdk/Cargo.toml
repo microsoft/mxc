@@ -80,6 +80,7 @@ uuid.workspace = true
 widestring.workspace = true
 
 [build-dependencies]
+cc = "1"
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true
@@ -126,7 +127,6 @@ windows-future = { version = "0.3", optional = true }
 winreg.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
-cc = "1"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",

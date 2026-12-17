@@ -203,12 +203,18 @@ When the kernel does not provide `pidfd_open` or host policy denies it, MXC
 warns that it cannot confirm namespace exit and retains the existing
 parent-death cleanup. A successful wait on these hosts does not certify
 process-tree exit. This fallback also applies when host seccomp policy kills
-the exit-handle helper with `SIGSYS` after its setup is complete. The helper
-disables core dumps before descriptor cleanup and acknowledges setup before
-acquiring the handle. Other acquisition or setup failures, including fatal
-setup policy and failure to disable helper core dumps, prevent the workload
-from starting. Confirmation polling also runs in an isolated helper: a fatal
-policy reports a cleanup error without terminating the SDK host.
+the exit-handle helper with `SIGSYS` after its setup is complete. Acquisition
+and confirmation run in a separate executable with an empty environment,
+so a fatal helper syscall cannot dump the SDK host's copied memory. The SDK
+embeds this small executable; no separate installation is required. If the
+host cannot execute it from the temporary directory, MXC warns and uses the
+same unconfirmed fallback.
+The helper acknowledges setup before acquiring the handle. Other acquisition
+or setup failures, including fatal setup policy, prevent the workload from
+starting. Fatal confirmation policy reports a cleanup error without terminating
+the SDK host. Completed helpers are reaped without signalling them. Stalled
+helpers have a deadline and a private process group, so cleanup does not need
+`kill(pid > 0, ...)` in the SDK caller. The caller's dumpability is unchanged.
 
 ### Host tool lookup
 

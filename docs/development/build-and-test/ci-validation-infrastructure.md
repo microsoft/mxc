@@ -179,6 +179,13 @@ without killing the test runner.
 Fatal descriptor-cleanup policy must reject startup without running the
 workload. Denying only `close_range` must preserve the confirmation handle
 through descriptor cleanup and still confirm exit.
+These cases also fatally deny positive-PID `kill` only in the SDK caller after
+initializing the launcher thread. Acquisition, fallback, setup errors and
+confirmation must not terminate the host during helper cleanup.
+Dumpable-parent cases deny `PR_SET_DUMPABLE` with both an errno and fatal policy;
+they must preserve exit code 42, confirmation, and the parent's dumpability.
+Their core limit is 1, which also suppresses Linux piped core collection without
+masking the dumpable-parent condition.
 Confirmation cases deny polling with both `EPERM` and fatal `SIGSYS`, after
 a workload timeout and after `try_wait` observes a normal launcher exit with
 both output streams taken. Terminal wait must return a persistent cleanup
@@ -193,10 +200,13 @@ The dispatcher selects each ignored case by exact name as an unprivileged
 user, with `MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1`; it does not run the full
 streaming suite. Missing binaries, missing tests, and unavailable prerequisites
 fail the lane.
-The SDK library tests also verify that pidfd-helper preparation disables core
-dumps before descriptor cleanup, including cleanup failure, without changing
-the caller's dumpability. Denying dump protection with an errno or fatal policy
-must fail helper preparation rather than enable the optional-pidfd fallback.
+The SDK library tests inspect the running probe's mappings and environment to
+verify that it does not retain the SDK executable or environment. Dropping a
+probe blocked on its living caller must return within two seconds under the
+positive-PID kill policy. Errno and fatal timer or parent-death setup failures
+must remain errors rather than enable optional-pidfd fallback.
+Linux SDK builds compile and embed the probe with the existing C compiler
+toolchain; the staged SDK test payload remains self-contained.
 
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 

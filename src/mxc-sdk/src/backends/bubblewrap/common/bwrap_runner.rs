@@ -41,7 +41,7 @@ use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 use crate::bwrap_common::{
     bwrap_command::{self, ResolvedNetworkMode},
     bwrap_version, capability_check,
-    identity::{NamespaceRetirement, RootIdentity},
+    identity::{NamespaceRetirement, RetirementAvailability, RootIdentity},
     lifetime_spawner, missing_denials, network_rules,
     provider_monitor::ProviderMonitor,
     proxy_network,
@@ -854,6 +854,11 @@ impl BubblewrapScriptRunner {
             network.userns_handed_off();
         }
         let mut retirement = None;
+        let mut startup_termination = if root_identity.is_none() {
+            StartupTermination::BlockedGroup
+        } else {
+            StartupTermination::LeaderFirst
+        };
         let startup_result = startup
             .child_pid(&child)
             .map_err(|error| {
@@ -871,14 +876,16 @@ impl BubblewrapScriptRunner {
                         identity.watch_sandbox(child_pid, child.id())?,
                     ))
                 } else {
-                    let handle = NamespaceRetirement::for_unprivileged_init(child_pid)?;
-                    if handle.is_none() {
-                        logger.warning_line(
-                            "WARNING: Bubblewrap cannot confirm namespace exit: \
-                             pidfd_open is unavailable or blocked by host policy.",
-                        );
+                    match NamespaceRetirement::for_unprivileged_init(child_pid)? {
+                        RetirementAvailability::Available(handle) => Some(handle),
+                        RetirementAvailability::Unavailable(reason) => {
+                            logger.warning_line(&format!(
+                                "WARNING: Bubblewrap cannot confirm namespace exit: \
+                                 pidfd_open confirmation is unavailable: {reason}."
+                            ));
+                            None
+                        }
                     }
-                    handle
                 };
                 match proxy_network.as_mut() {
                     Some(network) => {
@@ -888,11 +895,14 @@ impl BubblewrapScriptRunner {
                     None => Ok(()),
                 }
             })
-            .and_then(|()| startup.release());
+            .and_then(|()| {
+                startup_termination = StartupTermination::LeaderFirst;
+                startup.release()
+            });
 
         // Closing --block-fd releases the child before --die-with-parent is armed.
         if let Err(mut error) = startup_result {
-            stop_failed_startup(&mut child, retirement, &mut error);
+            stop_failed_startup(&mut child, retirement, startup_termination, &mut error);
             drop(startup);
             let error = match proxy_network::startup_output(&mut child, pty.as_ref()) {
                 Ok(detail) if !detail.is_empty() => format!("{error}: {detail}"),
@@ -927,7 +937,12 @@ impl BubblewrapScriptRunner {
                         "Bubblewrap: failed to wrap stdio pipes: {}",
                         error.map_or_else(|| "unknown error".to_string(), |e| e.to_string()),
                     );
-                    stop_failed_startup(&mut child, retirement, &mut reason);
+                    stop_failed_startup(
+                        &mut child,
+                        retirement,
+                        StartupTermination::LeaderFirst,
+                        &mut reason,
+                    );
                     stop_proxy_network(&mut proxy_network, logger);
                     return Err(ScriptResponse::failed(
                         FailurePhase::PostLaunchFailed,
@@ -1416,12 +1431,36 @@ impl Drop for BubblewrapSandboxProcess {
     }
 }
 
+enum StartupTermination {
+    BlockedGroup,
+    LeaderFirst,
+}
+
 fn stop_failed_startup(
     child: &mut Child,
     retirement: Option<NamespaceRetirement>,
+    termination: StartupTermination,
     reason: &mut String,
 ) {
-    if let Err(error) = group_kill(child) {
+    let stopped = match termination {
+        StartupTermination::BlockedGroup => {
+            // The held gate prevents a workload from resuming between group members'
+            // exits; unlike a running shell, startup needs no positive-PID kill first.
+            i32::try_from(child.id())
+                .map_err(std::io::Error::other)
+                .and_then(|pid| {
+                    match nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(pid),
+                        nix::sys::signal::Signal::SIGKILL,
+                    ) {
+                        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+                        Err(error) => Err(std::io::Error::from(error)),
+                    }
+                })
+        }
+        StartupTermination::LeaderFirst => group_kill(child),
+    };
+    if let Err(error) = stopped {
         let _ = write!(reason, "; failed to terminate Bubblewrap startup: {error}");
     }
     if let Err(error) = child.wait() {

@@ -3,7 +3,7 @@
 
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, IoSliceMut, Read};
+use std::io::{self, ErrorKind, IoSliceMut, Read, Write};
 use std::mem::offset_of;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -12,7 +12,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, pthread_sigmask, SigSet, SigmaskHow, Signal};
@@ -535,12 +535,6 @@ fn account_database(database: &str, deadline: Instant) -> Result<String, String>
 
 enum ChildOperation {
     Namespace,
-    OpenProcess {
-        pid: libc::pid_t,
-    },
-    ConfirmExit {
-        pidfd: libc::c_int,
-    },
     Access {
         uid: u32,
         gid: u32,
@@ -560,10 +554,16 @@ enum ChildOperation {
     },
 }
 
+enum ProcessOperation {
+    Open(libc::pid_t),
+    Confirm(OwnedFd),
+}
+
 struct IdentityChild {
     pid: libc::pid_t,
     channel: UnixStream,
     reaped: bool,
+    process_group_deadline: Option<Instant>,
 }
 
 impl IdentityChild {
@@ -572,10 +572,6 @@ impl IdentityChild {
         parent.set_read_timeout(Some(PROBE_TIMEOUT))?;
         let parent_pid = nix::unistd::getpid().as_raw();
         let fd = child.as_raw_fd();
-        let keep = match &operation {
-            ChildOperation::ConfirmExit { pidfd } => [fd, *pidfd],
-            _ => [fd; 2],
-        };
         let mut previous_signals = SigSet::empty();
 
         // Inherited signal handlers must not run inside the syscall-only helper.
@@ -589,7 +585,9 @@ impl IdentityChild {
         let pid = unsafe {
             let pid = libc::fork();
             if pid == 0 {
-                let entered = prepare_identity_child(&operation, parent_pid, keep);
+                let entered = close_child_descriptors(fd)
+                    .and_then(|()| arm_parent_death(parent_pid))
+                    .and_then(|()| prepare_child_operation(&operation, parent_pid));
                 let status = match entered {
                     Ok(()) => run_child_operation(&operation, fd),
                     Err(setup_error) => {
@@ -611,9 +609,53 @@ impl IdentityChild {
             pid,
             channel: parent,
             reaped: false,
+            process_group_deadline: None,
         };
         restored?;
         Ok(helper)
+    }
+
+    fn start_process_probe(operation: ProcessOperation) -> io::Result<Self> {
+        let mut executable = tempfile::Builder::new()
+            .prefix("mxc-process-probe-")
+            .tempfile()?;
+        executable.write_all(include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE")))?;
+        executable
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        let executable = executable.into_temp_path();
+        let (parent, child) = UnixStream::pair()?;
+        parent.set_read_timeout(Some(PROBE_TIMEOUT))?;
+        let mut command = Command::new(&executable);
+        command
+            .env_clear()
+            .stdin(Stdio::from(OwnedFd::from(child)))
+            .stderr(Stdio::null())
+            .process_group(0);
+        match operation {
+            ProcessOperation::Open(pid) => {
+                command
+                    .arg("open")
+                    .arg(pid.to_string())
+                    .stdout(Stdio::null());
+            }
+            ProcessOperation::Confirm(pidfd) => {
+                command.arg("wait").arg("0").stdout(Stdio::from(pidfd));
+            }
+        }
+        command
+            .arg(nix::unistd::getpid().as_raw().to_string())
+            .arg(PROBE_TIMEOUT.as_millis().to_string());
+        let child = command.spawn()?;
+        let pid = libc::pid_t::try_from(child.id()).map_err(|error| {
+            io::Error::other(format!("process probe PID is out of range: {error}"))
+        })?;
+        Ok(Self {
+            pid,
+            channel: parent,
+            reaped: false,
+            process_group_deadline: Some(Instant::now() + PROBE_TIMEOUT),
+        })
     }
 
     fn result(&mut self) -> io::Result<Option<OwnedFd>> {
@@ -679,18 +721,43 @@ impl IdentityChild {
     fn terminate(&self) {
         // Root without CAP_KILL cannot signal a helper running as the mapped UID.
         // Closing the socket makes that helper exit at its next reply instead.
-        let _ = kill(Pid::from_raw(self.pid), Signal::SIGKILL);
+        let target = if self.process_group_deadline.is_some() {
+            -self.pid
+        } else {
+            self.pid
+        };
+        let _ = kill(Pid::from_raw(target), Signal::SIGKILL);
         let _ = self.channel.shutdown(Shutdown::Both);
     }
 
     fn reap(&mut self) -> io::Result<libc::c_int> {
+        let mut deadline = self.process_group_deadline;
+        let mut terminated = false;
         loop {
             let mut status = 0;
+            let options = if deadline.is_some() { libc::WNOHANG } else { 0 };
 
             // SAFETY: this PID belongs to this helper and has not been reaped.
-            if unsafe { libc::waitpid(self.pid, &mut status, 0) } >= 0 {
+            let waited = unsafe { libc::waitpid(self.pid, &mut status, options) };
+            if waited > 0 {
                 self.reaped = true;
                 return Ok(status);
+            }
+            if waited == 0 {
+                let now = Instant::now();
+                if deadline.is_some_and(|deadline| now >= deadline) {
+                    if terminated {
+                        return Err(io::Error::new(
+                            ErrorKind::TimedOut,
+                            "process probe did not exit after its process group was stopped",
+                        ));
+                    }
+                    self.terminate();
+                    terminated = true;
+                    deadline = Some(now + Duration::from_millis(250));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
@@ -751,16 +818,24 @@ pub(crate) enum NamespaceRetirement {
     PidFd(OwnedFd),
 }
 
+pub(crate) enum RetirementAvailability {
+    Available(NamespaceRetirement),
+    Unavailable(String),
+}
+
 impl NamespaceRetirement {
-    pub(crate) fn for_unprivileged_init(pid: u32) -> Result<Option<Self>, String> {
+    pub(crate) fn for_unprivileged_init(pid: u32) -> Result<RetirementAvailability, String> {
         let pid = libc::pid_t::try_from(pid)
             .map_err(|_| format!("Bubblewrap: namespace init PID {pid} is out of range"))?;
-        // A host seccomp policy may kill the caller instead of returning errno.
-        // Keep that optional syscall in the existing syscall-only helper.
-        let mut helper =
-            IdentityChild::start(ChildOperation::OpenProcess { pid }).map_err(|error| {
-                format!("Bubblewrap: could not start the namespace init exit helper: {error}")
-            })?;
+        // Exec removes SDK memory before any inherited policy can kill the probe.
+        let mut helper = match IdentityChild::start_process_probe(ProcessOperation::Open(pid)) {
+            Ok(helper) => helper,
+            Err(error) => {
+                return Ok(RetirementAvailability::Unavailable(format!(
+                    "could not execute the namespace init exit helper: {error}"
+                )))
+            }
+        };
         let ready = helper.result().and_then(|file| match file {
             None => Ok(()),
             Some(_) => Err(io::Error::other(
@@ -769,7 +844,6 @@ impl NamespaceRetirement {
         });
         let prepared = ready.is_ok();
         let opened = ready.and_then(|()| helper.result());
-        helper.terminate();
         let status = helper.reap().map_err(|error| {
             format!("Bubblewrap: could not reap the namespace init exit helper: {error}")
         })?;
@@ -787,15 +861,21 @@ impl NamespaceRetirement {
                         && libc::WIFSIGNALED(status)
                         && libc::WTERMSIG(status) == libc::SIGSYS)) =>
             {
-                return Ok(None)
+                let detail = if error.kind() == ErrorKind::UnexpectedEof {
+                    format!("{error} ({})", ExitStatus::from_raw(status))
+                } else {
+                    error.to_string()
+                };
+                return Ok(RetirementAvailability::Unavailable(format!(
+                    "pidfd_open is unavailable: {detail}"
+                )));
             }
             Err(error) => {
-                let detail =
-                    if error.kind() == ErrorKind::UnexpectedEof && libc::WIFSIGNALED(status) {
-                        format!("{error} ({})", ExitStatus::from_raw(status))
-                    } else {
-                        error.to_string()
-                    };
+                let detail = if error.kind() == ErrorKind::UnexpectedEof {
+                    format!("{error} ({})", ExitStatus::from_raw(status))
+                } else {
+                    error.to_string()
+                };
                 let phase = if prepared { "open" } else { "prepare" };
                 return Err(format!(
                     "Bubblewrap: could not {phase} the namespace init exit handle: {detail}"
@@ -805,7 +885,7 @@ impl NamespaceRetirement {
         let file = above_stdio(File::from(fd)).map_err(|error| {
             format!("Bubblewrap: could not reserve the namespace init exit handle: {error}")
         })?;
-        Ok(Some(Self::PidFd(file.into())))
+        Ok(RetirementAvailability::Available(Self::PidFd(file.into())))
     }
 
     pub(crate) fn confirm(self) -> Result<(), String> {
@@ -813,14 +893,13 @@ impl NamespaceRetirement {
             Self::Watchdog(watchdog) => return watchdog.stop(),
             Self::PidFd(fd) => fd,
         };
-        let mut helper = IdentityChild::start(ChildOperation::ConfirmExit {
-            pidfd: fd.as_raw_fd(),
-        })
-        .map_err(|error| {
-            format!("Bubblewrap: could not start the namespace init confirmation helper: {error}")
-        })?;
+        let mut helper = IdentityChild::start_process_probe(ProcessOperation::Confirm(fd))
+            .map_err(|error| {
+                format!(
+                    "Bubblewrap: could not start the namespace init confirmation helper: {error}"
+                )
+            })?;
         let confirmed = helper.result();
-        helper.terminate();
         let status = helper.reap().map_err(|error| {
             format!("Bubblewrap: could not reap the namespace init confirmation helper: {error}")
         })?;
@@ -835,7 +914,7 @@ impl NamespaceRetirement {
             )),
             Err(error) => {
                 let detail =
-                    if error.kind() == ErrorKind::UnexpectedEof && libc::WIFSIGNALED(status) {
+                    if error.kind() == ErrorKind::UnexpectedEof {
                         format!("{error} ({})", ExitStatus::from_raw(status))
                     } else {
                         error.to_string()
@@ -848,36 +927,9 @@ impl NamespaceRetirement {
     }
 }
 
-unsafe fn prepare_identity_child(
-    operation: &ChildOperation,
-    parent: libc::pid_t,
-    keep: [i32; 2],
-) -> Result<(), i32> {
-    let process_handle = matches!(
-        operation,
-        ChildOperation::OpenProcess { .. } | ChildOperation::ConfirmExit { .. }
-    );
-    if process_handle {
-        prepare_child_operation(operation, parent)?;
-    }
-    close_child_descriptors(keep)?;
-    arm_parent_death(parent)?;
-    if process_handle {
-        Ok(())
-    } else {
-        prepare_child_operation(operation, parent)
-    }
-}
-
-unsafe fn close_child_descriptors(keep: [i32; 2]) -> Result<(), i32> {
-    let first_kept = keep[0].min(keep[1]) as u32;
-    let last_kept = keep[0].max(keep[1]) as u32;
+unsafe fn close_child_descriptors(keep: i32) -> Result<(), i32> {
     let mut supported = true;
-    for (first, last) in [
-        (0, first_kept),
-        (first_kept + 1, last_kept),
-        (last_kept + 1, u32::MAX),
-    ] {
+    for (first, last) in [(0, keep as u32), (keep as u32 + 1, u32::MAX)] {
         if first < last && libc::syscall(libc::SYS_close_range, first, last - 1, 0_u32) != 0 {
             let error = *libc::__errno_location();
             if !matches!(error, libc::ENOSYS | libc::EPERM | libc::EACCES) {
@@ -895,7 +947,7 @@ unsafe fn close_child_descriptors(keep: [i32; 2]) -> Result<(), i32> {
 
 // Older kernels and host policy can deny close_range. Enumerate live descriptors
 // rather than every number up to the descriptor limit.
-unsafe fn close_listed_descriptors(keep: [i32; 2]) -> Result<(), i32> {
+unsafe fn close_listed_descriptors(keep: i32) -> Result<(), i32> {
     #[repr(C, align(8))]
     struct Listing([u8; 1024]);
 
@@ -935,7 +987,7 @@ unsafe fn close_listed_descriptors(keep: [i32; 2]) -> Result<(), i32> {
                 break 'listing Err(libc::EIO);
             }
             if let Some(fd) = descriptor_number(record.add(offset_of!(libc::dirent64, d_name))) {
-                if !keep.contains(&fd) && fd != directory {
+                if fd != keep && fd != directory {
                     libc::close(fd);
                     closed = true;
                 }
@@ -981,13 +1033,6 @@ unsafe fn prepare_child_operation(
     parent: libc::pid_t,
 ) -> Result<(), i32> {
     let (uid, gid) = match operation {
-        ChildOperation::OpenProcess { .. } | ChildOperation::ConfirmExit { .. } => {
-            // A fatal seccomp policy must not dump the forked SDK host's memory.
-            if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
-                return Err(*libc::__errno_location());
-            }
-            return terminate_on_alarm();
-        }
         ChildOperation::Namespace => {
             if libc::setgroups(0, std::ptr::null()) != 0 || libc::unshare(libc::CLONE_NEWUSER) != 0
             {
@@ -1042,29 +1087,6 @@ unsafe fn terminate_on_alarm() -> Result<(), i32> {
 unsafe fn run_child_operation(operation: &ChildOperation, socket: libc::c_int) -> libc::c_int {
     let probe_seconds = PROBE_TIMEOUT.as_secs() as libc::c_uint;
     match operation {
-        ChildOperation::OpenProcess { pid } => {
-            libc::alarm(probe_seconds);
-            if !send_reply(socket, [0, 0], None) {
-                return 0;
-            }
-            match open_process(*pid) {
-                Ok(file) => {
-                    send_reply(socket, [0, 0], Some(file));
-                    libc::close(file);
-                }
-                Err(error) => {
-                    send_reply(socket, [0, error], None);
-                }
-            }
-        }
-        ChildOperation::ConfirmExit { pidfd } => {
-            libc::alarm(probe_seconds);
-            let error = match wait_for_process_exit(*pidfd) {
-                Ok(()) => 0,
-                Err(error) => error,
-            };
-            send_reply(socket, [0, error], None);
-        }
         ChildOperation::Namespace => {
             if send_reply(socket, [0, 0], None) {
                 let mut byte = 0_u8;
@@ -1302,71 +1324,6 @@ mod tests {
     }
 
     #[test]
-    fn pidfd_helper_preparation_disables_dumping_without_changing_the_caller() {
-        // SAFETY: this reads the current process's dumpability.
-        let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
-        assert!(dumpable >= 0, "{}", io::Error::last_os_error());
-        let parent = nix::unistd::getpid().as_raw();
-        let operation = ChildOperation::OpenProcess { pid: parent };
-        let no_core = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let programs = [libc::SYS_close_range, libc::SYS_getdents64].map(|syscall| {
-            lifecycle::syscall_filter(syscall, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32)
-        });
-        let filters = programs.each_ref().map(|program| libc::sock_fprog {
-            len: program.len() as u16,
-            filter: program.as_ptr().cast_mut(),
-        });
-
-        for fail_cleanup in [false, true] {
-            let (_parent_channel, child_channel) = UnixStream::pair().unwrap();
-            // SAFETY: the child uses only syscalls and preallocated values before _exit.
-            let pid = unsafe { libc::fork() };
-            if pid == 0 {
-                unsafe {
-                    let initialized = libc::setrlimit(libc::RLIMIT_CORE, &no_core) == 0
-                        && libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) == 0
-                        && (!fail_cleanup
-                            || (libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-                                && filters.iter().all(|filter| {
-                                    libc::syscall(
-                                        libc::SYS_seccomp,
-                                        libc::SECCOMP_SET_MODE_FILTER,
-                                        0,
-                                        filter as *const libc::sock_fprog,
-                                    ) == 0
-                                })));
-                    let prepared =
-                        prepare_identity_child(&operation, parent, [child_channel.as_raw_fd(); 2]);
-                    let passed = initialized
-                        && if fail_cleanup {
-                            prepared == Err(libc::EPERM)
-                        } else {
-                            prepared.is_ok()
-                        }
-                        && libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) == 0;
-                    libc::_exit(i32::from(!passed));
-                }
-            }
-            assert!(pid > 0, "{}", io::Error::last_os_error());
-            let mut status = 0;
-            // SAFETY: pid is this test's unreaped child.
-            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-            assert!(
-                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-                "pidfd helper did not disable dumping (cleanup failure: {fail_cleanup}): {status:#x}"
-            );
-        }
-        // SAFETY: this reads the caller, which child preparation must not change.
-        assert_eq!(
-            unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) },
-            dumpable
-        );
-    }
-
-    #[test]
     fn pidfd_acquisition_requires_completed_helper_preparation() {
         const FIXTURE: &str = "MXC_BWRAP_PIDFD_PREPARATION_FIXTURE";
         const TEST: &str = concat!(
@@ -1374,7 +1331,14 @@ mod tests {
             "pidfd_acquisition_requires_completed_helper_preparation"
         );
         if std::env::var_os(FIXTURE).is_none() {
-            for policy in ["errno", "kill"] {
+            for policy in [
+                "errno",
+                "kill",
+                "timer-errno",
+                "timer-kill",
+                "dumpable-parent-errno",
+                "dumpable-parent-kill",
+            ] {
                 let output = Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", TEST, "--nocapture"])
                     .env(FIXTURE, policy)
@@ -1384,25 +1348,40 @@ mod tests {
             }
             return;
         }
-        let no_core = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: the re-executed fixture protects itself before installing seccomp.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) }, 0);
-        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
-        assert_eq!(
-            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
-            0
-        );
         let policy = std::env::var(FIXTURE).unwrap();
-        let action = if policy == "kill" {
+        let dumpable_parent = policy.starts_with("dumpable-parent-");
+        if !lifecycle::prepare_seccomp_fixture(dumpable_parent) {
+            return;
+        }
+        let action = if policy.ends_with("kill") {
             libc::SECCOMP_RET_KILL_PROCESS
         } else {
             libc::SECCOMP_RET_ERRNO | libc::EPERM as u32
         };
-        lifecycle::filter_syscall_argument(libc::SYS_prctl, libc::PR_SET_DUMPABLE as u32, action);
-        let error = match NamespaceRetirement::for_unprivileged_init(std::process::id()) {
+        if policy.starts_with("timer-") {
+            lifecycle::filter_syscall(libc::SYS_setitimer, action);
+        } else {
+            let operation = if dumpable_parent {
+                libc::PR_SET_DUMPABLE
+            } else {
+                libc::PR_SET_PDEATHSIG
+            };
+            lifecycle::filter_syscall_argument(libc::SYS_prctl, operation as u32, action);
+        }
+        lifecycle::forbid_caller_positive_pid_kill();
+        let result = NamespaceRetirement::for_unprivileged_init(std::process::id());
+        if dumpable_parent {
+            assert!(matches!(
+                result,
+                Ok(RetirementAvailability::Available(
+                    NamespaceRetirement::PidFd(_)
+                ))
+            ));
+            // SAFETY: the probe must not change its caller's dumpability.
+            assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 1);
+            return;
+        }
+        let error = match result {
             Ok(_) => panic!("failed helper preparation must not disable confirmation"),
             Err(error) => error,
         };
@@ -1410,11 +1389,72 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_fallback_preserves_the_reply_socket_and_wait_handle() {
-        let wait_handle = File::open("/dev/null").unwrap();
+    fn process_probe_exec_isolates_sdk_memory_and_cleans_up_without_caller_kill() {
+        const FIXTURE: &str = "MXC_BWRAP_PIDFD_STALLED_CLEANUP_FIXTURE";
+        const TEST: &str = concat!(
+            "backend_modules::bubblewrap::common::identity::tests::",
+            "process_probe_exec_isolates_sdk_memory_and_cleans_up_without_caller_kill"
+        );
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(FIXTURE, "1")
+                .output()
+                .unwrap();
+            assert_one_test_passed(output);
+            return;
+        }
+        if !lifecycle::prepare_seccomp_fixture(true) {
+            return;
+        }
+        let retirement = NamespaceRetirement::for_unprivileged_init(std::process::id())
+            .expect("open this fixture's exit handle");
+        let pidfd = match retirement {
+            RetirementAvailability::Available(NamespaceRetirement::PidFd(pidfd)) => pidfd,
+            RetirementAvailability::Unavailable(reason) => {
+                assert!(
+                    !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION")
+                        .is_ok_and(|value| value != "0"),
+                    "strict mode: pidfd cleanup is required",
+                );
+                println!("SKIPPED: pidfd cleanup is unavailable: {reason}");
+                return;
+            }
+            RetirementAvailability::Available(NamespaceRetirement::Watchdog(_)) => {
+                panic!("unexpected privileged watchdog")
+            }
+        };
+        lifecycle::forbid_caller_positive_pid_kill();
+        let helper = IdentityChild::start_process_probe(ProcessOperation::Confirm(pidfd))
+            .expect("start a helper waiting on its living caller");
+        let executable = std::env::current_exe().unwrap();
+        let mappings = std::fs::read_to_string(format!("/proc/{}/maps", helper.pid)).unwrap();
+        assert!(
+            !mappings.contains(executable.to_str().unwrap()),
+            "probe must not retain the SDK host's executable mappings"
+        );
+        assert!(
+            std::fs::read(format!("/proc/{}/environ", helper.pid))
+                .unwrap()
+                .is_empty(),
+            "probe must not inherit the SDK host's environment"
+        );
+        let started = Instant::now();
+        drop(helper);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stalled helper cleanup must return promptly without caller-side kill(pid > 0): {elapsed:?}"
+        );
+        // SAFETY: the helper must not change its caller's dumpability.
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 1);
+    }
+
+    #[test]
+    fn descriptor_fallback_closes_everything_but_the_reply_socket() {
         let (parent, child) = UnixStream::pair().unwrap();
         let extra = File::open("/dev/null").unwrap();
-        let keep = [child.as_raw_fd(), wait_handle.as_raw_fd()];
+        let keep = child.as_raw_fd();
         let closed = [
             libc::STDIN_FILENO,
             libc::STDOUT_FILENO,
@@ -1432,9 +1472,9 @@ mod tests {
                         libc::fcntl(fd, libc::F_GETFD) == -1
                             && *libc::__errno_location() == libc::EBADF
                     })
-                    && keep.iter().all(|&fd| libc::fcntl(fd, libc::F_GETFD) != -1);
+                    && libc::fcntl(keep, libc::F_GETFD) != -1;
                 let answer = [u8::from(passed)];
-                libc::write(child.as_raw_fd(), answer.as_ptr().cast(), 1);
+                libc::write(keep, answer.as_ptr().cast(), 1);
                 libc::_exit(0);
             }
         }
@@ -1468,7 +1508,7 @@ mod tests {
         let helper = unsafe { libc::fork() };
         if helper == 0 {
             unsafe {
-                let status = match close_child_descriptors([child.as_raw_fd(); 2]) {
+                let status = match close_child_descriptors(child.as_raw_fd()) {
                     Ok(()) => run_child_operation(&operation, child.as_raw_fd()),
                     Err(_) => 1,
                 };
@@ -1480,6 +1520,7 @@ mod tests {
             pid: helper,
             channel: parent,
             reaped: false,
+            process_group_deadline: None,
         };
         helper.result().unwrap();
         SandboxWatchdog {
