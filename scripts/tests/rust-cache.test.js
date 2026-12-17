@@ -191,8 +191,9 @@ test("GitHub workflows use the selected-toolchain cache adapter with upstream co
   assert.ok(workflows.some(([, text]) => text.includes("uses: ./.github/actions/rust-cache")));
   for (const [file, text] of workflows) {
     assert.doesNotMatch(text, /uses: Swatinem\/rust-cache@/, file);
-    if (text.includes("uses: ./.github/actions/rust-cache")) {
-      for (const installer of text.matchAll(
+    for (const job of text.split(/^  [A-Za-z_][A-Za-z0-9_-]*:[ \t]*\r?$/m)) {
+      if (!job.includes("uses: ./.github/actions/rust-cache")) continue;
+      for (const installer of job.matchAll(
         /uses: actions-rust-lang\/setup-rust-toolchain@[^\r\n]+\r?\n((?:[ \t]{8,}[^\r\n]*(?:\r?\n|$))*)/g,
       )) {
         assert.match(installer[1], /cache: false/, `${file} must not restore an implicit toolchain-inventory cache`);
