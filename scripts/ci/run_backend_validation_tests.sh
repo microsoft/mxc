@@ -46,6 +46,26 @@ case "$backend" in
         exit 2
         ;;
     bubblewrap)
+        if [[ "$EUID" -eq 0 ]]; then
+            echo "Bubblewrap SDK lifecycle regressions require an unprivileged caller." >&2
+            exit 2
+        fi
+        executable="$binary_directory/mxc-filesystem-probe-tests"
+        if [[ ! -f "$executable" ]]; then
+            echo "Missing Bubblewrap SDK lifecycle test binary: $executable" >&2
+            exit 1
+        fi
+        chmod +x "$executable"
+        for case in unprivileged_sdk_wait_retires_the_namespace \
+            unprivileged_sdk_pidfd_policy_preserves_spawn \
+            unprivileged_sdk_pidfd_confirmation_failure_remains_an_error; do
+            test_name="backend_modules::bubblewrap::common::identity::tests::$case"
+            if ! "$executable" --list --ignored --exact "$test_name" | grep -Fx "$test_name: test"; then
+                echo "Missing Bubblewrap SDK lifecycle test: $test_name" >&2
+                exit 1
+            fi
+            MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1 "$executable" --ignored --exact "$test_name"
+        done
         run_filesystem_probe_tests
         # Existing Linux shell tests locate binaries under src/target/release.
         test -x "$binary_directory/lxc-exec"

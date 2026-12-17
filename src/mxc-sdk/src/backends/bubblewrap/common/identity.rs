@@ -1156,6 +1156,8 @@ mod tests {
     use super::*;
 
     mod lifecycle {
+        use crate as mxc_sdk;
+
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/support/bubblewrap_lifecycle.rs"
@@ -1170,6 +1172,30 @@ mod tests {
 
     const PASSWD: &str = "root:x:0:0::/root:/bin/sh\nuser:x:1000:1000::/home/user:/bin/sh\n";
     const GROUP: &str = "root:x:0:\nuser:x:1000:\n";
+
+    #[test]
+    #[ignore = "requires unprivileged Bubblewrap; scheduled validation runs in strict mode"]
+    fn unprivileged_sdk_wait_retires_the_namespace() {
+        lifecycle::assert_namespace_retired_after_kill_or_launcher_crash();
+    }
+
+    #[test]
+    #[ignore = "requires unprivileged Bubblewrap; scheduled validation runs in strict mode"]
+    fn unprivileged_sdk_pidfd_policy_preserves_spawn() {
+        lifecycle::assert_pidfd_policy_preserves_unprivileged_spawn(concat!(
+            "backend_modules::bubblewrap::common::identity::tests::",
+            "unprivileged_sdk_pidfd_policy_preserves_spawn"
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires unprivileged Bubblewrap; scheduled validation runs in strict mode"]
+    fn unprivileged_sdk_pidfd_confirmation_failure_remains_an_error() {
+        lifecycle::assert_pidfd_confirmation_failure_after_timeout_remains_an_error(concat!(
+            "backend_modules::bubblewrap::common::identity::tests::",
+            "unprivileged_sdk_pidfd_confirmation_failure_remains_an_error"
+        ));
+    }
 
     #[test]
     fn credential_probe_errors_leave_the_callers_credentials_and_signal_mask_unchanged() {

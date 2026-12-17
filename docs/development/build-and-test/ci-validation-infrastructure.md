@@ -180,12 +180,16 @@ A separate timeout case denies confirmation polling after the workload times
 out; terminal wait must return a persistent cleanup error, not a timeout, and
 must not claim confirmation.
 
+Scheduled Bubblewrap validation runs the same three lifecycle scenarios from
+the already-staged `mxc-filesystem-probe-tests` SDK library payload, not a
+separate streaming executable. The streaming tests and ignored
+`unprivileged_sdk_*` library cases share their scenario implementations.
+The dispatcher selects each ignored case by exact name as an unprivileged
+user, with `MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1`; it does not run the full
+streaming suite. Missing binaries, missing tests, and unavailable prerequisites
+fail the lane.
 The SDK library tests also verify that pidfd-helper preparation disables core
-dumps without changing the caller's dumpability. Scheduled Bubblewrap
-validation does not yet stage or run the `streaming_bubblewrap` binary, so
-these three unprivileged SDK lifecycle regressions currently run only in the
-Linux build. The scheduled CLI teardown checks allow a grace period and do
-not replace the SDK's immediate post-`wait()` FIFO assertion.
+dumps without changing the caller's dumpability.
 
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 
