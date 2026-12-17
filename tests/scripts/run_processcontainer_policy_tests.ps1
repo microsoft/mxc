@@ -518,7 +518,12 @@ public static class MxcKernelObjects {
 }
 public static class MxcPipeDevice {
     const int SeFileObject = 1;
+    const uint OwnerSecurityInformation = 0x1;
+    const uint GroupSecurityInformation = 0x2;
     const uint DaclSecurityInformation = 0x4;
+    const uint ProcessQueryLimitedInformation = 0x1000;
+    const uint TokenDuplicate = 0x0002;
+    const uint PipeCreateMask = 0x12018D;
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern uint GetNamedSecurityInfo(
         string objectName, int objectType, uint securityInfo,
@@ -557,6 +562,65 @@ public static class MxcPipeDevice {
     static extern bool ConvertSidToStringSid(IntPtr sid, out IntPtr text);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool DuplicateToken(IntPtr token, int level, out IntPtr duplicate);
+    [StructLayout(LayoutKind.Sequential)]
+    struct GenericMapping {
+        public uint GenericRead;
+        public uint GenericWrite;
+        public uint GenericExecute;
+        public uint GenericAll;
+    }
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool AccessCheck(
+        IntPtr securityDescriptor, IntPtr clientToken, uint desiredAccess,
+        ref GenericMapping mapping, IntPtr privilegeSet, ref uint privilegeSetLength,
+        out uint grantedAccess, out bool accessStatus);
+    public static IntPtr OpenProbe(uint processId) {
+        IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return handle;
+    }
+    public static bool PipeCreateAllowed(IntPtr process) {
+        IntPtr token;
+        if (!OpenProcessToken(process, TokenQuery | TokenDuplicate, out token)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        try {
+            IntPtr impersonation;
+            if (!DuplicateToken(token, 2, out impersonation)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            try {
+                IntPtr owner, group, dacl, sacl, descriptor;
+                uint error = GetNamedSecurityInfo(@"\\.\pipe", SeFileObject,
+                    OwnerSecurityInformation | GroupSecurityInformation | DaclSecurityInformation,
+                    out owner, out group, out dacl, out sacl, out descriptor);
+                if (error != 0) throw new Win32Exception((int)error);
+                try {
+                    GenericMapping mapping = new GenericMapping {
+                        GenericRead = 0x120089,
+                        GenericWrite = 0x120116,
+                        GenericExecute = 0x1200A0,
+                        GenericAll = 0x1F01FF
+                    };
+                    IntPtr privileges = Marshal.AllocHGlobal(1024);
+                    try {
+                        uint length = 1024;
+                        uint granted;
+                        bool allowed;
+                        if (!AccessCheck(descriptor, impersonation, PipeCreateMask, ref mapping,
+                            privileges, ref length, out granted, out allowed)) {
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                        }
+                        return allowed && (granted & PipeCreateMask) == PipeCreateMask;
+                    } finally { Marshal.FreeHGlobal(privileges); }
+                } finally { LocalFree(descriptor); }
+            } finally { CloseHandle(impersonation); }
+        } finally { CloseHandle(token); }
+    }
     public static string PackageSid(IntPtr process) {
         IntPtr token;
         if (!OpenProcessToken(process, TokenQuery, out token)) {
@@ -710,9 +774,18 @@ $observeKernelObjects = {
         }
         Start-Sleep -Milliseconds 20
     }
-    $semaphoreName = (Get-Content -LiteralPath $kernelReady -Raw).Trim()
-    if ($semaphoreName -notmatch '^[A-Za-z0-9]+$') {
-        throw "Kernel-object probe published an unexpected semaphore name."
+    $readyLines = @(
+        ((Get-Content -LiteralPath $kernelReady -Raw) -split '\r?\n') |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ }
+    )
+    if ($readyLines.Count -lt 2) {
+        throw 'Kernel-object probe did not publish its process id.'
+    }
+    $semaphoreName = $readyLines[0]
+    $probePidText = $readyLines[1]
+    if ($semaphoreName -notmatch '^[A-Za-z0-9]+$' -or $probePidText -notmatch '^[0-9]+$') {
+        throw 'Kernel-object probe published an unexpected handshake.'
     }
     [MxcKernelObjects]::SetLastError(0)
     $opened = [MxcKernelObjects]::OpenSemaphoreA(0x100000, $false, $semaphoreName)
@@ -724,37 +797,25 @@ $observeKernelObjects = {
     if ($openError -ne 2) {
         throw "Host semaphore open returned Win32 $openError; expected not found."
     }
-    $packageSid = [MxcPipeDevice]::PackageSid($Process.Handle)
-    $liveDacl = Get-NamedPipeDeviceDacl
-    $script:PipePackageSid = $packageSid
-    $sawNewAce = $false
-    if ($packageSid) {
+    $probe = [MxcPipeDevice]::OpenProbe([uint32]$probePidText)
+    try {
+        $packageSid = [MxcPipeDevice]::PackageSid($probe)
+        if (-not $packageSid) {
+            throw 'Kernel-object probe process has no package SID.'
+        }
+        $liveDacl = Get-NamedPipeDeviceDacl
+        $script:PipePackageSid = $packageSid
         $allow = [regex]::Escape($packageSid)
         $sawNewAce = $liveDacl -match "\(A;[^;]*;[^;]*;[^;]*;[^;]*;$allow\)" -and
             $pipeDaclBefore -notmatch "\(A;[^;]*;[^;]*;[^;]*;[^;]*;$allow\)"
-    }
-    $script:SawNewPipeAce = $sawNewAce
-    if (-not $sawNewAce -and -not (Test-PipeCreationAlreadyAllowed -Sddl $pipeDaclBefore -PackageSid $packageSid)) {
-        throw "native-kernel-objects reached CreatePipe without a new package-SID ACE and without an existing allow. Before: $pipeDaclBefore Live: $liveDacl"
+        $script:SawNewPipeAce = $sawNewAce
+        if (-not $sawNewAce -and -not ([MxcPipeDevice]::PipeCreateAllowed($probe))) {
+            throw "native-kernel-objects reached CreatePipe without a new package-SID ACE and without pipe access for the probe token. Before: $pipeDaclBefore Live: $liveDacl"
+        }
+    } finally {
+        [void][MxcPipeDevice]::CloseHandle($probe)
     }
     Set-Content -LiteralPath $kernelRelease -Value 'release' -NoNewline
-}
-function Test-PipeCreationAlreadyAllowed {
-    param([string]$Sddl, [string]$PackageSid)
-    if ($Sddl -match 'NO_ACCESS_CONTROL') { return $true }
-    $needed = [int64]0x12018D
-    foreach ($ace in [regex]::Matches($Sddl, '\(A;([^;]*);([^;]*);[^;]*;[^;]*;([^)]+)\)')) {
-        $maskText = $ace.Groups[2].Value
-        $who = $ace.Groups[3].Value
-        $covers = $maskText -eq 'FA'
-        if (-not $covers -and $maskText -match '^0x[0-9a-fA-F]+$') {
-            $mask = [Convert]::ToInt64($maskText, 16)
-            $covers = (($mask -band $needed) -eq $needed)
-        }
-        $known = $who -eq 'WD' -or $who -eq 'AU' -or $who -eq 'BA' -or ($PackageSid -and $who -eq $PackageSid)
-        if ($covers -and $known) { return $true }
-    }
-    return $false
 }
 function Get-NamedPipeDeviceDacl {
     try { return [MxcPipeDevice]::DaclSddl() }

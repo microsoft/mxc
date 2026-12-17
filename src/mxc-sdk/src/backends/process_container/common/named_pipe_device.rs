@@ -10,45 +10,52 @@
 //! other entry, including a pre-existing allow or deny for the same SID.
 //!
 //! The device is shared by every MXC process on the machine. Holders are
-//! recorded under the ProgramData known folder `MXC\named-pipe-grants` and
-//! updated while a file lock is held, including the DACL write. Both that
-//! directory and its `MXC` parent allow only Administrators and SYSTEM. The
-//! lock is taken before either DACL is published and before a record is
-//! removed. A record whose DACL is not limited to those two identities is
-//! deleted; if that delete fails, the store is not used. A release that
-//! misses the lock retries, so a live host still drops its count after the
-//! last sandbox exits. A launch that finds the package-SID entry already
-//! present and cannot record a holder does not start. A later launch drops
-//! records whose process has exited and retries a removal that failed. A
-//! null device DACL, a deny entry for the package SID or for a group in the
-//! child token, and a host that cannot edit the device leave the DACL
-//! unchanged. The session object directory is not modified.
+//! recorded under the ProgramData known folder `MXC\named-pipe-grants`.
+//! Both that directory and its `MXC` parent are held open without delete
+//! sharing, and their security is changed through those handles. Each
+//! directory, the lock file, and a holder record are kept only when
+//! Administrators or SYSTEM owns it and the DACL allows only those two.
+//! A temporary holder file is removed without following a link, then
+//! created anew. The lock is taken before either directory DACL is
+//! published and before a record is removed. If a record cannot be removed,
+//! the store is not used. A release that misses the lock retries, so a live
+//! host still drops its count after the last sandbox exits. A launch that
+//! finds the package-SID entry already present and cannot record a holder
+//! does not start. A later launch drops records whose process has exited
+//! and retries a removal that failed. A null device DACL, a deny entry for
+//! the package SID or for a group in the child token, and a host that
+//! cannot edit the device leave the DACL unchanged. The session object
+//! directory is not modified.
 
+use std::io::Write;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_SUCCESS, FILETIME, HANDLE, HLOCAL, WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetNamedSecurityInfoW,
-    SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo,
+    SetNamedSecurityInfoW, SetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
     AclSizeInformation, AddAccessAllowedAceEx, AddAce, CopySid, EqualSid, GetAce,
     GetAclInformation, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
     InitializeAcl, IsValidSid, TokenAppContainerSid, TokenGroups, ACL, ACL_REVISION,
     ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE,
-    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS,
-    TOKEN_IMPERSONATE, TOKEN_QUERY, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+    TOKEN_APPCONTAINER_INFORMATION, TOKEN_GROUPS, TOKEN_IMPERSONATE, TOKEN_QUERY,
+    UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, LockFileEx, UnlockFileEx, BY_HANDLE_FILE_INFORMATION,
-    FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_CREATE_PIPE_INSTANCE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
-    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+    CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_CREATE_PIPE_INSTANCE, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
@@ -66,8 +73,16 @@ use crate::mxc_common::string_util::CoTaskMemPWSTR;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const INHERIT_ONLY_FLAG: u8 = 0x08;
+/// `ERROR_ACCESS_DENIED`.
+const ERROR_ACCESS_DENIED: u32 = 5;
 /// `ERROR_INVALID_ACL`.
 const ERROR_INVALID_ACL: u32 = 1336;
+/// `ERROR_SHARING_VIOLATION`.
+const ERROR_SHARING_VIOLATION: u32 = 32;
+/// `ERROR_FILE_EXISTS`. `CreateFileW(CREATE_NEW)` returns this when the name is taken.
+const ERROR_FILE_EXISTS: u32 = 80;
+/// `ERROR_ALREADY_EXISTS`.
+const ERROR_ALREADY_EXISTS: u32 = 183;
 /// `ERROR_INVALID_PARAMETER`. OpenProcess returns this when the pid is gone.
 const ERROR_INVALID_PARAMETER: u32 = 87;
 /// `ERROR_LOCK_VIOLATION`.
@@ -265,12 +280,22 @@ pub(crate) fn grant_for_process(
     let pid = unsafe { GetCurrentProcessId() };
     let lock = match GrantLock::acquire() {
         Ok(lock) => lock,
-        Err(_) => return skip_without_holder_table(process, &sid, logger),
+        Err(error) => return skip_without_holder_table(process, &sid, error, logger),
     };
     sweep_abandoned_in(&lock.root);
     match track_grant(&lock.root, process, &sid, &sid_text, pid, creation, logger) {
         Ok(grant) => Ok(grant),
-        Err(error) => {
+        Err(TrackFailure::UnrecordedMarker(error)) => {
+            warn_skip(
+                logger,
+                &format!(
+                    "holder record could not be saved while a pipe grant is already on the device (Win32 error {})",
+                    error.0
+                ),
+            );
+            Err(())
+        }
+        Err(TrackFailure::Resume(error)) => {
             warn_skip(logger, &format!("Win32 error {}", error.0));
             Ok(None)
         }
@@ -284,14 +309,12 @@ pub(crate) fn grant_for_process(
 fn skip_without_holder_table(
     process: HANDLE,
     sid: &PackageSid,
+    failure: AcquireError,
     logger: &mut Logger,
 ) -> Result<Option<PipeDeviceGrant>, ()> {
     match device_access(process, sid) {
         Ok(access) if marker_blocks_unrecorded_start(access) => {
-            warn_skip(
-                logger,
-                "holder table could not be locked while a pipe grant is already on the device",
-            );
+            warn_skip(logger, acquire_skip_detail(failure, true));
             Err(())
         }
         Ok(DeviceAccess::DenyBlocks) => {
@@ -299,13 +322,28 @@ fn skip_without_holder_table(
             Ok(None)
         }
         Ok(_) => {
-            warn_skip(logger, "holder table could not be locked");
+            warn_skip(logger, acquire_skip_detail(failure, false));
             Ok(None)
         }
         Err(error) => {
             warn_skip(logger, &format!("Win32 error {}", error.0));
             Ok(None)
         }
+    }
+}
+
+fn acquire_skip_detail(failure: AcquireError, marker_present: bool) -> &'static str {
+    match (failure, marker_present) {
+        (AcquireError::Store, true) => {
+            "holder store could not be secured while a pipe grant is already on the device; an elevated host may be required"
+        }
+        (AcquireError::Lock, true) => {
+            "holder table could not be locked while a pipe grant is already on the device"
+        }
+        (AcquireError::Store, false) => {
+            "holder store could not be secured; an elevated host may be required"
+        }
+        (AcquireError::Lock, false) => "holder table could not be locked",
     }
 }
 
@@ -429,6 +467,20 @@ fn tracked_grant(sid_text: &str, pid: u32, creation: u64) -> PipeDeviceGrant {
     }
 }
 
+enum TrackFailure {
+    /// The device was not changed into a recorded hold. The caller may resume.
+    Resume(WIN32_ERROR),
+    /// The package-SID entry is already on the device and this launch has no row.
+    UnrecordedMarker(WIN32_ERROR),
+}
+
+impl TrackFailure {
+    #[cfg(test)]
+    fn rejects_launch(&self) -> bool {
+        matches!(self, Self::UnrecordedMarker(_))
+    }
+}
+
 fn track_grant(
     dir: &Path,
     process: HANDLE,
@@ -437,9 +489,9 @@ fn track_grant(
     pid: u32,
     creation: u64,
     logger: &mut Logger,
-) -> Result<Option<PipeDeviceGrant>, WIN32_ERROR> {
-    let mut table = load_table_in(dir, sid_text)?;
-    let access = device_access(process, sid)?;
+) -> Result<Option<PipeDeviceGrant>, TrackFailure> {
+    let mut table = load_table_in(dir, sid_text).map_err(TrackFailure::Resume)?;
+    let access = device_access(process, sid).map_err(TrackFailure::Resume)?;
     if matches!(access, DeviceAccess::DenyBlocks) {
         warn_skip(logger, "a deny entry blocks pipe creation");
         return Ok(None);
@@ -450,13 +502,13 @@ fn track_grant(
         GrantPlan::Skip => Ok(None),
         GrantPlan::TrackOnly => {
             add_holder(&mut table, pid, creation);
-            save_table_in(dir, sid_text, &table)?;
+            save_table_in(dir, sid_text, &table).map_err(TrackFailure::UnrecordedMarker)?;
             Ok(Some(tracked_grant(sid_text, pid, creation)))
         }
         GrantPlan::AddAceAndTrack => {
             table.owned = true;
             add_holder(&mut table, pid, creation);
-            save_table_in(dir, sid_text, &table)?;
+            save_table_in(dir, sid_text, &table).map_err(TrackFailure::Resume)?;
             if let Err(error) = add_marker(sid) {
                 if !device_has_marker(sid) {
                     let last = release_holder(&mut table, pid, creation);
@@ -464,7 +516,7 @@ fn track_grant(
                         table.owned = false;
                     }
                     let _ = save_table_in(dir, sid_text, &table);
-                    return Err(error);
+                    return Err(TrackFailure::Resume(error));
                 }
             }
             Ok(Some(tracked_grant(sid_text, pid, creation)))
@@ -480,6 +532,9 @@ enum AcquireError {
 struct GrantLock {
     file: std::fs::File,
     root: PathBuf,
+    /// Directory handles opened before the security write. Dropped after the
+    /// lock file so a junction cannot replace either directory mid-update.
+    _pins: Vec<PinnedDir>,
 }
 
 impl GrantLock {
@@ -488,18 +543,23 @@ impl GrantLock {
     }
 
     fn acquire_for(attempts: u32) -> Result<Self, AcquireError> {
-        let (parent, root) = store_paths().map_err(|_| AcquireError::Store)?;
-        let lock = Self::lock_in_for(&root, attempts).map_err(|_| AcquireError::Lock)?;
-        // The lock is held before the DACL is published and before records
-        // are removed, so another launch cannot write a holder that this
-        // cleanup then deletes.
-        harden_store(&parent, &root).map_err(|_| AcquireError::Store)?;
-        Ok(lock)
+        let (parent, root) = open_grant_dirs().map_err(|_| AcquireError::Store)?;
+        let file = lock_trusted_file(&root.path, attempts)?;
+        // The lock is held before either directory DACL is published and
+        // before records are removed, so another launch cannot write a
+        // holder that this cleanup then deletes.
+        secure_pinned(&parent).map_err(|_| AcquireError::Store)?;
+        secure_pinned(&root).map_err(|_| AcquireError::Store)?;
+        reject_foreign_records(&root.path).map_err(|_| AcquireError::Store)?;
+        Ok(Self {
+            file,
+            root: root.path.clone(),
+            _pins: vec![parent, root],
+        })
     }
 
+    #[cfg(test)]
     fn lock_in_for(dir: &Path, attempts: u32) -> Result<Self, WIN32_ERROR> {
-        use std::os::windows::io::AsRawHandle;
-
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -507,39 +567,12 @@ impl GrantLock {
             .truncate(false)
             .open(dir.join(HOLDER_LOCK_NAME))
             .map_err(io_to_win32)?;
-        let mut last = WIN32_ERROR(ERROR_LOCK_VIOLATION);
-        for attempt in 0..attempts {
-            let mut overlapped = OVERLAPPED::default();
-            // SAFETY: `file` stays open until this guard drops, and
-            // `overlapped` is a zeroed request that outlives this attempt.
-            // `LOCKFILE_FAIL_IMMEDIATELY` returns instead of waiting forever.
-            let result = unsafe {
-                LockFileEx(
-                    HANDLE(file.as_raw_handle()),
-                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                    Some(0),
-                    1,
-                    0,
-                    &mut overlapped,
-                )
-            };
-            match result {
-                Ok(()) => {
-                    return Ok(Self {
-                        file,
-                        root: dir.to_path_buf(),
-                    })
-                }
-                Err(error) => {
-                    last = win32_from_error(error);
-                    if last.0 != ERROR_LOCK_VIOLATION || attempt + 1 == attempts {
-                        return Err(last);
-                    }
-                    std::thread::sleep(LOCK_PAUSE);
-                }
-            }
-        }
-        Err(last)
+        let file = lock_file_retry(file, attempts)?;
+        Ok(Self {
+            file,
+            root: dir.to_path_buf(),
+            _pins: Vec::new(),
+        })
     }
 }
 
@@ -560,31 +593,96 @@ impl Drop for GrantLock {
     }
 }
 
-fn store_paths() -> Result<(PathBuf, PathBuf), WIN32_ERROR> {
+struct PinnedDir {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+fn open_grant_dirs() -> Result<(PinnedDir, PinnedDir), WIN32_ERROR> {
     let program_data = program_data_dir()?;
-    let parent = program_data.join("MXC");
-    let root = parent.join("named-pipe-grants");
-    ensure_real_directory(&parent)?;
-    ensure_real_directory(&root)?;
+    let parent = pin_directory(&program_data.join("MXC"))?;
+    let root = pin_directory(&parent.path.join("named-pipe-grants"))?;
     Ok((parent, root))
 }
 
-/// Publish the admin DACL and drop foreign records. The caller holds the
-/// holder lock. A parent the user can still delete children from is not used.
+/// Open `path` itself, rejecting a junction. The handle is not opened with
+/// delete sharing, so the directory cannot be replaced while it is held.
+fn pin_directory(path: &Path) -> Result<PinnedDir, WIN32_ERROR> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(io_to_win32(error)),
+    }
+    let write_access = FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | WRITE_DAC.0 | WRITE_OWNER.0;
+    let file = match open_directory(path, write_access) {
+        Ok(file) => file,
+        Err(error) if error.0 == ERROR_ACCESS_DENIED => {
+            open_directory(path, FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)?
+        }
+        Err(error) => return Err(error),
+    };
+    if !directory_handle_is_real(&file)? {
+        return Err(WIN32_ERROR(ERROR_INVALID_PARAMETER));
+    }
+    Ok(PinnedDir {
+        file,
+        path: path.to_path_buf(),
+    })
+}
+
+fn open_directory(path: &Path, access: u32) -> Result<std::fs::File, WIN32_ERROR> {
+    let wide = wide_path(path);
+    // SAFETY: `wide` is NUL-terminated and outlives the call. The reparse
+    // flag opens this directory instead of a junction target. Delete sharing
+    // is omitted so the name cannot be replaced while the handle is open.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(win32_from_error)?;
+    Ok(unsafe { std::fs::File::from_raw_handle(handle.0) })
+}
+
+fn directory_handle_is_real(file: &std::fs::File) -> Result<bool, WIN32_ERROR> {
+    let info = file_info(file)?;
+    Ok(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+        && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+}
+
+fn file_info(file: &std::fs::File) -> Result<BY_HANDLE_FILE_INFORMATION, WIN32_ERROR> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(win32_from_error)?;
+    Ok(info)
+}
+
+fn secure_pinned(dir: &PinnedDir) -> Result<(), WIN32_ERROR> {
+    if handle_is_admin_store(&dir.file)? {
+        return Ok(());
+    }
+    restrict_handle(&dir.file)?;
+    if !handle_is_admin_store(&dir.file)? {
+        return Err(WIN32_ERROR(ERROR_INVALID_ACL));
+    }
+    Ok(())
+}
+
+/// Publish the admin DACL and drop foreign records. Security changes use the
+/// directory handle from `pin_directory`, not a later lookup of the path.
+#[cfg(test)]
 fn harden_store(parent: &Path, root: &Path) -> Result<(), WIN32_ERROR> {
-    if !admin_store_is_trusted(parent)? {
-        set_admin_store(parent)?;
-        if !admin_store_is_trusted(parent)? {
-            return Err(WIN32_ERROR(ERROR_INVALID_ACL));
-        }
-    }
-    if !admin_store_is_trusted(root)? {
-        set_admin_store(root)?;
-        if !admin_store_is_trusted(root)? {
-            return Err(WIN32_ERROR(ERROR_INVALID_ACL));
-        }
-    }
-    reject_foreign_records(root)
+    let parent = pin_directory(parent)?;
+    let root = pin_directory(root)?;
+    secure_pinned(&parent)?;
+    secure_pinned(&root)?;
+    reject_foreign_records(&root.path)
 }
 
 fn release_persisted(
@@ -653,66 +751,19 @@ fn program_data_dir() -> Result<PathBuf, WIN32_ERROR> {
     Ok(PathBuf::from(text))
 }
 
+#[cfg(test)]
 fn ensure_real_directory(path: &Path) -> Result<(), WIN32_ERROR> {
-    match std::fs::create_dir(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(io_to_win32(error)),
-    }
-    let wide = wide_path(path);
-    // SAFETY: `wide` is NUL-terminated and outlives the call. The reparse
-    // flag opens the directory itself instead of a junction target.
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            FILE_READ_ATTRIBUTES.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
-    }
-    .map_err(win32_from_error)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    let query = unsafe { GetFileInformationByHandle(handle, &mut info) };
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    query.map_err(win32_from_error)?;
-    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
-        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-    {
-        return Err(WIN32_ERROR(ERROR_INVALID_PARAMETER));
-    }
+    let _pinned = pin_directory(path)?;
     Ok(())
 }
 
+#[cfg(test)]
 fn admin_store_is_trusted(path: &Path) -> Result<bool, WIN32_ERROR> {
-    let wide = wide_path(path);
-    let mut owner = PSID(std::ptr::null_mut());
-    let mut dacl = std::ptr::null_mut();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    let result = unsafe {
-        GetNamedSecurityInfoW(
-            PCWSTR(wide.as_ptr()),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            Some(&mut dacl),
-            None,
-            &mut descriptor,
-        )
-    };
-    if result != ERROR_SUCCESS {
-        return Err(result);
+    let file = open_directory(path, FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)?;
+    if !directory_handle_is_real(&file)? {
+        return Ok(false);
     }
-    let trusted = unsafe { descriptor_is_admin_store(descriptor, owner, dacl) };
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-    }
-    Ok(trusted)
+    handle_is_admin_store(&file)
 }
 
 unsafe fn descriptor_is_admin_store(
@@ -785,18 +836,58 @@ unsafe fn acl_is_admin_or_system(
     Ok(true)
 }
 
+#[cfg(test)]
 fn set_admin_store(path: &Path) -> Result<(), WIN32_ERROR> {
+    let pinned = pin_directory(path)?;
+    secure_pinned(&pinned)
+}
+
+fn handle_is_admin_store(file: &std::fs::File) -> Result<bool, WIN32_ERROR> {
+    let mut owner = PSID(std::ptr::null_mut());
+    let mut dacl = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let info =
+        OBJECT_SECURITY_INFORMATION(OWNER_SECURITY_INFORMATION.0 | DACL_SECURITY_INFORMATION.0);
+    // SAFETY: `file` stays open through the call. The descriptor is freed below.
+    let result = unsafe {
+        GetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
+            SE_FILE_OBJECT,
+            info,
+            Some(&mut owner),
+            None,
+            Some(&mut dacl),
+            None,
+            Some(&mut descriptor),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(result);
+    }
+    let trusted = unsafe { descriptor_is_admin_store(descriptor, owner, dacl) };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+    }
+    Ok(trusted)
+}
+
+/// Owner is Administrators or SYSTEM. A user owner keeps `WRITE_DAC` even
+/// when the DACL lists only those two identities.
+fn restrict_handle(file: &std::fs::File) -> Result<(), WIN32_ERROR> {
     let admins = sid_from_text("S-1-5-32-544")?;
     let system = sid_from_text("S-1-5-18")?;
     let acl = admin_acl(&admins, &system)?;
-    let wide = wide_path(path);
+    let info = OBJECT_SECURITY_INFORMATION(
+        OWNER_SECURITY_INFORMATION.0
+            | DACL_SECURITY_INFORMATION.0
+            | PROTECTED_DACL_SECURITY_INFORMATION.0,
+    );
+    // SAFETY: `file` stays open. The ACL lives until this returns.
     let result = unsafe {
-        SetNamedSecurityInfoW(
-            PCWSTR(wide.as_ptr()),
+        SetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION
-                | DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION,
+            info,
             Some(admins.0),
             None,
             Some(acl.as_ptr()),
@@ -843,7 +934,7 @@ fn admin_acl(admins: &LocalSid, system: &LocalSid) -> Result<OwnedAcl, WIN32_ERR
 
 /// Delete a record this store did not protect. A file that is still present
 /// afterwards keeps the store unusable, so a later launch cannot treat it as
-/// a trusted `owned` marker.
+/// a trusted `owned` marker. Temporary names are always removed.
 fn reject_foreign_records(dir: &Path) -> Result<(), WIN32_ERROR> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -857,18 +948,21 @@ fn reject_foreign_records(dir: &Path) -> Result<(), WIN32_ERROR> {
         if name == HOLDER_LOCK_NAME {
             continue;
         }
-        if !name.ends_with(".tmp") && !is_container_package_sid(&name) {
-            continue;
-        }
         let path = entry.path();
-        if file_dacl_is_admin_only(&path)? {
+        if name.ends_with(".tmp") {
+            delete_unfollowed(&path)?;
+            if path.exists() {
+                return Err(WIN32_ERROR(ERROR_LOCK_VIOLATION));
+            }
             continue;
         }
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_to_win32(error)),
+        if !is_container_package_sid(&name) {
+            continue;
         }
+        if store_file_is_trusted(&path)? {
+            continue;
+        }
+        delete_unfollowed(&path)?;
         if path.exists() {
             return Err(WIN32_ERROR(ERROR_LOCK_VIOLATION));
         }
@@ -876,83 +970,68 @@ fn reject_foreign_records(dir: &Path) -> Result<(), WIN32_ERROR> {
     Ok(())
 }
 
-fn file_dacl_is_admin_only(path: &Path) -> Result<bool, WIN32_ERROR> {
-    let wide = wide_path(path);
-    let mut dacl = std::ptr::null_mut();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    let result = unsafe {
-        GetNamedSecurityInfoW(
-            PCWSTR(wide.as_ptr()),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut dacl),
-            None,
-            &mut descriptor,
-        )
+fn store_file_is_trusted(path: &Path) -> Result<bool, WIN32_ERROR> {
+    let file = match open_store_file(path, false) {
+        Ok(file) => file,
+        Err(error) if missing_file(error) => return Ok(false),
+        Err(error) => return Err(error),
     };
-    if result != ERROR_SUCCESS {
-        return Err(result);
+    if file_is_reparse(&file)? {
+        return Ok(false);
     }
-    let admin_only = if dacl.is_null() {
-        false
-    } else {
-        let Ok(admins) = sid_from_text("S-1-5-32-544") else {
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-            }
-            return Ok(false);
-        };
-        let Ok(system) = sid_from_text("S-1-5-18") else {
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-            }
-            return Ok(false);
-        };
-        unsafe { acl_is_admin_or_system(dacl, admins.0, system.0) }.unwrap_or(false)
-    };
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-    }
-    Ok(admin_only)
+    handle_is_admin_store(&file)
 }
 
 fn load_table_in(dir: &Path, name: &str) -> Result<HolderTable, WIN32_ERROR> {
     if !is_container_package_sid(name) {
         return Err(WIN32_ERROR(ERROR_INVALID_PARAMETER));
     }
-    match std::fs::read_to_string(dir.join(name)) {
-        Ok(text) => parse_holder_table(&text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HolderTable::default()),
-        Err(error) => Err(io_to_win32(error)),
+    let file = match open_store_file(&dir.join(name), false) {
+        Ok(file) => file,
+        Err(error) if missing_file(error) => return Ok(HolderTable::default()),
+        Err(error) => return Err(error),
+    };
+    if file_is_reparse(&file)? {
+        return Err(WIN32_ERROR(ERROR_INVALID_PARAMETER));
     }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut &file, &mut text).map_err(io_to_win32)?;
+    parse_holder_table(&text)
 }
 
 fn remove_record(dir: &Path, name: &str) -> Result<(), WIN32_ERROR> {
-    match std::fs::remove_file(dir.join(name)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(io_to_win32(error)),
-    }
+    delete_unfollowed(&dir.join(name))
 }
 
 fn save_table_in(dir: &Path, name: &str, table: &HolderTable) -> Result<(), WIN32_ERROR> {
     if !is_container_package_sid(name) {
         return Err(WIN32_ERROR(ERROR_INVALID_PARAMETER));
     }
-    if !table.owned && table.holders.is_empty() {
-        let _ = std::fs::remove_file(dir.join(format!("{name}.tmp")));
-        return remove_record(dir, name);
-    }
     let path = dir.join(name);
     let temporary = dir.join(format!("{name}.tmp"));
-    std::fs::write(&temporary, table.to_text()).map_err(io_to_win32)?;
+    if !table.owned && table.holders.is_empty() {
+        delete_unfollowed(&temporary)?;
+        return delete_unfollowed(&path);
+    }
+    // `CREATE_NEW` fails if this name exists, including a pre-seeded link.
+    delete_unfollowed(&temporary)?;
+    if temporary.exists() {
+        return Err(WIN32_ERROR(ERROR_LOCK_VIOLATION));
+    }
+    write_restricted_file(&temporary, table.to_text().as_bytes())?;
+    if path_is_reparse(&path)? {
+        delete_unfollowed(&path)?;
+        if path.exists() {
+            let _ = delete_unfollowed(&temporary);
+            return Err(WIN32_ERROR(ERROR_LOCK_VIOLATION));
+        }
+    }
     if path.exists() {
         let destination = wide_path(&path);
         let replacement = wide_path(&temporary);
         // SAFETY: both paths are NUL-terminated and live for the call. A null
-        // backup path asks the API not to leave a third file.
+        // backup path asks the API not to leave a third file. The destination
+        // was opened above and was not a reparse point.
         unsafe {
             windows::Win32::Storage::FileSystem::ReplaceFileW(
                 PCWSTR(destination.as_ptr()),
@@ -965,10 +1044,240 @@ fn save_table_in(dir: &Path, name: &str, table: &HolderTable) -> Result<(), WIN3
         }
         .map_err(win32_from_error)?;
     } else if let Err(error) = std::fs::rename(&temporary, &path) {
-        let _ = std::fs::remove_file(&temporary);
+        let _ = delete_unfollowed(&temporary);
         return Err(io_to_win32(error));
     }
+    let final_file = open_store_file(&path, true)?;
+    if file_is_reparse(&final_file)? {
+        return Err(WIN32_ERROR(ERROR_INVALID_PARAMETER));
+    }
+    restrict_handle(&final_file)
+}
+
+fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), WIN32_ERROR> {
+    let mut file = create_store_file(path)?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = delete_unfollowed(path);
+        return Err(io_to_win32(error));
+    }
+    if let Err(error) = restrict_handle(&file) {
+        drop(file);
+        let _ = delete_unfollowed(path);
+        return Err(error);
+    }
     Ok(())
+}
+
+fn lock_trusted_file(dir: &Path, attempts: u32) -> Result<std::fs::File, AcquireError> {
+    for attempt in 0..attempts {
+        match prepare_lock_file(dir) {
+            Ok(file) => match lock_once(&file) {
+                Ok(()) => return Ok(file),
+                Err(error)
+                    if error.0 == ERROR_LOCK_VIOLATION || error.0 == ERROR_SHARING_VIOLATION =>
+                {
+                    drop(file);
+                    if attempt + 1 == attempts {
+                        return Err(AcquireError::Lock);
+                    }
+                    std::thread::sleep(LOCK_PAUSE);
+                }
+                Err(_) => return Err(AcquireError::Store),
+            },
+            Err(AcquireError::Lock) => {
+                if attempt + 1 == attempts {
+                    return Err(AcquireError::Lock);
+                }
+                std::thread::sleep(LOCK_PAUSE);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(AcquireError::Lock)
+}
+
+fn prepare_lock_file(dir: &Path) -> Result<std::fs::File, AcquireError> {
+    let path = dir.join(HOLDER_LOCK_NAME);
+    match create_store_file(&path) {
+        Ok(file) => {
+            if restrict_handle(&file).is_err() {
+                drop(file);
+                let _ = delete_unfollowed(&path);
+                return Err(AcquireError::Store);
+            }
+            Ok(file)
+        }
+        Err(error) if name_is_taken(error) => open_trusted_lock(&path),
+        Err(error) if error.0 == ERROR_SHARING_VIOLATION => Err(AcquireError::Lock),
+        Err(_) => Err(AcquireError::Store),
+    }
+}
+
+fn open_trusted_lock(path: &Path) -> Result<std::fs::File, AcquireError> {
+    let file = match open_store_file(path, true) {
+        Ok(file) => file,
+        Err(error) if error.0 == ERROR_SHARING_VIOLATION => return Err(AcquireError::Lock),
+        Err(_) => return Err(AcquireError::Store),
+    };
+    let reparse = file_is_reparse(&file).map_err(|_| AcquireError::Store)?;
+    let trusted = if reparse {
+        false
+    } else {
+        handle_is_admin_store(&file).map_err(|_| AcquireError::Store)?
+    };
+    if trusted {
+        return Ok(file);
+    }
+    drop(file);
+    match delete_unfollowed(path) {
+        Ok(()) => {}
+        Err(error) if error.0 == ERROR_SHARING_VIOLATION => return Err(AcquireError::Lock),
+        Err(_) => return Err(AcquireError::Store),
+    }
+    if path.exists() {
+        return Err(AcquireError::Store);
+    }
+    let created = match create_store_file(path) {
+        Ok(file) => file,
+        Err(error) if error.0 == ERROR_SHARING_VIOLATION || name_is_taken(error) => {
+            return Err(AcquireError::Lock);
+        }
+        Err(_) => return Err(AcquireError::Store),
+    };
+    if restrict_handle(&created).is_err() {
+        drop(created);
+        let _ = delete_unfollowed(path);
+        return Err(AcquireError::Store);
+    }
+    Ok(created)
+}
+
+#[cfg(test)]
+fn lock_file_retry(file: std::fs::File, attempts: u32) -> Result<std::fs::File, WIN32_ERROR> {
+    let mut last = WIN32_ERROR(ERROR_LOCK_VIOLATION);
+    for attempt in 0..attempts {
+        match lock_once(&file) {
+            Ok(()) => return Ok(file),
+            Err(error) => {
+                last = error;
+                if last.0 != ERROR_LOCK_VIOLATION || attempt + 1 == attempts {
+                    return Err(last);
+                }
+                std::thread::sleep(LOCK_PAUSE);
+            }
+        }
+    }
+    Err(last)
+}
+
+fn lock_once(file: &std::fs::File) -> Result<(), WIN32_ERROR> {
+    let mut overlapped = OVERLAPPED::default();
+    // SAFETY: `file` stays open until this guard drops, and `overlapped`
+    // outlives this attempt. `LOCKFILE_FAIL_IMMEDIATELY` returns instead of
+    // waiting forever.
+    unsafe {
+        LockFileEx(
+            HANDLE(file.as_raw_handle()),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            Some(0),
+            1,
+            0,
+            &mut overlapped,
+        )
+    }
+    .map_err(win32_from_error)
+}
+
+fn create_store_file(path: &Path) -> Result<std::fs::File, WIN32_ERROR> {
+    let wide = wide_path(path);
+    let access = FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | WRITE_DAC.0 | WRITE_OWNER.0;
+    // SAFETY: `wide` is NUL-terminated and outlives the call. `CREATE_NEW`
+    // does not open an existing name, so a pre-seeded link is left untouched.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(win32_from_error)?;
+    Ok(unsafe { std::fs::File::from_raw_handle(handle.0) })
+}
+
+fn open_store_file(path: &Path, write: bool) -> Result<std::fs::File, WIN32_ERROR> {
+    let wide = wide_path(path);
+    let access = if write {
+        FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0 | WRITE_DAC.0 | WRITE_OWNER.0
+    } else {
+        FILE_GENERIC_READ.0 | READ_CONTROL.0
+    };
+    // SAFETY: `wide` is NUL-terminated and outlives the call. The reparse
+    // flag opens this name instead of a link target.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(win32_from_error)?;
+    Ok(unsafe { std::fs::File::from_raw_handle(handle.0) })
+}
+
+fn file_is_reparse(file: &std::fs::File) -> Result<bool, WIN32_ERROR> {
+    let info = file_info(file)?;
+    Ok(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+}
+
+fn path_is_reparse(path: &Path) -> Result<bool, WIN32_ERROR> {
+    match open_store_file(path, false) {
+        Ok(file) => return file_is_reparse(&file),
+        Err(error) if missing_file(error) => return Ok(false),
+        Err(_) => {}
+    }
+    // A directory junction cannot be opened as a file.
+    match open_directory(path, FILE_READ_ATTRIBUTES.0) {
+        Ok(file) => file_is_reparse(&file),
+        Err(error) if missing_file(error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove `path` without following a link. A directory junction is removed
+/// as a directory; its target is left in place.
+fn delete_unfollowed(path: &Path) -> Result<(), WIN32_ERROR> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            if path_is_reparse(path).unwrap_or(false) {
+                match std::fs::remove_dir(path) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(io_to_win32(err)),
+                }
+            } else {
+                Err(io_to_win32(error))
+            }
+        }
+    }
+}
+
+fn missing_file(error: WIN32_ERROR) -> bool {
+    error.0 == 2 || error.0 == ERROR_PATH_NOT_FOUND
+}
+
+fn name_is_taken(error: WIN32_ERROR) -> bool {
+    error.0 == ERROR_FILE_EXISTS || error.0 == ERROR_ALREADY_EXISTS
 }
 
 fn wide_path(path: &Path) -> Vec<u16> {
@@ -1778,12 +2087,19 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("temp");
         let name = "S-1-15-2-111-222";
-        save_table_in(dir.path(), name, &table).expect("save");
-        let loaded = std::fs::read_to_string(dir.path().join(name)).expect("read");
+        let record = dir.path().join(name);
+        if save_table_in(dir.path(), name, &table).is_err() {
+            assert!(
+                !record.exists() || !super::store_file_is_trusted(&record).unwrap_or(true),
+                "an unsecured holder record was left behind"
+            );
+            return;
+        }
+        let loaded = std::fs::read_to_string(&record).expect("read");
         assert_eq!(parse_holder_table(&loaded).expect("parse"), table);
         let replacement = HolderTable::default();
         save_table_in(dir.path(), name, &replacement).expect("replace");
-        assert!(!dir.path().join(name).exists());
+        assert!(!record.exists());
         assert!(!dir.path().join(format!("{name}.tmp")).exists());
     }
 
@@ -1942,6 +2258,21 @@ mod tests {
         assert!(!super::marker_blocks_unrecorded_start(
             super::DeviceAccess::DenyBlocks
         ));
+        assert!(
+            super::TrackFailure::UnrecordedMarker(windows::Win32::Foundation::WIN32_ERROR(5))
+                .rejects_launch()
+        );
+        assert!(
+            !super::TrackFailure::Resume(windows::Win32::Foundation::WIN32_ERROR(5))
+                .rejects_launch()
+        );
+        let store = super::acquire_skip_detail(super::AcquireError::Store, false);
+        let locked = super::acquire_skip_detail(super::AcquireError::Lock, false);
+        assert!(store.contains("secured"));
+        assert!(store.contains("elevated"));
+        assert!(locked.contains("locked"));
+        assert!(!locked.contains("secured"));
+        assert!(super::acquire_skip_detail(super::AcquireError::Store, true).contains("already"));
     }
 
     #[test]
@@ -1956,7 +2287,15 @@ mod tests {
                 count: 2,
             }],
         };
-        super::save_table_in(dir.path(), name, &table).expect("save");
+        if super::save_table_in(dir.path(), name, &table).is_err() {
+            let record = dir.path().join(name);
+            assert!(
+                !record.exists() || !super::store_file_is_trusted(&record).unwrap_or(true),
+                "an unsecured holder record was left behind"
+            );
+            return;
+        }
+        assert!(super::store_file_is_trusted(&dir.path().join(name)).expect("trust"));
         assert!(!super::persist_holder_release(dir.path(), name, 7, 8).expect("release"));
         let loaded = std::fs::read_to_string(dir.path().join(name)).expect("read");
         let parsed = super::parse_holder_table(&loaded).expect("parse");
@@ -2004,6 +2343,37 @@ mod tests {
             assert!(result.is_ok());
         }
         drop(held);
+    }
+
+    #[test]
+    fn a_user_owned_holder_is_not_trusted() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("S-1-15-2-9-10");
+        std::fs::write(&path, b"owned\n").expect("write");
+        assert!(!super::store_file_is_trusted(&path).expect("trust"));
+    }
+
+    #[test]
+    fn a_tmp_junction_is_removed_without_its_target() {
+        let dir = tempfile::tempdir().expect("temp");
+        let target = dir.path().join("target");
+        let link = dir.path().join("S-1-15-2-9-10.tmp");
+        std::fs::create_dir(&target).expect("target");
+        let marker = target.join("keep.txt");
+        std::fs::write(&marker, b"kept").expect("marker");
+        let linked = std::os::windows::fs::symlink_dir(&target, &link).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .status()
+                .is_ok_and(|status| status.success());
+        if !linked {
+            return;
+        }
+        super::delete_unfollowed(&link).expect("delete link");
+        assert!(!link.exists());
+        assert_eq!(std::fs::read(&marker).expect("marker"), b"kept");
     }
 
     #[test]

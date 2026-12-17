@@ -1506,6 +1506,10 @@ struct ProcessInformation {
     tid: u32,
 }
 
+fn kernel_ready_text(semaphore_name: &str, pid: u32) -> String {
+    format!("{semaphore_name}\n{pid}")
+}
+
 fn publish_text_file(path: &str, contents: &str) -> bool {
     let temporary = format!("{path}.tmp");
     if std::fs::write(&temporary, contents).is_err() {
@@ -1685,7 +1689,8 @@ fn probe_kernel_objects(probe_args: &ProbeArgs) -> i32 {
             // The semaphore handle stays open so the host can see whether the
             // short name was created in the host namespace. Rename publishes
             // the name only after the write is complete.
-            if !publish_text_file(ready, &semaphore_name) {
+            let ready_text = kernel_ready_text(&semaphore_name, unsafe { GetCurrentProcessId() });
+            if !publish_text_file(ready, &ready_text) {
                 eprintln!("KERNELOBJECTS ready file was not written");
                 close_kernel_handle(semaphore);
                 return 1;
@@ -1980,8 +1985,13 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp directory");
         let ready = dir.join("kernel-objects.ready");
         let path = ready.to_str().expect("utf-8 temp path");
-        assert!(super::publish_text_file(path, "mxcabc"));
-        assert_eq!(std::fs::read_to_string(&ready).expect("ready"), "mxcabc");
+        let body = super::kernel_ready_text("mxcabc", 42);
+        assert_eq!(body, "mxcabc\n42");
+        assert!(super::publish_text_file(path, &body));
+        assert_eq!(
+            std::fs::read_to_string(&ready).expect("ready"),
+            "mxcabc\n42"
+        );
         assert!(!dir.join("kernel-objects.ready.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
