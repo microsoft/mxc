@@ -383,6 +383,188 @@ else
     fi
 fi
 
+# A FIFO with no writer blocks reading the config. SIGTERM, blocked when
+# mxc-exec-mac starts, must still end it there.
+FIFO="$TESTDIR/config.fifo"
+mkfifo "$FIFO"
+OUT="$("$PYTHON" - "$MXC_EXEC_MAC" "$FIFO" <<'EOF'
+import os, signal, subprocess, sys, time
+p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True,
+                     preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM}))
+time.sleep(1)
+os.kill(p.pid, signal.SIGTERM)
+try:
+    print(f"MXC_EXIT={p.wait(5)}")
+except subprocess.TimeoutExpired:
+    print("MXC_EXIT=still-running")
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+EOF
+)"
+if grep -qx "MXC_EXIT=143" <<<"$OUT"; then
+    pass "[lifetime] SIGTERM while reading the config: mxc-exec-mac exited with code 143"
+else
+    fail_soft "[lifetime] SIGTERM while reading the config: mxc-exec-mac did not exit with code 143" "$OUT"
+fi
+
+# Holds part of the run, then sends SIGTERM to mxc-exec-mac. "launch" pauses
+# the child mxc-exec-mac creates for the workload before that child applies
+# the sandbox, so the launch never finishes. "finish" fills stderr and never
+# reads it, so mxc-exec-mac blocks writing the --audit report pointer there.
+cat >"$TESTDIR/stop_while_held.py" <<'EOF'
+import ctypes, fcntl, glob, os, signal, subprocess, sys, tempfile, time
+
+mode, output_path, marker_prefix = sys.argv[1:4]
+command = sys.argv[4:]
+libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+
+def path_of(pid):
+    buf = ctypes.create_string_buffer(4096)
+    return buf.value.decode() if libproc.proc_pidpath(pid, buf, len(buf)) > 0 else None
+
+def children(pid):
+    buf = (ctypes.c_int * 64)()
+    count = libproc.proc_listchildpids(pid, buf, ctypes.sizeof(buf))
+    return [p for p in buf[:max(0, min(count, 64))] if p > 0]
+
+def stop(p, seconds, report=True):
+    os.kill(p.pid, signal.SIGTERM)
+    start = time.monotonic()
+    try:
+        code = p.wait(seconds)
+    except subprocess.TimeoutExpired:
+        print("MXC_EXIT=still-running")
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        return
+    if not report:
+        return
+    print(f"MXC_EXIT={code}")
+    print(f"STOP_TO_EXIT={time.monotonic() - start:.2f}")
+
+def signal_quietly(pid, sig):
+    try:
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+output = open(output_path, "wb")
+if mode == "launch":
+    # The child is caught by polling, so a try can miss it.
+    for attempt in range(1, 21):
+        p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                             start_new_session=True)
+        # As macOS reports it, which may differ in case from command[0].
+        executor = path_of(p.pid)
+        held = None
+        deadline = time.monotonic() + 10
+        while held is None and p.poll() is None and time.monotonic() < deadline:
+            for child in children(p.pid):
+                if path_of(child) == executor and signal_quietly(child, signal.SIGSTOP):
+                    time.sleep(0.05)
+                    if path_of(child) == executor:
+                        held = child
+                        break
+                    signal_quietly(child, signal.SIGCONT)
+        if held:
+            break
+        if p.poll() is None:
+            stop(p, 20, report=False)
+        for leftover in glob.glob(marker_prefix + ".*"):
+            os.remove(leftover)
+    print(f"ATTEMPTS={attempt}")
+    print(f"HELD={held or 'none'}")
+    if held:
+        stop(p, 20)
+        # The workload would start now if the child was left behind.
+        resumed = signal_quietly(held, signal.SIGCONT)
+        time.sleep(3)
+        print(f"HELD_CHILD_SURVIVED={1 if resumed else 0}")
+        signal_quietly(held, signal.SIGKILL)
+else:
+    r, w = os.pipe()
+    flags = fcntl.fcntl(w, fcntl.F_GETFL)
+    fcntl.fcntl(w, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    try:
+        while True:
+            os.write(w, b"x" * 4096)
+    except BlockingIOError:
+        pass
+    fcntl.fcntl(w, fcntl.F_SETFL, flags)
+    p = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=w,
+                         start_new_session=True)
+    os.close(w)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and p.poll() is None:
+        if b"SEATBELT_LIFETIME_READY" in open(output_path, "rb").read():
+            break
+        time.sleep(0.1)
+    stop(p, 30)
+    for report in glob.glob(os.path.join(tempfile.gettempdir(), f"mxc_denials_{p.pid}_*")):
+        os.remove(report)
+EOF
+
+# Runs stop_while_held.py. Sets OUT to its and mxc-exec-mac's output.
+stop_while_held() {
+    local mode="$1" tag="$2" config
+    shift 2
+    config="$(render seatbelt_stop_signals.json TESTDIR "$TESTDIR" NODE "$NODE" NODE_ROOT "$NODE_ROOT" TAG "$tag")"
+    [ -f "$config" ] || fail "config was not rendered: $config"
+    OUT="$("$PYTHON" "$TESTDIR/stop_while_held.py" "$mode" "$TESTDIR/held-$tag.log" "$TESTDIR/$tag" "$MXC_EXEC_MAC" "$@" "$config" 2>&1)
+$(cat "$TESTDIR/held-$tag.log" 2>/dev/null)"
+    record_workload_pids
+}
+
+# Passes if STOP_TO_EXIT in OUT is at least MIN and below MAX seconds.
+expect_stop_took() {
+    local name="$1" min="$2" max="$3" took
+    took="$(sed -n 's/^STOP_TO_EXIT=//p' <<<"$OUT")"
+    if [ -n "$took" ] && awk -v t="$took" -v min="$min" -v max="$max" 'BEGIN { exit !(t >= min && t < max) }'; then
+        pass "[lifetime] $name: mxc-exec-mac exited ${took}s after SIGTERM"
+    else
+        fail_soft "[lifetime] $name: mxc-exec-mac did not exit between ${min}s and ${max}s after SIGTERM" \
+            "STOP_TO_EXIT=${took:-none}"
+    fi
+}
+
+# With the launch held, mxc-exec-mac gives up on it after about 5s. The held
+# child must be killed, not left to start the workload once it resumes.
+NAME="SIGTERM while the launch is held"
+stop_while_held launch launch-held
+if grep -q "^HELD=[0-9]" <<<"$OUT" && grep -qx "MXC_EXIT=143" <<<"$OUT"; then
+    pass "[lifetime] $NAME: mxc-exec-mac exited with code 143"
+else
+    fail_soft "[lifetime] $NAME: the child was not held or mxc-exec-mac did not exit with code 143" "$OUT"
+fi
+expect_stop_took "$NAME" 4 8
+if grep -qx "HELD_CHILD_SURVIVED=0" <<<"$OUT" && ! compgen -G "$TESTDIR/launch-held.*" >/dev/null; then
+    pass "[lifetime] $NAME: the held child was killed and the workload never started"
+else
+    fail_soft "[lifetime] $NAME: the held child survived or the workload started" \
+        "$(grep "^HELD_CHILD_SURVIVED=" <<<"$OUT"; ls "$TESTDIR/launch-held".* 2>/dev/null)"
+fi
+
+# The run's processes are killed at once, but mxc-exec-mac cannot finish, so
+# it exits after about 15s.
+NAME="SIGTERM while finishing is held"
+echo "STOP_SIGNALS_SECRET" >"$TESTDIR.secret"
+stop_while_held finish finish-held-audit --audit
+expect_marker "[setup] $NAME: workload was ready to be stopped" "SEATBELT_LIFETIME_READY"
+if grep -qx "MXC_EXIT=143" <<<"$OUT"; then
+    pass "[lifetime] $NAME: mxc-exec-mac exited with code 143"
+else
+    fail_soft "[lifetime] $NAME: mxc-exec-mac did not exit with code 143" "$(grep "^MXC_EXIT=" <<<"$OUT")"
+fi
+expect_stop_took "$NAME" 14 20
+expect_gone "$NAME: main process" MAIN
+expect_gone "$NAME: background job" BACKGROUND
+expect_gone "$NAME: child in its own process group" PGROUP
+expect_gone "$NAME: orphaned child" ORPHAN
+expect_gone "$NAME: Node detached child" DESCENDANT
+expect_gone "$NAME: child of the Node detached child" GRANDCHILD
+
 # A sandbox cannot be applied inside another, so the launch fails before exec.
 # With stderr full and unread, the failed child must not be left blocked
 # writing there, and its reason must still reach the error mxc-exec-mac reports.

@@ -9,7 +9,8 @@
 //! thread kills every process in the run and lets the executor finish
 //! normally, so `captureDenials` still writes its report. A second stop
 //! signal, or [`FINISH_TIMEOUT`], exits without waiting. The exit code is
-//! 128 + the first signal's number.
+//! 128 + the first signal's number, also if the executor panics while
+//! stopping, such as when printing to a terminal that has closed.
 //!
 //! Only the executor binary turns this on: a library must not replace its
 //! host's signal handling or exit its process.
@@ -37,6 +38,7 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static LAUNCHING: AtomicBool = AtomicBool::new(false);
 static SPAWNING: AtomicBool = AtomicBool::new(false);
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
+static KILLED: AtomicBool = AtomicBool::new(false);
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 static RUN: Mutex<Option<Arc<RunMarker>>> = Mutex::new(None);
 
@@ -97,6 +99,7 @@ pub fn stop_run_on_signal() -> std::io::Result<()> {
     // The stop thread inherits this, so it can take the signals even while
     // workload spawns block them on this thread.
     handled.thread_unblock()?;
+    exit_on_panic_after_signal();
     std::thread::Builder::new()
         .name("mxc-stop-signals".into())
         .spawn(move || {
@@ -123,14 +126,22 @@ fn stop_run(mut wake: UnixStream) -> ! {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    if stuck {
+        kill_children();
+    }
     if let Some(marker) = marker {
         if let Err(error) = marker.kill_members(CLEANUP_TIMEOUT) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "mxc-exec-mac: processes the run started could not be terminated: {error}"
-            );
+            // From another thread: a write to a full stderr pipe would
+            // otherwise hold up the exit below.
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "mxc-exec-mac: processes the run started could not be terminated: {error}"
+                );
+            });
         }
     }
+    KILLED.store(true, Ordering::SeqCst);
     if !stuck && wake.set_read_timeout(Some(FINISH_TIMEOUT)).is_ok() {
         // Returns on a second stop signal or the timeout. If the executor
         // finishes first, it exits with the same code.
@@ -138,6 +149,48 @@ fn stop_run(mut wake: UnixStream) -> ! {
     }
     // SAFETY: `_exit` skips flushing other threads' buffered output on purpose.
     unsafe { libc::_exit(128 + RECEIVED.load(Ordering::SeqCst)) }
+}
+
+/// SIGKILLs this process's children. A launch stuck before `exec` has a child
+/// that `sandbox_init` has not marked yet, so `kill_members` cannot find it,
+/// and it would start the workload after the executor exits.
+fn kill_children() {
+    let mut pids = [0 as libc::pid_t; 256];
+    // SAFETY: `pids` is writable for exactly the size passed. The children
+    // are not reaped, so their PIDs cannot be reused.
+    let count = unsafe {
+        libc::proc_listchildpids(
+            libc::getpid(),
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as libc::c_int,
+        )
+    };
+    for &pid in pids.iter().take(count.max(0) as usize) {
+        if pid > 0 {
+            // SAFETY: `kill` has no memory-safety requirements.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// After a stop signal, a panic exits with the signal's code once the run's
+/// processes are killed, instead of with the panic's.
+fn exit_on_panic_after_signal() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        let signal = RECEIVED.load(Ordering::SeqCst);
+        if signal == 0 {
+            return;
+        }
+        // Bounded, in case the panic is on the thread doing the kill.
+        let deadline = Instant::now() + 2 * CLEANUP_TIMEOUT;
+        while !KILLED.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: `_exit` is always safe to call.
+        unsafe { libc::_exit(128 + signal) }
+    }));
 }
 
 /// Sends stdout and stderr to `/dev/null` if their terminal has closed.

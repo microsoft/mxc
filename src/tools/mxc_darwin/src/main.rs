@@ -100,6 +100,16 @@ fn display_script_results(response: &ScriptResponse, logger: &mut Logger) {
 fn main() {
     let cli = Cli::parse();
 
+    // Before loading the config, which can block (for example on a FIFO).
+    #[cfg(target_os = "macos")]
+    if !cli.dry_run {
+        if let Err(error) = stop_signals::stop_run_on_signal() {
+            emit_mxc_error_exit(&MxcError::backend_error(format!(
+                "failed to set up stop signal handling: {error}"
+            )));
+        }
+    }
+
     // Determine config input.
     let (config_data, is_base64) = if let Some(ref b64) = cli.config_base64 {
         (b64.clone(), true)
@@ -183,13 +193,6 @@ fn run_seatbelt(request: &ExecutionRequest, logger: &mut Logger) -> ! {
     // Backend selection lives in `mxc_sdk::mxc_engine::run`, the single home for one-shot
     // dispatch. On macOS it always resolves to Seatbelt (logging a note if the
     // request asked for a different backend) and runs it to completion.
-    if !request.dry_run {
-        if let Err(error) = stop_signals::stop_run_on_signal() {
-            emit_mxc_error_exit(&MxcError::backend_error(format!(
-                "failed to set up stop signal handling: {error}"
-            )));
-        }
-    }
     let run_start = Instant::now();
     let response = match mxc_sdk::mxc_engine::run(request, logger) {
         Ok(response) => response,

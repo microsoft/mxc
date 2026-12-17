@@ -1312,3 +1312,11 @@ fn streaming_seatbelt_delivers_termination_signals_despite_host_mask() {
         || seatbelt_request(termination_signals_contract::COMMAND, 30_000),
     );
 }
+
+#[test]
+fn streaming_seatbelt_keeps_ignored_termination_signals_ignored() {
+    termination_signals_contract::assert_ignored_signals_stay_ignored(
+        "streaming_seatbelt_keeps_ignored_termination_signals_ignored",
+        || seatbelt_request(termination_signals_contract::IGNORED_COMMAND, 30_000),
+    );
+}
