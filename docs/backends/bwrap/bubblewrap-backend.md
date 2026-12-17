@@ -206,8 +206,9 @@ process-tree exit. The same warning fallback applies if host policy stops
 exit-handle acquisition after initialization or prevents execution of MXC's
 embedded observer (`ENOENT`, `ENOEXEC`, `EACCES` or fatal execution policy).
 No separate helper installation is required. Confirmation needs an executable
-host temporary directory and executable memfd support; if host policy denies
-either, the warning fallback preserves ordinary execution without confirmation.
+host temporary filesystem with anonymous-file support and executable memfd
+support. If the filesystem, kernel or host policy prevents these capabilities,
+the warning fallback preserves ordinary execution without confirmation.
 
 The observer and its communication channels are prepared before the workload
 starts. It remains alive until namespace exit or cancellation; terminal wait

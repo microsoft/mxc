@@ -654,7 +654,7 @@ fn own_process_probe(
     let (mut command, image) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            let _ = ready.send(Err(error.into()));
+            let _ = ready.send(Err(error));
             return;
         }
     };
@@ -943,14 +943,35 @@ fn prepare_process_probe(
     input: OwnedFd,
     output: OwnedFd,
     pid: libc::pid_t,
-) -> io::Result<(Command, File)> {
-    let mut source = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempfile()?
-        .into_file();
+) -> Result<(Command, File), ProbeStartError> {
+    // The bootstrap must never have a filename, even briefly before exec.
+    let mut source = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o700)
+        .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
+        .open(std::env::temp_dir())
+        .map_err(|error| {
+            if matches!(
+                error.raw_os_error(),
+                Some(
+                    libc::EACCES
+                        | libc::EPERM
+                        | libc::EOPNOTSUPP
+                        | libc::EINVAL
+                        | libc::EISDIR
+                        | libc::ENOSYS
+                )
+            ) {
+                ProbeStartError::Unavailable(error)
+            } else {
+                error.into()
+            }
+        })?;
     source.write_all(include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE")))?;
     let image =
-        proxy_network::above_stdio(File::open(format!("/proc/self/fd/{}", source.as_raw_fd()))?)?;
+        proxy_network::above_stdio(File::open(format!("/proc/self/fd/{}", source.as_raw_fd()))?)
+            .map_err(io::Error::from)?;
     drop(source);
     // The executing filesystem inode excludes writers. Only the fresh native
     // bootstrap creates the sealed image; it never inherits the SDK's memory.
@@ -1469,6 +1490,7 @@ mod tests {
                 "seal-kill",
                 "socketpair-emfile",
                 "image-enospc",
+                "bootstrap-unsupported",
             ] {
                 let output = Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", TEST, "--nocapture"])
@@ -1491,6 +1513,11 @@ mod tests {
         };
         if policy.starts_with("group-") {
             lifecycle::filter_syscall(libc::SYS_setpgid, action);
+        } else if policy == "bootstrap-unsupported" {
+            lifecycle::filter_syscall(
+                libc::SYS_openat,
+                libc::SECCOMP_RET_ERRNO | libc::EOPNOTSUPP as u32,
+            );
         } else if policy == "socketpair-emfile" {
             lifecycle::filter_syscall(
                 libc::SYS_socketpair,
@@ -1523,6 +1550,10 @@ mod tests {
         }
         lifecycle::forbid_caller_positive_pid_kill();
         let result = NamespaceRetirement::for_unprivileged_init(std::process::id());
+        if policy == "bootstrap-unsupported" {
+            assert!(matches!(result, Ok(RetirementAvailability::Unavailable(_))));
+            return;
+        }
         if dumpable_parent || policy.starts_with("group-") {
             let probe = match result {
                 Ok(RetirementAvailability::Available(NamespaceRetirement::PidFd { probe })) => {

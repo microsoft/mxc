@@ -216,9 +216,10 @@ positive-PID kill policy. Errno and fatal timer or parent-death setup failures
 must remain errors rather than enable optional-pidfd fallback.
 Concurrent probe launches must retain pidfd confirmation without `ETXTBSY`
 failures caused by fork-inherited writable executable descriptors.
-The SDK executes the embedded bootstrap through a pinned, read-only descriptor
-after unlinking its private filesystem file and closing the writer. Kernel
-executable write exclusion protects that inode during bootstrap. The fresh
+The SDK creates the bootstrap with `O_TMPFILE | O_EXCL`, so its inode never has
+a filename and cannot be linked into the filesystem. It closes the writer
+before executing the pinned, read-only descriptor. Kernel executable write
+exclusion protects that inode during bootstrap. The fresh
 native image, never the SDK host, creates and seals an executable memfd, then
 executes it before preparing observation. Errno or fatal denial of the actual
 memfd flags preserves ordinary execution with a warning and no confirmation;
@@ -228,6 +229,9 @@ bootstrap or sandbox-writable executable pathname is used. The shared
 TMPDIR regression replaces helper-shaped files from a running sandbox,
 replaces TMPDIR itself, and denies further image creation before terminal
 wait; confirmation must still succeed without executing a replacement.
+It also watches the shared directory during public SDK startup and rejects
+even a transient regular-file creation. Unsupported anonymous-file creation
+must use the explicit warning fallback, not reject ordinary execution.
 
 The observer execs with an empty environment and acknowledges mandatory
 preparation and exit-handle acquisition separately. It needs no private

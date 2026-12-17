@@ -1273,8 +1273,65 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
     } else {
         bwrap_request("exit 42", 10_000)
     };
+    let bootstrap_watch = shared_tmpdir.then(|| {
+        use std::os::unix::ffi::OsStrExt;
+
+        // SAFETY: this creates a new, nonblocking descriptor owned by the fixture.
+        let descriptor = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        assert!(descriptor >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: this takes ownership of the validated new descriptor.
+        let watcher = unsafe { std::fs::File::from_raw_fd(descriptor) };
+        let path = std::ffi::CString::new(temporary.as_os_str().as_bytes()).unwrap();
+        assert!(
+            // SAFETY: the live descriptor and NUL-terminated path remain valid.
+            unsafe {
+                libc::inotify_add_watch(
+                    watcher.as_raw_fd(),
+                    path.as_ptr(),
+                    libc::IN_CREATE | libc::IN_MOVED_TO,
+                )
+            } >= 0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        watcher
+    });
     let mut process =
         spawn(request, Default::default()).expect("spawn before denying confirmation");
+    if let Some(mut watcher) = bootstrap_watch {
+        let mut events = [0; 4096];
+        loop {
+            let count = match watcher.read(&mut events) {
+                Ok(count) => count,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("read bootstrap filesystem events: {error}"),
+            };
+            assert_ne!(count, 0, "bootstrap watcher closed unexpectedly");
+            let mut cursor = 0;
+            while cursor < count {
+                let header_size = std::mem::size_of::<libc::inotify_event>();
+                assert!(count - cursor >= header_size);
+                // SAFETY: the initialized record header fits, but need not be aligned.
+                let event = unsafe {
+                    std::ptr::read_unaligned(
+                        events[cursor..].as_ptr().cast::<libc::inotify_event>(),
+                    )
+                };
+                assert_eq!(
+                    event.mask & libc::IN_Q_OVERFLOW,
+                    0,
+                    "filesystem events lost"
+                );
+                assert!(
+                    event.mask & libc::IN_ISDIR != 0
+                        || event.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) == 0,
+                    "observer bootstrap published a temporary filename"
+                );
+                cursor += header_size + usize::try_from(event.len).unwrap();
+                assert!(cursor <= count);
+            }
+        }
+    }
     let _stdout = process.take_stdout().expect("stdout");
     let _stderr = process.take_stderr().expect("stderr");
     if process
