@@ -850,7 +850,7 @@ mod tests {
         let guest = Arc::new(Mutex::new(GuestSlot::Booting));
         let server = tokio::spawn(run(
             listener,
-            "test-nonce-deadbeef".to_owned(),
+            mxc_sdk::windows_sandbox_lifecycle::control_plane::generate_nonce(),
             shutdown.clone(),
             guest.clone(),
             Arc::new(generate_nonce().unwrap()),
