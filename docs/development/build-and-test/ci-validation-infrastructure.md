@@ -592,8 +592,12 @@ Two synchronized SDK processes also provision separate containers using the
 same isolated lifecycle state directory. The test checks that the provision
 calls overlap, the identities differ, and each guest has its own marker and
 the requested memory size. It bounds its waits and stops and deprovisions both
-containers. On failure it preserves the isolated state in a visible temporary
-directory for diagnosis and attempts cleanup using any available recovery IDs.
+containers. On failure it preserves worker logs and bounded copies of sandbox
+JSON records with string values redacted, then attempts cleanup using available
+recovery IDs. A test-owned Windows job bounds worker and VM cleanup if stop
+hangs; the test checks VMM job membership and waits on observed VM process
+handles. An injected stop timeout verifies diagnostic preservation and
+termination of both observed VMMs.
 
 An isolated SDK helper also stops and deprovisions a clone, checks release of its
 lease and sandbox state, then starts and cleans up another clone from the same
