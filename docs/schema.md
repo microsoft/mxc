@@ -382,7 +382,7 @@ that can be executed independently.
 
     "wslc": {                              // WSL Container settings (v0.9+)
         "image": "alpine:latest",          // Container image name
-        "imageTarPath": "C:\\images\\alpine.tar",  // Import image from local tar file
+        "imageTarPath": "C:\\images\\alpine.tar",  // Local tar. Requires image. Rootfs tars are imported under that name; docker save archives keep their own tags
         "cpuCount": 4,                     // CPU count for WSLC session
         "memoryMb": 2048,                  // Memory in MB for WSLC session
         "gpu": false,                      // GPU passthrough

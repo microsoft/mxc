@@ -70,10 +70,11 @@ Version-specific adapters construct `mxc_common::models::WslcProvisionConfig` di
 config, a present empty config, and supplied
 `image`/`imageTarPath`/`portMappings` values without reparsing JSON. An omitted
 image remains `None` until the backend chooses its default. A non-empty
-`imageTarPath` with no image name is rejected before that default is applied.
-Each version's JSON
-request type is converted once by its adapter; the backend uses the runtime
-`WslcProvisionConfig` model rather than deserializing JSON again.
+`imageTarPath` with no image name is rejected before that default, for a real
+provision and for a dry run. A rootfs tar is imported under `image`. A
+`docker save` archive keeps its own tags, so `image` must match one of them.
+Each version's JSON request type is converted once by its adapter; the backend
+uses the runtime `WslcProvisionConfig` model rather than deserializing JSON again.
 
 ### Port mappings
 

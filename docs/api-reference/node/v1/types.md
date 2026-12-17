@@ -1060,6 +1060,8 @@ export interface WaitResult {
 
 WSLC SDK configuration for Linux containers from Windows.
 
+`image` defaults to `alpine:latest` only when `imageTarPath` is absent. A tar without `image` is left unnamed and the request is rejected. An explicit `alpine:latest` still imports the tar under that name. A rootfs tar is imported under `image`. A `docker save` archive keeps its own tags.
+
 ```typescript
 export interface WslcConfig {
   image?: string;

@@ -148,6 +148,9 @@ impl ProvisionRequest {
     ///
     /// When both image arguments are `None`, backend-specific provision
     /// configuration is omitted and the backend owns its defaults.
+    /// `None` for the image together with a tar path is rejected. An explicit
+    /// name, including `alpine:latest`, imports the tar under that name. A
+    /// rootfs tar takes the name; a `docker save` archive keeps its own tags.
     pub fn wslc(image: Option<String>, image_tar_path: Option<String>) -> Self {
         Self {
             provision: ProvisionContainment::Wslc {

@@ -1678,19 +1678,16 @@ fn normalize_common_request_ir(
     };
 
     let wslc = if let Some(cc) = cfg.wslc {
-        crate::mxc_common::models::reject_unnamed_image_tar(
-            cc.image.as_deref(),
-            cc.image_tar_path.as_deref(),
-            "wslc.image",
-            "wslc.imageTarPath",
-        )
-        .map_err(WxcError::ConfigParse)?;
         let mut config = WslcConfig::default();
         if let Some(os) = cc.target_os {
             config.target_os = os;
         }
         if let Some(img) = cc.image {
             config.image = img;
+        } else {
+            // Keep the default string for the policy hash, and remember that
+            // the caller did not choose it.
+            config.image_omitted = true;
         }
         config.image_tar_path = cc.image_tar_path;
         config.cpu_count = cc.cpu_count;
@@ -1795,15 +1792,6 @@ fn normalize_state_aware(
     logger: &mut Logger,
 ) -> Result<ParsedStateAwareRequest, WxcError> {
     let (common, operation) = input.into_parts();
-    if let StateAwareOperation::Provision(StateAwareProvision::Wslc(Some(config))) = &operation {
-        crate::mxc_common::models::reject_unnamed_image_tar(
-            config.image.as_deref(),
-            config.image_tar_path.as_deref(),
-            "wslc.provision.image",
-            "wslc.provision.imageTarPath",
-        )
-        .map_err(WxcError::ConfigParse)?;
-    }
     let request = normalize_state_aware_common(
         common,
         NormalizationContext {
@@ -1885,18 +1873,40 @@ mod tests {
     }
 
     #[test]
-    fn wslc_image_tar_without_an_image_name_is_rejected() {
+    fn wslc_image_tar_without_an_image_name_keeps_the_name_absent() {
         let json = r#"{
             "version": "1.0.0",
             "containment": "wslc",
             "process": {"commandLine": "echo hi"},
             "wslc": {"imageTarPath": "C:\\images\\custom.tar"}
         }"#;
-        let message = load_mxc(json).unwrap_err().message();
-        assert!(
-            message.contains("wslc.imageTarPath") && message.contains("wslc.image"),
-            "{message}"
+        let MxcRequest::OneShot(request) = load_mxc(json).expect("omitted image still parses")
+        else {
+            panic!("expected a one-shot request");
+        };
+        let wslc = request.wslc.expect("wslc config");
+        assert!(wslc.image_omitted);
+        assert_eq!(wslc.image, "alpine:latest");
+        assert_eq!(
+            wslc.image_tar_path.as_deref(),
+            Some(r"C:\images\custom.tar")
         );
+    }
+
+    #[test]
+    fn wslc_empty_image_is_present() {
+        let json = r#"{
+            "version": "1.0.0",
+            "containment": "wslc",
+            "process": {"commandLine": "echo hi"},
+            "wslc": {"image": "", "imageTarPath": "C:\\images\\custom.tar"}
+        }"#;
+        let MxcRequest::OneShot(request) = load_mxc(json).expect("empty image still parses") else {
+            panic!("expected a one-shot request");
+        };
+        let wslc = request.wslc.expect("wslc config");
+        assert!(!wslc.image_omitted);
+        assert_eq!(wslc.image, "");
     }
 
     #[test]
@@ -1911,6 +1921,7 @@ mod tests {
             panic!("expected a one-shot request");
         };
         let wslc = request.wslc.expect("wslc config");
+        assert!(!wslc.image_omitted);
         assert_eq!(wslc.image, "custom/app:1");
         assert_eq!(
             wslc.image_tar_path.as_deref(),
@@ -1919,18 +1930,27 @@ mod tests {
     }
 
     #[test]
-    fn state_aware_wslc_image_tar_without_an_image_name_is_rejected() {
+    fn state_aware_wslc_image_tar_without_an_image_name_stays_absent() {
         let json = r#"{
             "version": "0.9.0-alpha",
             "phase": "provision",
             "containment": "wslc",
             "wslc": {"provision": {"imageTarPath": "C:\\images\\custom.tar"}}
         }"#;
-        let message = load_mxc(json).unwrap_err().message();
-        assert!(
-            message.contains("wslc.provision.imageTarPath")
-                && message.contains("wslc.provision.image"),
-            "{message}"
+        let MxcRequest::StateAware(parsed) =
+            load_mxc(json).expect("omitted provision image still parses")
+        else {
+            panic!("expected a state-aware request");
+        };
+        let StateAwareOperation::Provision(StateAwareProvision::Wslc(Some(config))) =
+            parsed.operation()
+        else {
+            panic!("expected a wslc provision");
+        };
+        assert_eq!(config.image, None);
+        assert_eq!(
+            config.image_tar_path.as_deref(),
+            Some(r"C:\images\custom.tar")
         );
     }
 

@@ -292,7 +292,7 @@ export interface NetworkRuntimeConfig {
  * WSLC SDK configuration for Linux containers from Windows
  */
 export interface WslcConfig {
-  /** OCI container image name (default: "alpine:latest") */
+  /** OCI container image name. Defaults to "alpine:latest" when no tar is set. */
   image?: string;
   /** Storage path for WSLC session image store */
   storagePath?: string;
@@ -305,7 +305,11 @@ export interface WslcConfig {
   memoryMb?: number;
   /** Enable GPU passthrough to the container (default: false) */
   gpu?: boolean;
-  /** Path to a local tar file to import as the container image */
+  /**
+   * Path to a local tar. A non-empty path requires `image`. A rootfs tar is
+   * imported under that name. A docker save archive keeps its own tags, so
+   * `image` must match one of them.
+   */
   imageTarPath?: string;
   /**
    * Host↔container port mappings.

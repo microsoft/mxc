@@ -176,11 +176,20 @@ public abstract class Containment
     /// <summary>WSL Container backend configuration.</summary>
     public sealed class Wslc : Containment
     {
-        /// <summary>Container image reference.</summary>
+        /// <summary>
+        /// Container image reference. Defaults to <c>alpine:latest</c>.
+        /// This property cannot represent an omitted name, so a tar is imported
+        /// under the stored value. A JSON request that sets a tar and omits the
+        /// name is rejected.
+        /// </summary>
         [JsonPropertyName("image")]
         public string Image { get; set; } = "alpine:latest";
 
-        /// <summary>Optional image archive imported when the image is not cached.</summary>
+        /// <summary>
+        /// Optional image archive imported when <see cref="Image"/> is not cached.
+        /// A rootfs tar is imported under <see cref="Image"/>. A docker save archive
+        /// keeps its own tags.
+        /// </summary>
         [JsonPropertyName("imageTarPath")]
         public string? ImageTarPath { get; set; }
 

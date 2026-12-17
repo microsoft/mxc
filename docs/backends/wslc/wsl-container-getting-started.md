@@ -389,7 +389,7 @@ WSLC-specific settings go under `wslc` in the JSON config:
 | `memoryMb` | number | Host default | Memory limit in MB |
 | `gpu` | boolean | `false` | Enable GPU passthrough |
 | `storagePath` | string | System default | Host path for container storage (VHD). Create-and-run execution only |
-| `imageTarPath` | string | — | Path to a local tar imported under `image`. Required together with `image` |
+| `imageTarPath` | string | — | Local tar. A non-empty path requires `image`. A rootfs tar is imported under that name. A `docker save` archive keeps its own tags, so `image` must match one of them |
 | `portMappings` | array | `[]` | Host→container TCP forwards; each entry takes `windowsPort` and `containerPort` |
 
 ### `containerId` names the WSL session
@@ -516,10 +516,12 @@ those out of band or supply a tar.
 ```
 
 Both `docker export` (rootfs) and `docker save` (image archive) formats are
-supported. The format is auto-detected. Tar import happens on first use;
-no separate `--setup-wslc` step is required. `image` is required with
-`imageTarPath`. Omitting it used to select `alpine:latest` and skip the tar
-when that name was already cached.
+supported. The format is auto-detected. A rootfs tar is imported under
+`image`. A `docker save` archive keeps the tags inside the archive, and the
+container runs only when `image` matches one of those tags. A non-empty
+`imageTarPath` without `image` is rejected. An empty path is unchanged.
+Tar import happens on first use; no separate `--setup-wslc` step is required.
+If `image` is already cached, the tar is skipped.
 
 ### Network configuration
 

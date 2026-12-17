@@ -1479,6 +1479,20 @@ Run-StateAwareTest "D: provision (deniedPaths nested under mount rejected)" {
     Assert-True ($code -eq 'policy_validation') "error.code is 'policy_validation' (got '$code')"
 } | Out-Null
 
+Run-StateAwareTest "D: provision (tar without an image name rejected)" {
+    foreach ($dryRun in @($false, $true)) {
+        $r = Invoke-StateAware -ConfigFile 'wslc_state_aware_provision_tar_without_image.json' -DryRun:$dryRun
+        Assert-True ($r.ExitCode -ne 0) "exit code is non-zero (dryRun=$dryRun)"
+        $envObj = Parse-Envelope -Stdout $r.Stdout
+        if (-not $envObj) { $envObj = Parse-StderrEnvelope -Stderr $r.Stderr }
+        $code = if ($envObj) { $envObj.error.code } else { '<no envelope>' }
+        Assert-True ($code -eq 'policy_validation') "error.code is 'policy_validation' (got '$code', dryRun=$dryRun)"
+        $msg = if ($envObj) { [string]$envObj.error.message } else { '' }
+        Assert-True ($msg -match 'wslc.provision.imageTarPath') "message names the tar field (got '$msg')"
+        Assert-True (($r.Stdout + $r.Stderr) -notmatch 'wslc:[0-9a-f]{32}') "no sandbox was created (dryRun=$dryRun)"
+    }
+} | Out-Null
+
 Run-StateAwareTest "D: provision (egress allow entry without ports rejected)" {
     $r = Invoke-StateAware -ConfigFile 'wslc_state_aware_provision_rejected_no_ports.json'
     Assert-True ($r.ExitCode -ne 0) "exit code is non-zero (policy rejected)"

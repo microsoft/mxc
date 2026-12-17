@@ -221,6 +221,12 @@ impl StatefulSandboxBackend for WslcStateAwareRunner {
         request: &ExecutionRequest,
         config: Option<&WslcProvisionConfig>,
     ) -> Result<(), MxcError> {
+        crate::wslc_common::policy::reject_unnamed_image_tar(
+            config.and_then(|config| config.image.as_deref()),
+            config.and_then(|config| config.image_tar_path.as_deref()),
+            "wslc.provision.image",
+            "wslc.provision.imageTarPath",
+        )?;
         if let Some(session_id) = config.and_then(|config| config.session_id.as_deref()) {
             validate_wslc_session_id(session_id)?;
         }
@@ -825,15 +831,12 @@ fn build_provision_config(
     request: &ExecutionRequest,
     config: Option<WslcProvisionConfig>,
 ) -> Result<ProvisionConfig, MxcError> {
-    let supplied_image = config.as_ref().and_then(|c| c.image.as_deref());
-    let supplied_tar = config.as_ref().and_then(|c| c.image_tar_path.as_deref());
-    crate::mxc_common::models::reject_unnamed_image_tar(
-        supplied_image,
-        supplied_tar,
+    crate::wslc_common::policy::reject_unnamed_image_tar(
+        config.as_ref().and_then(|c| c.image.as_deref()),
+        config.as_ref().and_then(|c| c.image_tar_path.as_deref()),
         "wslc.provision.image",
         "wslc.provision.imageTarPath",
-    )
-    .map_err(MxcError::policy_validation)?;
+    )?;
     let image = config
         .as_ref()
         .and_then(|c| c.image.clone())
@@ -1806,6 +1809,16 @@ mod tests {
             ),
             (
                 WslcProvisionConfig {
+                    image: Some("alpine:latest".to_string()),
+                    image_tar_path: Some("C:\\images\\custom.tar".to_string()),
+                    session_id: None,
+                    port_mappings: None,
+                },
+                "alpine:latest",
+                Some("C:\\images\\custom.tar"),
+            ),
+            (
+                WslcProvisionConfig {
                     image: Some(String::new()),
                     image_tar_path: Some(String::new()),
                     session_id: None,
@@ -1823,23 +1836,51 @@ mod tests {
 
     #[test]
     fn build_provision_config_rejects_a_tar_that_has_no_image_name() {
-        let phase = WslcProvisionConfig {
-            image: None,
+        for image in [None, Some(String::new()), Some("   ".to_string())] {
+            let phase = WslcProvisionConfig {
+                image,
+                image_tar_path: Some("C:\\images\\custom.tar".to_string()),
+                ..Default::default()
+            };
+            let err =
+                build_provision_config(&ExecutionRequest::default(), Some(phase)).unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::mxc_common::mxc_error::MxcErrorCode::PolicyValidation
+            );
+            assert!(
+                err.message.contains("wslc.provision.imageTarPath")
+                    && err.message.contains("docker export")
+                    && err.message.contains("docker save"),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn validate_provision_rejects_a_tar_that_has_no_image_name() {
+        let runner = WslcStateAwareRunner::new();
+        let missing = WslcProvisionConfig {
             image_tar_path: Some("C:\\images\\custom.tar".to_string()),
-            session_id: None,
-            port_mappings: None,
+            ..Default::default()
         };
-        let err = build_provision_config(&ExecutionRequest::default(), Some(phase)).unwrap_err();
+        let err = runner
+            .validate_provision(&ExecutionRequest::default(), Some(&missing))
+            .unwrap_err();
         assert_eq!(
             err.code,
             crate::mxc_common::mxc_error::MxcErrorCode::PolicyValidation
         );
-        assert!(
-            err.message.contains("wslc.provision.imageTarPath")
-                && err.message.contains("wslc.provision.image"),
-            "{}",
-            err.message
-        );
+
+        let named = WslcProvisionConfig {
+            image: Some("alpine:latest".to_string()),
+            image_tar_path: Some("C:\\images\\custom.tar".to_string()),
+            ..Default::default()
+        };
+        runner
+            .validate_provision(&ExecutionRequest::default(), Some(&named))
+            .expect("an explicit image name keeps the tar");
     }
 
     #[test]

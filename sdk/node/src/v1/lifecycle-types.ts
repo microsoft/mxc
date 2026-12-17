@@ -139,13 +139,15 @@ export interface WslcProvisionConfig extends LifecycleConfig {
   network?: DirectionalNetworkConfig;
   /**
    * Container image reference (e.g. `alpine:latest`). Defaults to
-   * `alpine:latest` when omitted. Nested under
-   * `wslc.provision.image` on the wire.
+   * `alpine:latest` when omitted and no tar is set. Nested under
+   * `wslc.provision.image` on the wire. A non-empty tar without this name
+   * is rejected.
    */
   image?: string;
   /**
    * Path to a local image tarball to import instead of pulling. Nested under
-   * `wslc.provision.imageTarPath` on the wire.
+   * `wslc.provision.imageTarPath` on the wire. Requires `image`: a rootfs tar
+   * is imported under that name, and a docker save archive keeps its own tags.
    */
   imageTarPath?: string;
 }

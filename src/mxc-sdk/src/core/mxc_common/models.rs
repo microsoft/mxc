@@ -387,27 +387,6 @@ pub struct WslcProvisionConfig {
     pub port_mappings: Option<Vec<PortMapping>>,
 }
 
-/// Reject a tar import that does not name the image it is stored under.
-///
-/// An omitted name becomes `alpine:latest`. A cached copy of that name then
-/// skips the tar, so the request runs Alpine.
-pub fn reject_unnamed_image_tar(
-    image: Option<&str>,
-    image_tar_path: Option<&str>,
-    image_field: &str,
-    tar_field: &str,
-) -> Result<(), String> {
-    let tar_set = image_tar_path.is_some_and(|path| !path.trim().is_empty());
-    let image_set = image.is_some_and(|name| !name.trim().is_empty());
-    if tar_set && !image_set {
-        return Err(format!(
-            "{tar_field} requires {image_field}. The tar is imported under that image name. \
-             Omitting the name selects alpine:latest and skips the tar when that name is already cached."
-        ));
-    }
-    Ok(())
-}
-
 /// Runtime-owned state-aware session provision config for the WSLc backend.
 ///
 /// Sizing belongs to the session, so these values describe the utility VM the
@@ -953,6 +932,14 @@ pub struct WslcConfig {
     pub storage_path: Option<String>,
     /// Host↔container port mappings.
     pub port_mappings: Vec<PortMapping>,
+    /// True when the request omitted `image`.
+    ///
+    /// `image` still holds the backend default so the policy hash matches an
+    /// explicit `alpine:latest`. The Windows WSLc runner reads this before it
+    /// applies that default to a tar import.
+    #[serde(skip)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) image_omitted: bool,
 }
 
 impl Default for WslcConfig {
@@ -966,6 +953,7 @@ impl Default for WslcConfig {
             gpu: false,
             storage_path: None,
             port_mappings: Vec::new(),
+            image_omitted: false,
         }
     }
 }

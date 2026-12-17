@@ -371,6 +371,26 @@ field or set it to `"linux"`.
 This fail-closed exception applies within V1 and does not require a new
 versioned API surface.
 
+### Fail-closed servicing exception: WSLc image tar without an image name
+
+A non-empty `wslc.imageTarPath` or `wslc.provision.imageTarPath` with no image
+name used to run `alpine:latest`. When that name was already cached, the tar
+was skipped. Create-and-run and container lifecycle now reject that request
+with `policy_validation` before a session or container is created. Set `image`
+to the name a rootfs tar (`docker export`) is imported as, or to a tag stored
+in a `docker save` archive. An explicit `alpine:latest` still imports the tar
+under that name. An empty tar path is unchanged.
+
+The published contracts still accept a missing `image`. The Rust and .NET V1
+create-and-run `Image` properties are non-optional and default to
+`alpine:latest`, so those callers still send a name. Node V1 create-and-run
+omits `image` when the caller set only the tar, and that request is rejected.
+Lifecycle `Image` is optional in Rust, .NET, and Node; an omitted name with a
+tar is rejected.
+
+This fail-closed exception applies within V1 and does not require a new
+versioned API surface.
+
 ### Servicing exception: Seatbelt settings take precedence over `guiAccess`
 
 In every contract version, Seatbelt settings now take precedence over
