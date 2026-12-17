@@ -87,16 +87,20 @@ EOF
 # Runs mxc-exec-mac as the foreground job of a pseudo-terminal, the way an
 # interactive shell would. Once the workload is ready it either presses Ctrl-C,
 # so the terminal decides which processes receive SIGINT, or sends the given
-# signal to mxc-exec-mac alone. A "-BLOCKED" suffix starts mxc-exec-mac with
-# the stop signals blocked, as some launchers do. A "-HELD" suffix pauses the
-# --audit log collector first, so stopping waits on it until its timeout.
+# signal to mxc-exec-mac alone. CLOSE closes the terminal instead, like closing
+# its window: the stand-in shell forwards SIGHUP to the job and exits, and the
+# terminal then hangs up the job too. A "-BLOCKED" suffix starts mxc-exec-mac
+# with the stop signals blocked, as some launchers do. A "-HELD" suffix pauses
+# the --audit log collector first, so stopping waits on it until its timeout.
 cat >"$TESTDIR/stop_signals.py" <<'EOF'
-import os, pty, select, signal, subprocess, sys, termios, time
+import os, pty, select, signal, subprocess, sys, tempfile, termios, time
 
 flags = sys.argv.pop(1).split("-")
 stop = flags[0]
 blocked = "BLOCKED" in flags
 held = "HELD" in flags
+# Once the terminal is closed, mxc-exec-mac's exit code is reported here.
+exit_file = os.path.join(tempfile.gettempdir(), f"mxc-stop-signals-exit-{os.getpid()}")
 pid, fd = pty.fork()
 if pid == 0:
     # Session leader standing in for the user's shell. It must outlive the job,
@@ -116,6 +120,17 @@ if pid == 0:
         signal.signal(signal.SIGINT, signal.SIG_DFL)
         if blocked:
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+        if stop == "CLOSE":
+            # A no-op handler, unlike SIG_IGN, is reset when mxc-exec-mac starts.
+            signal.signal(signal.SIGHUP, lambda *_: None)
+            executor = os.fork()
+            if executor == 0:
+                os.execv(sys.argv[1], sys.argv[1:])
+            code = os.waitstatus_to_exitcode(os.waitpid(executor, 0)[1])
+            with open(exit_file + ".tmp", "w") as f:
+                f.write(str(128 - code if code < 0 else code))
+            os.rename(exit_file + ".tmp", exit_file)
+            os._exit(0)
         os.execv(sys.argv[1], sys.argv[1:])
     try:
         os.setpgid(job, job)
@@ -123,6 +138,11 @@ if pid == 0:
         pass
     os.tcsetpgrp(0, job)
     print(f"JOB={job}", flush=True)
+    if stop == "CLOSE":
+        def hang_up(*_):
+            os.killpg(job, signal.SIGHUP)
+            os._exit(0)
+        signal.signal(signal.SIGHUP, hang_up)
     os.write(ready_w, b"x")
     _, status = os.waitpid(job, 0)
     os.tcsetpgrp(0, os.getpgrp())
@@ -134,6 +154,7 @@ if pid == 0:
 buf = b""
 is_open = True
 done = False
+closed = None
 
 def pump(seconds):
     global buf, is_open
@@ -191,6 +212,13 @@ if b"SEATBELT_LIFETIME_READY" in buf:
                 wait_for_exit(15)
                 if done:
                     print(f"SECOND_TO_EXIT={time.monotonic() - second:.2f}")
+    elif stop == "CLOSE":
+        os.close(fd)
+        is_open = False
+        closed = time.monotonic()
+        while not os.path.exists(exit_file) and time.monotonic() < closed + 15:
+            time.sleep(0.05)
+        close_to_exit = time.monotonic() - closed
     else:
         os.kill(job, getattr(signal, "SIG" + stop))
 
@@ -199,7 +227,18 @@ pump(0.2)
 
 text = buf.decode(errors="replace").replace("\r", "")
 sys.stdout.write(text)
-if not done:
+if closed is not None:
+    if os.path.exists(exit_file):
+        print(f"\nMXC_EXIT={open(exit_file).read()}")
+        print(f"CLOSE_TO_EXIT={close_to_exit:.2f}")
+        os.remove(exit_file)
+    else:
+        os.killpg(job, signal.SIGKILL)
+        print("\nMXC_EXIT=still-running")
+    if not done:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+elif not done:
     for line in text.splitlines():
         if line.startswith("JOB="):
             try:
@@ -227,9 +266,9 @@ expect_gone() {
 }
 
 # Stops a run with STOP (INT means pressing Ctrl-C and INT2 pressing it twice,
-# 1s apart; TERM or HUP are sent to mxc-exec-mac alone; -BLOCKED and -HELD are
-# described above stop_signals.py) and checks that the run left nothing
-# behind. Any further arguments go to mxc-exec-mac.
+# 1s apart; TERM or HUP are sent to mxc-exec-mac alone; CLOSE, -BLOCKED and
+# -HELD are described above stop_signals.py) and checks that the run left
+# nothing behind. Any further arguments go to mxc-exec-mac.
 expect_stop_ends_run() {
     local name="$1" stop="$2" code="$3" config="$4" tag="$5"
     shift 5
@@ -258,6 +297,14 @@ expect_stop_ends_run "Ctrl-C with timeout" INT 130 seatbelt_stop_signals_timeout
 expect_stop_ends_run "Ctrl-C, workload ignores it" INT 130 seatbelt_stop_signals.json int-ignores-ctrl-c
 expect_stop_ends_run "SIGTERM" TERM 143 seatbelt_stop_signals_timeout.json term
 expect_stop_ends_run "SIGHUP" HUP 129 seatbelt_stop_signals.json hup
+expect_stop_ends_run "Terminal closed" CLOSE 129 seatbelt_stop_signals.json close
+CLOSED="$(sed -n 's/^CLOSE_TO_EXIT=//p' <<<"$OUT")"
+if [ -n "$CLOSED" ] && awk -v s="$CLOSED" 'BEGIN { exit !(s < 5) }'; then
+    pass "[lifetime] Terminal closed: mxc-exec-mac exited ${CLOSED}s after the terminal closed"
+else
+    fail_soft "[lifetime] Terminal closed: mxc-exec-mac did not exit within 5s of the terminal closing" \
+        "CLOSE_TO_EXIT=${CLOSED:-none}"
+fi
 expect_stop_ends_run "Ctrl-C, launcher blocked the signals" INT-BLOCKED 130 seatbelt_stop_signals.json int-blocked
 expect_stop_ends_run "SIGTERM, launcher blocked the signals" TERM-BLOCKED 143 seatbelt_stop_signals.json term-blocked
 
@@ -428,6 +475,25 @@ def children(pid):
     count = libproc.proc_listchildpids(pid, buf, ctypes.sizeof(buf))
     return [p for p in buf[:max(0, min(count, 64))] if p > 0]
 
+# Maps each open descriptor of `pid` to the file it names.
+def open_files(pid):
+    out = subprocess.run(["/usr/sbin/lsof", "-p", str(pid), "-Ffn"],
+                         capture_output=True, text=True).stdout
+    files, fd = {}, None
+    for line in out.splitlines():
+        if line.startswith("f"):
+            fd = line[1:]
+        elif line.startswith("n") and fd is not None:
+            files.setdefault(fd, line[1:])
+    return files
+
+# The --audit log marker probes are forked like the workload, but with
+# several /dev/null descriptors for their stdio. The workload keeps the
+# executor's stdout.
+def is_workload(child, executor_stdout):
+    files = open_files(child)
+    return files.get("1") == executor_stdout and list(files.values()).count("/dev/null") < 3
+
 def stop(p, seconds, report=True):
     os.kill(p.pid, signal.SIGTERM)
     start = time.monotonic()
@@ -458,16 +524,21 @@ if mode == "launch":
                              start_new_session=True)
         # As macOS reports it, which may differ in case from command[0].
         executor = path_of(p.pid)
-        held = None
+        executor_stdout = open_files(p.pid).get("1")
+        held, skipped = None, set()
         deadline = time.monotonic() + 10
         while held is None and p.poll() is None and time.monotonic() < deadline:
             for child in children(p.pid):
-                if path_of(child) == executor and signal_quietly(child, signal.SIGSTOP):
-                    time.sleep(0.05)
-                    if path_of(child) == executor:
-                        held = child
-                        break
-                    signal_quietly(child, signal.SIGCONT)
+                if child in skipped or path_of(child) != executor:
+                    continue
+                if not signal_quietly(child, signal.SIGSTOP):
+                    continue
+                time.sleep(0.05)
+                if path_of(child) == executor and is_workload(child, executor_stdout):
+                    held = child
+                    break
+                skipped.add(child)
+                signal_quietly(child, signal.SIGCONT)
         if held:
             break
         if p.poll() is None:
@@ -477,12 +548,22 @@ if mode == "launch":
     print(f"ATTEMPTS={attempt}")
     print(f"HELD={held or 'none'}")
     if held:
+        # The --audit log collector is the only child leading its own group.
+        for child in children(p.pid):
+            try:
+                leads_group = os.getpgid(child) == child
+            except OSError:
+                leads_group = False
+            if child != held and leads_group:
+                print(f"COLLECTOR={child}")
         stop(p, 20)
         # The workload would start now if the child was left behind.
         resumed = signal_quietly(held, signal.SIGCONT)
         time.sleep(3)
         print(f"HELD_CHILD_SURVIVED={1 if resumed else 0}")
         signal_quietly(held, signal.SIGKILL)
+    for report in glob.glob(os.path.join(tempfile.gettempdir(), f"mxc_denials_{p.pid}_*")):
+        os.remove(report)
 else:
     r, w = os.pipe()
     flags = fcntl.fcntl(w, fcntl.F_GETFL)
@@ -530,9 +611,10 @@ expect_stop_took() {
 }
 
 # With the launch held, mxc-exec-mac gives up on it after about 5s. The held
-# child must be killed, not left to start the workload once it resumes.
+# child must be killed, not left to start the workload once it resumes, and
+# the --audit log collector must be stopped with the processes it started.
 NAME="SIGTERM while the launch is held"
-stop_while_held launch launch-held
+stop_while_held launch launch-held --audit
 if grep -q "^HELD=[0-9]" <<<"$OUT" && grep -qx "MXC_EXIT=143" <<<"$OUT"; then
     pass "[lifetime] $NAME: mxc-exec-mac exited with code 143"
 else
@@ -544,6 +626,16 @@ if grep -qx "HELD_CHILD_SURVIVED=0" <<<"$OUT" && ! compgen -G "$TESTDIR/launch-h
 else
     fail_soft "[lifetime] $NAME: the held child survived or the workload started" \
         "$(grep "^HELD_CHILD_SURVIVED=" <<<"$OUT"; ls "$TESTDIR/launch-held".* 2>/dev/null)"
+fi
+COLLECTOR="$(sed -n 's/^COLLECTOR=//p' <<<"$OUT" | head -n 1)"
+if [ -z "$COLLECTOR" ]; then
+    fail_soft "[lifetime] $NAME: no log collector appeared" "$OUT"
+elif pgrep -g "$COLLECTOR" >/dev/null; then
+    LEAKED="$LEAKED $(pgrep -g "$COLLECTOR" | tr '\n' ' ')"
+    fail_soft "[lifetime] $NAME: the log collector outlived the run" \
+        "$(ps -o pid=,command= -p "$(pgrep -g "$COLLECTOR" | paste -sd, -)")"
+else
+    pass "[lifetime] $NAME: the log collector was stopped"
 fi
 
 # The run's processes are killed at once, but mxc-exec-mac cannot finish, so

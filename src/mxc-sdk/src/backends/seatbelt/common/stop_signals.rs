@@ -153,7 +153,9 @@ fn stop_run(mut wake: UnixStream) -> ! {
 
 /// SIGKILLs this process's children. A launch stuck before `exec` has a child
 /// that `sandbox_init` has not marked yet, so `kill_members` cannot find it,
-/// and it would start the workload after the executor exits.
+/// and it would start the workload after the executor exits. A child that
+/// leads its own process group, like the `captureDenials` log collector, is
+/// killed with its group, which holds the processes it started.
 fn kill_children() {
     let mut pids = [0 as libc::pid_t; 256];
     // SAFETY: `pids` is writable for exactly the size passed. The children
@@ -167,8 +169,12 @@ fn kill_children() {
     };
     for &pid in pids.iter().take(count.max(0) as usize) {
         if pid > 0 {
+            // SAFETY: `getpgid` has no memory-safety requirements.
+            let leads_group = unsafe { libc::getpgid(pid) } == pid;
+            // While the child is unreaped, no other group can take its PID.
+            let target = if leads_group { -pid } else { pid };
             // SAFETY: `kill` has no memory-safety requirements.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            unsafe { libc::kill(target, libc::SIGKILL) };
         }
     }
 }

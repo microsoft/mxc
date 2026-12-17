@@ -25,6 +25,7 @@ pub const COMMAND: &str = "for sig in HUP INT TERM; do \
 
 /// Sends the three signals to the shell itself, which survives only if they
 /// are ignored. Ignored on entry, they cannot be trapped or reset.
+#[allow(dead_code)] // Only the Seatbelt suite uses this.
 pub const IGNORED_COMMAND: &str = "for sig in HUP INT TERM; do \
                                        kill -s \"$sig\" $$; \
                                    done; \
