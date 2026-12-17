@@ -176,9 +176,14 @@ helper with `SIGSYS`. The fallback must preserve workload exit code 42 and
 leave process-tree confirmation false. Under fatal policy, the test's own
 support probe must skip outside strict mode or fail clearly in strict mode,
 without killing the test runner.
-A separate timeout case denies confirmation polling after the workload times
-out; terminal wait must return a persistent cleanup error, not a timeout, and
-must not claim confirmation.
+Fatal descriptor-cleanup policy must reject startup without running the
+workload. Denying only `close_range` must preserve the confirmation handle
+through descriptor cleanup and still confirm exit.
+Confirmation cases deny polling with both `EPERM` and fatal `SIGSYS`, after
+a workload timeout and after `try_wait` observes a normal launcher exit with
+both output streams taken. Terminal wait must return a persistent cleanup
+error, not a timeout or exit code, and must not kill the SDK host or claim
+confirmation.
 
 Scheduled Bubblewrap validation runs the same three lifecycle scenarios from
 the already-staged `mxc-filesystem-probe-tests` SDK library payload, not a
@@ -189,7 +194,9 @@ user, with `MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1`; it does not run the full
 streaming suite. Missing binaries, missing tests, and unavailable prerequisites
 fail the lane.
 The SDK library tests also verify that pidfd-helper preparation disables core
-dumps without changing the caller's dumpability.
+dumps before descriptor cleanup, including cleanup failure, without changing
+the caller's dumpability. Denying dump protection with an errno or fatal policy
+must fail helper preparation rather than enable the optional-pidfd fallback.
 
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 

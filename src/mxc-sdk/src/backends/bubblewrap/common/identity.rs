@@ -10,9 +10,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, pthread_sigmask, SigSet, SigmaskHow, Signal};
@@ -538,6 +538,9 @@ enum ChildOperation {
     OpenProcess {
         pid: libc::pid_t,
     },
+    ConfirmExit {
+        pidfd: libc::c_int,
+    },
     Access {
         uid: u32,
         gid: u32,
@@ -569,6 +572,10 @@ impl IdentityChild {
         parent.set_read_timeout(Some(PROBE_TIMEOUT))?;
         let parent_pid = nix::unistd::getpid().as_raw();
         let fd = child.as_raw_fd();
+        let keep = match &operation {
+            ChildOperation::ConfirmExit { pidfd } => [fd, *pidfd],
+            _ => [fd; 2],
+        };
         let mut previous_signals = SigSet::empty();
 
         // Inherited signal handlers must not run inside the syscall-only helper.
@@ -582,9 +589,7 @@ impl IdentityChild {
         let pid = unsafe {
             let pid = libc::fork();
             if pid == 0 {
-                let entered = close_child_descriptors(fd)
-                    .and_then(|()| arm_parent_death(parent_pid))
-                    .and_then(|()| prepare_child_operation(&operation, parent_pid));
+                let entered = prepare_identity_child(&operation, parent_pid, keep);
                 let status = match entered {
                     Ok(()) => run_child_operation(&operation, fd),
                     Err(setup_error) => {
@@ -756,7 +761,14 @@ impl NamespaceRetirement {
             IdentityChild::start(ChildOperation::OpenProcess { pid }).map_err(|error| {
                 format!("Bubblewrap: could not start the namespace init exit helper: {error}")
             })?;
-        let opened = helper.result();
+        let ready = helper.result().and_then(|file| match file {
+            None => Ok(()),
+            Some(_) => Err(io::Error::other(
+                "namespace init exit helper returned a handle before preparation",
+            )),
+        });
+        let prepared = ready.is_ok();
+        let opened = ready.and_then(|()| helper.result());
         helper.terminate();
         let status = helper.reap().map_err(|error| {
             format!("Bubblewrap: could not reap the namespace init exit helper: {error}")
@@ -767,19 +779,27 @@ impl NamespaceRetirement {
                 return Err("Bubblewrap: namespace init exit helper returned no handle".into())
             }
             Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
-                ) || (error.kind() == ErrorKind::UnexpectedEof
-                    && libc::WIFSIGNALED(status)
-                    && libc::WTERMSIG(status) == libc::SIGSYS) =>
+                if prepared
+                    && (matches!(
+                        error.raw_os_error(),
+                        Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+                    ) || (error.kind() == ErrorKind::UnexpectedEof
+                        && libc::WIFSIGNALED(status)
+                        && libc::WTERMSIG(status) == libc::SIGSYS)) =>
             {
                 return Ok(None)
             }
             Err(error) => {
+                let detail =
+                    if error.kind() == ErrorKind::UnexpectedEof && libc::WIFSIGNALED(status) {
+                        format!("{error} ({})", ExitStatus::from_raw(status))
+                    } else {
+                        error.to_string()
+                    };
+                let phase = if prepared { "open" } else { "prepare" };
                 return Err(format!(
-                    "Bubblewrap: could not open the namespace init exit handle: {error}"
-                ))
+                    "Bubblewrap: could not {phase} the namespace init exit handle: {detail}"
+                ));
             }
         };
         let file = above_stdio(File::from(fd)).map_err(|error| {
@@ -793,45 +813,71 @@ impl NamespaceRetirement {
             Self::Watchdog(watchdog) => return watchdog.stop(),
             Self::PidFd(fd) => fd,
         };
-        let mut exit = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let deadline = Instant::now() + PROBE_TIMEOUT;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            // SAFETY: exit is one initialized pollfd and fd is still owned here.
-            let ready = unsafe { libc::poll(&mut exit, 1, remaining.as_millis() as libc::c_int) };
-            if ready == 0 {
-                return Err(format!(
-                    "Bubblewrap: namespace init did not exit within {PROBE_TIMEOUT:?} after its launcher"
-                ));
+        let mut helper = IdentityChild::start(ChildOperation::ConfirmExit {
+            pidfd: fd.as_raw_fd(),
+        })
+        .map_err(|error| {
+            format!("Bubblewrap: could not start the namespace init confirmation helper: {error}")
+        })?;
+        let confirmed = helper.result();
+        helper.terminate();
+        let status = helper.reap().map_err(|error| {
+            format!("Bubblewrap: could not reap the namespace init confirmation helper: {error}")
+        })?;
+        match confirmed {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(
+                "Bubblewrap: namespace init confirmation helper returned an unexpected handle"
+                    .into(),
+            ),
+            Err(error) if error.raw_os_error() == Some(libc::ETIMEDOUT) => Err(format!(
+                "Bubblewrap: namespace init did not exit within {PROBE_TIMEOUT:?} after its launcher"
+            )),
+            Err(error) => {
+                let detail =
+                    if error.kind() == ErrorKind::UnexpectedEof && libc::WIFSIGNALED(status) {
+                        format!("{error} ({})", ExitStatus::from_raw(status))
+                    } else {
+                        error.to_string()
+                    };
+                Err(format!(
+                    "Bubblewrap: could not wait for namespace init: {detail}"
+                ))
             }
-            if ready < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(format!(
-                    "Bubblewrap: could not wait for namespace init: {error}"
-                ));
-            }
-            // Namespace init exits only after the remaining namespace tasks stop.
-            if exit.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-                return Ok(());
-            }
-            return Err(format!(
-                "Bubblewrap: namespace init exit handle returned unexpected events: {:#x}",
-                exit.revents
-            ));
         }
     }
 }
 
-unsafe fn close_child_descriptors(keep: i32) -> Result<(), i32> {
+unsafe fn prepare_identity_child(
+    operation: &ChildOperation,
+    parent: libc::pid_t,
+    keep: [i32; 2],
+) -> Result<(), i32> {
+    let process_handle = matches!(
+        operation,
+        ChildOperation::OpenProcess { .. } | ChildOperation::ConfirmExit { .. }
+    );
+    if process_handle {
+        prepare_child_operation(operation, parent)?;
+    }
+    close_child_descriptors(keep)?;
+    arm_parent_death(parent)?;
+    if process_handle {
+        Ok(())
+    } else {
+        prepare_child_operation(operation, parent)
+    }
+}
+
+unsafe fn close_child_descriptors(keep: [i32; 2]) -> Result<(), i32> {
+    let first_kept = keep[0].min(keep[1]) as u32;
+    let last_kept = keep[0].max(keep[1]) as u32;
     let mut supported = true;
-    for (first, last) in [(0, keep as u32), (keep as u32 + 1, u32::MAX)] {
+    for (first, last) in [
+        (0, first_kept),
+        (first_kept + 1, last_kept),
+        (last_kept + 1, u32::MAX),
+    ] {
         if first < last && libc::syscall(libc::SYS_close_range, first, last - 1, 0_u32) != 0 {
             let error = *libc::__errno_location();
             if !matches!(error, libc::ENOSYS | libc::EPERM | libc::EACCES) {
@@ -849,7 +895,7 @@ unsafe fn close_child_descriptors(keep: i32) -> Result<(), i32> {
 
 // Older kernels and host policy can deny close_range. Enumerate live descriptors
 // rather than every number up to the descriptor limit.
-unsafe fn close_listed_descriptors(keep: i32) -> Result<(), i32> {
+unsafe fn close_listed_descriptors(keep: [i32; 2]) -> Result<(), i32> {
     #[repr(C, align(8))]
     struct Listing([u8; 1024]);
 
@@ -889,7 +935,7 @@ unsafe fn close_listed_descriptors(keep: i32) -> Result<(), i32> {
                 break 'listing Err(libc::EIO);
             }
             if let Some(fd) = descriptor_number(record.add(offset_of!(libc::dirent64, d_name))) {
-                if fd != keep && fd != directory {
+                if !keep.contains(&fd) && fd != directory {
                     libc::close(fd);
                     closed = true;
                 }
@@ -935,7 +981,7 @@ unsafe fn prepare_child_operation(
     parent: libc::pid_t,
 ) -> Result<(), i32> {
     let (uid, gid) = match operation {
-        ChildOperation::OpenProcess { .. } => {
+        ChildOperation::OpenProcess { .. } | ChildOperation::ConfirmExit { .. } => {
             // A fatal seccomp policy must not dump the forked SDK host's memory.
             if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
                 return Err(*libc::__errno_location());
@@ -998,6 +1044,9 @@ unsafe fn run_child_operation(operation: &ChildOperation, socket: libc::c_int) -
     match operation {
         ChildOperation::OpenProcess { pid } => {
             libc::alarm(probe_seconds);
+            if !send_reply(socket, [0, 0], None) {
+                return 0;
+            }
             match open_process(*pid) {
                 Ok(file) => {
                     send_reply(socket, [0, 0], Some(file));
@@ -1007,6 +1056,14 @@ unsafe fn run_child_operation(operation: &ChildOperation, socket: libc::c_int) -
                     send_reply(socket, [0, error], None);
                 }
             }
+        }
+        ChildOperation::ConfirmExit { pidfd } => {
+            libc::alarm(probe_seconds);
+            let error = match wait_for_process_exit(*pidfd) {
+                Ok(()) => 0,
+                Err(error) => error,
+            };
+            send_reply(socket, [0, error], None);
         }
         ChildOperation::Namespace => {
             if send_reply(socket, [0, 0], None) {
@@ -1090,12 +1147,26 @@ unsafe fn stop_process(pidfd: libc::c_int) -> bool {
     if matches!(signal_process(pidfd, libc::SIGKILL), Err(error) if error != libc::ESRCH) {
         return false;
     }
+    wait_for_process_exit(pidfd).is_ok()
+}
+
+unsafe fn wait_for_process_exit(pidfd: libc::c_int) -> Result<(), i32> {
     let mut exited = libc::pollfd {
         fd: pidfd,
         events: libc::POLLIN,
         revents: 0,
     };
-    libc::poll(&mut exited, 1, PROBE_TIMEOUT.as_millis() as libc::c_int) == 1
+    let ready = libc::poll(&mut exited, 1, PROBE_TIMEOUT.as_millis() as libc::c_int);
+    if ready < 0 {
+        Err(*libc::__errno_location())
+    } else if ready == 0 {
+        Err(libc::ETIMEDOUT)
+    } else if exited.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+        // Namespace init exits only after the remaining namespace tasks stop.
+        Ok(())
+    } else {
+        Err(libc::EIO)
+    }
 }
 
 unsafe fn wait_for_exit_or_disconnect(launcher: libc::c_int, socket: libc::c_int) {
@@ -1241,26 +1312,53 @@ mod tests {
             rlim_cur: 0,
             rlim_max: 0,
         };
+        let programs = [libc::SYS_close_range, libc::SYS_getdents64].map(|syscall| {
+            lifecycle::syscall_filter(syscall, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32)
+        });
+        let filters = programs.each_ref().map(|program| libc::sock_fprog {
+            len: program.len() as u16,
+            filter: program.as_ptr().cast_mut(),
+        });
 
-        // SAFETY: the child uses only syscall wrappers and preallocated values before _exit.
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            unsafe {
-                let prepared = libc::setrlimit(libc::RLIMIT_CORE, &no_core) == 0
-                    && libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) == 0
-                    && prepare_child_operation(&operation, parent).is_ok()
-                    && libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) == 0;
-                libc::_exit(i32::from(!prepared));
+        for fail_cleanup in [false, true] {
+            let (_parent_channel, child_channel) = UnixStream::pair().unwrap();
+            // SAFETY: the child uses only syscalls and preallocated values before _exit.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                unsafe {
+                    let initialized = libc::setrlimit(libc::RLIMIT_CORE, &no_core) == 0
+                        && libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) == 0
+                        && (!fail_cleanup
+                            || (libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                                && filters.iter().all(|filter| {
+                                    libc::syscall(
+                                        libc::SYS_seccomp,
+                                        libc::SECCOMP_SET_MODE_FILTER,
+                                        0,
+                                        filter as *const libc::sock_fprog,
+                                    ) == 0
+                                })));
+                    let prepared =
+                        prepare_identity_child(&operation, parent, [child_channel.as_raw_fd(); 2]);
+                    let passed = initialized
+                        && if fail_cleanup {
+                            prepared == Err(libc::EPERM)
+                        } else {
+                            prepared.is_ok()
+                        }
+                        && libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) == 0;
+                    libc::_exit(i32::from(!passed));
+                }
             }
+            assert!(pid > 0, "{}", io::Error::last_os_error());
+            let mut status = 0;
+            // SAFETY: pid is this test's unreaped child.
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "pidfd helper did not disable dumping (cleanup failure: {fail_cleanup}): {status:#x}"
+            );
         }
-        assert!(pid > 0, "{}", io::Error::last_os_error());
-        let mut status = 0;
-        // SAFETY: pid is this test's unreaped child.
-        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "pidfd helper preparation did not disable dumping: {status:#x}"
-        );
         // SAFETY: this reads the caller, which child preparation must not change.
         assert_eq!(
             unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) },
@@ -1269,10 +1367,54 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_fallback_closes_everything_but_the_reply_socket() {
+    fn pidfd_acquisition_requires_completed_helper_preparation() {
+        const FIXTURE: &str = "MXC_BWRAP_PIDFD_PREPARATION_FIXTURE";
+        const TEST: &str = concat!(
+            "backend_modules::bubblewrap::common::identity::tests::",
+            "pidfd_acquisition_requires_completed_helper_preparation"
+        );
+        if std::env::var_os(FIXTURE).is_none() {
+            for policy in ["errno", "kill"] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(FIXTURE, policy)
+                    .output()
+                    .unwrap();
+                assert_one_test_passed(output);
+            }
+            return;
+        }
+        let no_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the re-executed fixture protects itself before installing seccomp.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) }, 0);
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+            0
+        );
+        let policy = std::env::var(FIXTURE).unwrap();
+        let action = if policy == "kill" {
+            libc::SECCOMP_RET_KILL_PROCESS
+        } else {
+            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32
+        };
+        lifecycle::filter_syscall_argument(libc::SYS_prctl, libc::PR_SET_DUMPABLE as u32, action);
+        let error = match NamespaceRetirement::for_unprivileged_init(std::process::id()) {
+            Ok(_) => panic!("failed helper preparation must not disable confirmation"),
+            Err(error) => error,
+        };
+        assert!(error.contains("namespace init exit"), "{error}");
+    }
+
+    #[test]
+    fn descriptor_fallback_preserves_the_reply_socket_and_wait_handle() {
+        let wait_handle = File::open("/dev/null").unwrap();
         let (parent, child) = UnixStream::pair().unwrap();
         let extra = File::open("/dev/null").unwrap();
-        let keep = child.as_raw_fd();
+        let keep = [child.as_raw_fd(), wait_handle.as_raw_fd()];
         let closed = [
             libc::STDIN_FILENO,
             libc::STDOUT_FILENO,
@@ -1290,9 +1432,9 @@ mod tests {
                         libc::fcntl(fd, libc::F_GETFD) == -1
                             && *libc::__errno_location() == libc::EBADF
                     })
-                    && libc::fcntl(keep, libc::F_GETFD) != -1;
+                    && keep.iter().all(|&fd| libc::fcntl(fd, libc::F_GETFD) != -1);
                 let answer = [u8::from(passed)];
-                libc::write(keep, answer.as_ptr().cast(), 1);
+                libc::write(child.as_raw_fd(), answer.as_ptr().cast(), 1);
                 libc::_exit(0);
             }
         }
@@ -1326,7 +1468,7 @@ mod tests {
         let helper = unsafe { libc::fork() };
         if helper == 0 {
             unsafe {
-                let status = match close_child_descriptors(child.as_raw_fd()) {
+                let status = match close_child_descriptors([child.as_raw_fd(); 2]) {
                     Ok(()) => run_child_operation(&operation, child.as_raw_fd()),
                     Err(_) => 1,
                 };

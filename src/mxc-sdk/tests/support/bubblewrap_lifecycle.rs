@@ -59,14 +59,17 @@ pub fn deny_syscall(syscall: libc::c_long) {
     filter_syscall(syscall, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32);
 }
 
-pub fn filter_syscall(syscall: libc::c_long, action: u32) {
-    let instruction = |code: u32, jf: u8, k: u32| libc::sock_filter {
+fn instruction(code: u32, jf: u8, k: u32) -> libc::sock_filter {
+    libc::sock_filter {
         code: code as u16,
         jt: 0,
         jf,
         k,
-    };
-    let program = [
+    }
+}
+
+pub fn syscall_filter(syscall: libc::c_long, action: u32) -> [libc::sock_filter; 4] {
+    [
         instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
         instruction(
             libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
@@ -75,7 +78,31 @@ pub fn filter_syscall(syscall: libc::c_long, action: u32) {
         ),
         instruction(libc::BPF_RET | libc::BPF_K, 0, action),
         instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+    ]
+}
+
+pub fn filter_syscall(syscall: libc::c_long, action: u32) {
+    install_filter(&syscall_filter(syscall, action));
+}
+
+pub fn filter_syscall_argument(syscall: libc::c_long, argument: u32, action: u32) {
+    let program = [
+        instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            3,
+            syscall as u32,
+        ),
+        // seccomp_data.args[0], matching the backend's syscall-filter ABI.
+        instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 16),
+        instruction(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, argument),
+        instruction(libc::BPF_RET | libc::BPF_K, 0, action),
+        instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
     ];
+    install_filter(&program);
+}
+
+fn install_filter(program: &[libc::sock_filter]) {
     let filter = libc::sock_fprog {
         len: program.len() as u16,
         filter: program.as_ptr().cast_mut(),
@@ -170,7 +197,15 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         return;
     }
     if std::env::var_os(FIXTURE).is_none() {
-        for policy in ["eperm", "eacces", "kill", "probe-kill", "probe-kill-strict"] {
+        for policy in [
+            "eperm",
+            "eacces",
+            "close-range-eperm",
+            "kill",
+            "close-range-kill",
+            "probe-kill",
+            "probe-kill-strict",
+        ] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--include-ignored", "--exact", test_name, "--nocapture"])
                 .env(FIXTURE, policy)
@@ -214,12 +249,32 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
     };
     // SAFETY: this changes only the fixture process and its future helper.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) }, 0);
+    // Piped core handlers can ignore RLIMIT_CORE, including in an unfixed helper.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
     // SAFETY: the isolated fixture installs its own seccomp filter.
     let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     assert_eq!(result, 0, "{}", io::Error::last_os_error());
     let policy = std::env::var(FIXTURE).expect("pidfd policy fixture");
+    if policy == "close-range-kill" {
+        filter_syscall_argument(libc::SYS_close_range, 0, libc::SECCOMP_RET_KILL_PROCESS);
+        let directory = tempfile::tempdir_in("/tmp").expect("test directory");
+        let marker = directory.path().join("workload-ran");
+        let error = match spawn(
+            bwrap_request(&format!("touch '{}'", marker.display()), 10_000),
+            Default::default(),
+        ) {
+            Ok(_) => panic!("fatal helper preparation must reject startup"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("namespace init exit"), "{error}");
+        assert!(
+            !marker.exists(),
+            "workload started after helper setup failed"
+        );
+        return;
+    }
     let action = match policy.as_str() {
-        "eperm" => libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        "eperm" | "close-range-eperm" => libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
         "eacces" => libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
         "kill" | "probe-kill" | "probe-kill-strict" => libc::SECCOMP_RET_KILL_PROCESS,
         policy => panic!("unexpected pidfd policy fixture: {policy:?}"),
@@ -227,15 +282,21 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
     if action != libc::SECCOMP_RET_KILL_PROCESS {
         filter_syscall(libc::SYS_close_range, action);
     }
-    filter_syscall(libc::SYS_pidfd_open, action);
+    let confirmed = policy == "close-range-eperm";
+    if !confirmed {
+        filter_syscall(libc::SYS_pidfd_open, action);
+    }
     let mut process = spawn(bwrap_request("exit 42", 10_000), Default::default())
         .expect("legacy spawn under pidfd denial");
     assert_eq!(process.wait().expect("wait"), WaitResult::Exited(42));
-    assert!(!process.process_tree_exit_confirmed());
-    assert!(process
-        .warnings()
-        .iter()
-        .any(|warning| warning.contains("pidfd_open")));
+    assert_eq!(process.process_tree_exit_confirmed(), confirmed);
+    assert_eq!(
+        process
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("pidfd_open")),
+        !confirmed
+    );
     if policy.starts_with("probe-") {
         assert_namespace_retired_after_kill_or_launcher_crash();
     }
@@ -249,16 +310,27 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
         return;
     }
     if std::env::var_os(FIXTURE).is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--include-ignored", "--exact", test_name, "--nocapture"])
-            .env(FIXTURE, "1")
-            .output()
-            .unwrap();
-        assert_one_test_passed(output);
+        for policy in ["timeout-errno", "timeout-kill", "exit-errno", "exit-kill"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--include-ignored", "--exact", test_name, "--nocapture"])
+                .env(FIXTURE, policy)
+                .output()
+                .unwrap();
+            assert_one_test_passed(output);
+        }
         return;
     }
-    let mut process = spawn(bwrap_request("sleep 60", 50), Default::default())
-        .expect("spawn before denying confirmation");
+    let policy = std::env::var(FIXTURE).expect("pidfd confirmation fixture");
+    let timeout = policy.starts_with("timeout-");
+    let request = if timeout {
+        bwrap_request("sleep 60", 50)
+    } else {
+        bwrap_request("exit 42", 10_000)
+    };
+    let mut process =
+        spawn(request, Default::default()).expect("spawn before denying confirmation");
+    let _stdout = process.take_stdout().expect("stdout");
+    let _stderr = process.take_stderr().expect("stderr");
     if process
         .warnings()
         .iter()
@@ -271,16 +343,47 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
         println!("SKIPPED: pidfd confirmation is unavailable");
         return;
     }
-    observe_workload_timeout(|| process.try_wait());
+    if timeout {
+        observe_workload_timeout(|| process.try_wait());
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match process.try_wait().expect("observe launcher exit") {
+                Some(code) => {
+                    assert_eq!(code, 42);
+                    break;
+                }
+                None => {
+                    assert!(Instant::now() < deadline, "launcher did not exit");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
     assert!(!process.process_tree_exit_confirmed());
 
-    // SAFETY: the isolated fixture installs its own seccomp filter after timeout.
+    let no_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: these calls affect only the isolated fixture and future helpers.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) }, 0);
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
     let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     assert_eq!(result, 0, "{}", io::Error::last_os_error());
     // glibc implements poll through ppoll on targets without a poll syscall.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
-    deny_syscall(libc::SYS_poll);
-    deny_syscall(libc::SYS_ppoll);
+    let syscalls = [
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
+        libc::SYS_poll,
+        libc::SYS_ppoll,
+    ];
+    for syscall in syscalls {
+        if policy.ends_with("-kill") {
+            filter_syscall(syscall, libc::SECCOMP_RET_KILL_PROCESS);
+        } else {
+            deny_syscall(syscall);
+        }
+    }
 
     let error = process.wait().expect_err("confirmation must fail");
     assert_eq!(error.kind(), ErrorKind::Other);
