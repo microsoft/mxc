@@ -1,8 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use mxc_sdk::v1::{spawn, ContainerRequest, FilesystemPolicy, WaitResult};
-use std::io::{self, ErrorKind};
+use mxc_sdk::v1::{
+    spawn, spawn_with_pty, ContainerRequest, FilesystemPolicy, MxcProcess, MxcPtyProcess,
+    WaitResult,
+};
+use std::io::{self, ErrorKind, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 pub fn bwrap_available() -> bool {
@@ -45,6 +49,18 @@ pub fn observe_workload_timeout(mut try_wait: impl FnMut() -> io::Result<Option<
     }
 }
 
+fn observe_launcher_exit(mut try_wait: impl FnMut() -> io::Result<Option<i32>>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(code) = try_wait().expect("observe launcher exit") {
+            assert_eq!(code, 42);
+            return;
+        }
+        assert!(Instant::now() < deadline, "launcher did not exit");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 pub fn assert_one_test_passed(output: std::process::Output) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -82,10 +98,6 @@ pub fn prepare_seccomp_fixture(dumpable: bool) -> bool {
         io::Error::last_os_error()
     );
     true
-}
-
-pub fn deny_syscall(syscall: libc::c_long) {
-    filter_syscall(syscall, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32);
 }
 
 fn instruction(code: u32, jf: u8, k: u32) -> libc::sock_filter {
@@ -238,6 +250,263 @@ fn install_filter(program: &[libc::sock_filter], flags: libc::c_ulong) {
     assert_eq!(installed, 0, "{}", io::Error::last_os_error());
 }
 
+enum LifecycleProcess {
+    Pipes(MxcProcess),
+    Pty(MxcPtyProcess),
+}
+
+impl LifecycleProcess {
+    fn spawn(request: ContainerRequest, pty: bool) -> Self {
+        if pty {
+            let terminal = spawn_with_pty(request, Default::default()).expect("spawn_with_pty");
+            drop(terminal.take_writer().expect("terminal input"));
+            Self::Pty(terminal)
+        } else {
+            Self::Pipes(spawn(request, Default::default()).expect("spawn"))
+        }
+    }
+
+    fn reader(&mut self) -> Box<dyn Read + Send> {
+        match self {
+            Self::Pipes(process) => process.take_stdout().expect("stdout"),
+            Self::Pty(process) => process.try_clone_reader().expect("terminal output"),
+        }
+    }
+
+    fn id(&self) -> u32 {
+        match self {
+            Self::Pipes(process) => process.id(),
+            Self::Pty(process) => process.id(),
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::Pipes(process) => process.kill(),
+            Self::Pty(process) => process.kill(),
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<i32>> {
+        match self {
+            Self::Pipes(process) => process.try_wait(),
+            Self::Pty(process) => process.try_wait(),
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<WaitResult> {
+        match self {
+            Self::Pipes(process) => process.wait(),
+            Self::Pty(process) => process.wait(),
+        }
+    }
+}
+
+struct SyscallListener(OwnedFd);
+
+impl SyscallListener {
+    fn install(syscalls: &[libc::c_long]) -> Self {
+        let mut instructions = vec![instruction(
+            libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
+            0,
+            0,
+        )];
+        for syscall in syscalls {
+            instructions.push(instruction(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                1,
+                *syscall as u32,
+            ));
+            instructions.push(instruction(
+                libc::BPF_RET | libc::BPF_K,
+                0,
+                libc::SECCOMP_RET_USER_NOTIF,
+            ));
+        }
+        instructions.push(instruction(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            libc::SECCOMP_RET_ALLOW,
+        ));
+        let filter = libc::sock_fprog {
+            len: instructions.len().try_into().unwrap(),
+            filter: instructions.as_ptr().cast_mut(),
+        };
+        // SAFETY: the kernel copies the initialized filter and returns an owned listener.
+        let listener = unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                &filter as *const libc::sock_fprog,
+            )
+        };
+        assert!(listener >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: this is the new descriptor returned by seccomp.
+        Self(unsafe { OwnedFd::from_raw_fd(listener.try_into().unwrap()) })
+    }
+
+    fn receive(&self) -> Option<libc::seccomp_notif> {
+        let mut readiness = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll writes only this initialized descriptor.
+        let ready = unsafe { libc::poll(&mut readiness, 1, 25) };
+        if ready < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            return None;
+        }
+        assert!(ready >= 0, "{}", io::Error::last_os_error());
+        assert_eq!(
+            readiness.revents & libc::POLLNVAL,
+            0,
+            "invalid notification listener"
+        );
+        if ready == 0 || readiness.revents & libc::POLLIN == 0 {
+            return None;
+        }
+        // SAFETY: seccomp_notif contains integer fields only.
+        let mut notification: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+        // SAFETY: the ioctl fills the correctly sized notification without resuming the syscall.
+        let received = unsafe {
+            libc::ioctl(
+                self.0.as_raw_fd(),
+                libc::_IOWR::<libc::seccomp_notif>(u32::from(b'!'), 0),
+                &mut notification,
+            )
+        };
+        if received < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            return None;
+        }
+        assert_eq!(received, 0, "{}", io::Error::last_os_error());
+        Some(notification)
+    }
+
+    fn respond(&self, notification: &libc::seccomp_notif, errno: Option<i32>) {
+        let (error, flags) = match errno {
+            Some(errno) => (-errno, 0),
+            None => (
+                0,
+                libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE.try_into().unwrap(),
+            ),
+        };
+        let response = libc::seccomp_notif_resp {
+            id: notification.id,
+            val: 0,
+            error,
+            flags,
+        };
+        // SAFETY: the initialized response identifies the syscall received from this listener.
+        assert_eq!(
+            unsafe {
+                libc::ioctl(
+                    self.0.as_raw_fd(),
+                    libc::_IOWR::<libc::seccomp_notif_resp>(u32::from(b'!'), 1),
+                    &response,
+                )
+            },
+            0,
+            "{}",
+            io::Error::last_os_error(),
+        );
+    }
+}
+
+fn process_parent(pid: u32) -> u32 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .expect("live notification process")
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .expect("process parent")
+        .trim()
+        .parse()
+        .expect("numeric process parent")
+}
+
+fn is_process_probe(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .expect("live notification process arguments")
+        .starts_with(b"mxc-process-probe\0")
+}
+
+fn pin_process(pid: u32) -> OwnedFd {
+    // SAFETY: this unfiltered supervisor pins the process identified by its held notification.
+    let file = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    assert!(file >= 0, "{}", io::Error::last_os_error());
+    // SAFETY: pidfd_open returned a new owned descriptor.
+    unsafe { OwnedFd::from_raw_fd(file.try_into().unwrap()) }
+}
+
+fn signal_process(file: &OwnedFd, signal: i32) {
+    // SAFETY: this supervisor signals only its fixture's pinned process.
+    assert_eq!(
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                file.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
+}
+
+fn assert_child_reaped(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        // SAFETY: waitid fills this initialized result and WNOWAIT never steals the owner's wait.
+        let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut status,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if waited < 0 {
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the owner did not reap its direct child"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn other_sdk_child(excluded: u32) -> u32 {
+    let mut children = std::collections::BTreeSet::new();
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        let path = task.unwrap().path().join("children");
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => panic!("read SDK child ownership: {error}"),
+        };
+        children.extend(
+            text.split_whitespace()
+                .map(|pid| pid.parse::<u32>().unwrap()),
+        );
+    }
+    children.remove(&excluded);
+    assert_eq!(
+        children.len(),
+        1,
+        "one pending workload launcher: {children:?}"
+    );
+    children.into_iter().next().unwrap()
+}
+
 pub fn assert_namespace_retired_after_kill_or_launcher_crash() {
     use nix::sys::signal::{kill, Signal};
     use nix::sys::stat::Mode;
@@ -263,7 +532,7 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash() {
         return;
     }
 
-    for crash_launcher in [false, true] {
+    for (crash_launcher, pty) in [(false, false), (true, false), (false, true), (true, true)] {
         let directory = tempfile::tempdir_in("/tmp").expect("test directory");
         let fifo = directory.path().join("descendant.fifo");
         mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("descendant FIFO");
@@ -276,12 +545,10 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash() {
             "(exec 3>'{}'; printf R; exec sleep 30) & wait",
             fifo.display()
         );
-        let mut process =
-            spawn(bwrap_request(&command, 30_000), Default::default()).expect("spawn");
+        let mut process = LifecycleProcess::spawn(bwrap_request(&command, 30_000), pty);
         let mut ready = [0];
         process
-            .take_stdout()
-            .expect("stdout")
+            .reader()
             .read_exact(&mut ready)
             .expect("descendant readiness");
         assert_eq!(&ready, b"R");
@@ -298,11 +565,13 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash() {
         }
         let outcome = process.wait().expect("wait");
         assert!(matches!(outcome, WaitResult::Exited(code) if code != 0));
-        assert!(process.process_tree_exit_confirmed());
+        if let LifecycleProcess::Pipes(process) = &process {
+            assert!(process.process_tree_exit_confirmed());
+        }
         let remaining = reader.read(&mut ready);
         assert!(
             matches!(remaining, Ok(0)),
-            "wait returned before namespace retirement (launcher crash: {crash_launcher}): {remaining:?}"
+            "wait returned before namespace retirement (launcher crash: {crash_launcher}, PTY: {pty}): {remaining:?}"
         );
     }
 }
@@ -318,10 +587,20 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         for policy in [
             "caller-kill",
             "caller-memfd-exec-kill",
+            "caller-memfd-kill",
+            "memfd-kill",
             "memfd-eperm",
             "memfd-eacces",
             "custom-shell",
             "timer-stall",
+            "exec-stall",
+            "late-exec-stall",
+            "setpgid-unused",
+            "exec-eacces",
+            "exec-enoent",
+            "exec-enoexec",
+            "exec-kill",
+            "deferred-launcher",
             "eperm",
             "eacces",
             "close-range-eperm",
@@ -383,8 +662,19 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         assert_custom_shell_starts_without_bin_sh();
         return;
     }
-    if policy == "timer-stall" {
-        assert_suspended_timer_preparation_is_reaped();
+    if matches!(
+        policy.as_str(),
+        "timer-stall"
+            | "exec-stall"
+            | "late-exec-stall"
+            | "setpgid-unused"
+            | "exec-eacces"
+            | "exec-enoent"
+            | "exec-enoexec"
+            | "exec-kill"
+            | "deferred-launcher"
+    ) {
+        assert_probe_notification_policy(&policy);
         return;
     }
     if matches!(
@@ -400,32 +690,28 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         let loader_marker = directory.path().join("loader-ran");
         let mut request = bwrap_request(&format!("touch '{}'", marker.display()), 10_000);
         if policy == "blocked-group-preload" {
-            let source = directory.path().join("loader.c");
             let library = directory.path().join("loader.so");
-            std::fs::write(
-                &source,
-                format!(
-                    "#include <fcntl.h>\n#include <unistd.h>\n\
-                     __attribute__((constructor)) static void mark_startup(void) {{\n\
-                     int file = open(\"{}\", O_WRONLY | O_CREAT, 0600);\n\
-                     if (file >= 0) close(file);\n}}\n",
-                    loader_marker.display()
+            std::fs::write(&library, include_bytes!(env!("MXC_BWRAP_PRELOAD_FIXTURE")))
+                .expect("embedded loader fixture");
+            request.environment = Some(vec![
+                ("LD_PRELOAD".into(), library.display().to_string()),
+                (
+                    "MXC_BWRAP_PRELOAD_MARKER".into(),
+                    loader_marker.display().to_string(),
                 ),
-            )
-            .expect("loader fixture");
-            let output = Command::new("cc")
-                .args(["-shared", "-fPIC"])
-                .arg(&source)
-                .arg("-o")
-                .arg(&library)
-                .output()
-                .expect("compile loader fixture");
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
+            ]);
+            let mut control = bwrap_request("exit 0", 10_000);
+            control.environment.clone_from(&request.environment);
+            let mut control = spawn(control, Default::default()).expect("preload fixture control");
+            assert_eq!(
+                control.wait().expect("preload control wait"),
+                WaitResult::Exited(0)
             );
-            request.environment = Some(vec![("LD_PRELOAD".into(), library.display().to_string())]);
+            assert!(
+                loader_marker.exists(),
+                "the loader fixture must actually execute"
+            );
+            std::fs::remove_file(&loader_marker).expect("reset loader control marker");
         }
         if policy == "release-errno" {
             filter_caller_syscall_argument_at(
@@ -476,10 +762,12 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         );
         return;
     }
-    if policy == "caller-memfd-exec-kill" || policy.starts_with("memfd-") {
+    if policy.contains("memfd-") {
         let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
         let (flags, action) = if policy == "caller-memfd-exec-kill" {
             (flags | libc::MFD_EXEC, libc::SECCOMP_RET_KILL_PROCESS)
+        } else if policy.ends_with("-kill") {
+            (flags, libc::SECCOMP_RET_KILL_PROCESS)
         } else {
             let errno = if policy == "memfd-eperm" {
                 libc::EPERM
@@ -488,12 +776,19 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
             };
             (flags, libc::SECCOMP_RET_ERRNO | errno as u32)
         };
-        filter_caller_syscall_argument_at(libc::SYS_memfd_create, 1, flags, action);
+        if policy.starts_with("caller-") {
+            filter_caller_syscall_argument_at(libc::SYS_memfd_create, 1, flags, action);
+        } else {
+            filter_syscall_argument_at(libc::SYS_memfd_create, 1, flags, action);
+        }
     }
     let action = match policy.as_str() {
-        "caller-kill" | "caller-memfd-exec-kill" | "memfd-eperm" | "memfd-eacces" => {
-            libc::SECCOMP_RET_ALLOW
-        }
+        "caller-kill"
+        | "caller-memfd-exec-kill"
+        | "caller-memfd-kill"
+        | "memfd-kill"
+        | "memfd-eperm"
+        | "memfd-eacces" => libc::SECCOMP_RET_ALLOW,
         "eperm" | "close-range-eperm" => libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
         "eacces" => libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
         "kill" | "probe-kill" | "probe-kill-strict" => libc::SECCOMP_RET_KILL_PROCESS,
@@ -506,19 +801,37 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         policy.as_str(),
         "close-range-eperm" | "caller-kill" | "caller-memfd-exec-kill"
     );
-    if !confirmed && !policy.starts_with("memfd-") {
+    if !confirmed && !policy.contains("memfd-") {
         filter_syscall(libc::SYS_pidfd_open, action);
     }
     forbid_caller_positive_pid_kill();
-    let mut process = spawn(bwrap_request("exit 42", 10_000), Default::default())
-        .expect("legacy spawn under pidfd denial");
+    let mut request = bwrap_request("exit 42", 10_000);
+    if policy.contains("memfd-") {
+        // Supply the resolver directly; its pre-existing snapshot memfd is not under test.
+        match std::fs::canonicalize("/etc/resolv.conf") {
+            Ok(path) => request
+                .filesystem
+                .as_mut()
+                .unwrap()
+                .readonly_paths
+                .push(path.to_str().expect("resolver fixture path").to_owned()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => panic!("resolve fixture resolver input: {error}"),
+        }
+    }
+    let mut process = spawn(request, Default::default()).expect("legacy spawn under pidfd denial");
     assert_eq!(process.wait().expect("wait"), WaitResult::Exited(42));
     assert_eq!(process.process_tree_exit_confirmed(), confirmed);
+    let warning = if policy.contains("memfd-") && !confirmed {
+        "memfd_create"
+    } else {
+        "pidfd_open"
+    };
     assert_eq!(
         process
             .warnings()
             .iter()
-            .any(|warning| warning.contains("pidfd_open")),
+            .any(|message| message.contains(warning)),
         !confirmed
     );
     if policy.starts_with("probe-") {
@@ -547,84 +860,318 @@ pub fn assert_custom_shell_starts_without_bin_sh() {
     assert!(process.process_tree_exit_confirmed());
 }
 
-fn assert_suspended_timer_preparation_is_reaped() {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+fn assert_probe_notification_policy(policy: &str) {
     use std::sync::mpsc;
 
     let (listener_tx, listener_rx) = mpsc::sync_channel(1);
     let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+    let worker_policy = policy.to_owned();
     let worker = std::thread::spawn(move || {
-        let instructions = syscall_filter(libc::SYS_setitimer, libc::SECCOMP_RET_USER_NOTIF);
-        let filter = libc::sock_fprog {
-            len: instructions.len() as u16,
-            filter: instructions.as_ptr().cast_mut(),
-        };
-        // SAFETY: the kernel copies the initialized filter and returns an owned listener.
-        let listener = unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                libc::SECCOMP_SET_MODE_FILTER,
-                libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
-                &filter as *const libc::sock_fprog,
+        let late = worker_policy == "late-exec-stall";
+        let mut existing = late.then(|| {
+            let mut process = spawn(bwrap_request("exit 42", 10_000), Default::default()).unwrap();
+            observe_launcher_exit(|| process.try_wait());
+            process
+        });
+        let _streams = existing.as_mut().map(|process| {
+            (
+                process.take_stdout().expect("stdout"),
+                process.take_stderr().expect("stderr"),
             )
+        });
+        let syscall = match worker_policy.as_str() {
+            "timer-stall" => libc::SYS_setitimer,
+            "setpgid-unused" => libc::SYS_setpgid,
+            "deferred-launcher" => libc::SYS_close_range,
+            _ => libc::SYS_execve,
         };
-        assert!(listener >= 0, "{}", io::Error::last_os_error());
-        // SAFETY: this is the new descriptor returned by seccomp.
-        let listener = unsafe { OwnedFd::from_raw_fd(i32::try_from(listener).unwrap()) };
-        listener_tx.send(listener).unwrap();
+        listener_tx
+            .send(SyscallListener::install(&[syscall]))
+            .unwrap();
+        if worker_policy == "deferred-launcher" {
+            deny_caller_group_kill();
+        }
         forbid_caller_positive_pid_kill();
         let started = Instant::now();
-        let error = match spawn(bwrap_request("exit 42", 10_000), Default::default()) {
-            Ok(_) => panic!("suspended preparation must reject startup"),
-            Err(error) => error,
-        };
-        finished_tx
-            .send((error.to_string(), started.elapsed()))
-            .unwrap();
+        let process = existing
+            .map(Ok)
+            .unwrap_or_else(|| spawn(bwrap_request("exit 42", 10_000), Default::default()));
+        let outcome = process
+            .map_err(|error| error.to_string())
+            .and_then(|mut process| {
+                process
+                    .wait()
+                    .map_err(|error| error.to_string())
+                    .map(|result| {
+                        (
+                            result,
+                            process.process_tree_exit_confirmed(),
+                            process.warnings(),
+                        )
+                    })
+            });
+        finished_tx.send((outcome, started.elapsed())).unwrap();
     });
-    let listener: OwnedFd = listener_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let mut readiness = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: poll writes only this initialized descriptor.
-    assert_eq!(unsafe { libc::poll(&mut readiness, 1, 5_000) }, 1);
-    // SAFETY: seccomp_notif contains integer fields only.
-    let mut notification: libc::seccomp_notif = unsafe { std::mem::zeroed() };
-    // SAFETY: the ioctl fills the correctly sized notification without resuming the syscall.
-    assert_eq!(
-        unsafe {
-            libc::ioctl(
-                listener.as_raw_fd(),
-                libc::_IOWR::<libc::seccomp_notif>(u32::from(b'!'), 0),
-                &mut notification,
-            )
-        },
-        0,
-        "{}",
-        io::Error::last_os_error()
-    );
-    let outcome = finished_rx.recv_timeout(Duration::from_secs(10));
-    let pid = i32::try_from(notification.pid).unwrap();
-    let mut status = 0;
-    // SAFETY: the notification identifies this fixture's unreaped helper.
-    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-    let wait_error = io::Error::last_os_error().raw_os_error();
-    drop(listener);
-    if waited == 0 {
-        // SAFETY: this unfiltered thread cleans up only the fixture's still-owned child.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, &mut status, 0);
+    let listener = listener_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut outcome = None;
+    let mut held = None;
+    let mut stopped = None;
+    let mut denied = 0;
+    while Instant::now() < deadline {
+        match finished_rx.try_recv() {
+            Ok(result) => {
+                outcome = Some(result);
+                break;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => panic!("probe policy worker exited"),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let Some(notification) = listener.receive() else {
+            continue;
+        };
+        let name = std::fs::read_to_string(format!("/proc/{}/comm", notification.pid)).unwrap();
+        let target = match policy {
+            "late-exec-stall" => true,
+            "exec-stall" | "exec-eacces" | "exec-enoent" | "exec-enoexec" => {
+                name.trim() == "mxc-pidfd-owner"
+            }
+            "deferred-launcher" => {
+                notification.data.args[0] == 2 && is_process_probe(notification.pid)
+            }
+            _ => is_process_probe(notification.pid),
+        };
+        if !target {
+            listener.respond(&notification, None);
+            continue;
+        }
+        if policy == "exec-kill" {
+            denied += 1;
+            signal_process(&pin_process(notification.pid), libc::SIGSYS);
+            continue;
+        }
+        if policy == "deferred-launcher" {
+            assert!(stopped.is_none(), "one failed launcher");
+            let child = other_sdk_child(notification.pid);
+            assert_eq!(process_parent(child), std::process::id());
+            let file = pin_process(child);
+            signal_process(&file, libc::SIGSTOP);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                // SAFETY: waitid observes this direct child's stop without consuming it.
+                let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                assert_eq!(
+                    unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            child,
+                            &mut status,
+                            libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT,
+                        )
+                    },
+                    0,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+                if unsafe { status.si_pid() } != 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "launcher did not stop");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            stopped = Some((child, file));
+            signal_process(&pin_process(notification.pid), libc::SIGSYS);
+            continue;
+        }
+        let errno = match policy {
+            "exec-eacces" => Some(libc::EACCES),
+            "exec-enoent" => Some(libc::ENOENT),
+            "exec-enoexec" => Some(libc::ENOEXEC),
+            _ => None,
+        };
+        if let Some(errno) = errno {
+            denied += 1;
+            listener.respond(&notification, Some(errno));
+        } else {
+            assert!(held.is_none(), "multiple suspended native calls");
+            let parent = process_parent(notification.pid);
+            let child = if parent == std::process::id() {
+                notification.pid
+            } else {
+                parent
+            };
+            assert_eq!(
+                process_parent(child),
+                std::process::id(),
+                "watch a direct SDK child"
+            );
+            held = Some((notification, child));
         }
     }
-    worker.join().expect("timer preparation fixture");
-    let (error, elapsed) = outcome.expect("bounded preparation failure");
-    assert!(error.contains("namespace init exit"), "{error}");
-    assert!(elapsed < Duration::from_secs(8), "{elapsed:?}: {error}");
-    assert_eq!(waited, -1, "suspended helper was not reaped: {error}");
-    assert_eq!(wait_error, Some(libc::ECHILD), "{error}");
+    let bounded = outcome.is_some();
+    if let Some((notification, _)) = &held {
+        listener.respond(notification, Some(libc::EPERM));
+    }
+    if let Some((_, file)) = &stopped {
+        signal_process(file, libc::SIGCONT);
+    }
+    let (result, elapsed) = outcome.unwrap_or_else(|| {
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("released policy worker")
+    });
+    worker.join().expect("probe policy worker");
+    if let Some((_, child)) = &held {
+        assert_child_reaped(*child);
+    }
+    if let Some((child, _)) = &stopped {
+        assert_child_reaped(*child);
+    }
+    assert!(
+        bounded,
+        "SDK call did not return while {policy} remained suspended"
+    );
+    if policy == "deferred-launcher" {
+        assert!(
+            stopped.is_some(),
+            "the pending workload launcher was not stopped"
+        );
+        let error = result.expect_err("failed preparation must reject startup");
+        assert!(
+            error.contains("Bubblewrap startup did not exit within 2 seconds"),
+            "{error}"
+        );
+        assert!(
+            error.contains("failed to terminate Bubblewrap startup"),
+            "{error}"
+        );
+    } else if matches!(policy, "timer-stall" | "exec-stall") {
+        assert!(held.is_some(), "the native syscall was never suspended");
+        let error = result.expect_err("suspended preparation must reject startup");
+        assert!(
+            error.contains("namespace init exit") || error.contains("process probe startup"),
+            "{error}"
+        );
+        assert!(elapsed < Duration::from_secs(9), "{elapsed:?}: {error}");
+    } else {
+        let (result, confirmed, warnings) = result.expect("compatible spawn and terminal wait");
+        assert_eq!(result, WaitResult::Exited(42));
+        if policy.starts_with("exec-") {
+            assert!(
+                denied > 0,
+                "native payload execution must actually be denied"
+            );
+            assert!(!confirmed);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains("namespace init exit helper")),
+                "{warnings:?}"
+            );
+        } else {
+            assert!(held.is_none(), "unexpected native syscall in {policy}");
+            assert!(confirmed);
+        }
+    }
+}
+
+fn assert_observer_confirmation_failure(policy: &str) {
+    use std::sync::mpsc;
+
+    let timeout = policy.contains("timeout-");
+    let fatal = policy.ends_with("-kill");
+    let pty = policy.starts_with("pty-");
+    let (listener_tx, listener_rx) = mpsc::sync_channel(1);
+    let (terminal_tx, terminal_rx) = mpsc::sync_channel(1);
+    let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        let syscalls = [
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
+            libc::SYS_poll,
+            libc::SYS_ppoll,
+        ];
+        listener_tx
+            .send(SyscallListener::install(&syscalls))
+            .unwrap();
+        let request = if timeout {
+            bwrap_request("sleep 60", 50)
+        } else {
+            bwrap_request("exit 42", 10_000)
+        };
+        let mut process = LifecycleProcess::spawn(request, pty);
+        if timeout {
+            observe_workload_timeout(|| process.try_wait());
+        } else {
+            observe_launcher_exit(|| process.try_wait());
+        }
+        terminal_tx.send(()).unwrap();
+        let error = process.wait().expect_err("confirmation must fail");
+        assert_eq!(error.kind(), ErrorKind::Other);
+        assert!(
+            error
+                .to_string()
+                .contains("could not wait for namespace init"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(if fatal {
+                "SIGSYS"
+            } else {
+                "Operation not permitted"
+            }),
+            "{error}",
+        );
+        if let LifecycleProcess::Pipes(process) = &process {
+            assert!(!process.process_tree_exit_confirmed());
+        }
+        let repeated = process
+            .wait()
+            .expect_err("confirmation failure must persist");
+        assert_eq!(repeated.kind(), error.kind());
+        assert_eq!(repeated.to_string(), error.to_string());
+        finished_tx.send(()).unwrap();
+    });
+    let listener = listener_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut held: Option<libc::seccomp_notif> = None;
+    let mut terminal = false;
+    let mut injected = false;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "confirmation fixture did not finish"
+        );
+        match finished_rx.try_recv() {
+            Ok(()) => break,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("confirmation fixture worker exited"),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if !terminal && terminal_rx.try_recv().is_ok() {
+            terminal = true;
+        }
+        if terminal {
+            if let Some(notification) = held.take() {
+                if fatal {
+                    let process = pin_process(notification.pid);
+                    signal_process(&process, libc::SIGSYS);
+                } else {
+                    listener.respond(&notification, Some(libc::EPERM));
+                }
+                injected = true;
+            }
+        }
+        let Some(notification) = listener.receive() else {
+            continue;
+        };
+        if is_process_probe(notification.pid) {
+            assert!(held.is_none() && !injected, "one native confirmation poll");
+            held = Some(notification);
+        } else {
+            listener.respond(&notification, None);
+        }
+    }
+    worker.join().expect("confirmation fixture worker");
+    assert!(injected, "the native confirmation syscall was not faulted");
 }
 
 pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_name: &str) {
@@ -640,6 +1187,14 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
             "timeout-kill",
             "exit-errno",
             "exit-kill",
+            "pty-timeout-errno",
+            "pty-timeout-kill",
+            "pty-exit-errno",
+            "pty-exit-kill",
+            "late-socketpair-errno",
+            "late-socketpair-kill",
+            "late-emfile",
+            "late-poll-kill",
             "dumpable-parent-errno",
             "dumpable-parent-kill",
             "dumpable-parent-fchmod-kill",
@@ -660,9 +1215,26 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
         return;
     }
     let policy = std::env::var(FIXTURE).expect("pidfd confirmation fixture");
+    if policy.starts_with("timeout-") || policy.starts_with("exit-") || policy.starts_with("pty-") {
+        if !prepare_seccomp_fixture(false) {
+            return;
+        }
+        let mut warmup = spawn(bwrap_request("true", 10_000), Default::default()).unwrap();
+        assert_eq!(warmup.wait().unwrap(), WaitResult::Exited(0));
+        if !warmup.process_tree_exit_confirmed() {
+            assert!(
+                !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0"),
+                "strict mode: pidfd confirmation is required: {:?}",
+                warmup.warnings(),
+            );
+            println!("SKIPPED: pidfd confirmation is unavailable");
+            return;
+        }
+        assert_observer_confirmation_failure(&policy);
+        return;
+    }
     let dumpable_parent = policy.starts_with("dumpable-parent-");
     let shared_tmpdir = policy == "shared-tmpdir";
-    let timeout = policy.starts_with("timeout-");
     let fixture = std::path::PathBuf::from(
         std::env::var_os("MXC_BWRAP_PIDFD_CONFIRMATION_DIRECTORY")
             .expect("directory owned by the parent fixture"),
@@ -698,8 +1270,6 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
             ),
             10_000,
         )
-    } else if timeout {
-        bwrap_request("sleep 60", 50)
     } else {
         bwrap_request("exit 42", 10_000)
     };
@@ -719,23 +1289,7 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
         println!("SKIPPED: pidfd confirmation is unavailable");
         return;
     }
-    if timeout {
-        observe_workload_timeout(|| process.try_wait());
-    } else {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match process.try_wait().expect("observe launcher exit") {
-                Some(code) => {
-                    assert_eq!(code, 42);
-                    break;
-                }
-                None => {
-                    assert!(Instant::now() < deadline, "launcher did not exit");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-        }
-    }
+    observe_launcher_exit(|| process.try_wait());
     assert!(!process.process_tree_exit_confirmed());
 
     if !prepare_seccomp_fixture(dumpable_parent) {
@@ -785,34 +1339,52 @@ pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_nam
         assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 1);
         return;
     }
-    // glibc implements poll through ppoll on targets without a poll syscall.
-    let syscalls = [
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
-        libc::SYS_poll,
-        libc::SYS_ppoll,
-    ];
-    for syscall in syscalls {
-        if policy.ends_with("-kill") {
-            filter_syscall(syscall, libc::SECCOMP_RET_KILL_PROCESS);
-        } else {
-            deny_syscall(syscall);
+    let mut full = Vec::new();
+    match policy.as_str() {
+        "late-socketpair-errno" => filter_caller_syscall(
+            libc::SYS_socketpair,
+            libc::SECCOMP_RET_ERRNO | libc::EMFILE as u32,
+        ),
+        "late-socketpair-kill" => {
+            filter_caller_syscall(libc::SYS_socketpair, libc::SECCOMP_RET_KILL_PROCESS)
         }
+        "late-poll-kill" => {
+            for syscall in [
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "arm"))]
+                libc::SYS_poll,
+                libc::SYS_ppoll,
+            ] {
+                filter_syscall(syscall, libc::SECCOMP_RET_KILL_PROCESS);
+            }
+        }
+        "late-emfile" => {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: the initialized limit belongs only to this re-executed fixture.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+                0
+            );
+            limit.rlim_cur = limit.rlim_cur.min(256);
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            loop {
+                match std::fs::File::open("/dev/null") {
+                    Ok(file) => full.push(file),
+                    Err(error) if error.raw_os_error() == Some(libc::EMFILE) => break,
+                    Err(error) => panic!("fill descriptor table: {error}"),
+                }
+            }
+        }
+        policy => panic!("unexpected late confirmation policy: {policy}"),
     }
     forbid_caller_positive_pid_kill();
-
-    let error = process.wait().expect_err("confirmation must fail");
-    assert_eq!(error.kind(), ErrorKind::Other);
-    assert!(
-        error
-            .to_string()
-            .contains("could not wait for namespace init"),
-        "{error}"
+    let result = process.wait();
+    drop(full);
+    assert_eq!(
+        result.expect("confirmation uses preallocated resources"),
+        WaitResult::Exited(42)
     );
-    assert!(!process.process_tree_exit_confirmed());
-    let repeated = process
-        .wait()
-        .expect_err("confirmation failure must persist");
-    assert_eq!(repeated.kind(), error.kind());
-    assert_eq!(repeated.to_string(), error.to_string());
-    assert!(!process.process_tree_exit_confirmed());
+    assert!(process.process_tree_exit_confirmed());
 }

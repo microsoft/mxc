@@ -203,13 +203,18 @@ When the kernel does not provide `pidfd_open` or host policy denies it, MXC
 warns that it cannot confirm namespace exit and retains the existing
 parent-death cleanup. A successful wait on these hosts does not certify
 process-tree exit. The same warning fallback applies if host policy stops
-exit-handle acquisition after initialization, the kernel lacks anonymous
-executable files, or Linux reports MXC's embedded helper as unavailable or
-non-executable through `/proc/self/fd` (`ENOENT`, `ENOEXEC` or `EACCES`).
-No separate helper installation or executable temporary directory is required.
-MXC does not request `MFD_EXEC` or override the host's default memfd execution
-policy. Permission denials while creating or executing the optional helper
-use the warning fallback.
+exit-handle acquisition after initialization or prevents execution of MXC's
+embedded observer (`ENOENT`, `ENOEXEC`, `EACCES` or fatal execution policy).
+No separate helper installation is required. Confirmation needs an executable
+host temporary directory and executable memfd support; if host policy denies
+either, the warning fallback preserves ordinary execution without confirmation.
+
+The observer and its communication channels are prepared before the workload
+starts. It remains alive until namespace exit or cancellation; terminal wait
+does not launch another helper or allocate file descriptors. If a host
+supervisor suspends process creation or mandatory initialization, startup
+returns a bounded failure while retaining ownership of cleanup until the
+supervisor releases the operation.
 
 Other acquisition or initialization failures, including resource exhaustion
 and failure to prepare the helper image, prevent the workload from starting.

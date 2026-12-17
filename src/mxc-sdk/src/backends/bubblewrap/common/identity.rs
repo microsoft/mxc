@@ -12,11 +12,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use nix::fcntl::{fcntl, FcntlArg, SealFlag};
-use nix::sys::memfd::{memfd_create, MemFdCreateFlag};
 use nix::sys::signal::{kill, pthread_sigmask, SigSet, SigmaskHow, Signal};
 use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags};
 use nix::unistd::{geteuid, getuid, Pid};
@@ -25,7 +24,8 @@ use crate::mxc_common::filesystem_object::FilesystemPolicyError;
 use crate::mxc_common::filesystem_probe::FilesystemProbe;
 use crate::mxc_common::models::ContainerPolicy;
 
-use super::{host_tools, probe_exec, proxy_network::above_stdio};
+use super::proxy_network::above_stdio;
+use super::{host_tools, lifetime_spawner, probe_exec, proxy_network};
 
 const MAPPING_SIZE: u32 = 65_536;
 const WORKLOAD_ID: u32 = 1_000;
@@ -557,13 +557,10 @@ enum ChildOperation {
     },
 }
 
-enum ProcessOperation {
-    Open(libc::pid_t),
-    Confirm(OwnedFd),
-}
-
 pub(crate) struct ProcessProbe {
-    image: File,
+    pid: u32,
+    _control: OwnedFd,
+    result: Receiver<io::Result<()>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -574,37 +571,233 @@ enum ProbeStartError {
     Preparation(#[from] io::Error),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeStage {
+    Executing,
+    CreatingImage,
+    SealingImage,
+    Preparing,
+    Opening,
+    Confirming,
+}
+
 impl ProcessProbe {
-    fn new() -> Result<Self, ProbeStartError> {
-        let flags = MemFdCreateFlag::MFD_CLOEXEC | MemFdCreateFlag::MFD_ALLOW_SEALING;
-        // Respect the host's default execution policy instead of requesting MFD_EXEC.
-        let fd = memfd_create(c"mxc-process-probe", flags).map_err(|error| match error {
-            nix::errno::Errno::ENOSYS | nix::errno::Errno::EACCES | nix::errno::Errno::EPERM => {
-                ProbeStartError::Unavailable(error.into())
-            }
-            error => ProbeStartError::Preparation(error.into()),
-        })?;
-        let mut image = above_stdio(File::from(fd)).map_err(io::Error::from)?;
-        image.write_all(include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE")))?;
-        fcntl(
-            image.as_raw_fd(),
-            FcntlArg::F_ADD_SEALS(
-                SealFlag::F_SEAL_SEAL
-                    | SealFlag::F_SEAL_WRITE
-                    | SealFlag::F_SEAL_GROW
-                    | SealFlag::F_SEAL_SHRINK,
-            ),
-        )
-        .map_err(io::Error::from)?;
-        Ok(Self { image })
+    fn start(pid: libc::pid_t) -> Result<Self, ProbeStartError> {
+        let deadline = Instant::now() + PROBE_TIMEOUT + PROBE_REPLY_GRACE;
+        let (input, control) = proxy_network::pipe_above_stdio().map_err(io::Error::other)?;
+        let (reader, output) = proxy_network::pipe_above_stdio().map_err(io::Error::other)?;
+        let (ready, started) = mpsc::channel();
+        let (completed, result) = mpsc::channel();
+        // The owner retains even an unfinished spawn. All native I/O and reaping
+        // stay here; terminal wait only receives an already-prepared result.
+        std::thread::Builder::new()
+            .name("mxc-pidfd-owner".into())
+            .spawn(move || {
+                own_process_probe(
+                    pid,
+                    input,
+                    output,
+                    File::from(reader),
+                    ready,
+                    completed,
+                    deadline,
+                );
+            })?;
+        let pid = started
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => io::Error::new(
+                    ErrorKind::TimedOut,
+                    "process probe startup timed out; its owner will finish cleanup",
+                ),
+                RecvTimeoutError::Disconnected => {
+                    io::Error::other("process probe owner exited before reporting startup")
+                }
+            })??;
+        Ok(Self {
+            pid,
+            _control: control,
+            result,
+        })
     }
+
+    fn confirm(self) -> Result<(), String> {
+        match self.result.recv_timeout(PROBE_TIMEOUT + PROBE_REPLY_GRACE) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(format!(
+                "Bubblewrap: could not wait for namespace init: {error} (native helper {})",
+                self.pid,
+            )),
+            Err(RecvTimeoutError::Timeout) => Err(format!(
+                "Bubblewrap: namespace init confirmation timed out after {:?}; \
+                 native helper {} remains owned until cleanup completes",
+                PROBE_TIMEOUT + PROBE_REPLY_GRACE,
+                self.pid,
+            )),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("Bubblewrap: namespace init observer exited without reporting a result".into())
+            }
+        }
+    }
+}
+
+fn own_process_probe(
+    pid: libc::pid_t,
+    input: OwnedFd,
+    output: OwnedFd,
+    mut replies: File,
+    ready: Sender<Result<u32, ProbeStartError>>,
+    completed: Sender<io::Result<()>>,
+    deadline: Instant,
+) {
+    let prepared = prepare_process_probe(input, output, pid);
+    let (mut command, image) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let _ = ready.send(Err(error.into()));
+            return;
+        }
+    };
+    let child = loop {
+        if Instant::now() >= deadline {
+            let _ = ready.send(Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "namespace init exit helper execution timed out",
+            )
+            .into()));
+            return;
+        }
+        match command.spawn() {
+            Ok(child) => break child,
+            // A concurrent fork can briefly retain the bootstrap's closed writer.
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => {
+                let error = if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EACCES | libc::ENOENT | libc::ENOEXEC)
+                ) {
+                    ProbeStartError::Unavailable(error)
+                } else {
+                    ProbeStartError::Preparation(error)
+                };
+                let _ = ready.send(Err(error));
+                return;
+            }
+        }
+    };
+    drop(command);
+    drop(image);
+    let pid = child.id();
+    let mut stage = ProbeStage::Executing;
+    let protocol = (|| {
+        read_probe_reply(&mut replies)?;
+        stage = ProbeStage::CreatingImage;
+        read_probe_reply(&mut replies)?;
+        stage = ProbeStage::SealingImage;
+        read_probe_reply(&mut replies)?;
+        stage = ProbeStage::Executing;
+        read_probe_reply(&mut replies)?;
+        stage = ProbeStage::Preparing;
+        read_probe_reply(&mut replies)?;
+        stage = ProbeStage::Opening;
+        read_probe_reply(&mut replies)?;
+        stage = ProbeStage::Confirming;
+        let _ = ready.send(Ok(pid));
+        read_probe_reply(&mut replies)
+    })();
+    let status = match wait_probe_child(child) {
+        Ok(status) => status,
+        Err(error) => {
+            let detail = match protocol {
+                Err(protocol) => io::Error::other(format!("{protocol}; {error}")),
+                Ok(()) => error,
+            };
+            if stage == ProbeStage::Confirming {
+                let _ = completed.send(Err(detail));
+            } else {
+                let _ = ready.send(Err(detail.into()));
+            }
+            return;
+        }
+    };
+    let error = match protocol {
+        Ok(()) if status.success() => {
+            let _ = completed.send(Ok(()));
+            return;
+        }
+        Ok(()) => io::Error::other("namespace init observer did not exit successfully"),
+        Err(error) => error,
+    };
+    let unavailable = match stage {
+        ProbeStage::Executing => {
+            matches!(
+                error.raw_os_error(),
+                Some(libc::EACCES | libc::ENOENT | libc::ENOEXEC)
+            ) || (error.kind() == ErrorKind::UnexpectedEof && probe_signaled(&status, libc::SIGSYS))
+        }
+        ProbeStage::CreatingImage => {
+            matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+            ) || (error.kind() == ErrorKind::UnexpectedEof && probe_signaled(&status, libc::SIGSYS))
+        }
+        ProbeStage::Opening => {
+            matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+            ) || (error.kind() == ErrorKind::UnexpectedEof && probe_signaled(&status, libc::SIGSYS))
+        }
+        ProbeStage::SealingImage | ProbeStage::Preparing | ProbeStage::Confirming => false,
+    };
+    let label = match stage {
+        ProbeStage::CreatingImage => "namespace init exit helper memfd_create",
+        ProbeStage::SealingImage => "namespace init exit helper sealing",
+        ProbeStage::Opening => "pidfd_open",
+        _ => "namespace init exit helper",
+    };
+    let signal = if probe_signaled(&status, libc::SIGSYS) {
+        ", SIGSYS"
+    } else {
+        ""
+    };
+    let error = io::Error::new(error.kind(), format!("{label}: {error} ({status}{signal})"));
+    if stage == ProbeStage::Confirming {
+        let _ = completed.send(Err(error));
+    } else {
+        let _ = ready.send(Err(if unavailable {
+            ProbeStartError::Unavailable(error)
+        } else {
+            ProbeStartError::Preparation(error)
+        }));
+    }
+}
+
+fn wait_probe_child(mut child: Child) -> io::Result<ExitStatus> {
+    match child.wait() {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            if error.raw_os_error() != Some(libc::ECHILD) {
+                lifetime_spawner::defer_reap(child).map_err(|cleanup| {
+                    io::Error::other(format!("could not reap process probe: {error}; {cleanup}"))
+                })?;
+            }
+            Err(error)
+        }
+    }
+}
+
+fn read_probe_reply(reader: &mut File) -> io::Result<()> {
+    let mut code = [0; 8];
+    reader.read_exact(&mut code)?;
+    check_reply_status(code)
 }
 
 struct IdentityChild {
     pid: libc::pid_t,
     channel: UnixStream,
     reaped: bool,
-    process_group_deadline: Option<Instant>,
 }
 
 impl IdentityChild {
@@ -650,86 +843,8 @@ impl IdentityChild {
             pid,
             channel: parent,
             reaped: false,
-            process_group_deadline: None,
         };
         restored?;
-        Ok(helper)
-    }
-
-    fn start_process_probe(
-        probe: &ProcessProbe,
-        operation: ProcessOperation,
-    ) -> Result<Self, ProbeStartError> {
-        let deadline = Instant::now() + PROBE_TIMEOUT + PROBE_REPLY_GRACE;
-        let (parent, child) = UnixStream::pair()?;
-        parent.set_read_timeout(Some(PROBE_TIMEOUT))?;
-        let null = File::open("/dev/null")?;
-        let mut command = Command::new(format!("/proc/self/fd/{}", probe.image.as_raw_fd()));
-        command
-            .env_clear()
-            .stdin(Stdio::from(OwnedFd::from(child)))
-            .stderr(Stdio::from(null.try_clone()?));
-        match operation {
-            ProcessOperation::Open(pid) => {
-                command
-                    .arg("open")
-                    .arg(pid.to_string())
-                    .stdout(Stdio::from(null));
-            }
-            ProcessOperation::Confirm(pidfd) => {
-                command.arg("wait").arg("0").stdout(Stdio::from(pidfd));
-            }
-        }
-        command
-            .arg(nix::unistd::getpid().as_raw().to_string())
-            .arg(PROBE_TIMEOUT.as_millis().to_string());
-        let child = command.spawn().map_err(|error| {
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::EACCES | libc::ENOENT | libc::ENOEXEC)
-            ) {
-                ProbeStartError::Unavailable(error)
-            } else {
-                ProbeStartError::Preparation(error)
-            }
-        })?;
-        // The parent must not retain the helper's socket end while awaiting readiness.
-        drop(command);
-        let pid = libc::pid_t::try_from(child.id()).map_err(|error| {
-            io::Error::other(format!("process probe PID is out of range: {error}"))
-        })?;
-        let mut helper = Self {
-            pid,
-            channel: parent,
-            reaped: false,
-            process_group_deadline: Some(deadline),
-        };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(
-                io::Error::new(ErrorKind::TimedOut, "process probe startup timed out").into(),
-            );
-        }
-        helper.channel.set_read_timeout(Some(remaining))?;
-        if let Err(error) = helper.result().and_then(|file| match file {
-            None => Ok(()),
-            Some(_) => Err(io::Error::other(
-                "namespace init exit helper returned a handle before preparation",
-            )),
-        }) {
-            let status = helper.reap()?;
-            let kind = if error.kind() == ErrorKind::TimedOut
-                || (libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGALRM)
-            {
-                ErrorKind::TimedOut
-            } else {
-                ErrorKind::Other
-            };
-            return Err(ProbeStartError::Preparation(io::Error::new(
-                kind,
-                format!("{error} ({})", ExitStatus::from_raw(status)),
-            )));
-        }
         Ok(helper)
     }
 
@@ -775,17 +890,8 @@ impl IdentityChild {
             }
             received += reply.bytes;
         }
-        let setup_error = i32::from_ne_bytes([code[0], code[1], code[2], code[3]]);
-        if setup_error != 0 {
-            return Err(io::Error::other(format!(
-                "identity helper setup failed: {}",
-                io::Error::from_raw_os_error(setup_error)
-            )));
-        }
-        match i32::from_ne_bytes([code[4], code[5], code[6], code[7]]) {
-            0 => Ok(file),
-            error => Err(io::Error::from_raw_os_error(error)),
-        }
+        check_reply_status(code)?;
+        Ok(file)
     }
 
     fn finish(mut self) -> io::Result<()> {
@@ -796,45 +902,19 @@ impl IdentityChild {
     fn terminate(&self) {
         // Root without CAP_KILL cannot signal a helper running as the mapped UID.
         // Closing the socket makes that helper exit at its next reply instead.
-        // A probe forms its group after exec. Its unreaped PID cannot name
-        // another process group if it exits before completing that setup.
-        let target = if self.process_group_deadline.is_some() {
-            -self.pid
-        } else {
-            self.pid
-        };
-        let _ = kill(Pid::from_raw(target), Signal::SIGKILL);
+        let _ = kill(Pid::from_raw(self.pid), Signal::SIGKILL);
         let _ = self.channel.shutdown(Shutdown::Both);
     }
 
     fn reap(&mut self) -> io::Result<libc::c_int> {
-        let mut deadline = self.process_group_deadline;
-        let mut terminated = false;
         loop {
             let mut status = 0;
-            let options = if deadline.is_some() { libc::WNOHANG } else { 0 };
 
             // SAFETY: this PID belongs to this helper and has not been reaped.
-            let waited = unsafe { libc::waitpid(self.pid, &mut status, options) };
+            let waited = unsafe { libc::waitpid(self.pid, &mut status, 0) };
             if waited > 0 {
                 self.reaped = true;
                 return Ok(status);
-            }
-            if waited == 0 {
-                let now = Instant::now();
-                if deadline.is_some_and(|deadline| now >= deadline) {
-                    if terminated {
-                        return Err(io::Error::new(
-                            ErrorKind::TimedOut,
-                            "process probe did not exit after its process group was stopped",
-                        ));
-                    }
-                    self.terminate();
-                    terminated = true;
-                    deadline = Some(now + Duration::from_millis(250));
-                }
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
@@ -843,6 +923,48 @@ impl IdentityChild {
             }
         }
     }
+}
+
+fn check_reply_status(code: [u8; 8]) -> io::Result<()> {
+    let setup_error = i32::from_ne_bytes([code[0], code[1], code[2], code[3]]);
+    if setup_error != 0 {
+        return Err(io::Error::other(format!(
+            "identity helper setup failed: {}",
+            io::Error::from_raw_os_error(setup_error)
+        )));
+    }
+    match i32::from_ne_bytes([code[4], code[5], code[6], code[7]]) {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+fn prepare_process_probe(
+    input: OwnedFd,
+    output: OwnedFd,
+    pid: libc::pid_t,
+) -> io::Result<(Command, File)> {
+    let mut source = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempfile()?
+        .into_file();
+    source.write_all(include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE")))?;
+    let image =
+        proxy_network::above_stdio(File::open(format!("/proc/self/fd/{}", source.as_raw_fd()))?)?;
+    drop(source);
+    // The executing filesystem inode excludes writers. Only the fresh native
+    // bootstrap creates the sealed image; it never inherits the SDK's memory.
+    let mut command = Command::new(format!("/proc/self/fd/{}", image.as_raw_fd()));
+    command
+        .arg0("mxc-process-probe")
+        .arg(pid.to_string())
+        .arg(PROBE_TIMEOUT.as_millis().to_string())
+        .env_clear()
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::null());
+    proxy_network::inherit_descriptors(&mut command, vec![image.as_raw_fd()]);
+    Ok((command, image))
 }
 
 impl Drop for IdentityChild {
@@ -892,7 +1014,7 @@ impl Drop for SandboxWatchdog {
 /// The backend's evidence that the sandbox PID namespace has exited.
 pub(crate) enum NamespaceRetirement {
     Watchdog(SandboxWatchdog),
-    PidFd { fd: OwnedFd, probe: ProcessProbe },
+    PidFd { probe: ProcessProbe },
 }
 
 pub(crate) enum RetirementAvailability {
@@ -904,110 +1026,28 @@ impl NamespaceRetirement {
     pub(crate) fn for_unprivileged_init(pid: u32) -> Result<RetirementAvailability, String> {
         let pid = libc::pid_t::try_from(pid)
             .map_err(|_| format!("Bubblewrap: namespace init PID {pid} is out of range"))?;
-        let started = ProcessProbe::new().and_then(|probe| {
-            let helper = IdentityChild::start_process_probe(&probe, ProcessOperation::Open(pid))?;
-            Ok((probe, helper))
-        });
-        let (probe, mut helper) = match started {
+        let probe = match ProcessProbe::start(pid) {
             Ok(started) => started,
             Err(ProbeStartError::Unavailable(error)) => {
                 return Ok(RetirementAvailability::Unavailable(format!(
-                    "could not execute the namespace init exit helper: {error}"
+                    "namespace init exit helper is unavailable: {error}"
                 )))
             }
             Err(error) => return Err(format!("Bubblewrap: {error}")),
         };
-        let opened = helper.result();
-        let status = helper.reap().map_err(|error| {
-            format!("Bubblewrap: could not reap the namespace init exit helper: {error}")
-        })?;
-        let fd = match opened {
-            Ok(Some(fd)) => fd,
-            Ok(None) => {
-                return Err("Bubblewrap: namespace init exit helper returned no handle".into())
-            }
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
-                ) || (error.kind() == ErrorKind::UnexpectedEof
-                    && libc::WIFSIGNALED(status)
-                    && libc::WTERMSIG(status) == libc::SIGSYS) =>
-            {
-                let detail = if error.kind() == ErrorKind::UnexpectedEof {
-                    format!("{error} ({})", ExitStatus::from_raw(status))
-                } else {
-                    error.to_string()
-                };
-                return Ok(RetirementAvailability::Unavailable(format!(
-                    "pidfd_open is unavailable: {detail}"
-                )));
-            }
-            Err(error) => {
-                let detail = if error.kind() == ErrorKind::UnexpectedEof {
-                    format!("{error} ({})", ExitStatus::from_raw(status))
-                } else {
-                    error.to_string()
-                };
-                return Err(format!(
-                    "Bubblewrap: could not open the namespace init exit handle: {detail}"
-                ));
-            }
-        };
-        let file = above_stdio(File::from(fd)).map_err(|error| {
-            format!("Bubblewrap: could not reserve the namespace init exit handle: {error}")
-        })?;
-        Ok(RetirementAvailability::Available(Self::PidFd {
-            fd: file.into(),
-            probe,
-        }))
+        Ok(RetirementAvailability::Available(Self::PidFd { probe }))
     }
 
     pub(crate) fn confirm(self) -> Result<(), String> {
-        let (fd, probe) = match self {
-            Self::Watchdog(watchdog) => return watchdog.stop(),
-            Self::PidFd { fd, probe } => (fd, probe),
-        };
-        let mut helper = IdentityChild::start_process_probe(&probe, ProcessOperation::Confirm(fd))
-            .map_err(|error| {
-                if matches!(&error, ProbeStartError::Preparation(error) if error.kind() == ErrorKind::TimedOut) {
-                    format!("Bubblewrap: namespace init confirmation timed out after {PROBE_TIMEOUT:?}")
-                } else {
-                    format!(
-                        "Bubblewrap: could not start the namespace init confirmation helper: {error}"
-                    )
-                }
-            })?;
-        let confirmed = helper.result();
-        let status = helper.reap().map_err(|error| {
-            format!("Bubblewrap: could not reap the namespace init confirmation helper: {error}")
-        })?;
-        match confirmed {
-            Ok(None) => Ok(()),
-            Ok(Some(_)) => Err(
-                "Bubblewrap: namespace init confirmation helper returned an unexpected handle"
-                    .into(),
-            ),
-            Err(error)
-                if error.kind() == ErrorKind::TimedOut
-                    || (libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGALRM) =>
-            {
-                Err(format!(
-                    "Bubblewrap: namespace init confirmation timed out after {PROBE_TIMEOUT:?}"
-                ))
-            }
-            Err(error) => {
-                let detail = if error.kind() == ErrorKind::UnexpectedEof {
-                    format!("{error} ({})", ExitStatus::from_raw(status))
-                } else {
-                    error.to_string()
-                };
-                Err(format!(
-                    "Bubblewrap: could not wait for namespace init: {detail}"
-                ))
-            }
+        match self {
+            Self::Watchdog(watchdog) => watchdog.stop(),
+            Self::PidFd { probe } => probe.confirm(),
         }
     }
+}
+
+fn probe_signaled(status: &ExitStatus, signal: libc::c_int) -> bool {
+    status.signal() == Some(signal) || status.code() == Some(128 + signal)
 }
 
 unsafe fn close_child_descriptors(keep: i32) -> Result<(), i32> {
@@ -1339,7 +1379,7 @@ mod tests {
             "/tests/support/bubblewrap_lifecycle.rs"
         ));
     }
-    use lifecycle::{assert_one_test_passed, deny_syscall, observe_workload_timeout};
+    use lifecycle::{assert_one_test_passed, observe_workload_timeout};
 
     use crate::bwrap_common::bwrap_runner::BubblewrapScriptRunner;
     use crate::mxc_common::logger::{Logger, Mode};
@@ -1425,6 +1465,8 @@ mod tests {
                 "dumpable-parent-kill",
                 "group-errno",
                 "group-kill",
+                "seal-errno",
+                "seal-kill",
                 "socketpair-emfile",
                 "image-enospc",
             ] {
@@ -1464,6 +1506,13 @@ mod tests {
             );
         } else if policy.starts_with("timer-") {
             lifecycle::filter_syscall(libc::SYS_setitimer, action);
+        } else if policy.starts_with("seal-") {
+            lifecycle::filter_syscall_argument_at(
+                libc::SYS_fcntl,
+                1,
+                libc::F_ADD_SEALS as u32,
+                action,
+            );
         } else {
             let operation = if dumpable_parent {
                 libc::PR_SET_DUMPABLE
@@ -1474,13 +1523,26 @@ mod tests {
         }
         lifecycle::forbid_caller_positive_pid_kill();
         let result = NamespaceRetirement::for_unprivileged_init(std::process::id());
-        if dumpable_parent {
-            assert!(matches!(
+        if dumpable_parent || policy.starts_with("group-") {
+            let probe = match result {
+                Ok(RetirementAvailability::Available(NamespaceRetirement::PidFd { probe })) => {
+                    probe
+                }
+                Ok(RetirementAvailability::Unavailable(reason)) | Err(reason) => {
+                    panic!("independent helper preparation failed: {reason}")
+                }
+                Ok(_) => panic!("unexpected privileged watchdog"),
+            };
+            let ProcessProbe {
+                _control: control,
                 result,
-                Ok(RetirementAvailability::Available(
-                    NamespaceRetirement::PidFd { .. }
-                ))
-            ));
+                ..
+            } = probe;
+            drop(control);
+            assert!(result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .is_err());
             // SAFETY: the probe must not change its caller's dumpability.
             assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 1);
             return;
@@ -1490,8 +1552,8 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("namespace init exit"), "{error}");
-        if policy == "group-kill" {
-            assert!(error.contains("prepare"), "{error}");
+        if policy == "seal-kill" {
+            assert!(error.contains("sealing"), "{error}");
             assert!(error.contains("SIGSYS"), "{error}");
         }
     }
@@ -1537,6 +1599,9 @@ mod tests {
 
     #[test]
     fn process_probes_survive_concurrent_forks() {
+        if !lifecycle::bwrap_available() {
+            return;
+        }
         let pid = std::process::id();
         if let RetirementAvailability::Unavailable(reason) =
             NamespaceRetirement::for_unprivileged_init(pid).expect("probe availability")
@@ -1597,69 +1662,103 @@ mod tests {
         if !lifecycle::prepare_seccomp_fixture(true) {
             return;
         }
-        let retirement = NamespaceRetirement::for_unprivileged_init(std::process::id())
-            .expect("open this fixture's exit handle");
-        let (pidfd, probe) = match retirement {
-            RetirementAvailability::Available(NamespaceRetirement::PidFd { fd, probe }) => {
-                (fd, probe)
-            }
+        if !lifecycle::bwrap_available() {
+            return;
+        }
+        let open_probe = || match NamespaceRetirement::for_unprivileged_init(std::process::id())
+            .expect("open this fixture's exit handle")
+        {
+            RetirementAvailability::Available(NamespaceRetirement::PidFd { probe }) => Some(probe),
             RetirementAvailability::Unavailable(reason) => {
                 assert!(
                     !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION")
                         .is_ok_and(|value| value != "0"),
-                    "strict mode: pidfd cleanup is required",
+                    "strict mode: pidfd cleanup is required: {reason}",
                 );
                 println!("SKIPPED: pidfd cleanup is unavailable: {reason}");
-                return;
+                None
             }
             RetirementAvailability::Available(NamespaceRetirement::Watchdog(_)) => {
                 panic!("unexpected privileged watchdog")
             }
         };
-        lifecycle::forbid_caller_positive_pid_kill();
-        use std::os::unix::fs::FileExt;
-        assert_eq!(
-            probe
-                .image
-                .write_at(b"changed", 0)
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::EPERM),
-            "a retained writer must not change the sealed executable"
-        );
-        let mut alarm_helper = IdentityChild::start_process_probe(
-            &probe,
-            ProcessOperation::Confirm(pidfd.try_clone().unwrap()),
+        let Some(alarm_probe) = open_probe() else {
+            return;
+        };
+        kill(
+            Pid::from_raw(i32::try_from(alarm_probe.pid).unwrap()),
+            Signal::SIGALRM,
         )
-        .expect("start deadline protocol fixture");
-        kill(Pid::from_raw(-alarm_helper.pid), Signal::SIGALRM).expect("expire helper deadline");
+        .expect("expire helper deadline");
         assert_eq!(
-            alarm_helper.result().unwrap_err().kind(),
+            alarm_probe
+                .result
+                .recv_timeout(Duration::from_secs(2))
+                .expect("owner must reap the expired helper")
+                .unwrap_err()
+                .kind(),
             ErrorKind::TimedOut,
             "timer expiry must return a timeout reply instead of racing EOF"
         );
-        let status = alarm_helper.reap().expect("reap deadline fixture");
-        assert!(libc::WIFEXITED(status));
-        let helper = IdentityChild::start_process_probe(&probe, ProcessOperation::Confirm(pidfd))
-            .expect("start a helper waiting on its living caller");
+        let probe = open_probe().expect("second native probe");
+        let image = File::open(format!("/proc/{}/exe", probe.pid)).expect("pin private image");
+        let sealed =
+            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        // SAFETY: F_GET_SEALS only reads the pinned image's seal flags.
+        let flags = unsafe { libc::fcntl(image.as_raw_fd(), libc::F_GET_SEALS) };
+        assert!(flags >= 0, "{}", io::Error::last_os_error());
+        assert_eq!(flags & sealed, sealed);
+        assert_eq!(
+            OpenOptions::new()
+                .write(true)
+                .open(format!("/proc/self/fd/{}", image.as_raw_fd()))
+                .expect_err("running image must reject writable aliases")
+                .raw_os_error(),
+            Some(libc::ETXTBSY),
+        );
         let executable = std::env::current_exe().unwrap();
-        let mappings = std::fs::read_to_string(format!("/proc/{}/maps", helper.pid)).unwrap();
+        let mappings = std::fs::read_to_string(format!("/proc/{}/maps", probe.pid)).unwrap();
         assert!(
             !mappings.contains(executable.to_str().unwrap()),
             "probe must not retain the SDK host's executable mappings"
         );
         assert!(
-            std::fs::read(format!("/proc/{}/environ", helper.pid))
+            std::fs::read(format!("/proc/{}/environ", probe.pid))
                 .unwrap()
-                .is_empty(),
+                .split(|byte| *byte == 0)
+                .all(|entry| entry.is_empty() || entry == b"PWD=/"),
             "probe must not inherit the SDK host's environment"
         );
+        lifecycle::forbid_caller_positive_pid_kill();
         let started = Instant::now();
-        drop(helper);
+        let ProcessProbe {
+            _control: control,
+            result,
+            ..
+        } = probe;
+        drop(control);
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_secs(2),
             "stalled helper cleanup must return promptly without caller-side kill(pid > 0): {elapsed:?}"
+        );
+        assert!(
+            result
+                .recv_timeout(Duration::from_secs(2))
+                .expect("owner must reap the canceled helper")
+                .is_err(),
+            "canceling observation must not claim confirmed namespace retirement"
+        );
+        let mut writable = OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", image.as_raw_fd()))
+            .expect("reopen the exited image to verify its seals");
+        assert_eq!(
+            writable
+                .write_all(b"changed")
+                .expect_err("image seals must survive helper exit")
+                .raw_os_error(),
+            Some(libc::EPERM),
         );
         // SAFETY: the helper must not change its caller's dumpability.
         assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 1);
@@ -1735,7 +1834,6 @@ mod tests {
             pid: helper,
             channel: parent,
             reaped: false,
-            process_group_deadline: None,
         };
         helper.result().unwrap();
         SandboxWatchdog {
@@ -1817,7 +1915,10 @@ mod tests {
             // SAFETY: this changes only the re-executed timeout fixture.
             let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
             assert_eq!(result, 0, "{}", io::Error::last_os_error());
-            deny_syscall(libc::SYS_wait4);
+            lifecycle::filter_syscall(
+                libc::SYS_wait4,
+                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            );
             assert_eq!(
                 process.wait().expect("legacy root timeout"),
                 WaitResult::TimedOut
@@ -1926,7 +2027,10 @@ mod tests {
                  end with it"
             );
             if let Ok(syscall) = std::env::var(DENIED_SYSCALL) {
-                deny_syscall(syscall.parse().unwrap());
+                lifecycle::filter_syscall(
+                    syscall.parse().unwrap(),
+                    libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+                );
             }
             return false;
         }

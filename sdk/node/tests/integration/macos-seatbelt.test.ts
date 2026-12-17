@@ -160,7 +160,8 @@ describe('macOS Seatbelt Container', {
       network: { egress: { default: 'allow' as const } },
     };
     const result = await sdk.runRequestForTest(
-      `RESULT=$(curl --max-time 10 --fail --silent '${NETWORK_TEST_URL}') && echo 'NETWORK_OK'`,
+      'curl --retry 2 --retry-delay 1 --retry-max-time 20 --max-time 10 ' +
+      `--fail --silent --show-error --output /dev/null '${NETWORK_TEST_URL}' && echo NETWORK_OK`,
       policy,
       {},
       undefined,

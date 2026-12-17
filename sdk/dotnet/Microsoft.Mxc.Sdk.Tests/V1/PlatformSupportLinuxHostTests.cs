@@ -35,7 +35,7 @@ public class PlatformSupportLinuxHostTests
 
         ContainmentBackend[] expectedMethods = scenario switch
         {
-            "neither" or "missing-proxy-tools" => [],
+            "neither" or "missing-proxy-tools" or "failed-lxc-probe" => [],
             "bubblewrap" => [ContainmentBackend.Bubblewrap],
             "lxc" => [ContainmentBackend.Lxc],
             "both" => [ContainmentBackend.Bubblewrap, ContainmentBackend.Lxc],
@@ -56,8 +56,11 @@ public class PlatformSupportLinuxHostTests
             !expectedMethods.Contains(ContainmentBackend.Bubblewrap) && scenario != "missing-proxy-tools",
             reason.Contains("(bwrap) is not installed", StringComparison.OrdinalIgnoreCase));
         Assert.Equal(
-            !expectedMethods.Contains(ContainmentBackend.Lxc),
-            reason.Contains("lxc-ls", StringComparison.OrdinalIgnoreCase));
+            !expectedMethods.Contains(ContainmentBackend.Lxc) && scenario != "failed-lxc-probe",
+            reason.Contains("Either lxc-ls is", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(
+            scenario == "failed-lxc-probe",
+            reason.Contains("Unable to spawn an lxc container", StringComparison.OrdinalIgnoreCase));
         if (scenario == "missing-proxy-tools")
         {
             Assert.Contains("slirp4netns", reason);

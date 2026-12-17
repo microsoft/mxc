@@ -894,7 +894,7 @@ impl BubblewrapScriptRunner {
             });
 
         if let Err(mut error) = startup_result {
-            stop_failed_startup(
+            let pending = stop_failed_startup(
                 &mut child,
                 retirement,
                 startup_termination,
@@ -902,11 +902,12 @@ impl BubblewrapScriptRunner {
                 &mut error,
             );
             drop(startup);
-            let error = match proxy_network::startup_output(&mut child, pty.as_ref()) {
+            let mut error = match proxy_network::startup_output(&mut child, pty.as_ref()) {
                 Ok(detail) if !detail.is_empty() => format!("{error}: {detail}"),
                 Ok(_) => error,
                 Err(detail) => format!("{error}; {detail}"),
             };
+            retain_failed_startup(child, pending, &mut error);
             stop_proxy_network(&mut proxy_network, logger);
             return Err(ScriptResponse::failed(
                 FailurePhase::PostLaunchFailed,
@@ -935,13 +936,14 @@ impl BubblewrapScriptRunner {
                         "Bubblewrap: failed to wrap stdio pipes: {}",
                         error.map_or_else(|| "unknown error".to_string(), |e| e.to_string()),
                     );
-                    stop_failed_startup(
+                    let pending = stop_failed_startup(
                         &mut child,
                         retirement,
                         StartupTermination::LeaderFirst,
                         &mut startup,
                         &mut reason,
                     );
+                    retain_failed_startup(child, pending, &mut reason);
                     stop_proxy_network(&mut proxy_network, logger);
                     return Err(ScriptResponse::failed(
                         FailurePhase::PostLaunchFailed,
@@ -1443,7 +1445,7 @@ fn stop_failed_startup(
     termination: StartupTermination,
     startup: &mut proxy_network::BwrapStartup,
     reason: &mut String,
-) {
+) -> bool {
     let stopped = match termination {
         StartupTermination::BlockedGroup => {
             // The held gate prevents a workload from resuming between group members'
@@ -1466,17 +1468,28 @@ fn stop_failed_startup(
         let _ = write!(reason, "; failed to terminate Bubblewrap startup: {error}");
     }
     startup.abort();
-    match wait_with_timeout(child, Some(Duration::from_secs(2))) {
-        Ok(_) => {}
+    let pending = match wait_with_timeout(child, Some(Duration::from_secs(2))) {
+        Ok(_) => false,
         Err(WaitError::Timeout) => {
             let _ = write!(reason, "; Bubblewrap startup did not exit within 2 seconds");
+            true
         }
         Err(WaitError::Io(error)) => {
             let _ = write!(reason, "; failed to reap Bubblewrap startup: {error}");
+            true
         }
-    }
+    };
     if let Err(error) = retirement.map_or(Ok(()), NamespaceRetirement::confirm) {
         let _ = write!(reason, "; {error}");
+    }
+    pending
+}
+
+fn retain_failed_startup(child: Child, pending: bool, reason: &mut String) {
+    if pending {
+        if let Err(error) = lifetime_spawner::defer_reap(child) {
+            let _ = write!(reason, "; deferred Bubblewrap cleanup: {error}");
+        }
     }
 }
 

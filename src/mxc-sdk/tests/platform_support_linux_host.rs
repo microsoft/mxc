@@ -36,7 +36,7 @@ fn platform_support_reports_installed_linux_backends() {
     };
 
     let expected: &[&str] = match scenario.as_str() {
-        "neither" | "missing-proxy-tools" => &[],
+        "neither" | "missing-proxy-tools" | "failed-lxc-probe" => &[],
         "bubblewrap" => &["bubblewrap"],
         "lxc" => &["lxc"],
         "both" => &["bubblewrap", "lxc"],
@@ -68,9 +68,14 @@ fn platform_support_reports_installed_linux_backends() {
         "Incorrect missing-Bubblewrap diagnostic for {scenario}: {support:?}"
     );
     assert_eq!(
-        reason.contains("lxc-ls"),
-        !expected.contains(&"lxc"),
+        reason.contains("either lxc-ls is"),
+        !expected.contains(&"lxc") && scenario != "failed-lxc-probe",
         "Incorrect missing-LXC diagnostic for {scenario}: {support:?}"
+    );
+    assert_eq!(
+        reason.contains("unable to spawn an lxc container"),
+        scenario == "failed-lxc-probe",
+        "Incorrect failed-LXC-probe diagnostic for {scenario}: {support:?}"
     );
     if scenario == "missing-proxy-tools" {
         assert!(

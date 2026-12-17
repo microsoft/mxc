@@ -17,7 +17,7 @@ impl BackendContainer for LxcBackend {
             if is_lxc_avalible == availability::LxcTooling::Unavailable {
                 return Err("Either lxc-ls is unavalible or it returned an error".to_string());
             } else if is_lxc_avalible == availability::LxcTooling::ProbeFailed {
-                return Err("Unable to run lxc-ls while checking LXC support.".to_string());
+                return Err("Unable to spawn an lxc container.".to_string());
             }
         }
 
