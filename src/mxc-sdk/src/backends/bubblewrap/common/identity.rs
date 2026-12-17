@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, IoSliceMut, Read};
+use std::io::{self, ErrorKind, IoSliceMut, Read, Write};
 use std::mem::offset_of;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -15,6 +15,8 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use nix::fcntl::{fcntl, FcntlArg, SealFlag};
+use nix::sys::memfd::{memfd_create, MemFdCreateFlag};
 use nix::sys::signal::{kill, pthread_sigmask, SigSet, SigmaskHow, Signal};
 use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags};
 use nix::unistd::{geteuid, getuid, Pid};
@@ -559,38 +561,46 @@ enum ProcessOperation {
     Confirm(OwnedFd),
 }
 
-fn write_process_probe(path: &CStr) -> Result<(), i32> {
-    // SAFETY: the path and embedded image are valid buffers, and this function
-    // owns the descriptor. Only async-signal-safe operations run after fork.
-    unsafe {
-        let fd = libc::open(
-            path.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-            0o700 as libc::mode_t,
-        );
-        if fd < 0 {
-            return Err(*libc::__errno_location());
-        }
-        let file = OwnedFd::from_raw_fd(fd);
-        let mut image: &[u8] = include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE"));
-        while !image.is_empty() {
-            let written = libc::write(file.as_raw_fd(), image.as_ptr().cast(), image.len());
-            if written < 0 {
-                let error = *libc::__errno_location();
-                if error == libc::EINTR {
-                    continue;
-                }
-                return Err(error);
-            }
-            if written == 0 {
-                return Err(libc::EIO);
-            }
-            image = &image[written as usize..];
-        }
-        if libc::fchmod(file.as_raw_fd(), 0o700) != 0 {
-            return Err(*libc::__errno_location());
-        }
-        Ok(())
+pub(crate) struct ProcessProbe {
+    image: File,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ProbeStartError {
+    #[error("could not execute the namespace init exit helper: {0}")]
+    Unavailable(#[source] io::Error),
+    #[error("could not prepare the namespace init exit helper: {0}")]
+    Preparation(#[from] io::Error),
+}
+
+impl ProcessProbe {
+    fn new() -> Result<Self, ProbeStartError> {
+        let flags = MemFdCreateFlag::MFD_CLOEXEC | MemFdCreateFlag::MFD_ALLOW_SEALING;
+        let created = match memfd_create(
+            c"mxc-process-probe",
+            flags | MemFdCreateFlag::from_bits_retain(libc::MFD_EXEC),
+        ) {
+            // MFD_EXEC was added in Linux 6.3; older kernels create executable memfds.
+            Err(nix::errno::Errno::EINVAL) => memfd_create(c"mxc-process-probe", flags),
+            result => result,
+        };
+        let fd = created.map_err(|error| match error {
+            nix::errno::Errno::ENOSYS => ProbeStartError::Unavailable(error.into()),
+            error => ProbeStartError::Preparation(error.into()),
+        })?;
+        let mut image = above_stdio(File::from(fd)).map_err(io::Error::from)?;
+        image.write_all(include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE")))?;
+        fcntl(
+            image.as_raw_fd(),
+            FcntlArg::F_ADD_SEALS(
+                SealFlag::F_SEAL_SEAL
+                    | SealFlag::F_SEAL_WRITE
+                    | SealFlag::F_SEAL_GROW
+                    | SealFlag::F_SEAL_SHRINK,
+            ),
+        )
+        .map_err(io::Error::from)?;
+        Ok(Self { image })
     }
 }
 
@@ -650,33 +660,25 @@ impl IdentityChild {
         Ok(helper)
     }
 
-    fn start_process_probe(operation: ProcessOperation) -> io::Result<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix("mxc-process-probe-")
-            .tempdir()?;
-        let executable = directory.path().join("probe");
-        let path = CString::new(executable.as_os_str().as_bytes())
-            .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+    fn start_process_probe(
+        probe: &ProcessProbe,
+        operation: ProcessOperation,
+    ) -> Result<Self, ProbeStartError> {
+        let deadline = Instant::now() + PROBE_TIMEOUT;
         let (parent, child) = UnixStream::pair()?;
         parent.set_read_timeout(Some(PROBE_TIMEOUT))?;
-        let mut command = Command::new(&executable);
+        let null = File::open("/dev/null")?;
+        let mut command = Command::new(format!("/proc/self/fd/{}", probe.image.as_raw_fd()));
         command
             .env_clear()
             .stdin(Stdio::from(OwnedFd::from(child)))
-            .stderr(Stdio::null())
-            .process_group(0);
-        // The parent must never hold a writable image FD that another fork can inherit.
-        // SAFETY: the callback uses a prebuilt path, static bytes and async-signal-safe I/O.
-        unsafe {
-            command
-                .pre_exec(move || write_process_probe(&path).map_err(io::Error::from_raw_os_error));
-        }
+            .stderr(Stdio::from(null.try_clone()?));
         match operation {
             ProcessOperation::Open(pid) => {
                 command
                     .arg("open")
                     .arg(pid.to_string())
-                    .stdout(Stdio::null());
+                    .stdout(Stdio::from(null));
             }
             ProcessOperation::Confirm(pidfd) => {
                 command.arg("wait").arg("0").stdout(Stdio::from(pidfd));
@@ -685,16 +687,47 @@ impl IdentityChild {
         command
             .arg(nix::unistd::getpid().as_raw().to_string())
             .arg(PROBE_TIMEOUT.as_millis().to_string());
-        let child = command.spawn()?;
+        let child = command.spawn().map_err(|error| {
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EACCES | libc::ENOENT | libc::ENOEXEC)
+            ) {
+                ProbeStartError::Unavailable(error)
+            } else {
+                ProbeStartError::Preparation(error)
+            }
+        })?;
+        // The parent must not retain the helper's socket end while awaiting readiness.
+        drop(command);
         let pid = libc::pid_t::try_from(child.id()).map_err(|error| {
             io::Error::other(format!("process probe PID is out of range: {error}"))
         })?;
-        Ok(Self {
+        let mut helper = Self {
             pid,
             channel: parent,
             reaped: false,
-            process_group_deadline: Some(Instant::now() + PROBE_TIMEOUT),
-        })
+            process_group_deadline: Some(deadline),
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(
+                io::Error::new(ErrorKind::TimedOut, "process probe startup timed out").into(),
+            );
+        }
+        helper.channel.set_read_timeout(Some(remaining))?;
+        if let Err(error) = helper.result().and_then(|file| match file {
+            None => Ok(()),
+            Some(_) => Err(io::Error::other(
+                "namespace init exit helper returned a handle before preparation",
+            )),
+        }) {
+            let status = helper.reap()?;
+            return Err(ProbeStartError::Preparation(io::Error::other(format!(
+                "{error} ({})",
+                ExitStatus::from_raw(status)
+            ))));
+        }
+        Ok(helper)
     }
 
     fn result(&mut self) -> io::Result<Option<OwnedFd>> {
@@ -760,6 +793,8 @@ impl IdentityChild {
     fn terminate(&self) {
         // Root without CAP_KILL cannot signal a helper running as the mapped UID.
         // Closing the socket makes that helper exit at its next reply instead.
+        // A probe forms its group after exec. Its unreaped PID cannot name
+        // another process group if it exits before completing that setup.
         let target = if self.process_group_deadline.is_some() {
             -self.pid
         } else {
@@ -854,7 +889,7 @@ impl Drop for SandboxWatchdog {
 /// The backend's evidence that the sandbox PID namespace has exited.
 pub(crate) enum NamespaceRetirement {
     Watchdog(SandboxWatchdog),
-    PidFd(OwnedFd),
+    PidFd { fd: OwnedFd, probe: ProcessProbe },
 }
 
 pub(crate) enum RetirementAvailability {
@@ -866,23 +901,20 @@ impl NamespaceRetirement {
     pub(crate) fn for_unprivileged_init(pid: u32) -> Result<RetirementAvailability, String> {
         let pid = libc::pid_t::try_from(pid)
             .map_err(|_| format!("Bubblewrap: namespace init PID {pid} is out of range"))?;
-        // Exec removes SDK memory before any inherited policy can kill the probe.
-        let mut helper = match IdentityChild::start_process_probe(ProcessOperation::Open(pid)) {
-            Ok(helper) => helper,
-            Err(error) => {
+        let started = ProcessProbe::new().and_then(|probe| {
+            let helper = IdentityChild::start_process_probe(&probe, ProcessOperation::Open(pid))?;
+            Ok((probe, helper))
+        });
+        let (probe, mut helper) = match started {
+            Ok(started) => started,
+            Err(ProbeStartError::Unavailable(error)) => {
                 return Ok(RetirementAvailability::Unavailable(format!(
                     "could not execute the namespace init exit helper: {error}"
                 )))
             }
+            Err(error) => return Err(format!("Bubblewrap: {error}")),
         };
-        let ready = helper.result().and_then(|file| match file {
-            None => Ok(()),
-            Some(_) => Err(io::Error::other(
-                "namespace init exit helper returned a handle before preparation",
-            )),
-        });
-        let prepared = ready.is_ok();
-        let opened = ready.and_then(|()| helper.result());
+        let opened = helper.result();
         let status = helper.reap().map_err(|error| {
             format!("Bubblewrap: could not reap the namespace init exit helper: {error}")
         })?;
@@ -892,13 +924,12 @@ impl NamespaceRetirement {
                 return Err("Bubblewrap: namespace init exit helper returned no handle".into())
             }
             Err(error)
-                if prepared
-                    && (matches!(
-                        error.raw_os_error(),
-                        Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
-                    ) || (error.kind() == ErrorKind::UnexpectedEof
-                        && libc::WIFSIGNALED(status)
-                        && libc::WTERMSIG(status) == libc::SIGSYS)) =>
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+                ) || (error.kind() == ErrorKind::UnexpectedEof
+                    && libc::WIFSIGNALED(status)
+                    && libc::WTERMSIG(status) == libc::SIGSYS) =>
             {
                 let detail = if error.kind() == ErrorKind::UnexpectedEof {
                     format!("{error} ({})", ExitStatus::from_raw(status))
@@ -915,24 +946,26 @@ impl NamespaceRetirement {
                 } else {
                     error.to_string()
                 };
-                let phase = if prepared { "open" } else { "prepare" };
                 return Err(format!(
-                    "Bubblewrap: could not {phase} the namespace init exit handle: {detail}"
+                    "Bubblewrap: could not open the namespace init exit handle: {detail}"
                 ));
             }
         };
         let file = above_stdio(File::from(fd)).map_err(|error| {
             format!("Bubblewrap: could not reserve the namespace init exit handle: {error}")
         })?;
-        Ok(RetirementAvailability::Available(Self::PidFd(file.into())))
+        Ok(RetirementAvailability::Available(Self::PidFd {
+            fd: file.into(),
+            probe,
+        }))
     }
 
     pub(crate) fn confirm(self) -> Result<(), String> {
-        let fd = match self {
+        let (fd, probe) = match self {
             Self::Watchdog(watchdog) => return watchdog.stop(),
-            Self::PidFd(fd) => fd,
+            Self::PidFd { fd, probe } => (fd, probe),
         };
-        let mut helper = IdentityChild::start_process_probe(ProcessOperation::Confirm(fd))
+        let mut helper = IdentityChild::start_process_probe(&probe, ProcessOperation::Confirm(fd))
             .map_err(|error| {
                 format!(
                     "Bubblewrap: could not start the namespace init confirmation helper: {error}"
@@ -1308,6 +1341,8 @@ mod tests {
     #[test]
     #[ignore = "requires unprivileged Bubblewrap; scheduled validation runs in strict mode"]
     fn unprivileged_sdk_wait_retires_the_namespace() {
+        process_probes_survive_concurrent_forks();
+        process_probe_exec_isolates_sdk_memory_and_cleans_up_without_caller_kill();
         lifecycle::assert_namespace_retired_after_kill_or_launcher_crash();
     }
 
@@ -1377,6 +1412,10 @@ mod tests {
                 "timer-kill",
                 "dumpable-parent-errno",
                 "dumpable-parent-kill",
+                "group-errno",
+                "group-kill",
+                "socketpair-emfile",
+                "image-enospc",
             ] {
                 let output = Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", TEST, "--nocapture"])
@@ -1389,7 +1428,7 @@ mod tests {
         }
         let policy = std::env::var(FIXTURE).unwrap();
         let dumpable_parent = policy.starts_with("dumpable-parent-");
-        if !lifecycle::prepare_seccomp_fixture(dumpable_parent) {
+        if !lifecycle::prepare_seccomp_fixture(dumpable_parent || policy.starts_with("group-")) {
             return;
         }
         let action = if policy.ends_with("kill") {
@@ -1397,7 +1436,22 @@ mod tests {
         } else {
             libc::SECCOMP_RET_ERRNO | libc::EPERM as u32
         };
-        if policy.starts_with("timer-") {
+        if policy.starts_with("group-") {
+            lifecycle::filter_syscall(libc::SYS_setpgid, action);
+        } else if policy == "socketpair-emfile" {
+            lifecycle::filter_syscall(
+                libc::SYS_socketpair,
+                libc::SECCOMP_RET_ERRNO | libc::EMFILE as u32,
+            );
+        } else if policy == "image-enospc" {
+            lifecycle::filter_syscall_argument_at(
+                libc::SYS_write,
+                2,
+                u32::try_from(include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE")).len())
+                    .expect("probe image size"),
+                libc::SECCOMP_RET_ERRNO | libc::ENOSPC as u32,
+            );
+        } else if policy.starts_with("timer-") {
             lifecycle::filter_syscall(libc::SYS_setitimer, action);
         } else {
             let operation = if dumpable_parent {
@@ -1413,7 +1467,7 @@ mod tests {
             assert!(matches!(
                 result,
                 Ok(RetirementAvailability::Available(
-                    NamespaceRetirement::PidFd(_)
+                    NamespaceRetirement::PidFd { .. }
                 ))
             ));
             // SAFETY: the probe must not change its caller's dumpability.
@@ -1425,6 +1479,42 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("namespace init exit"), "{error}");
+        if policy == "group-kill" {
+            assert!(error.contains("prepare"), "{error}");
+            assert!(error.contains("SIGSYS"), "{error}");
+        }
+    }
+
+    #[test]
+    fn process_probe_builds_with_legacy_syscall_headers() {
+        let directory = tempfile::tempdir().expect("compiler fixture directory");
+        let header = directory.path().join("legacy.h");
+        std::fs::write(
+            &header,
+            "#define _GNU_SOURCE\n#include <sys/syscall.h>\n\
+             #undef SYS_close_range\n#undef SYS_pidfd_open\n",
+        )
+        .expect("legacy syscall header");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/backends/bubblewrap/common/process_probe.c");
+        let output = Command::new("cc")
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsyntax-only",
+                "-include",
+            ])
+            .arg(header)
+            .arg(source)
+            .output()
+            .expect("C compiler used by the SDK build");
+        assert!(
+            output.status.success(),
+            "legacy syscall headers: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -1448,9 +1538,9 @@ mod tests {
                             match NamespaceRetirement::for_unprivileged_init(pid)
                                 .expect("concurrent process probe")
                             {
-                                RetirementAvailability::Available(NamespaceRetirement::PidFd(
-                                    _,
-                                )) => {}
+                                RetirementAvailability::Available(NamespaceRetirement::PidFd {
+                                    ..
+                                }) => {}
                                 RetirementAvailability::Available(
                                     NamespaceRetirement::Watchdog(_),
                                 ) => {
@@ -1491,8 +1581,10 @@ mod tests {
         }
         let retirement = NamespaceRetirement::for_unprivileged_init(std::process::id())
             .expect("open this fixture's exit handle");
-        let pidfd = match retirement {
-            RetirementAvailability::Available(NamespaceRetirement::PidFd(pidfd)) => pidfd,
+        let (pidfd, probe) = match retirement {
+            RetirementAvailability::Available(NamespaceRetirement::PidFd { fd, probe }) => {
+                (fd, probe)
+            }
             RetirementAvailability::Unavailable(reason) => {
                 assert!(
                     !std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION")
@@ -1507,7 +1599,17 @@ mod tests {
             }
         };
         lifecycle::forbid_caller_positive_pid_kill();
-        let helper = IdentityChild::start_process_probe(ProcessOperation::Confirm(pidfd))
+        use std::os::unix::fs::FileExt;
+        assert_eq!(
+            probe
+                .image
+                .write_at(b"changed", 0)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM),
+            "a retained writer must not change the sealed executable"
+        );
+        let helper = IdentityChild::start_process_probe(&probe, ProcessOperation::Confirm(pidfd))
             .expect("start a helper waiting on its living caller");
         let executable = std::env::current_exe().unwrap();
         let mappings = std::fs::read_to_string(format!("/proc/{}/maps", helper.pid)).unwrap();

@@ -609,6 +609,7 @@ pub(crate) struct BwrapStartup {
     info_writer: Option<OwnedFd>,
     gate_reader: Option<OwnedFd>,
     gate_writer: Option<OwnedFd>,
+    workload_gate: Option<(OwnedFd, RawFd)>,
     /// Descriptors bwrap must inherit, cleared of `FD_CLOEXEC` in the child
     /// only. See [`inherit_descriptors`].
     inheritable: Vec<RawFd>,
@@ -635,14 +636,76 @@ impl BwrapStartup {
             info_writer: Some(info_writer),
             gate_reader: Some(gate_reader),
             gate_writer: Some(gate_writer),
+            workload_gate: None,
             _pins: Vec::new(),
         })
+    }
+
+    pub(crate) fn protect_workload(
+        &mut self,
+        args: &mut Vec<String>,
+        descriptors: &[RawFd],
+    ) -> Result<(), String> {
+        let separator = command_separator(args)?;
+        let reader = self
+            .gate_reader
+            .as_ref()
+            .ok_or_else(|| "Bubblewrap: startup gate is already handed off".to_string())?
+            .as_raw_fd();
+        let target = (3..=9)
+            .find(|target| {
+                !self
+                    .inheritable
+                    .iter()
+                    .chain(descriptors)
+                    .any(|fd| *fd != reader && fd == target)
+            })
+            .ok_or_else(|| {
+                "Bubblewrap: no shell descriptor is available for startup".to_string()
+            })?;
+        let block = fcntl(reader, FcntlArg::F_DUPFD_CLOEXEC(10))
+            .map_err(|error| format!("Bubblewrap: failed to duplicate startup gate: {error}"))?;
+        // SAFETY: fcntl returned a new descriptor owned only by this startup.
+        let block = unsafe { OwnedFd::from_raw_fd(block) };
+        let reader_argument = reader.to_string();
+        let position = args
+            .windows(2)
+            .position(|pair| pair[0] == "--block-fd" && pair[1] == reader_argument)
+            .ok_or_else(|| "Bubblewrap: startup block descriptor is missing".to_string())?;
+        args[position + 1] = block.as_raw_fd().to_string();
+        for descriptor in &mut self.inheritable {
+            if *descriptor == reader {
+                *descriptor = block.as_raw_fd();
+            }
+        }
+        let reader = self
+            .gate_reader
+            .replace(block)
+            .ok_or_else(|| "Bubblewrap: startup gate is already handed off".to_string())?;
+        self.workload_gate = Some((reader, target));
+
+        // bwrap also accepts EOF. Only an explicit token may authorize the payload.
+        let workload = args.split_off(separator + 1);
+        args.extend([
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "(IFS= read -r token <&{target} && [ \"$token\" = 1 ]) || exit 125\n\
+                 exec {target}<&-\nexec \"$@\""
+            ),
+            "mxc-startup".into(),
+        ]);
+        args.extend(workload);
+        Ok(())
     }
 
     /// Arrange for bwrap -- and only bwrap -- to inherit the startup
     /// descriptors.
     pub(crate) fn prepare_command(&self, command: &mut Command) {
         inherit_descriptors(command, self.inheritable.clone());
+        if let Some((reader, target)) = &self.workload_gate {
+            remap_descriptors(command, [(reader.as_raw_fd(), *target)]);
+        }
     }
 
     /// Close the parent copies of the descriptors inherited by Bubblewrap.
@@ -699,8 +762,16 @@ impl BwrapStartup {
             .take()
             .ok_or_else(|| "Bubblewrap: workload startup gate is already closed".to_string())?;
         File::from(writer)
-            .write_all(&[1])
+            .write_all(if self.workload_gate.is_some() {
+                b"\x011\n"
+            } else {
+                b"\x01"
+            })
             .map_err(|error| format!("Bubblewrap: failed to release workload startup: {error}"))
+    }
+
+    pub(crate) fn abort(&mut self) {
+        self.gate_writer.take();
     }
 }
 
@@ -2616,6 +2687,7 @@ mod tests {
             info_writer: None,
             gate_reader: None,
             gate_writer: None,
+            workload_gate: None,
             inheritable: Vec::new(),
             _pins: Vec::new(),
         };
@@ -2635,6 +2707,44 @@ mod tests {
             "startup reaped the process-group leader before cleanup: {exited_unreaped:?}"
         );
         assert_eq!(status.code(), Some(7));
+    }
+
+    #[test]
+    fn startup_gate_requires_authorization_instead_of_eof() {
+        for authorize in [false, true] {
+            let mut args = vec![
+                "--".into(),
+                "sh".into(),
+                "-c".into(),
+                "printf payload; exit 42".into(),
+            ];
+            let mut startup = BwrapStartup::configure(&mut args).expect("startup gate");
+            let separator = command_separator(&args).unwrap();
+            startup
+                .protect_workload(&mut args, &[])
+                .expect("payload gate");
+            if authorize {
+                startup.release().expect("authorize payload");
+            } else {
+                startup.abort();
+            }
+            let mut first = [0];
+            let mut gate = File::from(startup.gate_reader.as_ref().unwrap().try_clone().unwrap());
+            assert_eq!(gate.read(&mut first).unwrap(), usize::from(authorize));
+            let mut command = Command::new(&args[separator + 1]);
+            command.args(&args[separator + 2..]);
+            startup.prepare_command(&mut command);
+            let output = command.output().expect("run guarded payload");
+            assert_eq!(output.status.code(), Some(if authorize { 42 } else { 125 }));
+            assert_eq!(
+                output.stdout,
+                if authorize {
+                    b"payload".as_slice()
+                } else {
+                    b""
+                }
+            );
+        }
     }
 
     #[test]

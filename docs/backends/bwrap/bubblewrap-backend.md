@@ -29,6 +29,9 @@ requiring root privileges or a container runtime.
   compatibility on x86-64, and AArch32 compatibility on AArch64. Platform
   detection reports Bubblewrap as unavailable on architectures for which MXC
   cannot generate the required seccomp program.
+- **POSIX `/bin/sh`** available inside the sandbox for guarded startup.
+  Initialization failure cancels the command instead of releasing it. The
+  requested command keeps its normal shell and PATH lookup.
 - **Bubblewrap** installed (see [Host tool lookup](#host-tool-lookup) for where
   MXC looks for it):
   ```bash
@@ -202,19 +205,17 @@ result can be returned.
 When the kernel does not provide `pidfd_open` or host policy denies it, MXC
 warns that it cannot confirm namespace exit and retains the existing
 parent-death cleanup. A successful wait on these hosts does not certify
-process-tree exit. This fallback also applies when host seccomp policy kills
-the exit-handle helper with `SIGSYS` after its setup is complete. Acquisition
-and confirmation run in a separate executable with an empty environment,
-so a fatal helper syscall cannot dump the SDK host's copied memory. The SDK
-embeds this small executable; no separate installation is required. If the
-host cannot execute it from the temporary directory, MXC warns and uses the
-same unconfirmed fallback.
-The helper acknowledges setup before acquiring the handle. Other acquisition
-or setup failures, including fatal setup policy, prevent the workload from
-starting. Fatal confirmation policy reports a cleanup error without terminating
-the SDK host. Completed helpers are reaped without signalling them. Stalled
-helpers have a deadline and a private process group, so cleanup does not need
-`kill(pid > 0, ...)` in the SDK caller. The caller's dumpability is unchanged.
+process-tree exit. The same warning fallback applies if host policy stops
+exit-handle acquisition after initialization, the kernel lacks anonymous
+executable files, or Linux reports MXC's embedded helper as unavailable or
+non-executable through `/proc/self/fd` (`ENOENT`, `ENOEXEC` or `EACCES`).
+No separate helper installation or executable temporary directory is required.
+
+Other acquisition or initialization failures, including resource exhaustion
+and failure to prepare the helper image, prevent the workload from starting.
+If confirmation fails after the workload starts, terminal wait reports a
+cleanup error without terminating the SDK host; it does not report a workload
+timeout or certify process-tree exit.
 
 ### Host tool lookup
 

@@ -200,6 +200,12 @@ The dispatcher selects each ignored case by exact name as an unprivileged
 user, with `MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1`; it does not run the full
 streaming suite. Missing binaries, missing tests, and unavailable prerequisites
 fail the lane.
+
+The existing namespace-retirement entrypoint also runs the concurrent-image
+and fresh-image/bounded-drop scenarios in the staged SDK binary. Strict mode
+therefore requires these scenarios rather than allowing their availability
+guards to skip them.
+
 The SDK library tests inspect the running probe's mappings and environment to
 verify that it does not retain the SDK executable or environment. Dropping a
 probe blocked on its living caller must return within two seconds under the
@@ -207,6 +213,37 @@ positive-PID kill policy. Errno and fatal timer or parent-death setup failures
 must remain errors rather than enable optional-pidfd fallback.
 Concurrent probe launches must retain pidfd confirmation without `ETXTBSY`
 failures caused by fork-inherited writable executable descriptors.
+The image is written once to an anonymous executable memfd, sealed against
+writes and size changes, and retained from acquisition through confirmation.
+It is never reopened from a sandbox-writable temporary pathname. The shared
+TMPDIR regression replaces helper-shaped files from a running sandbox,
+replaces TMPDIR itself, and denies further image creation before terminal
+wait; confirmation must still succeed without executing a replacement.
+
+The probe execs with an empty environment before setting up its process group.
+Its timer is armed before group setup, and both operations acknowledge complete
+initialization before returning their result. Fatal or errno group setup,
+socket exhaustion and image-write failures must stop launch before workload
+execution, rather than enable the optional-pidfd fallback. Completed probes
+are reaped naturally; stalled probes use bounded private-group cleanup without
+positive-PID signalling from the SDK caller. The caller's dumpability is
+unchanged. Mapping and environment checks verify the fresh process image;
+fatal group-setup tests use dumpable fixtures with pipe-safe core suppression.
+Fatal `fchmod` confirmation policy must also preserve exit code 42 and
+confirmation; probe startup performs no permission changes in a fork-only child.
+
+Workload startup requires an explicit authorization token in addition to
+Bubblewrap's readiness gate. EOF aborts without executing the requested
+command. The `/bin/sh` guard closes its private descriptor and executes the
+original command without changing its arguments or PATH lookup. If group
+signalling is denied during failed initialization, cleanup
+cancels this token and bounds launcher reaping to two seconds instead of
+blocking behind a held gate. The shared SDK policy scenario requires bounded
+failure with no workload writes, including when positive-PID kill is fatal.
+
+The C probe supplies guarded syscall numbers for x86-64 and AArch64 when old
+Linux headers lack `SYS_close_range` or `SYS_pidfd_open`. Its compiler regression
+removes those definitions before compiling the production source.
 Linux SDK builds compile and embed the probe with the existing C compiler
 toolchain; the staged SDK test payload remains self-contained.
 

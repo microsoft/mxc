@@ -740,6 +740,19 @@ impl BubblewrapScriptRunner {
                 return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
             }
         };
+        let mut descriptors = vec![seccomp_filter.as_raw_fd()];
+        if proxy_network.is_none() {
+            if let Some(namespace) = &workload_userns {
+                descriptors.push(namespace.as_raw_fd());
+            }
+        }
+        if let Some(fd) = resolver_file.as_ref().and_then(ResolverFile::snapshot_fd) {
+            descriptors.push(fd);
+        }
+        if let Err(error) = startup.protect_workload(&mut args, &descriptors) {
+            stop_proxy_network(&mut proxy_network, logger);
+            return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
+        }
         let _ = writeln!(
             logger,
             "Bubblewrap: spawning bwrap with {} args",
@@ -820,15 +833,6 @@ impl BubblewrapScriptRunner {
             }
         }
         startup.prepare_command(&mut command);
-        let mut descriptors = vec![seccomp_filter.as_raw_fd()];
-        if proxy_network.is_none() {
-            if let Some(namespace) = &workload_userns {
-                descriptors.push(namespace.as_raw_fd());
-            }
-        }
-        if let Some(fd) = resolver_file.as_ref().and_then(ResolverFile::snapshot_fd) {
-            descriptors.push(fd);
-        }
         proxy_network::inherit_descriptors(&mut command, descriptors);
 
         // `--die-with-parent` binds bwrap to the forking *thread*, so fork from
@@ -900,9 +904,14 @@ impl BubblewrapScriptRunner {
                 startup.release()
             });
 
-        // Closing --block-fd releases the child before --die-with-parent is armed.
         if let Err(mut error) = startup_result {
-            stop_failed_startup(&mut child, retirement, startup_termination, &mut error);
+            stop_failed_startup(
+                &mut child,
+                retirement,
+                startup_termination,
+                &mut startup,
+                &mut error,
+            );
             drop(startup);
             let error = match proxy_network::startup_output(&mut child, pty.as_ref()) {
                 Ok(detail) if !detail.is_empty() => format!("{error}: {detail}"),
@@ -941,6 +950,7 @@ impl BubblewrapScriptRunner {
                         &mut child,
                         retirement,
                         StartupTermination::LeaderFirst,
+                        &mut startup,
                         &mut reason,
                     );
                     stop_proxy_network(&mut proxy_network, logger);
@@ -1393,8 +1403,10 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             pty.finish_native_bridge();
         }
         cancel_and_join_discard(pty_thread, &pty_canceller);
-        let pidfd_confirmation =
-            matches!(self.inner.retirement, Some(NamespaceRetirement::PidFd(_)));
+        let pidfd_confirmation = matches!(
+            self.inner.retirement,
+            Some(NamespaceRetirement::PidFd { .. })
+        );
         if let Err(error) = self.run_teardown() {
             // Failed pidfd confirmation is not an ordinary timeout; preserve
             // the existing V1 error kind for root/watchdog teardown.
@@ -1440,6 +1452,7 @@ fn stop_failed_startup(
     child: &mut Child,
     retirement: Option<NamespaceRetirement>,
     termination: StartupTermination,
+    startup: &mut proxy_network::BwrapStartup,
     reason: &mut String,
 ) {
     let stopped = match termination {
@@ -1463,8 +1476,15 @@ fn stop_failed_startup(
     if let Err(error) = stopped {
         let _ = write!(reason, "; failed to terminate Bubblewrap startup: {error}");
     }
-    if let Err(error) = child.wait() {
-        let _ = write!(reason, "; failed to reap Bubblewrap startup: {error}");
+    startup.abort();
+    match wait_with_timeout(child, Some(Duration::from_secs(2))) {
+        Ok(_) => {}
+        Err(WaitError::Timeout) => {
+            let _ = write!(reason, "; Bubblewrap startup did not exit within 2 seconds");
+        }
+        Err(WaitError::Io(error)) => {
+            let _ = write!(reason, "; failed to reap Bubblewrap startup: {error}");
+        }
     }
     if let Err(error) = retirement.map_or(Ok(()), NamespaceRetirement::confirm) {
         let _ = write!(reason, "; {error}");

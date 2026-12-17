@@ -16,6 +16,15 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#if defined(__x86_64__) || defined(__aarch64__)
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#endif
+
 static int reply(int setup_error, int operation_error, int file) {
     int32_t status[2] = {setup_error, operation_error};
     struct iovec buffer = {.iov_base = status, .iov_len = sizeof(status)};
@@ -84,6 +93,9 @@ static int prepare(pid_t parent, int timeout_ms) {
     if (getppid() != parent) {
         return ESRCH;
     }
+    if (setpgid(0, 0) != 0) {
+        return errno;
+    }
     return close_descriptors();
 }
 
@@ -110,10 +122,10 @@ int main(int argc, char **argv) {
         reply(error, 0, -1);
         _exit(0);
     }
+    if (!reply(0, 0, -1)) {
+        _exit(0);
+    }
     if (opening) {
-        if (!reply(0, 0, -1)) {
-            _exit(0);
-        }
         int file = (int)syscall(SYS_pidfd_open, target, 0U);
         reply(0, file < 0 ? errno : 0, file);
     } else {
