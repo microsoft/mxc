@@ -30,8 +30,17 @@ struct State {
     overflowed: bool,
     /// No more bytes will arrive (the process exited, or teardown ran).
     closed: bool,
-    /// A [`StreamCanceller`] fired: reads report EOF without draining.
+    /// The native pump owns the reader; saved stream closers no longer apply.
+    closers_detached: bool,
+    /// The consumer abandoned the stream: reads report EOF without draining.
     cancelled: bool,
+}
+
+impl State {
+    fn abandon(&mut self) {
+        self.cancelled = true;
+        self.buffer = VecDeque::new();
+    }
 }
 
 struct Shared {
@@ -41,7 +50,7 @@ struct Shared {
 }
 
 impl Shared {
-    /// Lock the state, tolerating poisoning: it is a byte queue and two flags,
+    /// Lock the state, tolerating poisoning: it is a byte queue and flags,
     /// with no invariant a panicking holder could break.
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -134,6 +143,10 @@ impl StreamReader {
     pub(crate) fn canceller(&self) -> StreamCanceller {
         StreamCanceller(Arc::clone(&self.0))
     }
+
+    pub(crate) fn detach_closers(&self) {
+        self.0.lock().closers_detached = true;
+    }
 }
 
 impl Read for StreamReader {
@@ -165,20 +178,12 @@ pub(crate) struct StreamCanceller(Arc<Shared>);
 
 impl StreamCloser for StreamCanceller {
     fn close(&self) {
-        abandon(&self.0);
+        let mut state = self.0.lock();
+        if !state.closers_detached {
+            state.abandon();
+            self.0.ready.notify_all();
+        }
     }
-}
-
-/// Mark a stream abandoned: no read can observe it again, so stop queueing and
-/// release whatever is buffered. Shared by [`StreamCanceller::close`] and
-/// [`StreamReader`]'s `Drop`, which mean the same thing to the writer side.
-fn abandon(shared: &Arc<Shared>) {
-    let mut state = shared.lock();
-    state.cancelled = true;
-    // The caller has abandoned this stream, so anything still queued is
-    // unreachable — release it rather than hold it for the container's life.
-    state.buffer = VecDeque::new();
-    shared.ready.notify_all();
 }
 
 impl Drop for StreamReader {
@@ -188,7 +193,7 @@ impl Drop for StreamReader {
     /// the callback side would append to this unbounded buffer for the life of
     /// the container.
     fn drop(&mut self) {
-        abandon(&self.0);
+        self.0.lock().abandon();
     }
 }
 

@@ -398,6 +398,7 @@ impl PreparedNativeOutput {
             .start
             .take()
             .ok_or_else(|| std::io::Error::other("native output pump is already active"))?;
+        source.detach_closers();
         start
             .send(source)
             .map_err(|_| std::io::Error::other("native output pump stopped before activation"))?;
@@ -971,11 +972,14 @@ mod tests {
     #[test]
     fn native_output_bridge_delivers_bytes_and_eof() {
         let (writer, reader) = crate::wslc_common::stream_buffer::stream_pair();
+        let closer = reader.canceller();
+        writer.write(b"hello ");
         let pipe = prepare_native_output().expect("create native output pipe");
         let (native_reader, pump) = pipe.activate(reader).expect("activate output pump");
         let mut native_reader = File::from(native_reader);
 
-        writer.write(b"hello from wslc");
+        closer.close();
+        writer.write(b"from wslc");
         writer.close();
 
         let mut output = Vec::new();
