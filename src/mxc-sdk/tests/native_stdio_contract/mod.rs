@@ -1,14 +1,21 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use mxc_sdk::v1::{MxcProcess, NativeStdio, OwnedPipe, WaitResult};
+use crate::v1::{MxcProcess, NativeStdio, OwnedPipe, WaitResult};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[cfg(unix)]
-pub fn assert_unix_pipes(request: mxc_sdk::v1::ContainerRequest) {
+pub const COMMAND: &str =
+    r#"IFS= read -r line; printf '%s\n' "$line"; printf 'native-error\n' >&2; cat; exit 7"#;
+#[cfg(windows)]
+pub const COMMAND: &str =
+    r#"cmd.exe /d /v:on /c "set /p L=&echo !L!&echo native-error 1>&2&set /p L=&exit /b 7""#;
+
+#[cfg(unix)]
+pub fn assert_unix_pipes(request: crate::v1::ContainerRequest) {
     for cancel in [false, true] {
-        let process = mxc_sdk::v1::spawn(request.clone(), Default::default()).expect("spawn");
+        let process = crate::v1::spawn(request.clone(), Default::default()).expect("spawn");
         assert_async_pipes(process, cancel);
     }
 }
@@ -25,9 +32,14 @@ fn reader(pipe: OwnedPipe) -> tokio::net::unix::pipe::Receiver {
 
 #[cfg(windows)]
 fn server(pipe: OwnedPipe) -> tokio::net::windows::named_pipe::NamedPipeServer {
-    use std::os::windows::io::IntoRawHandle;
+    use std::os::windows::io::{AsRawHandle, IntoRawHandle};
     use tokio::net::windows::named_pipe::NamedPipeServer;
+    use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
 
+    let mut flags = 0;
+    // SAFETY: The owned endpoint stays live until registration below.
+    unsafe { GetHandleInformation(HANDLE(pipe.as_raw_handle()), &mut flags) }.unwrap();
+    assert_eq!(flags & HANDLE_FLAG_INHERIT.0, 0, "host pipe is inheritable");
     // SAFETY: OverlappedPipes transfers a connected server to Tokio exactly once.
     unsafe { NamedPipeServer::from_raw_handle(pipe.into_raw_handle()) }.expect("register pipe")
 }
@@ -81,21 +93,35 @@ pub fn assert_async_pipes(mut process: MxcProcess, cancel: bool) {
                 return;
             }
 
-            stdin.write_all(b"native-input\r\n").await.unwrap();
-            stdin.flush().await.unwrap();
-            drop(stdin);
+            let mut stdout = BufReader::new(stdout);
+            let mut stderr = BufReader::new(stderr);
             let mut out = String::new();
             let mut err = String::new();
+            // Poll both response reads before sending the request.
+            let (output, error, ()) = tokio::join!(
+                biased;
+                stdout.read_line(&mut out),
+                stderr.read_line(&mut err),
+                async {
+                    stdin.write_all(b"native-input\r\n").await.unwrap();
+                    stdin.flush().await.unwrap();
+                },
+            );
+            output.unwrap();
+            error.unwrap();
+            assert_eq!(out.trim(), "native-input");
+            assert_eq!(err.trim(), "native-error");
+            assert_eq!(process.try_wait().unwrap(), None);
+
+            drop(stdin);
             let (output, error, exit) = tokio::join!(
                 stdout.read_to_string(&mut out),
                 stderr.read_to_string(&mut err),
                 tokio::task::spawn_blocking(move || process.wait()),
             );
-            output.unwrap();
-            error.unwrap();
+            assert_eq!(output.unwrap(), 0, "unexpected stdout: {out:?}");
+            assert_eq!(error.unwrap(), 0, "unexpected stderr: {err:?}");
             assert_eq!(exit.unwrap().unwrap(), WaitResult::Exited(7));
-            assert_eq!(out.trim(), "native-input");
-            assert_eq!(err.trim(), "native-error");
         })
         .await
         .expect("native pipe I/O or unrelated blocking work stalled");

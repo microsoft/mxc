@@ -153,6 +153,10 @@ mod core_modules;
 #[path = "../tests/support/linux_host_tests.rs"]
 mod linux_host_tests;
 
+#[cfg(all(test, windows))]
+#[path = "../tests/native_stdio_contract/mod.rs"]
+mod native_stdio_contract;
+
 #[doc(hidden)]
 pub use backend_modules::bubblewrap::common as bwrap_common;
 #[doc(hidden)]

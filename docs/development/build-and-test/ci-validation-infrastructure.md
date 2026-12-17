@@ -748,6 +748,11 @@ execution markers. The fixtures do not start VMs.
 
 ### ProcessContainer SDK streaming
 
+Windows PR tests run `overlapped_pipes_transfer_interactive_stdio_and_reach_eof`
+with a fake security environment and a real child process. The test checks
+handle inheritance, reads both responses before closing stdin, then checks
+output EOF and the exit code.
+
 The scheduled `processcontainer_overlapped_pipes_support_async_io` case
 checks that unrelated Tokio blocking work completes with both output reads
 pending and a two-thread blocking pool. It exercises stdin EOF, normal

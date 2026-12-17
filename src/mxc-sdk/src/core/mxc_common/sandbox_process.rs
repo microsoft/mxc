@@ -51,6 +51,7 @@ pub type PtyReaderWithCloser = (PtyReader, Option<Box<dyn StreamCloser>>);
 /// Unsupported streams remain `None`; the process retains only lifecycle
 /// control, and its normal `take_*` methods return `None` afterward.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct NativeStdio {
     /// Write to the child. Drop this endpoint to send end-of-file.
     pub stdin: Option<OwnedPipe>,

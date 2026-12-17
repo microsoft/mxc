@@ -18,7 +18,7 @@ mod termination_signals_contract;
 mod unix_pty_contract;
 
 use mxc_sdk::v1::WaitResult;
-use mxc_sdk::v1::{spawn, ContainerRequest, FilesystemPolicy};
+use mxc_sdk::v1::{self, spawn, ContainerRequest, FilesystemPolicy};
 use std::io;
 
 /// Whether `bwrap` is usable. Reuses the backend's own probe so this gate
@@ -116,10 +116,7 @@ fn bubblewrap_native_pipes_support_async_io() {
     if !bwrap_available() {
         return;
     }
-    native_stdio_contract::assert_unix_pipes(bwrap_request(
-        "cat; printf native-error >&2; exit 7",
-        30_000,
-    ));
+    native_stdio_contract::assert_unix_pipes(bwrap_request(native_stdio_contract::COMMAND, 30_000));
 }
 
 #[test]

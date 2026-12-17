@@ -4,6 +4,8 @@
 use super::*;
 use crate::core_modules::process_security_environment_policy_result::experimental_process_security_environment_policy_result as layout;
 use crate::mxc_common::policy_failures::{PolicyFailureDetail, MAX_RESULTS};
+use crate::mxc_common::sandbox_process::{SandboxProcess, StdioMode};
+use crate::process_container_common::base_container_runner::BaseProcessLaunch;
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{E_FAIL, S_OK};
 use windows::Win32::System::Com::CoTaskMemAlloc;
@@ -186,9 +188,17 @@ impl crate::process_container_common::base_container_runner::CaptureSessionFacto
     }
 }
 
-fn launch_fixed_fixture(
-    launch: crate::process_container_common::base_container_runner::BaseProcessLaunch<'_>,
+const ECHO_COMMAND: &str = "cmd.exe /d /c echo mxc-policy-child";
+
+fn launch_fixed_fixture(launch: BaseProcessLaunch<'_>) -> windows_core::Result<()> {
+    launch_trusted_fixture(launch, ECHO_COMMAND)
+}
+
+fn launch_trusted_fixture(
+    launch: BaseProcessLaunch<'_>,
+    expected_command: &str,
 ) -> windows_core::Result<()> {
+    use windows::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
     use windows::Win32::System::Threading::{
         CreateProcessW, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT, PROCESS_CREATION_FLAGS,
         STARTUPINFOW,
@@ -200,13 +210,21 @@ fn launch_fixed_fixture(
         String::from_utf16(launch.command_line)
             .unwrap()
             .trim_end_matches('\0'),
-        "cmd.exe /d /c echo mxc-policy-child",
+        expected_command,
     );
     STATE.with(|state| state.borrow_mut().calls.push("launch"));
     let mut startup = launch.startup.startup_info().StartupInfo;
+    assert!(launch.inherit_handles);
+    assert_ne!(startup.hStdOutput, startup.hStdError);
+    for handle in [startup.hStdInput, startup.hStdOutput, startup.hStdError] {
+        let mut flags = 0;
+        // SAFETY: The runner owns all three handles throughout launch.
+        unsafe { GetHandleInformation(handle, &mut flags) }?;
+        assert_ne!(flags & HANDLE_FLAG_INHERIT.0, 0);
+    }
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    // The native environment is fake. Execute only the fixed trusted fixture,
-    // without the fake PSEC attribute, retaining pipes/suspension/job cleanup.
+    // SAFETY: The launch buffers are live. Run only the checked fixture with
+    // the runner's pipes and suspension flags, omitting the fake PSEC attribute.
     unsafe {
         CreateProcessW(
             PCWSTR::null(),
@@ -225,28 +243,13 @@ fn launch_fixed_fixture(
     }
 }
 
-#[test]
-fn merged_output_uses_independent_inheritable_handles_at_launch() {
+fn with_pipe_fixture(stdio: StdioMode, check: impl FnOnce(Box<dyn SandboxProcess>)) {
     use crate::mxc_common::logger::{Logger, Mode};
-    use crate::mxc_common::sandbox_process::{SandboxBackend, StdioMode};
-    use crate::process_container_common::base_container_runner::{
-        BaseContainerRunner, BaseProcessLaunch,
-    };
+    use crate::mxc_common::sandbox_process::SandboxBackend;
+    use crate::native_stdio_contract::COMMAND;
+    use crate::process_container_common::base_container_runner::BaseContainerRunner;
     use crate::process_container_common::test_env::CaptureCapabilityGuard;
     use std::sync::Arc;
-    use windows::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
-
-    fn launch(launch: BaseProcessLaunch<'_>) -> windows_core::Result<()> {
-        let startup = &launch.startup.startup_info().StartupInfo;
-        assert_ne!(startup.hStdOutput, startup.hStdError);
-        for handle in [startup.hStdOutput, startup.hStdError] {
-            let mut flags = 0;
-            // SAFETY: The runner owns both output handles throughout launch.
-            unsafe { GetHandleInformation(handle, &mut flags) }?;
-            assert_ne!(flags & HANDLE_FLAG_INHERIT.0, 0);
-        }
-        launch_fixed_fixture(launch)
-    }
 
     let _host = CaptureCapabilityGuard::set(true, true);
     let mut api = reset();
@@ -257,21 +260,47 @@ fn merged_output_uses_independent_inheritable_handles_at_launch() {
         state.status = S_OK;
         state.handle = true;
     });
+    let runner = BaseContainerRunner::with_capture_factory(Arc::new(UnusedCapture));
+    let (command, mut runner) = match stdio {
+        StdioMode::MergedPipes => (
+            ECHO_COMMAND,
+            runner.with_process_launcher(launch_fixed_fixture),
+        ),
+        StdioMode::OverlappedPipes => (
+            COMMAND,
+            runner.with_process_launcher(|launch| launch_trusted_fixture(launch, COMMAND)),
+        ),
+        _ => panic!("unexpected fixture mode: {stdio:?}"),
+    };
     let request = parsed_request(
-        r#"{"version":"1.0.0","containment":"processcontainer",
-            "process":{"commandLine":"cmd.exe /d /c echo mxc-policy-child","timeout":5000}}"#,
+        &serde_json::json!({
+            "version": "1.0.0", "containment": "processcontainer",
+            "process": { "commandLine": command, "timeout": 5000 },
+        })
+        .to_string(),
     );
-    let mut runner = BaseContainerRunner::with_capture_factory(Arc::new(UnusedCapture))
-        .with_process_launcher(launch);
-    let mut process = runner
-        .spawn(
-            &request,
-            &mut Logger::new(Mode::Buffer),
-            StdioMode::MergedPipes,
-        )
-        .expect("spawn merged output fixture");
-    assert!(process.take_stderr().is_none());
-    assert_eq!(process.wait().expect("wait for fixture"), 0);
+    let process = runner
+        .spawn(&request, &mut Logger::new(Mode::Buffer), stdio)
+        .expect("spawn pipe fixture");
+    check(process);
+}
+
+#[test]
+fn merged_output_uses_independent_inheritable_handles_at_launch() {
+    with_pipe_fixture(StdioMode::MergedPipes, |mut process| {
+        assert!(process.take_stderr().is_none());
+        assert_eq!(process.wait().expect("wait for fixture"), 0);
+    });
+}
+
+#[test]
+fn overlapped_pipes_transfer_interactive_stdio_and_reach_eof() {
+    use crate::v1::{MxcProcess, SpawnStdio};
+
+    with_pipe_fixture(StdioMode::OverlappedPipes, |process| {
+        let process = MxcProcess::with_stdio(process, SpawnStdio::OverlappedPipes);
+        crate::native_stdio_contract::assert_async_pipes(process, false);
+    });
 }
 
 fn parsed_request(json: &str) -> crate::mxc_common::models::ExecutionRequest {

@@ -415,6 +415,7 @@ pub type OwnedPipe = std::os::fd::OwnedFd;
 #[cfg(windows)]
 pub type OwnedPipe = std::os::windows::io::OwnedHandle;
 
+#[non_exhaustive]
 pub struct NativeStdio {
   pub stdin: Option<OwnedPipe>,
   pub stdout: Option<OwnedPipe>,

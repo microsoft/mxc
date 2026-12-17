@@ -13,7 +13,7 @@ mod inherited_stdio_contract;
 mod native_stdio_contract;
 
 use mxc_sdk::v1::configs::ProcessContainerConfig;
-use mxc_sdk::v1::{spawn, ContainerRequest, Containment, FilesystemPolicy};
+use mxc_sdk::v1::{self, spawn, ContainerRequest, Containment, FilesystemPolicy};
 use mxc_sdk::v1::{MxcProcess, SpawnStdio, WaitResult};
 
 #[test]
@@ -198,7 +198,7 @@ fn spawn_json_pipes(workspace: &std::path::Path, command: &str, stdio: SpawnStdi
 #[ignore = "requires a PSEC-capable Windows host"]
 fn processcontainer_overlapped_pipes_support_async_io() {
     let workspace = tempfile::tempdir().expect("workspace");
-    let command = r#"cmd.exe /d /c "more & echo native-error 1>&2& exit /b 7""#;
+    let command = native_stdio_contract::COMMAND;
     let mut process = spawn_typed_pipes(workspace.path(), command, SpawnStdio::OverlappedPipes);
     assert!(process.take_stdout().is_none());
     assert_eq!(
