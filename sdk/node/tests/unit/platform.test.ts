@@ -31,6 +31,7 @@ import {
   _setWindowsBackendDetectors,
   _setPlatformDiagnosticLogger,
   findWxcExecutable,
+  findLxcExecutable,
   _resetWxcExecutableCache,
   _setWxcExecutableVerifier,
 } from '../../src/v1/platform.js';
@@ -149,6 +150,17 @@ describe('native backend discovery', () => {
     );
     assert.throws(() => getAvailableBackends(), /missing native export/);
     assert.strictEqual(unloaded, true);
+  });
+
+  it('rejects a relative MXC_FFI_DIR before loading any library', () => {
+    const previous = process.env.MXC_FFI_DIR;
+    process.env.MXC_FFI_DIR = path.join('relative', 'ffi');
+    try {
+      assert.throws(() => getAvailableBackends(), /MXC_FFI_DIR must be an absolute path/);
+    } finally {
+      if (previous === undefined) delete process.env.MXC_FFI_DIR;
+      else process.env.MXC_FFI_DIR = previous;
+    }
   });
 
   it('frees owned results even if decoding fails', () => {
@@ -743,6 +755,15 @@ describe('findWxcExecutable failure modes', () => {
     assert.ok(result === null || typeof result === 'string');
   });
 
+  it('ignores a relative MXC_BIN_DIR', () => {
+    const override = path.join('relative', 'bin');
+    process.env.MXC_BIN_DIR = override;
+    _setWxcExecutableVerifier(() => true);
+
+    const resolved = findWxcExecutable();
+    assert.ok(resolved && path.isAbsolute(resolved) && !resolved.startsWith(override), `got: ${resolved}`);
+  });
+
   it('does not cache a failed executable lookup', () => {
     process.env.MXC_BIN_DIR = path.join(
       os.tmpdir(),
@@ -800,6 +821,26 @@ describe('findWxcExecutable failure modes', () => {
     const resolved = findWxcExecutable();
     assert.ok(resolved);
     assert.notStrictEqual(resolved, cachedPath);
+  });
+
+  it('uses an lxc-exec under MXC_BIN_DIR only when the override is absolute', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mxc-sdk-unit-lxc-'));
+    const executable = path.join(root, 'bin', os.arch() === 'arm64' ? 'arm64' : 'x64', 'lxc-exec');
+    fs.mkdirSync(path.dirname(executable), { recursive: true });
+    fs.writeFileSync(executable, '#!/bin/sh\n', { mode: 0o755 });
+    const cwd = process.cwd();
+    try {
+      process.chdir(root);
+      process.env.MXC_BIN_DIR = 'bin';
+      const found = findLxcExecutable();
+      assert.ok(found === null || (path.isAbsolute(found) && !found.startsWith(root)), `got: ${found}`);
+
+      process.env.MXC_BIN_DIR = path.join(root, 'bin');
+      assert.strictEqual(findLxcExecutable(), executable);
+    } finally {
+      process.chdir(cwd);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
