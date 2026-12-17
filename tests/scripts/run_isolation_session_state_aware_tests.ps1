@@ -887,6 +887,40 @@ try {
         Assert-True ($msg -match 'agentUserName') "error.message names agentUserName (got '$msg')"
     } | Out-Null
 
+    Run-StateAwareTest "malformed_id (control character in agentUserName is refused before lookup)" {
+        # JSON escape, not a raw NUL. A literal control character fails JSON
+        # parse and never reaches the account-name check. Real and --dry-run
+        # must both refuse it before any OS account lookup.
+        $json = '{"version":1,"agentUserName":"has\u0000nul"}'
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        $id = "iso:$b64"
+        foreach ($phase in @('start', 'exec', 'stop', 'deprovision')) {
+            $req = @{ phase = $phase; sandboxId = $id }
+            if ($phase -eq 'exec') { $req.process = @{ commandLine = 'cmd.exe /c echo unreachable' } }
+
+            $r = Invoke-StateAware -Request $req
+            Assert-True ($r.ExitCode -ne 0) "$phase (real): exit code is non-zero"
+            $envObj = if ($phase -eq 'exec') {
+                Parse-StderrEnvelope -Stderr $r.Stderr
+            } else {
+                Parse-Envelope -Stdout $r.Stdout
+            }
+            $code = if ($envObj) { $envObj.error.code } else { '<no envelope>' }
+            Assert-True ($code -eq 'malformed_id') "$phase (real): error.code is 'malformed_id' (got '$code')"
+            $msg = if ($envObj) { [string]$envObj.error.message } else { '' }
+            Assert-True ($msg -match 'agentUserName') "$phase (real): error.message names agentUserName (got '$msg')"
+
+            $d = Invoke-StateAware -Request $req -DryRun
+            Assert-True ($d.ExitCode -ne 0) "$phase (--dry-run): exit code is non-zero"
+            $dEnv = Parse-Envelope -Stdout $d.Stdout
+            $dCode = if ($dEnv) { $dEnv.error.code } else { '<no envelope>' }
+            Assert-True ($dCode -eq 'malformed_id') "$phase (--dry-run): error.code is 'malformed_id' (got '$dCode')"
+            $dMsg = if ($dEnv) { [string]$dEnv.error.message } else { '' }
+            Assert-True ($dMsg -match 'agentUserName') "$phase (--dry-run): error.message names agentUserName (got '$dMsg')"
+            Assert-True ($r.Stdout -notmatch 'unreachable' -and $d.Stdout -notmatch 'unreachable') "$phase : the id was refused before the phase body ran"
+        }
+    } | Out-Null
+
     Run-StateAwareTest "malformed_id (crafted id carrying an invalid appId is refused)" {
         # sandboxId is caller-supplied on every post-provision phase, so the
         # appId guarantee must hold by value, not by provenance.
