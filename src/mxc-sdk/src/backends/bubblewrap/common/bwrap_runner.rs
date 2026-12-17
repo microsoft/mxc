@@ -46,7 +46,6 @@ use crate::bwrap_common::{
     provider_monitor::ProviderMonitor,
     proxy_network,
     resolver_file::{self, ResolverFile},
-    seccomp_filter,
 };
 
 const DNS_PORT: u16 = 53;
@@ -681,20 +680,13 @@ impl BubblewrapScriptRunner {
             None => None,
         };
 
-        let seccomp_filter = match seccomp_filter::create_file() {
-            Ok(file) => file,
-            Err(error) => {
-                stop_proxy_network(&mut proxy_network, logger);
-                return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
-            }
-        };
         let mut unavailable_links = Vec::new();
         let mut args = bwrap_command::build_args_classified_with_mode(
             request,
             proxy_address,
             denied_files,
             network_mode,
-            Some(seccomp_filter.as_raw_fd()),
+            None,
             baseline_links,
             &resolver_args,
             &mounts,
@@ -740,7 +732,7 @@ impl BubblewrapScriptRunner {
                 return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
             }
         };
-        let mut descriptors = vec![seccomp_filter.as_raw_fd()];
+        let mut descriptors = Vec::new();
         if proxy_network.is_none() {
             if let Some(namespace) = &workload_userns {
                 descriptors.push(namespace.as_raw_fd());
@@ -748,10 +740,6 @@ impl BubblewrapScriptRunner {
         }
         if let Some(fd) = resolver_file.as_ref().and_then(ResolverFile::snapshot_fd) {
             descriptors.push(fd);
-        }
-        if let Err(error) = startup.protect_workload(&mut args, &descriptors) {
-            stop_proxy_network(&mut proxy_network, logger);
-            return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
         }
         let _ = writeln!(
             logger,
@@ -900,8 +888,9 @@ impl BubblewrapScriptRunner {
                 }
             })
             .and_then(|()| {
+                startup.release()?;
                 startup_termination = StartupTermination::LeaderFirst;
-                startup.release()
+                Ok(())
             });
 
         if let Err(mut error) = startup_result {

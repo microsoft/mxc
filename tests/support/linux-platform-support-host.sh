@@ -16,69 +16,31 @@ if (( EUID != 0 )); then
         env "PATH=$PATH" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" bash "$0" "$@"
 fi
 
-export DEBIAN_FRONTEND=noninteractive
-
-start_lxc()
-{
-    apparmor_parser -rT /etc/apparmor.d/lxc-containers &&
-        systemctl daemon-reload &&
-        systemctl restart lxc-net &&
-        systemctl is-active --quiet lxc-net
-}
-
-install_all_backends()
-{
-    apt-get install -y --no-install-recommends \
-        apparmor bridge-utils bubblewrap debootstrap dnsmasq-base iproute2 iptables \
-        lxc lxc-templates slirp4netns uidmap util-linux &&
-        start_lxc
-}
-
-cleanup()
-{
-    local status=$?
-    trap - EXIT
-    if ! install_all_backends; then
-        echo "Failed to restore the installed Linux containment packages and LXC service." >&2
-        if (( status == 0 )); then
-            status=1
-        fi
-    fi
-    exit "$status"
-}
-
-trap cleanup EXIT
-apt-get update
-
-# Register cached package files with apt before testing their removal.
-install_all_backends
+if ! command -v bwrap >/dev/null || ! command -v lxc-ls >/dev/null ||
+    ! command -v slirp4netns >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends --no-upgrade --no-remove \
+        bubblewrap lxc slirp4netns util-linux
+fi
 
 for scenario in neither bubblewrap lxc both missing-proxy-tools; do
-    apt-get remove -y bubblewrap lxc '?exact-name(lxc-utils)' lxc-templates slirp4netns
-
-    case "$scenario" in
-        neither)
-            ;;
-        bubblewrap)
-            apt-get install -y --no-install-recommends bubblewrap slirp4netns
-            ;;
-        lxc)
-            apt-get install -y --no-install-recommends lxc lxc-templates
-            ;;
-        both)
-            apt-get install -y --no-install-recommends bubblewrap slirp4netns lxc lxc-templates
-            ;;
-        missing-proxy-tools)
-            apt-get install -y --no-install-recommends bubblewrap
-            ;;
-    esac
-
-    if [[ "$scenario" == lxc || "$scenario" == both ]]; then
-
-        start_lxc
-    fi
-
-    export MXC_PLATFORM_SUPPORT_TEST_SCENARIO="$scenario"
-    echo "Testing platform support: $scenario"
-    "$@"
+    unshare --mount --propagation private bash -s -- "$scenario" "$@" <<'SCENARIO'
+set -euo pipefail
+scenario=$1
+shift
+case "$scenario" in
+    neither) hidden=(bwrap lxc-ls slirp4netns) ;;
+    bubblewrap) hidden=(lxc-ls) ;;
+    lxc) hidden=(bwrap slirp4netns) ;;
+    both) hidden=() ;;
+    missing-proxy-tools) hidden=(lxc-ls slirp4netns) ;;
+esac
+for tool in "${hidden[@]}"; do
+    mount --bind /dev/null "$(command -v "$tool")"
+done
+export MXC_PLATFORM_SUPPORT_TEST_SCENARIO="$scenario"
+echo "Testing platform support: $scenario"
+"$@"
+SCENARIO
 done

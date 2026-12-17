@@ -126,8 +126,32 @@ pub fn filter_syscall_argument(syscall: libc::c_long, argument: u32, action: u32
 }
 
 pub fn filter_syscall_argument_at(syscall: libc::c_long, index: u32, argument: u32, action: u32) {
+    install_filter(
+        &syscall_argument_filter(syscall, index, argument, action),
+        libc::SECCOMP_FILTER_FLAG_TSYNC,
+    );
+}
+
+fn filter_caller_syscall_argument_at(
+    syscall: libc::c_long,
+    index: u32,
+    argument: u32,
+    action: u32,
+) {
+    install_filter(
+        &syscall_argument_filter(syscall, index, argument, action),
+        0,
+    );
+}
+
+fn syscall_argument_filter(
+    syscall: libc::c_long,
+    index: u32,
+    argument: u32,
+    action: u32,
+) -> [libc::sock_filter; 6] {
     assert!(index < 6);
-    let program = [
+    [
         instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
         instruction(
             libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
@@ -143,8 +167,7 @@ pub fn filter_syscall_argument_at(syscall: libc::c_long, index: u32, argument: u
         instruction(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, argument),
         instruction(libc::BPF_RET | libc::BPF_K, 0, action),
         instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
-    ];
-    install_filter(&program, libc::SECCOMP_FILTER_FLAG_TSYNC);
+    ]
 }
 
 pub fn forbid_caller_positive_pid_kill() {
@@ -294,13 +317,20 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
     if std::env::var_os(FIXTURE).is_none() {
         for policy in [
             "caller-kill",
+            "caller-memfd-exec-kill",
+            "memfd-eperm",
+            "memfd-eacces",
+            "custom-shell",
+            "timer-stall",
             "eperm",
             "eacces",
             "close-range-eperm",
             "kill",
             "close-range-kill",
             "socketpair-emfile",
+            "release-errno",
             "blocked-group-eperm",
+            "blocked-group-preload",
             "probe-kill",
             "probe-kill-strict",
         ] {
@@ -349,35 +379,86 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         .expect("initialize the launcher thread before caller-only policy");
     assert_eq!(warmup.wait().expect("warmup wait"), WaitResult::Exited(0));
     println!("pidfd policy fixture: {policy}");
+    if policy == "custom-shell" {
+        assert_custom_shell_starts_without_bin_sh();
+        return;
+    }
+    if policy == "timer-stall" {
+        assert_suspended_timer_preparation_is_reaped();
+        return;
+    }
     if matches!(
         policy.as_str(),
-        "close-range-kill" | "socketpair-emfile" | "blocked-group-eperm"
+        "close-range-kill"
+            | "socketpair-emfile"
+            | "release-errno"
+            | "blocked-group-eperm"
+            | "blocked-group-preload"
     ) {
-        if policy == "socketpair-emfile" {
+        let directory = tempfile::tempdir_in("/tmp").expect("test directory");
+        let marker = directory.path().join("workload-ran");
+        let loader_marker = directory.path().join("loader-ran");
+        let mut request = bwrap_request(&format!("touch '{}'", marker.display()), 10_000);
+        if policy == "blocked-group-preload" {
+            let source = directory.path().join("loader.c");
+            let library = directory.path().join("loader.so");
+            std::fs::write(
+                &source,
+                format!(
+                    "#include <fcntl.h>\n#include <unistd.h>\n\
+                     __attribute__((constructor)) static void mark_startup(void) {{\n\
+                     int file = open(\"{}\", O_WRONLY | O_CREAT, 0600);\n\
+                     if (file >= 0) close(file);\n}}\n",
+                    loader_marker.display()
+                ),
+            )
+            .expect("loader fixture");
+            let output = Command::new("cc")
+                .args(["-shared", "-fPIC"])
+                .arg(&source)
+                .arg("-o")
+                .arg(&library)
+                .output()
+                .expect("compile loader fixture");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            request.environment = Some(vec![("LD_PRELOAD".into(), library.display().to_string())]);
+        }
+        if policy == "release-errno" {
+            filter_caller_syscall_argument_at(
+                libc::SYS_write,
+                2,
+                1,
+                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            );
+        } else if policy == "socketpair-emfile" {
             filter_caller_syscall(
                 libc::SYS_socketpair,
                 libc::SECCOMP_RET_ERRNO | libc::EMFILE as u32,
             );
         } else {
             filter_syscall_argument(libc::SYS_close_range, 2, libc::SECCOMP_RET_KILL_PROCESS);
-            if policy == "blocked-group-eperm" {
+            if policy.starts_with("blocked-group-") {
                 deny_caller_group_kill();
             }
         }
         forbid_caller_positive_pid_kill();
-        let directory = tempfile::tempdir_in("/tmp").expect("test directory");
-        let marker = directory.path().join("workload-ran");
         let started = Instant::now();
-        let error = match spawn(
-            bwrap_request(&format!("touch '{}'", marker.display()), 10_000),
-            Default::default(),
-        ) {
+        let error = match spawn(request, Default::default()) {
             Ok(_) => panic!("failed helper preparation must reject startup"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("namespace init exit"), "{error}");
+        let expected = if policy == "release-errno" {
+            "failed to release workload startup"
+        } else {
+            "namespace init exit"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
         assert!(started.elapsed() < Duration::from_secs(4), "{error}");
-        if policy == "blocked-group-eperm" {
+        if policy.starts_with("blocked-group-") {
             assert!(
                 error
                     .to_string()
@@ -389,10 +470,30 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
             !marker.exists(),
             "workload started after helper setup failed"
         );
+        assert!(
+            !loader_marker.exists(),
+            "requested loader ran before startup authorization"
+        );
         return;
     }
+    if policy == "caller-memfd-exec-kill" || policy.starts_with("memfd-") {
+        let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+        let (flags, action) = if policy == "caller-memfd-exec-kill" {
+            (flags | libc::MFD_EXEC, libc::SECCOMP_RET_KILL_PROCESS)
+        } else {
+            let errno = if policy == "memfd-eperm" {
+                libc::EPERM
+            } else {
+                libc::EACCES
+            };
+            (flags, libc::SECCOMP_RET_ERRNO | errno as u32)
+        };
+        filter_caller_syscall_argument_at(libc::SYS_memfd_create, 1, flags, action);
+    }
     let action = match policy.as_str() {
-        "caller-kill" => libc::SECCOMP_RET_ALLOW,
+        "caller-kill" | "caller-memfd-exec-kill" | "memfd-eperm" | "memfd-eacces" => {
+            libc::SECCOMP_RET_ALLOW
+        }
         "eperm" | "close-range-eperm" => libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
         "eacces" => libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
         "kill" | "probe-kill" | "probe-kill-strict" => libc::SECCOMP_RET_KILL_PROCESS,
@@ -401,8 +502,11 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
     if action != libc::SECCOMP_RET_KILL_PROCESS && action != libc::SECCOMP_RET_ALLOW {
         filter_syscall(libc::SYS_close_range, action);
     }
-    let confirmed = matches!(policy.as_str(), "close-range-eperm" | "caller-kill");
-    if !confirmed {
+    let confirmed = matches!(
+        policy.as_str(),
+        "close-range-eperm" | "caller-kill" | "caller-memfd-exec-kill"
+    );
+    if !confirmed && !policy.starts_with("memfd-") {
         filter_syscall(libc::SYS_pidfd_open, action);
     }
     forbid_caller_positive_pid_kill();
@@ -420,6 +524,107 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
     if policy.starts_with("probe-") {
         assert_namespace_retired_after_kill_or_launcher_crash();
     }
+}
+
+pub fn assert_custom_shell_starts_without_bin_sh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir_in("/tmp").expect("custom shell directory");
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("mapped workload can enter the shell directory");
+    std::fs::copy("/bin/sh", directory.path().join("sh")).expect("separately granted shell");
+    let mut request = bwrap_request("exit 42", 10_000);
+    request.environment = Some(vec![(
+        "PATH".into(),
+        directory.path().display().to_string(),
+    )]);
+    request.filesystem.as_mut().unwrap().denied_paths = vec!["/bin/sh".into()];
+    let mut process = spawn(request, Default::default()).expect("spawn with custom PATH shell");
+    assert_eq!(
+        process.wait().expect("custom shell wait"),
+        WaitResult::Exited(42)
+    );
+    assert!(process.process_tree_exit_confirmed());
+}
+
+fn assert_suspended_timer_preparation_is_reaped() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::mpsc;
+
+    let (listener_tx, listener_rx) = mpsc::sync_channel(1);
+    let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        let instructions = syscall_filter(libc::SYS_setitimer, libc::SECCOMP_RET_USER_NOTIF);
+        let filter = libc::sock_fprog {
+            len: instructions.len() as u16,
+            filter: instructions.as_ptr().cast_mut(),
+        };
+        // SAFETY: the kernel copies the initialized filter and returns an owned listener.
+        let listener = unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                &filter as *const libc::sock_fprog,
+            )
+        };
+        assert!(listener >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: this is the new descriptor returned by seccomp.
+        let listener = unsafe { OwnedFd::from_raw_fd(i32::try_from(listener).unwrap()) };
+        listener_tx.send(listener).unwrap();
+        forbid_caller_positive_pid_kill();
+        let started = Instant::now();
+        let error = match spawn(bwrap_request("exit 42", 10_000), Default::default()) {
+            Ok(_) => panic!("suspended preparation must reject startup"),
+            Err(error) => error,
+        };
+        finished_tx
+            .send((error.to_string(), started.elapsed()))
+            .unwrap();
+    });
+    let listener: OwnedFd = listener_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut readiness = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll writes only this initialized descriptor.
+    assert_eq!(unsafe { libc::poll(&mut readiness, 1, 5_000) }, 1);
+    // SAFETY: seccomp_notif contains integer fields only.
+    let mut notification: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+    // SAFETY: the ioctl fills the correctly sized notification without resuming the syscall.
+    assert_eq!(
+        unsafe {
+            libc::ioctl(
+                listener.as_raw_fd(),
+                libc::_IOWR::<libc::seccomp_notif>(u32::from(b'!'), 0),
+                &mut notification,
+            )
+        },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
+    let outcome = finished_rx.recv_timeout(Duration::from_secs(10));
+    let pid = i32::try_from(notification.pid).unwrap();
+    let mut status = 0;
+    // SAFETY: the notification identifies this fixture's unreaped helper.
+    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    let wait_error = io::Error::last_os_error().raw_os_error();
+    drop(listener);
+    if waited == 0 {
+        // SAFETY: this unfiltered thread cleans up only the fixture's still-owned child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+        }
+    }
+    worker.join().expect("timer preparation fixture");
+    let (error, elapsed) = outcome.expect("bounded preparation failure");
+    assert!(error.contains("namespace init exit"), "{error}");
+    assert!(elapsed < Duration::from_secs(8), "{elapsed:?}: {error}");
+    assert_eq!(waited, -1, "suspended helper was not reaped: {error}");
+    assert_eq!(wait_error, Some(libc::ECHILD), "{error}");
 }
 
 pub fn assert_pidfd_confirmation_failure_after_timeout_remains_an_error(test_name: &str) {

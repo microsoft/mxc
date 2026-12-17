@@ -3,14 +3,12 @@
 
 //! Builds Bubblewrap's always-on seccomp filter.
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 use std::fs::File;
-#[cfg(target_os = "linux")]
-use std::io::{Seek, SeekFrom, Write};
 #[cfg(all(target_os = "linux", test))]
 use std::os::fd::{AsRawFd, FromRawFd};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 use super::proxy_network::above_stdio;
 
 const BPF_LD_W_ABS: u16 = 0x20;
@@ -139,21 +137,14 @@ enum NativeArchitecture {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn create_file() -> Result<File, String> {
+pub(crate) fn program_bytes() -> Result<Vec<u8>, String> {
     let program = native_program()?;
     let mut bytes = Vec::with_capacity(program.len() * 8);
     for instruction in program {
         instruction.encode(&mut bytes);
     }
 
-    let mut file = tempfile::tempfile()
-        .map_err(|error| format!("Bubblewrap: failed to create seccomp filter file: {error}"))?;
-    file.write_all(&bytes)
-        .map_err(|error| format!("Bubblewrap: failed to write seccomp filter: {error}"))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| format!("Bubblewrap: failed to rewind seccomp filter: {error}"))?;
-    above_stdio(file)
-        .map_err(|error| format!("Bubblewrap: failed to move seccomp filter descriptor: {error}"))
+    Ok(bytes)
 }
 
 pub(crate) fn unsupported_architecture(architecture: &str) -> Option<String> {

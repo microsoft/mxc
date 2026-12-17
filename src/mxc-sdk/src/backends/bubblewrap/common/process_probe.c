@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#define _GNU_SOURCE
+#define _DEFAULT_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -75,11 +75,22 @@ static int close_descriptors(void) {
     return error;
 }
 
+static void timed_out(int signal_number) {
+    (void)signal_number;
+    reply(0, ETIMEDOUT, -1);
+    _exit(0);
+}
+
 static int prepare(pid_t parent, int timeout_ms) {
-    struct sigaction action = {.sa_handler = SIG_DFL};
+    // The parent can stop this group even if timer installation is suspended.
+    if (setpgid(0, 0) != 0) {
+        return errno;
+    }
+    struct sigaction action = {.sa_handler = timed_out};
     sigset_t unblocked;
+    int64_t timer_ms = (int64_t)timeout_ms + 250;
     struct itimerval timer = {
-        .it_value = {.tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000},
+        .it_value = {.tv_sec = timer_ms / 1000, .tv_usec = (timer_ms % 1000) * 1000},
     };
     if (sigemptyset(&action.sa_mask) != 0 ||
         sigaction(SIGALRM, &action, NULL) != 0 ||
@@ -92,9 +103,6 @@ static int prepare(pid_t parent, int timeout_ms) {
     }
     if (getppid() != parent) {
         return ESRCH;
-    }
-    if (setpgid(0, 0) != 0) {
-        return errno;
     }
     return close_descriptors();
 }

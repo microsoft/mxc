@@ -29,9 +29,6 @@ requiring root privileges or a container runtime.
   compatibility on x86-64, and AArch32 compatibility on AArch64. Platform
   detection reports Bubblewrap as unavailable on architectures for which MXC
   cannot generate the required seccomp program.
-- **POSIX `/bin/sh`** available inside the sandbox for guarded startup.
-  Initialization failure cancels the command instead of releasing it. The
-  requested command keeps its normal shell and PATH lookup.
 - **Bubblewrap** installed (see [Host tool lookup](#host-tool-lookup) for where
   MXC looks for it):
   ```bash
@@ -210,12 +207,20 @@ exit-handle acquisition after initialization, the kernel lacks anonymous
 executable files, or Linux reports MXC's embedded helper as unavailable or
 non-executable through `/proc/self/fd` (`ENOENT`, `ENOEXEC` or `EACCES`).
 No separate helper installation or executable temporary directory is required.
+MXC does not request `MFD_EXEC` or override the host's default memfd execution
+policy. Permission denials while creating or executing the optional helper
+use the warning fallback.
 
 Other acquisition or initialization failures, including resource exhaustion
 and failure to prepare the helper image, prevent the workload from starting.
 If confirmation fails after the workload starts, terminal wait reports a
 cleanup error without terminating the SDK host; it does not report a workload
 timeout or certify process-tree exit.
+
+Initialization failure cancels execution before the requested shell or its
+dynamic loader runs. Startup uses Bubblewrap's native seccomp-loading step,
+not an extra shell. The command keeps its normal environment and `sh` lookup
+through its requested PATH, including when `/bin/sh` is denied.
 
 ### Host tool lookup
 

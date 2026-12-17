@@ -36,6 +36,7 @@ use crate::bwrap_common::network_rules::{
 };
 use crate::bwrap_common::probe_exec;
 use crate::bwrap_common::resolver_file::{resolver_target_is_denied, sandbox_mount_path};
+use crate::bwrap_common::seccomp_filter;
 
 pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a single `iptables` call may block on the host's `/run/xtables.lock`.
@@ -609,7 +610,8 @@ pub(crate) struct BwrapStartup {
     info_writer: Option<OwnedFd>,
     gate_reader: Option<OwnedFd>,
     gate_writer: Option<OwnedFd>,
-    workload_gate: Option<(OwnedFd, RawFd)>,
+    seccomp_reader: Option<OwnedFd>,
+    seccomp_writer: Option<(OwnedFd, Vec<u8>)>,
     /// Descriptors bwrap must inherit, cleared of `FD_CLOEXEC` in the child
     /// only. See [`inherit_descriptors`].
     inheritable: Vec<RawFd>,
@@ -620,6 +622,13 @@ impl BwrapStartup {
     pub(crate) fn configure(args: &mut Vec<String>) -> Result<Self, String> {
         let (info_reader, info_writer) = pipe_above_stdio()?;
         let (gate_reader, gate_writer) = pipe_above_stdio()?;
+        let (seccomp_reader, seccomp_writer) = pipe_above_stdio()?;
+        let program = seccomp_filter::program_bytes()?;
+        if program.is_empty() || program.len() > libc::PIPE_BUF {
+            return Err(
+                "Bubblewrap: startup seccomp program must fit in one atomic pipe write".into(),
+            );
+        }
         args.splice(
             0..0,
             [
@@ -627,91 +636,38 @@ impl BwrapStartup {
                 info_writer.as_raw_fd().to_string(),
                 "--block-fd".to_string(),
                 gate_reader.as_raw_fd().to_string(),
+                "--seccomp".to_string(),
+                seccomp_reader.as_raw_fd().to_string(),
             ],
         );
 
         Ok(Self {
-            inheritable: vec![info_writer.as_raw_fd(), gate_reader.as_raw_fd()],
+            inheritable: vec![
+                info_writer.as_raw_fd(),
+                gate_reader.as_raw_fd(),
+                seccomp_reader.as_raw_fd(),
+            ],
             info_reader: File::from(info_reader),
             info_writer: Some(info_writer),
             gate_reader: Some(gate_reader),
             gate_writer: Some(gate_writer),
-            workload_gate: None,
+            seccomp_reader: Some(seccomp_reader),
+            seccomp_writer: Some((seccomp_writer, program)),
             _pins: Vec::new(),
         })
-    }
-
-    pub(crate) fn protect_workload(
-        &mut self,
-        args: &mut Vec<String>,
-        descriptors: &[RawFd],
-    ) -> Result<(), String> {
-        let separator = command_separator(args)?;
-        let reader = self
-            .gate_reader
-            .as_ref()
-            .ok_or_else(|| "Bubblewrap: startup gate is already handed off".to_string())?
-            .as_raw_fd();
-        let target = (3..=9)
-            .find(|target| {
-                !self
-                    .inheritable
-                    .iter()
-                    .chain(descriptors)
-                    .any(|fd| *fd != reader && fd == target)
-            })
-            .ok_or_else(|| {
-                "Bubblewrap: no shell descriptor is available for startup".to_string()
-            })?;
-        let block = fcntl(reader, FcntlArg::F_DUPFD_CLOEXEC(10))
-            .map_err(|error| format!("Bubblewrap: failed to duplicate startup gate: {error}"))?;
-        // SAFETY: fcntl returned a new descriptor owned only by this startup.
-        let block = unsafe { OwnedFd::from_raw_fd(block) };
-        let reader_argument = reader.to_string();
-        let position = args
-            .windows(2)
-            .position(|pair| pair[0] == "--block-fd" && pair[1] == reader_argument)
-            .ok_or_else(|| "Bubblewrap: startup block descriptor is missing".to_string())?;
-        args[position + 1] = block.as_raw_fd().to_string();
-        for descriptor in &mut self.inheritable {
-            if *descriptor == reader {
-                *descriptor = block.as_raw_fd();
-            }
-        }
-        let reader = self
-            .gate_reader
-            .replace(block)
-            .ok_or_else(|| "Bubblewrap: startup gate is already handed off".to_string())?;
-        self.workload_gate = Some((reader, target));
-
-        // bwrap also accepts EOF. Only an explicit token may authorize the payload.
-        let workload = args.split_off(separator + 1);
-        args.extend([
-            "/bin/sh".into(),
-            "-c".into(),
-            format!(
-                "(IFS= read -r token <&{target} && [ \"$token\" = 1 ]) || exit 125\n\
-                 exec {target}<&-\nexec \"$@\""
-            ),
-            "mxc-startup".into(),
-        ]);
-        args.extend(workload);
-        Ok(())
     }
 
     /// Arrange for bwrap -- and only bwrap -- to inherit the startup
     /// descriptors.
     pub(crate) fn prepare_command(&self, command: &mut Command) {
         inherit_descriptors(command, self.inheritable.clone());
-        if let Some((reader, target)) = &self.workload_gate {
-            remap_descriptors(command, [(reader.as_raw_fd(), *target)]);
-        }
     }
 
     /// Close the parent copies of the descriptors inherited by Bubblewrap.
     pub(crate) fn child_spawned(&mut self) {
         self.info_writer.take();
         self.gate_reader.take();
+        self.seccomp_reader.take();
     }
 
     /// Wait for Bubblewrap to report the host-visible PID of its sandbox child.
@@ -757,20 +713,26 @@ impl BwrapStartup {
     }
 
     pub(crate) fn release(&mut self) -> Result<(), String> {
+        let (seccomp, program) = self
+            .seccomp_writer
+            .take()
+            .ok_or_else(|| "Bubblewrap: startup seccomp gate is already closed".to_string())?;
         let writer = self
             .gate_writer
             .take()
             .ok_or_else(|| "Bubblewrap: workload startup gate is already closed".to_string())?;
         File::from(writer)
-            .write_all(if self.workload_gate.is_some() {
-                b"\x011\n"
-            } else {
-                b"\x01"
-            })
-            .map_err(|error| format!("Bubblewrap: failed to release workload startup: {error}"))
+            .write_all(b"\x01")
+            .map_err(|error| format!("Bubblewrap: failed to release workload startup: {error}"))?;
+        // bwrap accepts EOF on --block-fd, but an empty seccomp program cannot
+        // authorize exec. Publish the entire filter atomically, as the final step.
+        File::from(seccomp)
+            .write_all(&program)
+            .map_err(|error| format!("Bubblewrap: failed to authorize workload startup: {error}"))
     }
 
     pub(crate) fn abort(&mut self) {
+        self.seccomp_writer.take();
         self.gate_writer.take();
     }
 }
@@ -2687,7 +2649,8 @@ mod tests {
             info_writer: None,
             gate_reader: None,
             gate_writer: None,
-            workload_gate: None,
+            seccomp_reader: None,
+            seccomp_writer: None,
             inheritable: Vec::new(),
             _pins: Vec::new(),
         };
@@ -2719,10 +2682,6 @@ mod tests {
                 "printf payload; exit 42".into(),
             ];
             let mut startup = BwrapStartup::configure(&mut args).expect("startup gate");
-            let separator = command_separator(&args).unwrap();
-            startup
-                .protect_workload(&mut args, &[])
-                .expect("payload gate");
             if authorize {
                 startup.release().expect("authorize payload");
             } else {
@@ -2731,19 +2690,15 @@ mod tests {
             let mut first = [0];
             let mut gate = File::from(startup.gate_reader.as_ref().unwrap().try_clone().unwrap());
             assert_eq!(gate.read(&mut first).unwrap(), usize::from(authorize));
-            let mut command = Command::new(&args[separator + 1]);
-            command.args(&args[separator + 2..]);
-            startup.prepare_command(&mut command);
-            let output = command.output().expect("run guarded payload");
-            assert_eq!(output.status.code(), Some(if authorize { 42 } else { 125 }));
-            assert_eq!(
-                output.stdout,
-                if authorize {
-                    b"payload".as_slice()
-                } else {
-                    b""
-                }
-            );
+            let mut program = Vec::new();
+            File::from(startup.seccomp_reader.take().unwrap())
+                .read_to_end(&mut program)
+                .expect("read startup filter");
+            if authorize {
+                assert_eq!(program, seccomp_filter::program_bytes().unwrap());
+            } else {
+                assert!(program.is_empty(), "EOF must not publish a valid filter");
+            }
         }
     }
 

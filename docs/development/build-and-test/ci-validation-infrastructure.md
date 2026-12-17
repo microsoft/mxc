@@ -221,7 +221,7 @@ replaces TMPDIR itself, and denies further image creation before terminal
 wait; confirmation must still succeed without executing a replacement.
 
 The probe execs with an empty environment before setting up its process group.
-Its timer is armed before group setup, and both operations acknowledge complete
+The group is established before installing its timer, and both operations acknowledge complete
 initialization before returning their result. Fatal or errno group setup,
 socket exhaustion and image-write failures must stop launch before workload
 execution, rather than enable the optional-pidfd fallback. Completed probes
@@ -229,21 +229,28 @@ are reaped naturally; stalled probes use bounded private-group cleanup without
 positive-PID signalling from the SDK caller. The caller's dumpability is
 unchanged. Mapping and environment checks verify the fresh process image;
 fatal group-setup tests use dumpable fixtures with pipe-safe core suppression.
+The shared SDK scenario suspends timer installation through a seccomp
+notification and requires the helper to be reaped before startup fails.
+Native timer expiry returns a timeout reply, with the parent deadline allowing
+time to receive it rather than racing the poll deadline.
 Fatal `fchmod` confirmation policy must also preserve exit code 42 and
 confirmation; probe startup performs no permission changes in a fork-only child.
 
-Workload startup requires an explicit authorization token in addition to
-Bubblewrap's readiness gate. EOF aborts without executing the requested
-command. The `/bin/sh` guard closes its private descriptor and executes the
-original command without changing its arguments or PATH lookup. If group
-signalling is denied during failed initialization, cleanup
-cancels this token and bounds launcher reaping to two seconds instead of
-blocking behind a held gate. The shared SDK policy scenario requires bounded
-failure with no workload writes, including when positive-PID kill is fatal.
+Workload startup holds the mandatory seccomp program in a separate pipe.
+After releasing Bubblewrap's readiness gate, authorization publishes the
+complete filter in one atomic pipe write. Abort closes an empty pipe, so
+Bubblewrap rejects the empty filter before executing any requested image.
+No shell guard or extra shell path is required. The shared SDK policy scenario
+requires bounded failure with no workload or preload-constructor writes when
+group signalling is denied and positive-PID kill is fatal. A separately granted
+PATH shell must work with `/bin/sh` denied, for unprivileged and root callers.
+Caller-only fatal `MFD_EXEC` policy must preserve SDK spawn. Permission denials
+for optional image creation must warn and leave confirmation false.
 
 The C probe supplies guarded syscall numbers for x86-64 and AArch64 when old
 Linux headers lack `SYS_close_range` or `SYS_pidfd_open`. Its compiler regression
 removes those definitions before compiling the production source.
+The embedded binary must not reference glibc 2.38's C23 `strtol` symbol.
 Linux SDK builds compile and embed the probe with the existing C compiler
 toolchain; the staged SDK test payload remains self-contained.
 
@@ -294,9 +301,12 @@ ranges, and the SDK command runs in a delegated user scope.  The original
 configuration and home permissions are restored when the command exits,
 including on failure.
 System-LXC networking fixtures remain in the privileged LXC E2E jobs.
-The package fixture elevates itself to run scenarios that install and remove
-backend packages and proxy tools.  Test builds remain separate from published
-binary outputs.
+The discovery fixture elevates itself and installs missing prerequisites once.
+Each scenario hides the relevant backend or proxy executables in a private
+mount namespace, while all available tools remain the real installed binaries.
+Exiting the scenario restores the original view without uninstalling packages,
+changing host mounts or triggering replacement browser installations.
+Test builds remain separate from published binary outputs.
 The .NET Linux SDK test job also enables those package scenarios through its
 existing test command.
 

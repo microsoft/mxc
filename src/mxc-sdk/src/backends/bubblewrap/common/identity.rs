@@ -34,6 +34,7 @@ const WORKLOAD_ID: u32 = 1_000;
 const BWRAP_LAUNCH_GID: u32 = 0;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_REPLY_GRACE: Duration = Duration::from_secs(1);
 const MAX_ALLOCATION_BYTES: u64 = 4 * 1024 * 1024;
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
@@ -576,16 +577,11 @@ enum ProbeStartError {
 impl ProcessProbe {
     fn new() -> Result<Self, ProbeStartError> {
         let flags = MemFdCreateFlag::MFD_CLOEXEC | MemFdCreateFlag::MFD_ALLOW_SEALING;
-        let created = match memfd_create(
-            c"mxc-process-probe",
-            flags | MemFdCreateFlag::from_bits_retain(libc::MFD_EXEC),
-        ) {
-            // MFD_EXEC was added in Linux 6.3; older kernels create executable memfds.
-            Err(nix::errno::Errno::EINVAL) => memfd_create(c"mxc-process-probe", flags),
-            result => result,
-        };
-        let fd = created.map_err(|error| match error {
-            nix::errno::Errno::ENOSYS => ProbeStartError::Unavailable(error.into()),
+        // Respect the host's default execution policy instead of requesting MFD_EXEC.
+        let fd = memfd_create(c"mxc-process-probe", flags).map_err(|error| match error {
+            nix::errno::Errno::ENOSYS | nix::errno::Errno::EACCES | nix::errno::Errno::EPERM => {
+                ProbeStartError::Unavailable(error.into())
+            }
             error => ProbeStartError::Preparation(error.into()),
         })?;
         let mut image = above_stdio(File::from(fd)).map_err(io::Error::from)?;
@@ -664,7 +660,7 @@ impl IdentityChild {
         probe: &ProcessProbe,
         operation: ProcessOperation,
     ) -> Result<Self, ProbeStartError> {
-        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let deadline = Instant::now() + PROBE_TIMEOUT + PROBE_REPLY_GRACE;
         let (parent, child) = UnixStream::pair()?;
         parent.set_read_timeout(Some(PROBE_TIMEOUT))?;
         let null = File::open("/dev/null")?;
@@ -722,10 +718,17 @@ impl IdentityChild {
             )),
         }) {
             let status = helper.reap()?;
-            return Err(ProbeStartError::Preparation(io::Error::other(format!(
-                "{error} ({})",
-                ExitStatus::from_raw(status)
-            ))));
+            let kind = if error.kind() == ErrorKind::TimedOut
+                || (libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGALRM)
+            {
+                ErrorKind::TimedOut
+            } else {
+                ErrorKind::Other
+            };
+            return Err(ProbeStartError::Preparation(io::Error::new(
+                kind,
+                format!("{error} ({})", ExitStatus::from_raw(status)),
+            )));
         }
         Ok(helper)
     }
@@ -967,9 +970,13 @@ impl NamespaceRetirement {
         };
         let mut helper = IdentityChild::start_process_probe(&probe, ProcessOperation::Confirm(fd))
             .map_err(|error| {
-                format!(
-                    "Bubblewrap: could not start the namespace init confirmation helper: {error}"
-                )
+                if matches!(&error, ProbeStartError::Preparation(error) if error.kind() == ErrorKind::TimedOut) {
+                    format!("Bubblewrap: namespace init confirmation timed out after {PROBE_TIMEOUT:?}")
+                } else {
+                    format!(
+                        "Bubblewrap: could not start the namespace init confirmation helper: {error}"
+                    )
+                }
             })?;
         let confirmed = helper.result();
         let status = helper.reap().map_err(|error| {
@@ -981,16 +988,20 @@ impl NamespaceRetirement {
                 "Bubblewrap: namespace init confirmation helper returned an unexpected handle"
                     .into(),
             ),
-            Err(error) if error.raw_os_error() == Some(libc::ETIMEDOUT) => Err(format!(
-                "Bubblewrap: namespace init did not exit within {PROBE_TIMEOUT:?} after its launcher"
-            )),
+            Err(error)
+                if error.kind() == ErrorKind::TimedOut
+                    || (libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGALRM) =>
+            {
+                Err(format!(
+                    "Bubblewrap: namespace init confirmation timed out after {PROBE_TIMEOUT:?}"
+                ))
+            }
             Err(error) => {
-                let detail =
-                    if error.kind() == ErrorKind::UnexpectedEof {
-                        format!("{error} ({})", ExitStatus::from_raw(status))
-                    } else {
-                        error.to_string()
-                    };
+                let detail = if error.kind() == ErrorKind::UnexpectedEof {
+                    format!("{error} ({})", ExitStatus::from_raw(status))
+                } else {
+                    error.to_string()
+                };
                 Err(format!(
                     "Bubblewrap: could not wait for namespace init: {detail}"
                 ))
@@ -1491,7 +1502,7 @@ mod tests {
         let header = directory.path().join("legacy.h");
         std::fs::write(
             &header,
-            "#define _GNU_SOURCE\n#include <sys/syscall.h>\n\
+            "#define _DEFAULT_SOURCE\n#include <sys/syscall.h>\n\
              #undef SYS_close_range\n#undef SYS_pidfd_open\n",
         )
         .expect("legacy syscall header");
@@ -1514,6 +1525,13 @@ mod tests {
             output.status.success(),
             "legacy syscall headers: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        let image = include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE"));
+        assert!(
+            !image
+                .windows(b"__isoc23_strtol".len())
+                .any(|name| name == b"__isoc23_strtol"),
+            "the embedded probe must not require glibc 2.38's C23 conversion symbols"
         );
     }
 
@@ -1609,6 +1627,19 @@ mod tests {
             Some(libc::EPERM),
             "a retained writer must not change the sealed executable"
         );
+        let mut alarm_helper = IdentityChild::start_process_probe(
+            &probe,
+            ProcessOperation::Confirm(pidfd.try_clone().unwrap()),
+        )
+        .expect("start deadline protocol fixture");
+        kill(Pid::from_raw(-alarm_helper.pid), Signal::SIGALRM).expect("expire helper deadline");
+        assert_eq!(
+            alarm_helper.result().unwrap_err().kind(),
+            ErrorKind::TimedOut,
+            "timer expiry must return a timeout reply instead of racing EOF"
+        );
+        let status = alarm_helper.reap().expect("reap deadline fixture");
+        assert!(libc::WIFEXITED(status));
         let helper = IdentityChild::start_process_probe(&probe, ProcessOperation::Confirm(pidfd))
             .expect("start a helper waiting on its living caller");
         let executable = std::env::current_exe().unwrap();
@@ -1761,6 +1792,7 @@ mod tests {
         let gid = nix::unistd::getgid();
         let namespace = std::fs::read_link("/proc/self/ns/user").unwrap();
         RootIdentity::for_caller().unwrap().expect("root identity");
+        lifecycle::assert_custom_shell_starts_without_bin_sh();
         let command = "set -e; test \"$(id -u)\" = 1000; test \"$(id -g)\" = 1000; \
                        read -r value; printf 'MAPPED:%s\\n' \"$value\"";
         let request = |command: &str| ContainerRequest {
