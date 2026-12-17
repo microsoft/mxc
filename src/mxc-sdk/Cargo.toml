@@ -22,6 +22,11 @@ name = "w365_lifecycle"
 path = "tests/w365_lifecycle.rs"
 required-features = ["test-support"]
 
+[[example]]
+name = "w365_lifecycle_fixture"
+path = "examples/w365_lifecycle_fixture.rs"
+required-features = ["test-support"]
+
 [[bin]]
 name = "wxc-windows-sandbox-daemon"
 path = "src/bin/windows_sandbox_daemon/portable_main.rs"

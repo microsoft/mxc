@@ -16,8 +16,13 @@ const commonCases = [
   "loopback_tls_fixture_serves_both_address_families",
   "lifecycle_contract_and_recovery_fixture",
   "transport_deadlines_fixture",
+  "lifecycle_fresh_sdk_process_fixture",
+  "routing::selection_deadline_fixture",
+  "routing::routing_retirement_fixture",
+  "routing::service_url_fixture",
   "readiness_contract_fixture",
   "execution::native_execution_streams_fixture",
+  "execution::data_plane_credentials_fixture",
   "execution::native_execution_backpressure_fixture",
   "execution::native_execution_failure_and_disposal_fixture",
   "execution::execution_upgrade_validation_fixture",
@@ -170,6 +175,7 @@ for (const target of [
     const result = runFixture(target);
     assert.equal(result.status, 0, result.output);
     assert.match(result.output, /MOCK_BUILD .*--example w365_execution/);
+    assert.match(result.output, /MOCK_BUILD .*--example w365_lifecycle_fixture/);
     assert.equal((result.output.match(/MOCK_EXECUTED/g) || []).length, 1);
     assert.equal(/MOCK_BUILD .* -p wxc /.test(result.output), target.endsWith("-windows-msvc"));
   });
