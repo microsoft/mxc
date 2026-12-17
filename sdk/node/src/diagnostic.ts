@@ -19,26 +19,30 @@ import * as path from 'path';
 
 /**
  * Look up the per-user pipe name (includes current user's SID) without
- * blocking the caller, and pass it to `callback`.
- * Falls back to the base name if the SID cannot be determined.
+ * blocking the caller, and pass it to `callback`. Aborting `signal` stops
+ * the lookup. Falls back to the base name if the SID cannot be determined.
  *
  * Windows-only. Runs when the first diagnostic message is sent.
  */
-function getDiagnosticPipeName(callback: (pipeName: string) => void): void {
+function getDiagnosticPipeName(signal: AbortSignal, callback: (pipeName: string) => void): void {
     const baseName = '\\\\.\\pipe\\mxc-diagnostics';
     try {
         // Absolute path and no shell: a `whoami` earlier in PATH (e.g. Git
         // for Windows' usr\bin) must not run instead.
-        execFile(
+        const lookup = execFile(
             path.join(process.env['SystemRoot'] || 'C:\\Windows', 'System32', 'whoami.exe'),
             ['/user', '/fo', 'csv', '/nh'],
-            { encoding: 'utf8', timeout: 3000, windowsHide: true },
+            { encoding: 'utf8', windowsHide: true, signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]) },
             (error, stdout) => {
                 // Output is like: "DOMAIN\\user","S-1-5-21-..."
                 const match = error ? null : stdout.match(/"(S-[\d-]+)"/);
                 callback(match ? `${baseName}-${match[1]}` : baseName);
             },
         );
+        // Don't let the lookup keep the process alive.
+        lookup.unref();
+        (lookup.stdout as net.Socket | null)?.unref();
+        (lookup.stderr as net.Socket | null)?.unref();
     } catch {
         // Best-effort: fall back to base name without SID.
         callback(baseName);
@@ -49,7 +53,8 @@ function getDiagnosticPipeName(callback: (pipeName: string) => void): void {
 let pipeSocket: net.Socket | null = null;
 let pipeConnected = false;
 let pipeAttempted = false;
-let pipeClosed = false;
+/** Aborted by diagClose(): stops a pending pipe name lookup and any later connection. */
+const pipeClose = new AbortController();
 let diagnosticEnabled: boolean | null = null;
 
 /**
@@ -73,7 +78,7 @@ function ensurePipe(): net.Socket | null {
     if (pipeConnected && pipeSocket) {
         return pipeSocket;
     }
-    if (pipeAttempted || pipeClosed) {
+    if (pipeAttempted || pipeClose.signal.aborted) {
         return null;
     }
 
@@ -86,8 +91,8 @@ function ensurePipe(): net.Socket | null {
     pipeAttempted = true;
     // Messages sent before the lookup finishes and the pipe connects are
     // dropped, which is acceptable for best-effort diagnostics.
-    getDiagnosticPipeName((pipeName) => {
-        if (!pipeClosed) {
+    getDiagnosticPipeName(pipeClose.signal, (pipeName) => {
+        if (!pipeClose.signal.aborted) {
             connectPipe(pipeName);
         }
     });
@@ -152,10 +157,10 @@ export function diagLog(message: string): void {
 
 /**
  * Close the diagnostic pipe connection. Called during cleanup.
- * Later messages are dropped, including while the pipe name lookup is pending.
+ * Later messages are dropped, and a pending pipe name lookup is stopped.
  */
 export function diagClose(): void {
-    pipeClosed = true;
+    pipeClose.abort();
     if (pipeSocket) {
         try {
             pipeSocket.destroy();

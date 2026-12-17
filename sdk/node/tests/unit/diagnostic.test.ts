@@ -31,6 +31,16 @@ const recordLaunches = `
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 `;
 
+// Script part: runs a process that waits for a minute in place of whoami, so the
+// lookup is still pending whenever the script checks it.
+const slowLookup = `
+  const recorded = childProcess.execFile;
+  childProcess.execFile = function (file, args, ...rest) {
+    return recorded.call(this, process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], ...rest);
+  };
+  syncBuiltinESMExports();
+`;
+
 describe('diagnostic logging', { skip: process.platform !== 'win32' }, () => {
   let dir: string;
   let env: NodeJS.ProcessEnv;
@@ -97,7 +107,7 @@ describe('diagnostic logging', { skip: process.platform !== 'win32' }, () => {
       if (launches.length !== 1 || lookup.file.toLowerCase() !== process.env.WHOAMI.toLowerCase()) {
         throw new Error('expected one launch of ' + process.env.WHOAMI + ', got: ' + describeLaunches());
       }
-      // A synchronous API, or a shell, would hold up the caller's event loop.
+      // A synchronous API would hold up the caller's event loop.
       if (lookup.name !== 'execFile' && lookup.name !== 'spawn') {
         throw new Error('the lookup blocks the caller: ' + describeLaunches());
       }
@@ -113,10 +123,11 @@ describe('diagnostic logging', { skip: process.platform !== 'win32' }, () => {
     `, { MXC_DIAG_CONSOLE: '1', TEST_PIPE: sidPipe, WHOAMI: whoamiPath });
   });
 
-  it('closing before the lookup finishes leaves the pipe unopened', () => {
-    runChild(`
+  it('closing before the lookup finishes stops it and leaves the pipe unopened', () => {
+    runChild(slowLookup + `
       import net from 'node:net';
       import { once } from 'node:events';
+      // A stopped lookup falls back to the name without the SID.
       let connected = false;
       const server = net.createServer(() => { connected = true; });
       await new Promise((resolve, reject) => server.listen(process.env.TEST_PIPE, resolve).on('error', reject));
@@ -125,13 +136,29 @@ describe('diagnostic logging', { skip: process.platform !== 'win32' }, () => {
       diagLog('first');
       diagClose();
       const lookup = launches[0]?.result;
-      if (typeof lookup?.once === 'function') await once(lookup, 'close');
+      if (!lookup?.killed) throw new Error('diagClose() left the lookup running');
+      await once(lookup, 'close');
       await sleep(200);
       diagLog('after close');
       await sleep(200);
       server.close();
       if (connected) throw new Error('connected to ' + process.env.TEST_PIPE + ' after diagClose()');
       if (launches.length > 1) throw new Error('logs after diagClose() started: ' + describeLaunches());
-    `, { MXC_DIAG_CONSOLE: '1', TEST_PIPE: sidPipe });
+    `, { MXC_DIAG_CONSOLE: '1', TEST_PIPE: '\\\\.\\pipe\\mxc-diagnostics' });
+  });
+
+  it('a pending lookup does not keep the process alive', () => {
+    runChild(slowLookup + `
+      const { diagLog } = await import(${JSON.stringify(diagnosticUrl)});
+
+      diagLog('first');
+      const lookup = launches[0]?.result;
+      process.once('exit', () => {
+        // Had the process waited for the lookup, the 3 s timeout would have killed it by now.
+        const running = lookup?.exitCode === null && lookup.signalCode === null && !lookup.killed;
+        lookup?.kill?.();
+        if (!running) throw new Error('the process waited for the lookup to end');
+      });
+    `, { MXC_DIAG_CONSOLE: '1' });
   });
 });
