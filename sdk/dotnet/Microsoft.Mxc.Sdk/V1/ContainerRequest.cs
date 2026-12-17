@@ -178,9 +178,10 @@ public abstract class Containment
     {
         /// <summary>
         /// Container image reference. Defaults to <c>alpine:latest</c>.
-        /// This property cannot represent an omitted name, so a tar is imported
-        /// under the stored value. A JSON request that sets a tar and omits the
-        /// name is rejected.
+        /// This property cannot represent an omitted name. The tar is imported
+        /// under the stored value only when that name is not already cached.
+        /// A cached name skips the tar. A JSON request that sets a tar and
+        /// omits the name is rejected.
         /// </summary>
         [JsonPropertyName("image")]
         public string Image { get; set; } = "alpine:latest";

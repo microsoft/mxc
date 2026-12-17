@@ -378,8 +378,9 @@ name used to run `alpine:latest`. When that name was already cached, the tar
 was skipped. Create-and-run and container lifecycle now reject that request
 with `policy_validation` before a session or container is created. Set `image`
 to the name a rootfs tar (`docker export`) is imported as, or to a tag stored
-in a `docker save` archive. An explicit `alpine:latest` still imports the tar
-under that name. An empty tar path is unchanged.
+in a `docker save` archive. An explicit `alpine:latest` imports the tar only
+when that name is not already cached. A cached name skips the tar and runs
+the stored image. An empty tar path is unchanged.
 
 The published contracts still accept a missing `image`. The Rust and .NET V1
 create-and-run `Image` properties are non-optional and default to

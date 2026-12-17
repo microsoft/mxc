@@ -389,7 +389,7 @@ WSLC-specific settings go under `wslc` in the JSON config:
 | `memoryMb` | number | Host default | Memory limit in MB |
 | `gpu` | boolean | `false` | Enable GPU passthrough |
 | `storagePath` | string | System default | Host path for container storage (VHD). Create-and-run execution only |
-| `imageTarPath` | string | — | Local tar. A non-empty path requires `image`. A rootfs tar is imported under that name. A `docker save` archive keeps its own tags, so `image` must match one of them |
+| `imageTarPath` | string | — | Local tar. A non-empty path requires `image`. Import runs only when that name is not already cached. A rootfs tar is imported under that name. A `docker save` archive keeps its own tags, so `image` must match one of them |
 | `portMappings` | array | `[]` | Host→container TCP forwards; each entry takes `windowsPort` and `containerPort` |
 
 ### `containerId` names the WSL session

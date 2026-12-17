@@ -306,7 +306,8 @@ export interface WslcConfig {
   /** Enable GPU passthrough to the container (default: false) */
   gpu?: boolean;
   /**
-   * Path to a local tar. A non-empty path requires `image`. A rootfs tar is
+   * Path to a local tar. A non-empty path requires `image`. The tar is
+   * imported only when that name is not already cached. A rootfs tar is
    * imported under that name. A docker save archive keeps its own tags, so
    * `image` must match one of them.
    */

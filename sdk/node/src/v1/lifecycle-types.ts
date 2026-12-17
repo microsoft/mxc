@@ -145,9 +145,10 @@ export interface WslcProvisionConfig extends LifecycleConfig {
    */
   image?: string;
   /**
-   * Path to a local image tarball to import instead of pulling. Nested under
-   * `wslc.provision.imageTarPath` on the wire. Requires `image`: a rootfs tar
-   * is imported under that name, and a docker save archive keeps its own tags.
+   * Path to a local image tarball. Nested under
+   * `wslc.provision.imageTarPath` on the wire. Requires `image`. The tar is
+   * imported only when that name is not already cached. A rootfs tar is
+   * imported under that name, and a docker save archive keeps its own tags.
    */
   imageTarPath?: string;
 }
