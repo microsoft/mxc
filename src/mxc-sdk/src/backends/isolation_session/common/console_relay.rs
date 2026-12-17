@@ -332,8 +332,8 @@ mod tests {
     //   - resize-callback type wiring (Box<dyn Fn + Send + 'static>);
     //   - defensive exit on invalid h_read (parallel to
     //     `test_pipe_relay_with_stop_exits_on_invalid_handle`).
-    // The actual record dispatch behavior is covered by the manual
-    // resize smoke on a real console.
+    // The actual record dispatch behavior is covered by the console tests in
+    // `src/mxc-sdk/tests/wxc_e2e_tests_e2e_isolation_session_console.rs`.
 
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;

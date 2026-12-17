@@ -8,7 +8,9 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Mxc.Sdk;
+using Microsoft.Mxc.Sdk.Native;
 using Microsoft.Mxc.Sdk.V1;
+using Microsoft.Win32.SafeHandles;
 using Dev = Microsoft.Mxc.Sdk.V1.Dev;
 using Xunit;
 
@@ -259,6 +261,37 @@ public class MxcProcessTests
         Assert.Throws<ArgumentNullException>(() => MxcContainer.SpawnWithExtendedOptions(null!));
     }
 
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(3)]
+    [InlineData(int.MaxValue)]
+    public void SpawnWithExtendedOptions_RejectsUndefinedStdio(int value)
+    {
+        var request = new ContainerRequest("must-not-run");
+        var stdio = (SpawnStdio)value;
+        var typedError = Assert.Throws<MxcException>(() => MxcContainer.SpawnWithExtendedOptions(
+            request, new SpawnExtendedOptions { Stdio = stdio }));
+        Assert.Equal(ErrorCode.MalformedRequest, typedError.Code);
+        var jsonError = Assert.Throws<MxcException>(() => Dev.MxcContainer.SpawnWithExtendedOptionsJson(
+            MxcContainer.SerializeRequest(request), new Dev.SpawnExtendedJsonOptions { Stdio = stdio }));
+        Assert.Equal(ErrorCode.MalformedRequest, jsonError.Code);
+    }
+
+    [Fact]
+    public void SpawnWithExtendedOptions_MergedPipesRejectsUnsupportedBackends()
+    {
+        var request = new ContainerRequest("must-not-run") { Containment = new Containment.Bubblewrap() };
+        var typedError = Assert.Throws<MxcException>(() => MxcContainer.SpawnWithExtendedOptions(
+            request, new SpawnExtendedOptions { Stdio = SpawnStdio.MergedPipes }));
+        Assert.Equal(ErrorCode.UnsupportedContainment, typedError.Code);
+        Assert.Contains("merged-stdio", typedError.Message);
+        var jsonError = Assert.Throws<MxcException>(() => Dev.MxcContainer.SpawnWithExtendedOptionsJson(
+            MxcContainer.SerializeRequest(request),
+            new Dev.SpawnExtendedJsonOptions { Stdio = SpawnStdio.MergedPipes }));
+        Assert.Equal(ErrorCode.UnsupportedContainment, jsonError.Code);
+        Assert.Contains("merged-stdio", jsonError.Message);
+    }
+
     [Fact]
     public async Task SpawnWithExtendedOptions_ConnectsPipesAndCallerStdio()
     {
@@ -319,6 +352,189 @@ public class MxcProcessTests
             Assert.True(host.ExitCode == 0, $"{variant} host exited {host.ExitCode}:\n{output}\n{error}");
             Assert.Contains($"{marker}_OUT:{InheritedStdioInput}", output);
             Assert.Contains($"{marker}_ERR", error);
+        }
+    }
+
+    [Fact]
+    public async Task SpawnWithExtendedOptions_MergedPipesPreservesOrderAndStdinEof()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows() && HostCanSpawn, "requires a PSEC-capable Windows host");
+        var workspace = Directory.CreateTempSubdirectory("mxc-managed-merged-stdio-");
+        try
+        {
+            var (request, expected) = MergedPipesRequest(workspace.FullName);
+            foreach (var variant in new[] { "typed", "1.0.0", "1.1.0-alpha" })
+            {
+                var json = JsonNode.Parse(MxcContainer.SerializeRequest(request))!.AsObject();
+                if (variant != "typed")
+                {
+                    json["version"] = variant;
+                }
+                using var process = variant == "typed"
+                    ? MxcContainer.SpawnWithExtendedOptions(
+                        request, new SpawnExtendedOptions { Stdio = SpawnStdio.MergedPipes })
+                    : Dev.MxcContainer.SpawnWithExtendedOptionsJson(
+                        json.ToJsonString(), new Dev.SpawnExtendedJsonOptions { Stdio = SpawnStdio.MergedPipes });
+                Assert.Null(process.StandardError);
+                var stdin = process.StandardInput;
+                var stdout = process.StandardOutput;
+                Assert.NotNull(stdin);
+                Assert.NotNull(stdout);
+                using var reader = new StreamReader(stdout, Encoding.UTF8, leaveOpen: true);
+                try
+                {
+                    var cancellation = TestContext.Current.CancellationToken;
+                    var read = reader.ReadToEndAsync(cancellation);
+                    await stdin.WriteAsync(Encoding.UTF8.GetBytes(expected[0] + "\r\n"), cancellation);
+                    await stdin.FlushAsync(cancellation);
+                    stdin.Dispose();
+                    var output = await read.WaitAsync(TimeSpan.FromSeconds(20), cancellation);
+                    Assert.Equal(expected, output.Split(
+                        new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(line => line.Trim()));
+                    var outcome = await process.WaitAsync(cancellation).WaitAsync(TimeSpan.FromSeconds(20), cancellation);
+                    Assert.False(outcome.TimedOut);
+                    Assert.Equal(7, outcome.ExitCode);
+                }
+                finally
+                {
+                    process.Dispose();
+                }
+            }
+            using var captured = MxcContainer.SpawnWithExtendedOptions(
+                request, new SpawnExtendedOptions { Stdio = SpawnStdio.MergedPipes });
+            captured.StandardInput!.Dispose();
+            var (result, combinedOutput, separateError) = await captured
+                .WaitForExitWithOutputAsync(TestContext.Current.CancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
+            Assert.False(result.TimedOut);
+            Assert.Equal(7, result.ExitCode);
+            Assert.Empty(separateError);
+            Assert.Equal(expected.Skip(1), Encoding.UTF8.GetString(combinedOutput).Split(
+                new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(line => line.Trim()));
+        }
+        finally
+        {
+            workspace.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task NativeMergedPipes_PreservesOrderAndStdinEof()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows() && HostCanSpawn, "requires a PSEC-capable Windows host");
+        var workspace = Directory.CreateTempSubdirectory("mxc-native-merged-stdio-");
+        try
+        {
+            var (request, expected) = MergedPipesRequest(workspace.FullName);
+            using var process = SpawnNativeMergedPipes(request, out var inputHandle, out var outputHandle);
+            using var stdinHandle = inputHandle;
+            using var stdoutHandle = outputHandle;
+            using var stdin = new FileStream(stdinHandle, FileAccess.Write);
+            using var stdout = new StreamReader(new FileStream(stdoutHandle, FileAccess.Read), Encoding.UTF8);
+            try
+            {
+                var cancellation = TestContext.Current.CancellationToken;
+                var read = stdout.ReadToEndAsync(cancellation);
+                await stdin.WriteAsync(Encoding.UTF8.GetBytes(expected[0] + "\r\n"), cancellation);
+                await stdin.FlushAsync(cancellation);
+                stdin.Dispose();
+
+                // EOF must arrive before waiting for or freeing the native sandbox.
+                var output = await read.WaitAsync(TimeSpan.FromSeconds(20), cancellation);
+                Assert.Equal(expected, output.Split(
+                    new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).Select(line => line.Trim()));
+                var outcome = await process.WaitAsync(cancellation).WaitAsync(TimeSpan.FromSeconds(20), cancellation);
+                Assert.False(outcome.TimedOut);
+                Assert.Equal(7, outcome.ExitCode);
+            }
+            finally
+            {
+                // Unblock a pending pipe read before disposing its stream on failure.
+                process.Dispose();
+            }
+        }
+        finally
+        {
+            workspace.Delete(recursive: true);
+        }
+    }
+
+    private static (ContainerRequest Request, string[] Expected) MergedPipesRequest(string workspace)
+    {
+        var expected = Enumerable.Range(0, 32)
+            .SelectMany(index => new[] { $"out-{index}", $"err-{index}" })
+            .Prepend("native-stdin-eof").ToArray();
+        var writes = string.Join("& ", expected.Skip(1).Select((line, index) =>
+            $"echo {line}" + (index % 2 == 0 ? "" : " 1>&2")));
+        var request = new ContainerRequest($"cmd.exe /d /c \"more & {writes}& exit /b 7\"")
+        {
+            Containment = new Containment.ProcessContainer(),
+            WorkingDirectory = workspace,
+            TimeoutMs = 30_000,
+            Filesystem = new FilesystemPolicy
+            {
+                ReadwritePaths = new() { workspace },
+                ReadonlyPaths = new() { Environment.GetFolderPath(Environment.SpecialFolder.Windows) },
+            },
+        };
+        return (request, expected);
+    }
+
+    private static unsafe MxcProcess SpawnNativeMergedPipes(
+        ContainerRequest request, out SafeFileHandle stdin, out SafeFileHandle stdout)
+    {
+        var requestBytes = Encoding.UTF8.GetBytes(MxcContainer.SerializeRequest(request) + "\0");
+        MxcSandboxHandle? sandbox = null;
+        SafeFileHandle? inputHandle = null;
+        SafeFileHandle? outputHandle = null;
+        MxcNativeStdio native = default;
+        try
+        {
+            fixed (byte* requestPtr = requestBytes)
+            {
+                Microsoft.Mxc.Sdk.Native.MxcSandbox* handle = null;
+                MxcErrorDetail error = default;
+                var status = NativeMethods.mxc_spawn_extended_json(requestPtr, 0, 2, &handle, &error);
+                sandbox = MxcSandboxHandle.FromRaw(handle);
+                try
+                {
+                    if (status != (int)ErrorCode.Success)
+                    {
+                        throw NativeError.ToException(status, error, "spawning native merged pipes failed");
+                    }
+                }
+                finally
+                {
+                    NativeMethods.mxc_error_detail_free(&error);
+                }
+            }
+            Assert.False(sandbox.IsInvalid);
+            Assert.Equal((int)ErrorCode.Success,
+                NativeMethods.mxc_sandbox_take_native_stdio(sandbox.Ptr, &native));
+            Assert.Equal(nint.Zero, native.stderr_handle);
+            inputHandle = new SafeFileHandle(native.stdin_handle, ownsHandle: true);
+            native.stdin_handle = 0;
+            outputHandle = new SafeFileHandle(native.stdout_handle, ownsHandle: true);
+            native.stdout_handle = 0;
+            Assert.False(inputHandle.IsInvalid);
+            Assert.False(outputHandle.IsInvalid);
+
+            var process = new MxcProcess(sandbox, request.TimeoutMs);
+            sandbox = null;
+            stdin = inputHandle;
+            inputHandle = null;
+            stdout = outputHandle;
+            outputHandle = null;
+            return process;
+        }
+        finally
+        {
+            sandbox?.Dispose();
+            inputHandle?.Dispose();
+            outputHandle?.Dispose();
+            NativeMethods.mxc_native_pipe_close(native.stdin_handle);
+            NativeMethods.mxc_native_pipe_close(native.stdout_handle);
+            NativeMethods.mxc_native_pipe_close(native.stderr_handle);
         }
     }
 

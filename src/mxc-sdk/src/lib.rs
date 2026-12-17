@@ -149,6 +149,10 @@ mod backend_modules;
 #[path = "core/mod.rs"]
 mod core_modules;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/linux_host_tests.rs"]
+mod linux_host_tests;
+
 #[doc(hidden)]
 pub use backend_modules::bubblewrap::common as bwrap_common;
 #[doc(hidden)]
@@ -354,11 +358,8 @@ pub mod v1 {
         options: SpawnExtendedOptions,
     ) -> Result<MxcProcess, Error> {
         let prepared = crate::policy::prepare_creation_request(&request, options.telemetry)?;
-        match options.stdio {
-            SpawnStdio::Pipes => crate::mxc_engine::spawn_execution_request(&prepared.inner, true),
-            SpawnStdio::Inherit => crate::mxc_engine::spawn_with_inherited_stdio(&prepared.inner),
-        }
-        .map(MxcProcess::new)
+        crate::mxc_engine::spawn_with_stdio(&prepared.inner, options.stdio.into())
+            .map(MxcProcess::new)
     }
 
     /// Run a [`ContainerRequest`] to completion and capture its output.
@@ -620,15 +621,8 @@ pub mod __ffi {
         experimental: bool,
         stdio: v1::SpawnStdio,
     ) -> Result<MxcProcess, Error> {
-        match stdio {
-            v1::SpawnStdio::Pipes => {
-                crate::mxc_engine::spawn_one_shot_json(request_json, experimental)
-            }
-            v1::SpawnStdio::Inherit => {
-                crate::mxc_engine::spawn_one_shot_inherited_stdio_json(request_json, experimental)
-            }
-        }
-        .map(MxcProcess::new)
+        crate::mxc_engine::spawn_one_shot_with_stdio_json(request_json, experimental, stdio.into())
+            .map(MxcProcess::new)
     }
 
     /// Run a raw exact-version JSON container request to completion and capture

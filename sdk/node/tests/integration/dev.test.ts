@@ -2,11 +2,12 @@
 // Licensed under the MIT License.
 
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import { release } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { it } from 'node:test';
 import {
   runJson, spawnJson, spawnWithPtyJson, validateProcessJson,
@@ -16,7 +17,7 @@ import {
   PolicyFailureVersions,
 } from '@microsoft/mxc-sdk/v1/dev';
 import { MxcError, policy } from '@microsoft/mxc-sdk/v1';
-import { createPrivateWindowsTempDir, isLinuxRoot, sandboxSkipReason } from './test-helpers.js';
+import { createPrivateWindowsTempDir, getSdkPackageRoot, isLinuxRoot, sandboxSkipReason } from './test-helpers.js';
 import { verifyPackagedRuntime } from './packaged-runtime-test.js';
 
 const windows = process.platform === 'win32';
@@ -150,6 +151,110 @@ for (const version of ['1.0.0', '1.1.0-alpha']) {
   });
 }
 
+it('V1.Dev ProcessContainer services preserve executor-backed PTY enforcement and refusal', {
+  skip: windows ? sandboxSkipReason : 'Windows ProcessContainer only',
+  timeout: 120000,
+}, async (t) => {
+  t.diagnostic(`Windows build: ${release()}`);
+  const require = createRequire(import.meta.url);
+  const koffi = require('koffi') as typeof import('koffi');
+  const systemDirectory = path.join(process.env.SystemRoot!, 'System32');
+  const library = koffi.load(path.join(systemDirectory, 'processmodel.dll'));
+  let servicesSupported = false;
+  try {
+    let query;
+    try {
+      query = library.func(
+        'int32_t __stdcall IsProcessSecurityEnvironmentVersionSupported(uint32_t major, _Out_ uint8_t *available, _Out_ uint32_t *minor)',
+      );
+    } catch {
+      // Older hosts can lack the version-query export entirely.
+    }
+    if (query) {
+      const available = [0];
+      const minor = [0];
+      const status = query(1, available, minor);
+      assert.ok(status >= 0, `PSEC version query failed: ${status}`);
+      servicesSupported = available[0] !== 0 && minor[0] >= 3;
+      t.diagnostic(`PSEC version query: available=${available[0]}, minor=${minor[0]}`);
+    } else {
+      t.diagnostic('PSEC version query export absent');
+    }
+  } finally {
+    library.unload();
+  }
+  const { findWxcExecutable } = await import(pathToFileURL(
+    path.join(getSdkPackageRoot(), 'dist', 'v1', 'platform.js'),
+  ).href) as typeof import('./node_modules/@microsoft/mxc-sdk/dist/v1/platform.js');
+  const executable = findWxcExecutable();
+  assert.ok(executable, 'ProcessContainer services PTY coverage requires wxc-exec');
+  const probe = path.join(path.dirname(executable), 'wxc-ui-probe.exe');
+  assert.ok(fs.existsSync(probe), `Native services access probe is required: ${probe}`);
+  const rights = ['ENUMERATE', 'CREATE', 'CONFIG', 'START', 'STOP'];
+  if (servicesSupported) {
+    const control = execFileSync(probe, ['SERVICES'], { encoding: 'utf8' });
+    assert.deepEqual(control.trim().split(/\r?\n/), rights.map(right => `SERVICES_${right}=ALLOW`),
+      'PSEC 1.3 management-denial coverage requires elevation and installed BITS');
+  } else {
+    t.diagnostic('PSEC 1.3 enforcement not exercised; checking older-host version rejection');
+  }
+  const directory = createPrivateWindowsTempDir('mxc-services-pty', import.meta.dirname);
+  try {
+    for (const [name, services] of [
+      ['omitted', undefined], ['empty', {}],
+      ['false', { enumerateVisible: false }], ['true', { enumerateVisible: true }],
+    ] as const) {
+      const sentinel = path.join(directory, `${name}.executed`);
+      const workload = path.join(directory, `${name}.cmd`);
+      fs.writeFileSync(workload, [
+        '@echo off',
+        `"${probe}" SERVICES`,
+        'if errorlevel 1 exit /b 21',
+        `"${path.join(systemDirectory, 'sc.exe')}" query type= service state= all >nul`,
+        `if not "%errorlevel%"=="${name === 'true' ? 0 : 5}" exit /b 22`,
+        `echo executed >"${sentinel}"`,
+        'echo SERVICES_WORKLOAD_OK',
+      ].join('\r\n'));
+      const request = JSON.stringify({
+        version: '1.1.0-alpha',
+        containment: 'processcontainer',
+        process: { commandLine: `cmd.exe /d /s /c ""${workload}""`, cwd: directory, timeout: 30000 },
+        filesystem: {
+          readwritePaths: [directory],
+          readonlyPaths: [process.env.SystemRoot, path.dirname(probe)],
+        },
+        ui: { disable: false },
+        processContainer: { ui: { isolation: 'container' }, ...(services === undefined ? {} : { services }) },
+      });
+      // Policy refusal must not reject the startup Promise.
+      const terminal = await spawnWithPtyJson(request, { experimental: true });
+      try {
+        const output = readAll(terminal.output);
+        const result = await terminal.wait();
+        const text = await output;
+        if (!servicesSupported && services !== undefined) {
+          assert.notEqual(result.exitCode, 0, text);
+          assert.match(text, /processContainer\.services/);
+          assert.match(text, /PSEC 1\.3/);
+          assert.equal(fs.existsSync(sentinel), false, text);
+        } else {
+          assert.equal(result.exitCode, 0, text);
+          assert.match(text, /SERVICES_WORKLOAD_OK/);
+          assert.equal(fs.existsSync(sentinel), true, text);
+          for (const right of rights) {
+            const expected = right === 'ENUMERATE' && name === 'true' ? 'ALLOW' : 'DENY';
+            assert.match(text, new RegExp(`SERVICES_${right}=${expected}\\b`));
+          }
+        }
+      } finally {
+        terminal.dispose();
+      }
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 it('V1.Dev rejects unknown fields and unregistered exact versions through native', async () => {
   const unregistered =
     '{"version":"999.0.0","process":{"commandLine":"echo must-not-run"}}';
@@ -199,6 +304,19 @@ it('V1.Dev preparation without observations returns the request unchanged on eve
       formatVersion: PolicyFailureVersions.Format, results: [],
     });
     assert.equal(prepared.requestJson, request, `containment ${containment ?? '(default)'}`);
+    assert.deepEqual(prepared.changes, []);
+  }
+  for (const services of [undefined, {}, { enumerateVisible: false }, { enumerateVisible: true }]) {
+    const request = ` \r\n${JSON.stringify({
+      version: '1.1.0-alpha',
+      containment: 'processcontainer',
+      process: { commandLine: 'echo must-not-run' },
+      processContainer: services === undefined ? {} : { services },
+    })}\r\n`;
+    const prepared = await preparePolicyJson(request, {
+      formatVersion: PolicyFailureVersions.Format, results: [],
+    });
+    assert.equal(prepared.requestJson, request);
     assert.deepEqual(prepared.changes, []);
   }
   const bubblewrap = '{"version":"1.1.0-alpha","containment":"bubblewrap",'

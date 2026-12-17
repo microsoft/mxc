@@ -63,6 +63,7 @@ mod tests {
         for stdio in [
             crate::options::SpawnStdio::Pipes,
             crate::options::SpawnStdio::Inherit,
+            crate::options::SpawnStdio::MergedPipes,
         ] {
             let options = SpawnExtendedJsonOptions {
                 stdio,

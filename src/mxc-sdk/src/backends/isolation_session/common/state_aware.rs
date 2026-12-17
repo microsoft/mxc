@@ -33,7 +33,7 @@ use super::process::WAIT_FOR_EXIT_TIMEOUT;
 use super::process_options::{build_process_options, with_service_timeout_grace};
 use super::sandbox::spawn_existing_session_pty;
 use super::sandbox_id::{self, SandboxIdPayload};
-use super::IsolationSessionRunner;
+use super::{use_new_implementation, IsolationSessionRunner};
 
 /// Provision-phase metadata surfaced to the caller: the OS-assigned agent
 /// account name, the agent user's SID, and the shared ephemeral workspace
@@ -99,7 +99,7 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
 
     fn provision(
         &mut self,
-        _request: &ExecutionRequest,
+        request: &ExecutionRequest,
         config: Option<IsolationSessionProvisionConfig>,
     ) -> Result<ProvisionResult<IsolationSessionProvisionMetadata>, MxcError> {
         let config = config.unwrap_or_default();
@@ -113,7 +113,8 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         // to the calling process's PFN itself, so MXC does no PFN detection of
         // its own; a non-empty id is used as-is.
         let (provisioned, _manager) =
-            manager::add_user(false, config.app_id.as_deref()).map_err(map_lifecycle_error)?;
+            manager::add_user(request.use_new_isosession, config.app_id.as_deref())
+                .map_err(map_lifecycle_error)?;
 
         // `appId` rides inside the id so later phases can recover exactly what
         // the caller supplied at provision. Metadata deliberately does not echo
@@ -137,12 +138,12 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
     fn start(
         &mut self,
         sandbox_id: &str,
-        _request: &ExecutionRequest,
+        request: &ExecutionRequest,
         _config: Option<()>,
     ) -> Result<StartResult<()>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
-        let manager =
-            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
+        let manager = manager::open_manager(request.use_new_isosession, &agent_user_name)
+            .map_err(map_lifecycle_error)?;
         manager.start_session().map_err(map_lifecycle_error)?;
         Ok(StartResult { metadata: None })
     }
@@ -150,12 +151,12 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
     fn stop(
         &mut self,
         sandbox_id: &str,
-        _request: &ExecutionRequest,
+        request: &ExecutionRequest,
         _config: Option<()>,
     ) -> Result<StopResult<()>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
-        let manager =
-            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
+        let manager = manager::open_manager(request.use_new_isosession, &agent_user_name)
+            .map_err(map_lifecycle_error)?;
         let stopped = manager.stop_session();
         log_sandbox_torn_down(
             &mut Logger::inherit_thread_diagnostic_sink(),
@@ -173,12 +174,12 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
     fn deprovision(
         &mut self,
         sandbox_id: &str,
-        _request: &ExecutionRequest,
+        request: &ExecutionRequest,
         _config: Option<()>,
     ) -> Result<DeprovisionResult<()>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
-        let manager =
-            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
+        let manager = manager::open_manager(request.use_new_isosession, &agent_user_name)
+            .map_err(map_lifecycle_error)?;
         let deprovisioned = manager.deprovision_agent_user();
         log_sandbox_torn_down(
             &mut Logger::inherit_thread_diagnostic_sink(),
@@ -217,7 +218,9 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         if let Some(app_id) = config.and_then(|c| c.app_id.as_deref()) {
             sandbox_id::validate_app_id(app_id)?;
         }
-        validate_provision_policy(request).map_err(map_lifecycle_error)
+        validate_provision_policy(request).map_err(map_lifecycle_error)?;
+        use_new_implementation(request.use_new_isosession).map_err(map_lifecycle_error)?;
+        Ok(())
     }
 
     fn validate_start(
@@ -228,7 +231,9 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
     ) -> Result<(), MxcError> {
         // Decode to reject a malformed id before any OS call.
         extract_agent_user_name(sandbox_id)?;
-        validate_post_provision_policy(request).map_err(map_lifecycle_error)
+        validate_post_provision_policy(request).map_err(map_lifecycle_error)?;
+        use_new_implementation(request.use_new_isosession).map_err(map_lifecycle_error)?;
+        Ok(())
     }
 
     // Every id-consuming phase decodes in its validation hook, so a malformed
@@ -245,7 +250,9 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
     ) -> Result<(), MxcError> {
         extract_agent_user_name(sandbox_id)?;
         validate_post_provision_policy(request).map_err(map_lifecycle_error)?;
-        reject_unhonorable_environment(request).map_err(map_lifecycle_error)
+        reject_unhonorable_environment(request).map_err(map_lifecycle_error)?;
+        use_new_implementation(request.use_new_isosession).map_err(map_lifecycle_error)?;
+        Ok(())
     }
 
     fn validate_stop(
@@ -255,7 +262,9 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         _config: Option<&()>,
     ) -> Result<(), MxcError> {
         extract_agent_user_name(sandbox_id)?;
-        validate_post_provision_policy(request).map_err(map_lifecycle_error)
+        validate_post_provision_policy(request).map_err(map_lifecycle_error)?;
+        use_new_implementation(request.use_new_isosession).map_err(map_lifecycle_error)?;
+        Ok(())
     }
 
     fn validate_deprovision(
@@ -265,7 +274,9 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         _config: Option<&()>,
     ) -> Result<(), MxcError> {
         extract_agent_user_name(sandbox_id)?;
-        validate_post_provision_policy(request).map_err(map_lifecycle_error)
+        validate_post_provision_policy(request).map_err(map_lifecycle_error)?;
+        use_new_implementation(request.use_new_isosession).map_err(map_lifecycle_error)?;
+        Ok(())
     }
 
     /// Executes the workload inside the running isolation session.
@@ -307,8 +318,8 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         stdio: ExecStdio,
     ) -> Result<ExecHandle, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
-        let manager =
-            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
+        let manager = manager::open_manager(request.use_new_isosession, &agent_user_name)
+            .map_err(map_lifecycle_error)?;
 
         match stdio {
             ExecStdio::Relayed => {
@@ -364,8 +375,8 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
         size: PtySize,
     ) -> Result<Box<dyn SandboxProcess>, MxcError> {
         let agent_user_name = extract_agent_user_name(sandbox_id)?;
-        let manager =
-            manager::open_manager(false, &agent_user_name).map_err(map_lifecycle_error)?;
+        let manager = manager::open_manager(request.use_new_isosession, &agent_user_name)
+            .map_err(map_lifecycle_error)?;
         spawn_existing_session_pty(manager, request, size)
     }
 }
@@ -625,6 +636,41 @@ mod tests {
     }
 
     // ====== validation-hook phase routing ======
+
+    #[test]
+    fn validate_hooks_check_new_implementation_build_requirement() {
+        let runner = IsolationSessionRunner::new();
+        let mut provision = request_with_canonical_network();
+        provision.use_new_isosession = Some(true);
+        let request = ExecutionRequest {
+            use_new_isosession: Some(true),
+            ..Default::default()
+        };
+        let id = valid_sandbox_id();
+        for (phase, result) in [
+            ("provision", runner.validate_provision(&provision, None)),
+            ("start", runner.validate_start(&id, &request, None)),
+            ("exec", runner.validate_exec(&id, &request, None)),
+            ("stop", runner.validate_stop(&id, &request, None)),
+            (
+                "deprovision",
+                runner.validate_deprovision(&id, &request, None),
+            ),
+        ] {
+            if cfg!(feature = "isosession-new") {
+                result.unwrap_or_else(|error| panic!("{phase}: {error}"));
+            } else {
+                let error = result.expect_err(phase);
+                assert_eq!(error.code, MxcErrorCode::BackendError, "{phase}");
+                assert!(error
+                    .remediation
+                    .as_deref()
+                    .is_some_and(|remedy| remedy.contains("--features isosession-new")));
+                assert!(error.operation().is_none());
+                assert!(error.native_code().is_none());
+            }
+        }
+    }
 
     #[test]
     fn validate_provision_hook_rejects_filesystem_policy() {

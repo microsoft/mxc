@@ -146,7 +146,7 @@ fn address_reservation_retries_activation_without_accepting_mismatches() {
         .lock()
         .expect("serialize address acquisition fixtures");
 
-    for mode in ["delayed", "wrong-lease", "wrong-address"] {
+    for mode in ["mac-race", "delayed", "wrong-lease", "wrong-address"] {
         let fixture = tempfile::Builder::new()
             .prefix("lxc-reservation-")
             .tempdir_in(".")
@@ -201,13 +201,24 @@ if [ "$1" != udhcpc ]; then
 fi
 previous=
 callback=
+interface=
 for argument do
     if [ "$previous" = -s ]; then
         callback=$argument
     fi
+    if [ "$previous" = -i ]; then
+        interface=$argument
+    fi
     previous=$argument
 done
 test -n "$callback"
+if [ "$MXC_E2E_MODE" = mac-race ] && [ -f "$MXC_E2E_FIXTURE/pending-mac" ]; then
+    read -r peer stale_mac < "$MXC_E2E_FIXTURE/pending-mac"
+    test "$interface" = "$peer"
+    "$MXC_E2E_FIXTURE/original/ip" link set dev "$peer" address "$stale_mac"
+    rm "$MXC_E2E_FIXTURE/pending-mac"
+    echo "reservation fixture applied a stale network-manager MAC update"
+fi
 "$original" "$@"
 directory=${callback%/*}
 count=0
@@ -226,6 +237,7 @@ if [ "$count" -gt 1 ]; then
             ;;
         wrong-lease) printf '1\n' > "$directory/lease" ;;
         wrong-address) printf '192.0.2.1/24\n' > "$directory/address" ;;
+        mac-race) ;;
         *) echo "Unknown reservation fixture mode" >&2; exit 97 ;;
     esac
     : > "$MXC_E2E_FIXTURE/activation-started"
@@ -235,6 +247,60 @@ fi
             .expect("write DHCP observation fixture");
             fs::set_permissions(&gate, fs::Permissions::from_mode(0o700))
                 .expect("make DHCP fixture executable");
+
+            let ip_gate = if mode == "mac-race" {
+                let located = Command::new("sh")
+                    .args(["-c", "command -v ip"])
+                    .output()
+                    .expect("locate iproute2");
+                assert!(located.status.success(), "locate iproute2: {located:?}");
+                let ip = fs::canonicalize(String::from_utf8_lossy(&located.stdout).trim())
+                    .expect("resolve iproute2");
+                fs::copy(&ip, directory.join("original/ip")).expect("copy original iproute2");
+                let gate = directory.join("ip-gate");
+                // Queue the host update from the creation request, before later MAC assignment.
+                fs::write(
+                    &gate,
+                    r#"#!/bin/sh
+set -eu
+"$MXC_E2E_FIXTURE/original/ip" "$@"
+if [ "$#" -lt 2 ] || [ "$1" != link ] || [ "$2" != add ]; then
+    exit 0
+fi
+previous=
+after_peer=false
+peer=
+address=
+for argument do
+    if [ "$after_peer" = true ]; then
+        case "$previous" in
+            name) peer=$argument ;;
+            address) address=$argument ;;
+        esac
+    fi
+    if [ "$argument" = peer ]; then
+        after_peer=true
+    fi
+    previous=$argument
+done
+case "$peer" in
+    mxp*) ;;
+    *) exit 0 ;;
+esac
+printf '%s\n' "$peer" > "$MXC_E2E_FIXTURE/created-peer"
+if [ -z "$address" ]; then
+    printf '%s %s\n' "$peer" "$(cat "/sys/class/net/$peer/address")" \
+        > "$MXC_E2E_FIXTURE/pending-mac"
+fi
+"#,
+                )
+                .expect("write stale network-manager fixture");
+                fs::set_permissions(&gate, fs::Permissions::from_mode(0o700))
+                    .expect("make network-manager fixture executable");
+                Some((ip, gate))
+            } else {
+                None
+            };
 
             let config = json!({
                 "version": "0.9.0-alpha",
@@ -278,7 +344,18 @@ fi
                         MsFlags::MS_BIND,
                         None::<&str>,
                     )
-                    .map_err(std::io::Error::from)
+                    .map_err(std::io::Error::from)?;
+                    if let Some((ip, gate)) = &ip_gate {
+                        mount(
+                            Some(gate.as_path()),
+                            ip.as_path(),
+                            None::<&str>,
+                            MsFlags::MS_BIND,
+                            None::<&str>,
+                        )
+                        .map_err(std::io::Error::from)?;
+                    }
+                    Ok(())
                 });
             }
             let started = Instant::now();
@@ -349,7 +426,16 @@ fi
                 .trim()
                 .parse()
                 .expect("parse acquisition count");
-            if mode == "delayed" {
+            if mode == "mac-race" {
+                assert!(
+                    directory.join("created-peer").is_file()
+                        && status.success()
+                        && diagnostics.contains("MXC_RESERVATION_WORKLOAD_RAN")
+                        && acquisitions >= 2,
+                    "a queued host MAC update must not break reservation activation: \
+                     acquisitions={acquisitions}, status={status:?}\n{diagnostics}"
+                );
+            } else if mode == "delayed" {
                 assert!(
                     status.success()
                         && diagnostics.contains("MXC_RESERVATION_WORKLOAD_RAN")

@@ -6,7 +6,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::mxc_common::models::ExecutionRequest;
+use crate::mxc_common::filesystem_object::{normalize_object_conflicts, FilesystemPolicyError};
+use crate::mxc_common::logger::Logger;
+use crate::mxc_common::models::{ContainerPolicy, ExecutionRequest};
 use crate::seatbelt_common::profile_builder::{ProfileError, ProfileInputs};
 
 const DEVELOPER_DIR_LINKS: [&str; 2] = [
@@ -54,6 +56,31 @@ pub(crate) fn prepare_profile(request: &ExecutionRequest) -> Result<ProfileInput
 
 fn resolve_all(paths: &[String]) -> Result<Vec<String>, ProfileError> {
     paths.iter().map(|p| resolve_policy_path(p)).collect()
+}
+
+/// Profile rules match paths, so listed paths that are the same file (such as
+/// hard links) all get the strictest rule. Runs on the resolved paths the
+/// profile enforces.
+pub(crate) fn normalize_same_file_paths(
+    inputs: &mut ProfileInputs,
+    logger: &mut Logger,
+) -> Result<(), ProfileError> {
+    let policy = ContainerPolicy {
+        readonly_paths: inputs.readonly_paths.clone(),
+        readwrite_paths: inputs.readwrite_paths.clone(),
+        denied_paths: inputs.denied_paths.clone(),
+        ..Default::default()
+    };
+    let normalized = normalize_object_conflicts(&policy, logger).map_err(|error| match error {
+        FilesystemPolicyError::Policy(message) => ProfileError::Policy(message),
+        FilesystemPolicyError::Host(message) => ProfileError::Host(message),
+    })?;
+    if let Some(policy) = normalized {
+        inputs.readonly_paths = policy.readonly_paths;
+        inputs.readwrite_paths = policy.readwrite_paths;
+        inputs.denied_paths = policy.denied_paths;
+    }
+    Ok(())
 }
 
 /// Seatbelt matches real paths, so a symlinked HOME must be resolved.

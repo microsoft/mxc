@@ -106,7 +106,7 @@ jobs:
               SOURCE_REF: $(Build.SourceBranch)
 
           - ${{ each crate in parameters.publishCrates }}:
-              - task: EsrpRelease@12
+              - task: EsrpRelease@14
                 displayName: "Publish ${{ crate }} to crates.io"
                 inputs:
                   connectedservicename: ${{ parameters.ESRPInfo.serviceName }}

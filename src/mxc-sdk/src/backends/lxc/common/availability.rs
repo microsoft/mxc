@@ -21,27 +21,23 @@ enum LxcLsOutcome {
     TimedOut,
 }
 
-/// What execution should conclude from probing the LXC tooling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LxcTooling {
     Available,
+
     /// `lxc-ls` is absent or reports itself broken.
     Unavailable,
+
     /// The probe itself failed (timeout, spawn error); worth retrying.
     ProbeFailed,
 }
 
-/// Runs `lxc-ls --version`; only a clean exit counts as available.
 pub fn is_lxc_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| available_from(probe_lxc_ls()))
 }
 
-/// The tooling verdict for execution, separate from the discovery cache.
-///
-/// Only success is cached: a host that gains the LXC tools later, or whose
-/// probe was transiently slow, is re-probed on the next run.
-pub fn lxc_tooling_for_execution() -> LxcTooling {
+pub fn is_lxc_available_with_reason() -> LxcTooling {
     static CONFIRMED: AtomicBool = AtomicBool::new(false);
     if CONFIRMED.load(Ordering::Relaxed) {
         return LxcTooling::Available;

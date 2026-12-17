@@ -68,7 +68,9 @@ or reaching its timeout, deletes its container about a minute later, because
 MXC does not signal a WSLC process that has stdin.
 
 On Windows, ProcessContainer `spawnWithPtyJson` uses `wxc-exec`;
-`0.9.0-alpha` requests support the `appcontainer` alias. Its Promise resolves
+`0.9.0-alpha` requests support the `appcontainer` alias. The request reaches
+`wxc-exec` through the `MXC_CONFIG_BASE64` environment variable, not its
+command line. The returned Promise resolves
 at executor startup, before policy validation. Later failures appear in
 combined terminal output and the exit code. Structured warnings and output
 metadata are unavailable on this route. The executor enforces

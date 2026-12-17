@@ -956,6 +956,9 @@ public sealed class ExecutionMetadata
 
 Support for the containment backends the public SDK can launch.
 
+On Linux, `Reason` explains why each unavailable backend failed its check,
+even when another backend works.  It is an empty string when both checks pass.
+
 ```csharp
 public sealed class PlatformSupport
 {
@@ -1325,9 +1328,17 @@ public enum SpawnStdio
 {
     Pipes = 0,
     Inherit = 1,
+    MergedPipes = 2,
 }
 ```
 
+`MergedPipes` is ProcessContainer-only and combines stdout and stderr into
+`MxcProcess.StandardOutput`; `StandardError` is null. Output follows pipe-write
+order, not application calls that may buffer output. Stdin and process ownership
+are unchanged. `WaitForExitWithOutputAsync` returns combined stdout bytes and an
+empty stderr array. Unsupported backends are rejected before container creation;
+JSON calls check experimental authorization first.
+Undefined enum values throw `MxcException` with `ErrorCode.MalformedRequest`.
 
 ## `Microsoft.Mxc.Sdk.V1.SpawnExtendedOptions`
 

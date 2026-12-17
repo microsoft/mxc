@@ -287,30 +287,11 @@ impl LxcScriptRunner {
         release: ContainerRelease,
         result: Result<(), String>,
         logger: &mut Logger,
-    ) {
-        let Err(e) = result else {
-            return;
-        };
-        let _ = writeln!(
-            logger,
-            "Warning: failed to {} container: {}",
-            release.verb(),
-            e
-        );
-    }
-
-    fn release_after_failure(
-        &self,
-        container: &LxcContainer,
-        container_created: bool,
-        logger: &mut Logger,
-    ) {
-        let release = self.release_kind(container_created);
-        let result = match release {
-            ContainerRelease::Destroy => container.destroy(),
-            ContainerRelease::Stop => container.stop(),
-        };
-        Self::report_release_failure(release, result, logger);
+    ) -> Option<String> {
+        let error = result.err()?;
+        let failure = format!("failed to {} container: {error}", release.verb());
+        let _ = writeln!(logger, "Warning: {failure}");
+        Some(failure)
     }
 
     /// Release a sandbox whose workload never got a handle to own its cleanup,
@@ -332,16 +313,12 @@ impl LxcScriptRunner {
 
             ContainerRelease::Stop => prepared.container.stop(),
         };
-        match &result {
-            Ok(()) => {
-                prepared.released = matches!(release, ContainerRelease::Destroy);
-                prepared.note_namespace_gone();
-            }
-            Err(e) => {
-                failures.push(format!("failed to {} container: {}", release.verb(), e));
-            }
+        if let Some(failure) = Self::report_release_failure(release, result, logger) {
+            failures.push(failure);
+        } else {
+            prepared.released = matches!(release, ContainerRelease::Destroy);
+            prepared.note_namespace_gone();
         }
-        Self::report_release_failure(release, result, logger);
         failures
     }
 
@@ -405,17 +382,18 @@ impl LxcScriptRunner {
         }
 
         let release = self.release_kind(container_created);
-        Self::report_release_failure(release, release_container(release), logger);
-
-        Some(ScriptResponse::failed(
+        let cleanup = Self::report_release_failure(release, release_container(release), logger);
+        let reason = format!(
+            "Container did not receive an IPv4 address within {:.0}s; \
+             check that lxc-net/dnsmasq is running and able to assign one. \
+             A bridge offering only IPv6 leaves the container unable to reach \
+             the IPv4 destinations its policy names.",
+            timeout.as_secs_f64()
+        );
+        Some(launch_failure(
             FailurePhase::PostLaunchFailed,
-            &format!(
-                "Container did not receive an IPv4 address within {:.0}s; \
-                 check that lxc-net/dnsmasq is running and able to assign one. \
-                 A bridge offering only IPv6 leaves the container unable to reach \
-                 the IPv4 destinations its policy names.",
-                timeout.as_secs_f64()
-            ),
+            &reason,
+            cleanup,
         ))
     }
 
@@ -463,7 +441,7 @@ impl LxcScriptRunner {
             return Err(ScriptResponse::error(&msg));
         }
 
-        match crate::lxc_common::availability::lxc_tooling_for_execution() {
+        match crate::lxc_common::availability::is_lxc_available_with_reason() {
             LxcTooling::Available => {}
             LxcTooling::Unavailable => {
                 // SDK v2: unavailable (backend_unavailable). See docs/development/plans/sdk-v2-error-codes.md.
@@ -515,15 +493,28 @@ impl LxcScriptRunner {
             let _ = writeln!(logger, "Container already exists, reusing.");
         }
 
+        let release = self.release_kind(container_created);
+        let fail_after_release = |phase, reason: &str, logger: &mut Logger| {
+            let result = match release {
+                ContainerRelease::Destroy => container.destroy(),
+                ContainerRelease::Stop => container.stop(),
+            };
+            let cleanup = Self::report_release_failure(release, result, logger);
+            launch_failure(phase, reason, cleanup)
+        };
+        let fail_before_start = |reason: &str, logger: &mut Logger| match release {
+            ContainerRelease::Destroy => {
+                fail_after_release(FailurePhase::LaunchFailed, reason, logger)
+            }
+            ContainerRelease::Stop => ScriptResponse::failed(FailurePhase::LaunchFailed, reason),
+        };
+
         if let Err(e) =
             filesystem_mounts::configure_filesystem_mounts(&container, &request.policy, logger)
         {
-            if self.destroy_on_exit || container_created {
-                let _ = container.destroy();
-            }
-            return Err(ScriptResponse::failed(
-                FailurePhase::LaunchFailed,
+            return Err(fail_before_start(
                 &format!("Failed to configure filesystem: {}", e),
+                logger,
             ));
         }
 
@@ -535,16 +526,13 @@ impl LxcScriptRunner {
                 "Container already running; stopping it so this run's network policy applies."
             );
             if let Err(e) = container.stop() {
-                if self.destroy_on_exit || container_created {
-                    let _ = container.destroy();
-                }
-                return Err(ScriptResponse::failed(
-                    FailurePhase::LaunchFailed,
+                return Err(fail_before_start(
                     &format!(
                         "Failed to stop a container left running by an earlier run: {}. \
                          Its network policy is the earlier run's, so the script was not run.",
                         e
                     ),
+                    logger,
                 ));
             }
         }
@@ -572,10 +560,10 @@ impl LxcScriptRunner {
         }) {
             Ok(resolver) => resolver,
             Err(error) => {
-                self.release_after_failure(&container, container_created, logger);
-                return Err(ScriptResponse::failed(
+                return Err(fail_after_release(
                     FailurePhase::LaunchFailed,
                     &format!("Failed to start container: {error}"),
+                    logger,
                 ));
             }
         };
@@ -585,10 +573,10 @@ impl LxcScriptRunner {
             if let Err(error) =
                 crate::lxc_common::network_resolver::configure(&container, &resolver)
             {
-                self.release_after_failure(&container, container_created, logger);
-                return Err(ScriptResponse::failed(
+                return Err(fail_after_release(
                     FailurePhase::PostLaunchFailed,
                     &error,
+                    logger,
                 ));
             }
         }
@@ -599,20 +587,20 @@ impl LxcScriptRunner {
             let ipv4_addresses = match container.config_value("lxc.net.0.ipv4.address") {
                 Ok(addresses) => addresses,
                 Err(error) => {
-                    self.release_after_failure(&container, container_created, logger);
-                    return Err(ScriptResponse::failed(
+                    return Err(fail_after_release(
                         FailurePhase::PostLaunchFailed,
                         &error,
+                        logger,
                     ));
                 }
             };
             let ipv6_addresses = match container.config_value("lxc.net.0.ipv6.address") {
                 Ok(addresses) => addresses,
                 Err(error) => {
-                    self.release_after_failure(&container, container_created, logger);
-                    return Err(ScriptResponse::failed(
+                    return Err(fail_after_release(
                         FailurePhase::PostLaunchFailed,
                         &error,
+                        logger,
                     ));
                 }
             };
@@ -637,11 +625,11 @@ impl LxcScriptRunner {
         // The init PID names the container's network namespace.
         let netns_pid = container.init_pid();
         let Some(hook_point) = egress_hook_point(netns_pid, plan.installs_firewall()) else {
-            self.release_after_failure(&container, container_created, logger);
-            return Err(ScriptResponse::failed(
+            return Err(fail_after_release(
                 FailurePhase::PostLaunchFailed,
                 "Failed to discover the container init PID; cannot manage its network \
                  namespace or the startup firewall. The script was not run.",
+                logger,
             ));
         };
 
@@ -659,8 +647,7 @@ impl LxcScriptRunner {
                 .map_err(|e| e.to_string())
         });
         if let Err(reason) = stale_pin_error {
-            self.release_after_failure(&container, container_created, logger);
-            return Err(ScriptResponse::failed(
+            return Err(fail_after_release(
                 FailurePhase::PostLaunchFailed,
                 &format!(
                     "Failed to clear a stale network proxy pin from the container's \
@@ -668,6 +655,7 @@ impl LxcScriptRunner {
                      the pinned hostname to an address this policy did not authorize.",
                     reason
                 ),
+                logger,
             ));
         }
 
@@ -687,14 +675,14 @@ impl LxcScriptRunner {
                 match started {
                     Ok(relay) => Some(relay),
                     Err(e) => {
-                        self.release_after_failure(&container, container_created, logger);
-                        return Err(ScriptResponse::failed(
+                        return Err(fail_after_release(
                             FailurePhase::PostLaunchFailed,
                             &format!(
                                 "LXC: cannot relay runtimeConfig.networkProxy into the container: \
                              {}. The script was not run.",
                                 e
                             ),
+                            logger,
                         ));
                     }
                 }
@@ -708,10 +696,10 @@ impl LxcScriptRunner {
             let ipv6 = match crate::lxc_common::network_startup::installed_ipv6(&container) {
                 Ok(ipv6) => ipv6,
                 Err(error) => {
-                    self.release_after_failure(&container, container_created, logger);
-                    return Err(ScriptResponse::failed(
+                    return Err(fail_after_release(
                         FailurePhase::PostLaunchFailed,
                         &error,
+                        logger,
                     ));
                 }
             };
@@ -1157,6 +1145,11 @@ impl LxcScriptRunner {
                 // SDK v2: rejected (policy_validation). See docs/development/plans/sdk-v2-error-codes.md.
                 return Err(ScriptResponse::error(LXC_INHERIT_STDIO_UNSUPPORTED));
             }
+            StdioMode::MergedPipes => {
+                return Err(ScriptResponse::rejected(
+                    "LXC does not support merged-stdio spawning",
+                ));
+            }
             StdioMode::Pty(_) | StdioMode::Pipes => {}
         }
         validate_common(request)?;
@@ -1204,16 +1197,19 @@ impl LxcScriptRunner {
                     },
                 )
                 .map(|(child, pty)| (child, Some(pty))),
-            StdioMode::Inherit => unreachable!("inherited stdio was rejected before launch"),
+            StdioMode::Inherit | StdioMode::MergedPipes => {
+                unreachable!("inherited and merged stdio are rejected before launch")
+            }
         };
 
         let (mut child, pty) = match launched {
             Ok(launched) => launched,
             Err(e) => {
                 let cleanup = self.abandon_prepared(&mut prepared, logger);
-                return Err(ScriptResponse::failed(
+                return Err(launch_failure(
                     FailurePhase::LaunchFailed,
-                    &launch_failure_message(&format!("Execution failed: {}", e), &cleanup),
+                    &format!("Execution failed: {}", e),
+                    cleanup,
                 ));
             }
         };
@@ -1221,7 +1217,9 @@ impl LxcScriptRunner {
         let (stdin, child_stdout, child_stderr) = match stdio {
             StdioMode::Pipes => (child.stdin.take(), child.stdout.take(), child.stderr.take()),
             StdioMode::Pty(_) => (None, None, None),
-            StdioMode::Inherit => unreachable!("inherited stdio was rejected before launch"),
+            StdioMode::Inherit | StdioMode::MergedPipes => {
+                unreachable!("inherited and merged stdio are rejected before launch")
+            }
         };
 
         // Wrap the pipe reads so the caller can abandon a stream a backgrounded
@@ -1241,15 +1239,13 @@ impl LxcScriptRunner {
                 let cleanup = self.abandon_prepared(&mut prepared, logger);
 
                 let error = out_result.err().or(err_result.err());
-                return Err(ScriptResponse::failed(
+                return Err(launch_failure(
                     FailurePhase::PostLaunchFailed,
-                    &launch_failure_message(
-                        &format!(
-                            "Failed to wrap the lxc-attach stdio pipes: {}",
-                            error.map_or_else(|| "unknown error".to_string(), |e| e.to_string())
-                        ),
-                        &cleanup,
+                    &format!(
+                        "Failed to wrap the lxc-attach stdio pipes: {}",
+                        error.map_or_else(|| "unknown error".to_string(), |e| e.to_string())
                     ),
+                    cleanup,
                 ));
             }
         };
@@ -1658,20 +1654,21 @@ fn egress_hook_point(netns_pid: Option<u32>, installs_firewall: bool) -> Option<
     }
 }
 
-/// The launch error, plus anything the cleanup behind it could not release.
-///
-/// No handle exists on these paths, so `warnings` is never called and a leaked
-/// root-owned container has nowhere else to surface.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn launch_failure_message(reason: &str, cleanup_failures: &[String]) -> String {
-    if cleanup_failures.is_empty() {
-        return reason.to_string();
+fn launch_failure(
+    phase: FailurePhase,
+    reason: &str,
+    cleanup_failures: impl IntoIterator<Item = String>,
+) -> ScriptResponse {
+    let mut response = ScriptResponse::failed(phase, reason);
+    response.extend_warnings(cleanup_failures);
+    if !response.warnings().is_empty() {
+        response.error_message = format!(
+            "{} Cleanup after the failure did not finish: {}.",
+            reason.trim_end(),
+            response.warnings().join("; ")
+        );
     }
-    format!(
-        "{} Cleanup after the failure did not finish: {}.",
-        reason,
-        cleanup_failures.join("; ")
-    )
+    response
 }
 
 #[cfg(test)]
@@ -2041,14 +2038,15 @@ mod tests {
         let mut logger = Logger::new(Mode::Buffer);
         let failures = runner.abandon_prepared(&mut prepared, &mut logger);
 
+        let response = launch_failure(FailurePhase::LaunchFailed, "Execution failed: no", failures);
+        let error = &response.error_message;
         assert!(
-            failures.iter().any(|f| f.contains("destroy container")),
-            "no handle exists on a failed launch, so a container that could not be destroyed \
-             has to travel back with the error; got {failures:?}"
+            error.contains("Execution failed: no") && error.contains("destroy container"),
+            "the launch error must retain both failures: {error}"
         );
         assert!(
-            launch_failure_message("Execution failed: no", &failures).contains("destroy container"),
-            "the launch error must carry the cleanup failure"
+            error.contains(prepared.container.name()) && error.contains("remove it manually"),
+            "the launch error must say which container to remove manually: {error}"
         );
     }
 

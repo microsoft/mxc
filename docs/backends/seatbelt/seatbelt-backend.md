@@ -124,6 +124,10 @@ Before a path reaches the profile, MXC:
    and `.` segments. Missing trailing components are supported.
 4. **Re-applies precedence** (`denied` > `readonly` > `readwrite`) to the
    *resolved* paths.
+5. **Matches listed paths that are the same file**, such as two hard links to
+   one file, and applies the strictest rule to all of them. A hard link that
+   isn't listed in the request isn't found, so it keeps the rule of the
+   folder it's in.
 
 For example, if `/work/link` points to `/data/nested`,
 `/work/link/../secret.txt` applies to `/data/secret.txt`, not

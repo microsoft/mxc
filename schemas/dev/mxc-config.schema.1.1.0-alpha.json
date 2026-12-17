@@ -1298,6 +1298,10 @@
           "$ref": "#/definitions/ProcessContainerNetwork",
           "description": "Optional ProcessContainer-specific network settings."
         },
+        "services": {
+          "$ref": "#/definitions/ProcessContainerServices",
+          "description": "Optional service enumeration policy for native Windows ProcessContainer."
+        },
         "ui": {
           "$ref": "#/definitions/ProcessContainerUi",
           "description": "Optional ProcessContainer-specific user-interface policy."
@@ -1330,6 +1334,17 @@
         "allowedProxyPeer": {
           "description": "Optional loopback peer the contained process may reach in addition to the configured runtime proxy. Requires `runtimeConfig.networkProxy`.",
           "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ProcessContainerServices": {
+      "additionalProperties": false,
+      "description": "Native Windows ProcessContainer service enumeration policy.",
+      "properties": {
+        "enumerateVisible": {
+          "description": "Allow enumeration of services visible to the sandbox. Only explicit true adds permission; omitted and false do not.",
+          "type": "boolean"
         }
       },
       "type": "object"
