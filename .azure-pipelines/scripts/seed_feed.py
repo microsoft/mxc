@@ -28,7 +28,7 @@ CRATES_IO_SOURCES = frozenset({
     "registry+https://github.com/rust-lang/crates.io-index",
     "sparse+https://index.crates.io/",
 })
-# crates.io package name rules.
+# crates.io package name syntax.
 CRATE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 # https://semver.org grammar.
 SEMVER = re.compile(
@@ -140,9 +140,13 @@ def main() -> int:
 
     try:
         with urllib.request.urlopen(f"{FEED_INDEX_URL}/config.json", timeout=REQUEST_TIMEOUT) as response:
-            download_template = json.load(response)["dl"]
-    except (OSError, ValueError, KeyError) as error:
+            config = json.load(response)
+    except (OSError, ValueError) as error:
         print(f"Failed to read the feed's download URL template: {error!r}")
+        return 1
+    download_template = config.get("dl") if isinstance(config, dict) else None
+    if not isinstance(download_template, str) or not download_template:
+        print("Failed to read the feed's download URL template: config.json has no non-empty \"dl\" string")
         return 1
 
     print(f"Seeding {len(crates)} crates.io crates into MxcDependencies")

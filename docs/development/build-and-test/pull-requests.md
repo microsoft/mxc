@@ -302,7 +302,8 @@ Only someone with Contributor access to the shine-oss Mxc project can run the se
 2. Re-run the failed Rust job.
 
 The pipeline seeds only crates whose `Cargo.lock` source is crates.io. It fails before
-contacting the feed if any of them has a name or version that crates.io would not accept.
+contacting the feed if any of them has a name that doesn't match crates.io's name syntax or a
+version that isn't valid semver syntax.
 
 ### Why two feeds
 

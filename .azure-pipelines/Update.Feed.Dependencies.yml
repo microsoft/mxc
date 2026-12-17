@@ -23,15 +23,7 @@ jobs:
       # Overlay only the lockfile from the PR head onto the trusted checkout. cargo is never
       # run and only Cargo.lock (data) is read, so no PR code executes. Review the PR's
       # Cargo.lock first.
-      - script: |
-          set -euo pipefail
-          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
-            echo "prNumber must contain only digits, got '$PR_NUMBER'"
-            exit 1
-          fi
-          git fetch origin "pull/$PR_NUMBER/head"
-          git checkout FETCH_HEAD -- src/Cargo.lock
-          echo "Overlaid Cargo.lock from PR #$PR_NUMBER"
+      - script: bash .azure-pipelines/scripts/overlay_pr_lockfile.sh
         displayName: Overlay Cargo.lock from PR
         env:
           PR_NUMBER: ${{ parameters.prNumber }}

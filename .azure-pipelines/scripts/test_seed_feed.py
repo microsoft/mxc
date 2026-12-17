@@ -4,11 +4,13 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 SCRIPT = Path(__file__).resolve().with_name("seed_feed.py")
+OVERLAY = SCRIPT.with_name("overlay_pr_lockfile.sh")
 SPEC = importlib.util.spec_from_file_location("seed_feed", SCRIPT)
 seed = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(seed)
@@ -104,6 +106,10 @@ class SeedFeedTests(unittest.TestCase):
             ("unreachable", seed.urllib.error.URLError("unreachable")),
             ("missing dl", io.BytesIO(b"{}")),
             ("not JSON", io.BytesIO(b"<html>")),
+            ("null", io.BytesIO(b"null")),
+            ("array", io.BytesIO(b"[]")),
+            ("null dl", io.BytesIO(b'{"dl": null}')),
+            ("empty dl", io.BytesIO(b'{"dl": ""}')),
         ]
         self.write_lock({"name": "serde", "version": "1.0.0", "source": CRATES_IO})
         for label, response in responses:
@@ -168,6 +174,56 @@ class SeedFeedTests(unittest.TestCase):
         self.assertIn("serde 1.0.0: unexpected", output)
         self.assertIn(("https://feed.example/download/tokio/1.0.0/crate", "token"),
                       [call.args for call in self.get.call_args_list])
+
+
+@unittest.skipIf(os.name == "nt", "bash on Windows may not use the fake git on PATH")
+class OverlayPrLockfileTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.git_log = self.work / "git.log"
+        fake_bin = self.work / "bin"
+        fake_bin.mkdir()
+        git = fake_bin / "git"
+        git.write_text(
+            '#!/bin/sh\nfor arg in "$@"; do printf "[%s]" "$arg"; done >> "$GIT_LOG"\necho >> "$GIT_LOG"\n',
+            encoding="utf-8",
+        )
+        git.chmod(0o755)
+        self.env = {
+            **os.environ,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "GIT_LOG": str(self.git_log),
+        }
+        self.env.pop("PR_NUMBER", None)
+
+    def run_overlay(self, pr_number=None):
+        env = dict(self.env)
+        if pr_number is not None:
+            env["PR_NUMBER"] = pr_number
+        return subprocess.run(
+            ["bash", str(OVERLAY)], cwd=self.work, env=env, capture_output=True, text=True
+        )
+
+    def git_calls(self):
+        return self.git_log.read_text(encoding="utf-8").splitlines() if self.git_log.exists() else []
+
+    def test_rejects_non_digit_pr_numbers_before_any_git_call(self):
+        for value in [None, "", "1924; touch pwned", "$(touch pwned)", "1924\n", "-1", "1 2", "0x10"]:
+            with self.subTest(pr_number=value):
+                result = self.run_overlay(value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.git_calls(), [])
+                self.assertFalse((self.work / "pwned").exists())
+
+    def test_fetches_only_the_pr_lockfile(self):
+        result = self.run_overlay("1924")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.git_calls(),
+            ["[fetch][origin][pull/1924/head]", "[checkout][FETCH_HEAD][--][src/Cargo.lock]"],
+        )
 
 
 if __name__ == "__main__":

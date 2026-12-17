@@ -17,7 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Offline checks for the seed script's lockfile validation and request URLs.
+      # Offline checks for the seed script's lockfile validation and request URLs, and for
+      # the seed pipeline's PR-number check.
       - name: Test the feed seed script
         run: python3 .azure-pipelines/scripts/test_seed_feed.py
 
