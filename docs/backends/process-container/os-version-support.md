@@ -38,13 +38,13 @@ normally means it is elevated. If it cannot read or update the device, or a
 deny entry for the package SID or for a group in the child token already
 blocks pipe creation, MXC leaves the device unchanged, records a launch
 warning, and still starts the process. `CreatePipe` can then fail with
-access denied. A null device DACL is left unchanged. Holder records live in
-the ProgramData known folder at `MXC\named-pipe-grants`. That directory
-allows only Administrators and SYSTEM, and the file lock gives up after a
-short wait instead of blocking later launches. A host that exits before
+access denied. A null device DACL is left unchanged. A host that exits before
 teardown leaves the entry until a later MXC process on this machine runs.
-The session object directory is not modified. A package-SID grant does not
-change how the file system translates `\\.\pipe\LOCAL\`.
+If that entry is already present and this launch cannot record that it is
+using it, the launch fails instead of leaving the entry to be removed while
+the new process is running. The session object directory is not modified. A
+package-SID grant does not change how the file system translates
+`\\.\pipe\LOCAL\`.
 
 ## Merged output pipes
 

@@ -11,8 +11,14 @@
 //!
 //! The device is shared by every MXC process on the machine. Holders are
 //! recorded under the ProgramData known folder `MXC\named-pipe-grants` and
-//! updated while a file lock is held, including the DACL write. That
-//! directory allows only Administrators and SYSTEM. A later launch drops
+//! updated while a file lock is held, including the DACL write. Both that
+//! directory and its `MXC` parent allow only Administrators and SYSTEM. The
+//! lock is taken before either DACL is published and before a record is
+//! removed. A record whose DACL is not limited to those two identities is
+//! deleted; if that delete fails, the store is not used. A release that
+//! misses the lock retries, so a live host still drops its count after the
+//! last sandbox exits. A launch that finds the package-SID entry already
+//! present and cannot record a holder does not start. A later launch drops
 //! records whose process has exited and retries a removal that failed. A
 //! null device DACL, a deny entry for the package SID or for a group in the
 //! child token, and a host that cannot edit the device leave the DACL
@@ -75,6 +81,9 @@ const SE_GROUP_ENABLED: u32 = 0x4;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x10;
 /// Exclusive lock attempts, 50ms apart. A stuck holder must not block launch.
 const LOCK_ATTEMPTS: u32 = 40;
+/// Release retries for longer than launch. Dropping the count is the only
+/// way a live host removes the entry after its last sandbox exits.
+const RELEASE_LOCK_ATTEMPTS: u32 = 200;
 const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 /// `SECURITY_MAX_SID_SIZE`.
 const MAX_SID_BYTES: usize = 68;
@@ -202,100 +211,109 @@ impl Drop for PipeDeviceGrant {
         if !self.active {
             return;
         }
-        let Ok(_lock) = GrantLock::acquire() else {
-            log_grant_error("holder lock was not acquired");
-            return;
-        };
-        sweep_abandoned();
-        let Ok(dir) = grant_dir() else {
-            log_grant_error("holder directory was not opened");
-            return;
-        };
-        let Ok(mut table) = load_table_in(&dir, &self.sid_text) else {
-            log_grant_error("holder record could not be read");
-            return;
-        };
-        let revoke = release_holder(&mut table, self.pid, self.creation);
-        if save_table_in(&dir, &self.sid_text, &table).is_err() {
-            log_grant_error("holder record could not be saved");
+        self.active = false;
+        let sid_text = std::mem::take(&mut self.sid_text);
+        let pid = self.pid;
+        let creation = self.creation;
+        if release_persisted(&sid_text, pid, creation, LOCK_ATTEMPTS).is_ok() {
             return;
         }
-        if !revoke {
-            return;
-        }
-        if let Err(error) = revoke_recorded_sid(&self.sid_text) {
-            log_grant_error(&format!("could not be removed (Win32 error {})", error.0));
-            return;
-        }
-        table.owned = false;
-        if save_table_in(&dir, &self.sid_text, &table).is_err() {
-            log_grant_error("holder record could not be saved");
-        }
+        log_grant_error("holder lock was not acquired");
+        // The host can outlive this sandbox. A later attempt still has to
+        // decrement the count; sweep only notices the host pid after exit.
+        let _ = std::thread::Builder::new()
+            .name("mxc-pipe-release".to_string())
+            .spawn(move || {
+                if release_persisted(&sid_text, pid, creation, RELEASE_LOCK_ATTEMPTS).is_err() {
+                    log_grant_error("holder record could not be released");
+                }
+            });
     }
 }
 
 /// Grant `process`'s package SID create access on the named-pipe device.
 ///
-/// Returns `None` when there is nothing to undo: the token has no package
-/// SID, the SID is a well-known group, the device already allows it through
-/// an entry this process did not add, or the host cannot edit the device.
-pub(crate) fn grant_for_process(process: HANDLE, logger: &mut Logger) -> Option<PipeDeviceGrant> {
+/// Returns `Ok(None)` when there is nothing to undo: the token has no
+/// package SID, the SID is a well-known group, the device already allows
+/// it through an entry this process did not add, or the host cannot edit
+/// the device. Returns `Err` when the package-SID entry is already present
+/// and this launch cannot record a holder. The caller must not resume the
+/// child, because the recorded owner's teardown would remove that entry.
+pub(crate) fn grant_for_process(
+    process: HANDLE,
+    logger: &mut Logger,
+) -> Result<Option<PipeDeviceGrant>, ()> {
     let sid = match package_sid(process) {
         Ok(Some(sid)) => sid,
-        Ok(None) => return None,
+        Ok(None) => return Ok(None),
         Err(error) => {
             warn_skip(logger, &format!("Win32 error {}", error.0));
-            return None;
+            return Ok(None);
         }
     };
     let Some(sid_text) = sid_text(&sid).filter(|text| is_container_package_sid(text)) else {
         warn_skip(logger, "token SID is not a package SID");
-        return None;
+        return Ok(None);
     };
     let creation = match current_creation() {
         Ok(creation) => creation,
         Err(error) => {
             warn_skip(logger, &format!("Win32 error {}", error.0));
-            return None;
+            return Ok(None);
         }
     };
     let pid = unsafe { GetCurrentProcessId() };
-    let Ok(_lock) = GrantLock::acquire() else {
-        return skip_without_holder_table(process, &sid, logger);
+    let lock = match GrantLock::acquire() {
+        Ok(lock) => lock,
+        Err(_) => return skip_without_holder_table(process, &sid, logger),
     };
-    sweep_abandoned();
-    match track_grant(process, &sid, &sid_text, pid, creation, logger) {
-        Ok(grant) => grant,
+    sweep_abandoned_in(&lock.root);
+    match track_grant(&lock.root, process, &sid, &sid_text, pid, creation, logger) {
+        Ok(grant) => Ok(grant),
         Err(error) => {
             warn_skip(logger, &format!("Win32 error {}", error.0));
-            None
+            Ok(None)
         }
     }
 }
 
 /// A missing holder directory must not hide a device that already allows
 /// pipe creation, and it must not add an entry that this process cannot
-/// record.
+/// record. An entry that is already present can be removed by the process
+/// that recorded it, so this launch cannot run without joining that record.
 fn skip_without_holder_table(
     process: HANDLE,
     sid: &PackageSid,
     logger: &mut Logger,
-) -> Option<PipeDeviceGrant> {
+) -> Result<Option<PipeDeviceGrant>, ()> {
     match device_access(process, sid) {
-        Ok(DeviceAccess::NullDacl | DeviceAccess::Sufficient { marker: false }) => None,
+        Ok(access) if marker_blocks_unrecorded_start(access) => {
+            warn_skip(
+                logger,
+                "holder table could not be locked while a pipe grant is already on the device",
+            );
+            Err(())
+        }
         Ok(DeviceAccess::DenyBlocks) => {
             warn_skip(logger, "a deny entry blocks pipe creation");
-            None
+            Ok(None)
         }
         Ok(_) => {
             warn_skip(logger, "holder table could not be locked");
-            None
+            Ok(None)
         }
         Err(error) => {
             warn_skip(logger, &format!("Win32 error {}", error.0));
-            None
+            Ok(None)
         }
     }
+}
+
+fn marker_blocks_unrecorded_start(access: DeviceAccess) -> bool {
+    matches!(
+        access,
+        DeviceAccess::Sufficient { marker: true } | DeviceAccess::Insufficient { marker: true }
+    )
 }
 
 fn warn_skip(logger: &mut Logger, detail: &str) {
@@ -412,6 +430,7 @@ fn tracked_grant(sid_text: &str, pid: u32, creation: u64) -> PipeDeviceGrant {
 }
 
 fn track_grant(
+    dir: &Path,
     process: HANDLE,
     sid: &PackageSid,
     sid_text: &str,
@@ -419,8 +438,7 @@ fn track_grant(
     creation: u64,
     logger: &mut Logger,
 ) -> Result<Option<PipeDeviceGrant>, WIN32_ERROR> {
-    let dir = grant_dir()?;
-    let mut table = load_table_in(&dir, sid_text)?;
+    let mut table = load_table_in(dir, sid_text)?;
     let access = device_access(process, sid)?;
     if matches!(access, DeviceAccess::DenyBlocks) {
         warn_skip(logger, "a deny entry blocks pipe creation");
@@ -432,20 +450,20 @@ fn track_grant(
         GrantPlan::Skip => Ok(None),
         GrantPlan::TrackOnly => {
             add_holder(&mut table, pid, creation);
-            save_table_in(&dir, sid_text, &table)?;
+            save_table_in(dir, sid_text, &table)?;
             Ok(Some(tracked_grant(sid_text, pid, creation)))
         }
         GrantPlan::AddAceAndTrack => {
             table.owned = true;
             add_holder(&mut table, pid, creation);
-            save_table_in(&dir, sid_text, &table)?;
+            save_table_in(dir, sid_text, &table)?;
             if let Err(error) = add_marker(sid) {
                 if !device_has_marker(sid) {
                     let last = release_holder(&mut table, pid, creation);
                     if last {
                         table.owned = false;
                     }
-                    let _ = save_table_in(&dir, sid_text, &table);
+                    let _ = save_table_in(dir, sid_text, &table);
                     return Err(error);
                 }
             }
@@ -454,16 +472,32 @@ fn track_grant(
     }
 }
 
+enum AcquireError {
+    Lock,
+    Store,
+}
+
 struct GrantLock {
     file: std::fs::File,
+    root: PathBuf,
 }
 
 impl GrantLock {
-    fn acquire() -> Result<Self, WIN32_ERROR> {
-        Self::lock_in(&grant_dir()?)
+    fn acquire() -> Result<Self, AcquireError> {
+        Self::acquire_for(LOCK_ATTEMPTS)
     }
 
-    fn lock_in(dir: &Path) -> Result<Self, WIN32_ERROR> {
+    fn acquire_for(attempts: u32) -> Result<Self, AcquireError> {
+        let (parent, root) = store_paths().map_err(|_| AcquireError::Store)?;
+        let lock = Self::lock_in_for(&root, attempts).map_err(|_| AcquireError::Lock)?;
+        // The lock is held before the DACL is published and before records
+        // are removed, so another launch cannot write a holder that this
+        // cleanup then deletes.
+        harden_store(&parent, &root).map_err(|_| AcquireError::Store)?;
+        Ok(lock)
+    }
+
+    fn lock_in_for(dir: &Path, attempts: u32) -> Result<Self, WIN32_ERROR> {
         use std::os::windows::io::AsRawHandle;
 
         let file = std::fs::OpenOptions::new()
@@ -474,7 +508,7 @@ impl GrantLock {
             .open(dir.join(HOLDER_LOCK_NAME))
             .map_err(io_to_win32)?;
         let mut last = WIN32_ERROR(ERROR_LOCK_VIOLATION);
-        for attempt in 0..LOCK_ATTEMPTS {
+        for attempt in 0..attempts {
             let mut overlapped = OVERLAPPED::default();
             // SAFETY: `file` stays open until this guard drops, and
             // `overlapped` is a zeroed request that outlives this attempt.
@@ -490,10 +524,15 @@ impl GrantLock {
                 )
             };
             match result {
-                Ok(()) => return Ok(Self { file }),
+                Ok(()) => {
+                    return Ok(Self {
+                        file,
+                        root: dir.to_path_buf(),
+                    })
+                }
                 Err(error) => {
                     last = win32_from_error(error);
-                    if last.0 != ERROR_LOCK_VIOLATION || attempt + 1 == LOCK_ATTEMPTS {
+                    if last.0 != ERROR_LOCK_VIOLATION || attempt + 1 == attempts {
                         return Err(last);
                     }
                     std::thread::sleep(LOCK_PAUSE);
@@ -521,22 +560,68 @@ impl Drop for GrantLock {
     }
 }
 
-fn grant_dir() -> Result<PathBuf, WIN32_ERROR> {
+fn store_paths() -> Result<(PathBuf, PathBuf), WIN32_ERROR> {
     let program_data = program_data_dir()?;
     let parent = program_data.join("MXC");
     let root = parent.join("named-pipe-grants");
     ensure_real_directory(&parent)?;
     ensure_real_directory(&root)?;
-    if !admin_store_is_trusted(&root)? {
-        // A pre-created directory can carry records this process did not
-        // write. Do not use them to edit the pipe device.
-        set_admin_store(&root)?;
-        discard_untrusted_records(&root)?;
-        if !admin_store_is_trusted(&root)? {
+    Ok((parent, root))
+}
+
+/// Publish the admin DACL and drop foreign records. The caller holds the
+/// holder lock. A parent the user can still delete children from is not used.
+fn harden_store(parent: &Path, root: &Path) -> Result<(), WIN32_ERROR> {
+    if !admin_store_is_trusted(parent)? {
+        set_admin_store(parent)?;
+        if !admin_store_is_trusted(parent)? {
             return Err(WIN32_ERROR(ERROR_INVALID_ACL));
         }
     }
-    Ok(root)
+    if !admin_store_is_trusted(root)? {
+        set_admin_store(root)?;
+        if !admin_store_is_trusted(root)? {
+            return Err(WIN32_ERROR(ERROR_INVALID_ACL));
+        }
+    }
+    reject_foreign_records(root)
+}
+
+fn release_persisted(
+    sid_text: &str,
+    pid: u32,
+    creation: u64,
+    attempts: u32,
+) -> Result<(), WIN32_ERROR> {
+    let lock = GrantLock::acquire_for(attempts).map_err(|_| WIN32_ERROR(ERROR_LOCK_VIOLATION))?;
+    sweep_abandoned_in(&lock.root);
+    release_one_in(&lock.root, sid_text, pid, creation)
+}
+
+fn release_one_in(dir: &Path, sid_text: &str, pid: u32, creation: u64) -> Result<(), WIN32_ERROR> {
+    let revoke = persist_holder_release(dir, sid_text, pid, creation)?;
+    if !revoke {
+        return Ok(());
+    }
+    if let Err(error) = revoke_recorded_sid(sid_text) {
+        log_grant_error(&format!("could not be removed (Win32 error {})", error.0));
+        return Ok(());
+    }
+    let mut table = load_table_in(dir, sid_text)?;
+    table.owned = false;
+    save_table_in(dir, sid_text, &table)
+}
+
+fn persist_holder_release(
+    dir: &Path,
+    sid_text: &str,
+    pid: u32,
+    creation: u64,
+) -> Result<bool, WIN32_ERROR> {
+    let mut table = load_table_in(dir, sid_text)?;
+    let revoke = release_holder(&mut table, pid, creation);
+    save_table_in(dir, sid_text, &table)?;
+    Ok(revoke)
 }
 
 fn program_data_dir() -> Result<PathBuf, WIN32_ERROR> {
@@ -756,20 +841,81 @@ fn admin_acl(admins: &LocalSid, system: &LocalSid) -> Result<OwnedAcl, WIN32_ERR
     Ok(owned)
 }
 
-fn discard_untrusted_records(dir: &Path) -> Result<(), WIN32_ERROR> {
+/// Delete a record this store did not protect. A file that is still present
+/// afterwards keeps the store unusable, so a later launch cannot treat it as
+/// a trusted `owned` marker.
+fn reject_foreign_records(dir: &Path) -> Result<(), WIN32_ERROR> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => return Err(io_to_win32(error)),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(io_to_win32)?;
         let Some(name) = entry.file_name().into_string().ok() else {
             continue;
         };
-        if name == HOLDER_LOCK_NAME || name.ends_with(".tmp") || is_container_package_sid(&name) {
-            let _ = std::fs::remove_file(entry.path());
+        if name == HOLDER_LOCK_NAME {
+            continue;
+        }
+        if !name.ends_with(".tmp") && !is_container_package_sid(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if file_dacl_is_admin_only(&path)? {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_to_win32(error)),
+        }
+        if path.exists() {
+            return Err(WIN32_ERROR(ERROR_LOCK_VIOLATION));
         }
     }
     Ok(())
+}
+
+fn file_dacl_is_admin_only(path: &Path) -> Result<bool, WIN32_ERROR> {
+    let wide = wide_path(path);
+    let mut dacl = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let result = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut descriptor,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(result);
+    }
+    let admin_only = if dacl.is_null() {
+        false
+    } else {
+        let Ok(admins) = sid_from_text("S-1-5-32-544") else {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            }
+            return Ok(false);
+        };
+        let Ok(system) = sid_from_text("S-1-5-18") else {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            }
+            return Ok(false);
+        };
+        unsafe { acl_is_admin_or_system(dacl, admins.0, system.0) }.unwrap_or(false)
+    };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+    }
+    Ok(admin_only)
 }
 
 fn load_table_in(dir: &Path, name: &str) -> Result<HolderTable, WIN32_ERROR> {
@@ -833,11 +979,8 @@ fn wide_path(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-fn sweep_abandoned() {
-    let Ok(dir) = grant_dir() else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+fn sweep_abandoned_in(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let names: Vec<String> = entries
@@ -848,7 +991,7 @@ fn sweep_abandoned() {
         })
         .collect();
     for name in names {
-        let Ok(mut table) = load_table_in(&dir, &name) else {
+        let Ok(mut table) = load_table_in(dir, &name) else {
             continue;
         };
         let before = table.clone();
@@ -862,12 +1005,12 @@ fn sweep_abandoned() {
             }
         }
         if !table.owned && table.holders.is_empty() {
-            if remove_record(&dir, &name).is_err() {
+            if remove_record(dir, &name).is_err() {
                 log_grant_error("holder record could not be removed");
             }
             continue;
         }
-        if table != before && save_table_in(&dir, &name, &table).is_err() {
+        if table != before && save_table_in(dir, &name, &table).is_err() {
             log_grant_error("holder record could not be saved");
         }
     }
@@ -1702,7 +1845,7 @@ mod tests {
     #[test]
     fn an_inactive_grant_does_not_wait_on_the_holder_lock() {
         let dir = tempfile::tempdir().expect("temp");
-        let _lock = super::GrantLock::lock_in(dir.path()).expect("lock");
+        let _lock = super::GrantLock::lock_in_for(dir.path(), super::LOCK_ATTEMPTS).expect("lock");
         let started = std::time::Instant::now();
         drop(super::PipeDeviceGrant {
             sid_text: "S-1-15-2-1".to_string(),
@@ -1771,11 +1914,111 @@ mod tests {
         use windows::Win32::Foundation::HANDLE;
 
         let mut logger = Logger::new(Mode::Buffer);
-        let grant = super::grant_for_process(HANDLE::default(), &mut logger);
+        let grant = super::grant_for_process(HANDLE::default(), &mut logger).expect("no marker");
         assert!(grant.is_none());
         assert!(logger
             .warnings()
             .iter()
             .any(|line| line.starts_with("named-pipe device grant skipped")));
+    }
+
+    #[test]
+    fn a_marker_without_a_holder_record_rejects_the_launch() {
+        assert!(super::marker_blocks_unrecorded_start(
+            super::DeviceAccess::Sufficient { marker: true }
+        ));
+        assert!(super::marker_blocks_unrecorded_start(
+            super::DeviceAccess::Insufficient { marker: true }
+        ));
+        assert!(!super::marker_blocks_unrecorded_start(
+            super::DeviceAccess::Sufficient { marker: false }
+        ));
+        assert!(!super::marker_blocks_unrecorded_start(
+            super::DeviceAccess::Insufficient { marker: false }
+        ));
+        assert!(!super::marker_blocks_unrecorded_start(
+            super::DeviceAccess::NullDacl
+        ));
+        assert!(!super::marker_blocks_unrecorded_start(
+            super::DeviceAccess::DenyBlocks
+        ));
+    }
+
+    #[test]
+    fn releasing_one_hold_persists_while_the_host_is_live() {
+        let dir = tempfile::tempdir().expect("temp");
+        let name = "S-1-15-2-111-222";
+        let table = super::HolderTable {
+            owned: true,
+            holders: vec![super::Holder {
+                pid: 7,
+                creation: 8,
+                count: 2,
+            }],
+        };
+        super::save_table_in(dir.path(), name, &table).expect("save");
+        assert!(!super::persist_holder_release(dir.path(), name, 7, 8).expect("release"));
+        let loaded = std::fs::read_to_string(dir.path().join(name)).expect("read");
+        let parsed = super::parse_holder_table(&loaded).expect("parse");
+        assert_eq!(parsed.holders[0].count, 1);
+        assert!(super::persist_holder_release(dir.path(), name, 7, 8).expect("last"));
+        let loaded = std::fs::read_to_string(dir.path().join(name)).expect("read");
+        let parsed = super::parse_holder_table(&loaded).expect("parse");
+        assert!(parsed.holders.is_empty());
+        assert!(parsed.owned);
+    }
+
+    #[test]
+    fn a_busy_lock_unblocks_the_next_attempt() {
+        let dir = tempfile::tempdir().expect("temp");
+        let held = super::GrantLock::lock_in_for(dir.path(), super::LOCK_ATTEMPTS).expect("lock");
+        let path = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let acquired = super::GrantLock::lock_in_for(&path, 40);
+            (acquired.is_ok(), started.elapsed())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(held);
+        let (acquired, elapsed) = waiter.join().expect("waiter");
+        assert!(acquired);
+        assert!(elapsed >= std::time::Duration::from_millis(150));
+    }
+
+    #[test]
+    fn a_foreign_holder_file_that_cannot_be_deleted_blocks_the_store() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("S-1-15-2-9-10");
+        std::fs::write(&path, b"owned\n").expect("write");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path);
+        let result = super::reject_foreign_records(dir.path());
+        if path.exists() {
+            assert!(result.is_err(), "a leftover foreign record was accepted");
+        } else {
+            assert!(result.is_ok());
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn harden_store_rejects_a_parent_it_cannot_protect() {
+        let parent = tempfile::tempdir().expect("temp");
+        let root = parent.path().join("named-pipe-grants");
+        std::fs::create_dir(&root).expect("root");
+        match super::harden_store(parent.path(), &root) {
+            Ok(()) => {
+                assert!(super::admin_store_is_trusted(parent.path()).expect("parent"));
+                assert!(super::admin_store_is_trusted(&root).expect("root"));
+            }
+            Err(_) => {
+                assert!(!super::admin_store_is_trusted(parent.path()).expect("parent"));
+            }
+        }
     }
 }

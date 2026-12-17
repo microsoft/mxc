@@ -546,6 +546,42 @@ public static class MxcPipeDevice {
             finally { LocalFree(sddl); }
         } finally { LocalFree(descriptor); }
     }
+    const uint TokenQuery = 0x0008;
+    const int TokenAppContainerSid = 31;
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetTokenInformation(
+        IntPtr token, int informationClass, IntPtr buffer, int length, out int needed);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool ConvertSidToStringSid(IntPtr sid, out IntPtr text);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+    public static string PackageSid(IntPtr process) {
+        IntPtr token;
+        if (!OpenProcessToken(process, TokenQuery, out token)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        try {
+            int needed;
+            GetTokenInformation(token, TokenAppContainerSid, IntPtr.Zero, 0, out needed);
+            if (needed <= 0) return null;
+            IntPtr buffer = Marshal.AllocHGlobal(needed);
+            try {
+                if (!GetTokenInformation(token, TokenAppContainerSid, buffer, needed, out needed)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                IntPtr sid = Marshal.ReadIntPtr(buffer);
+                if (sid == IntPtr.Zero) return null;
+                IntPtr text;
+                if (!ConvertSidToStringSid(sid, out text)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                try { return Marshal.PtrToStringUni(text); }
+                finally { LocalFree(text); }
+            } finally { Marshal.FreeHGlobal(buffer); }
+        } finally { CloseHandle(token); }
+    }
 }
 '@
 Add-Type @'
@@ -688,7 +724,37 @@ $observeKernelObjects = {
     if ($openError -ne 2) {
         throw "Host semaphore open returned Win32 $openError; expected not found."
     }
+    $packageSid = [MxcPipeDevice]::PackageSid($Process.Handle)
+    $liveDacl = Get-NamedPipeDeviceDacl
+    $script:PipePackageSid = $packageSid
+    $sawNewAce = $false
+    if ($packageSid) {
+        $allow = [regex]::Escape($packageSid)
+        $sawNewAce = $liveDacl -match "\(A;[^;]*;[^;]*;[^;]*;[^;]*;$allow\)" -and
+            $pipeDaclBefore -notmatch "\(A;[^;]*;[^;]*;[^;]*;[^;]*;$allow\)"
+    }
+    $script:SawNewPipeAce = $sawNewAce
+    if (-not $sawNewAce -and -not (Test-PipeCreationAlreadyAllowed -Sddl $pipeDaclBefore -PackageSid $packageSid)) {
+        throw "native-kernel-objects reached CreatePipe without a new package-SID ACE and without an existing allow. Before: $pipeDaclBefore Live: $liveDacl"
+    }
     Set-Content -LiteralPath $kernelRelease -Value 'release' -NoNewline
+}
+function Test-PipeCreationAlreadyAllowed {
+    param([string]$Sddl, [string]$PackageSid)
+    if ($Sddl -match 'NO_ACCESS_CONTROL') { return $true }
+    $needed = [int64]0x12018D
+    foreach ($ace in [regex]::Matches($Sddl, '\(A;([^;]*);([^;]*);[^;]*;[^;]*;([^)]+)\)')) {
+        $maskText = $ace.Groups[2].Value
+        $who = $ace.Groups[3].Value
+        $covers = $maskText -eq 'FA'
+        if (-not $covers -and $maskText -match '^0x[0-9a-fA-F]+$') {
+            $mask = [Convert]::ToInt64($maskText, 16)
+            $covers = (($mask -band $needed) -eq $needed)
+        }
+        $known = $who -eq 'WD' -or $who -eq 'AU' -or $who -eq 'BA' -or ($PackageSid -and $who -eq $PackageSid)
+        if ($covers -and $known) { return $true }
+    }
+    return $false
 }
 function Get-NamedPipeDeviceDacl {
     try { return [MxcPipeDevice]::DaclSddl() }
@@ -700,6 +766,9 @@ $pipeDaclBefore = Get-NamedPipeDeviceDacl
 Invoke-PolicyCase -Name 'native-kernel-objects' -Request $kernelRequest -Observe $observeKernelObjects `
     -ExpectedOutputPattern '(?s)CREATEPIPE=OK.*CREATESEMAPHORE=OK.*CREATEEVENT=OK.*CHILDPIPE=OK'
 $pipeDaclAfter = Get-NamedPipeDeviceDacl
+if ($script:SawNewPipeAce -and $pipeDaclAfter -match [regex]::Escape($script:PipePackageSid)) {
+    throw "package-SID pipe ACE remained after the sandbox exited: $pipeDaclAfter"
+}
 # Writing a DACL can set the auto-inherit bit without changing access.
 $pipeBeforeComparable = $pipeDaclBefore -creplace '(?<=D:P?(?:AR)?)AI', ''
 $pipeAfterComparable = $pipeDaclAfter -creplace '(?<=D:P?(?:AR)?)AI', ''

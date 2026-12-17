@@ -1212,10 +1212,32 @@ impl BaseContainerRunner {
         // any guest call to CreatePipe. CreatePipe names live on the
         // machine-wide device, which has no per-container directory. Absence
         // of a package SID leaves the device unchanged.
-        let pipe_grant = crate::process_container_common::named_pipe_device::grant_for_process(
+        let pipe_grant = match crate::process_container_common::named_pipe_device::grant_for_process(
             pi.hProcess,
             logger,
-        );
+        ) {
+            Ok(grant) => grant,
+            Err(()) => {
+                let mut message = String::from(
+                    "named-pipe device grant could not be recorded for a package SID that \
+                     already has an entry, so the launch was rejected",
+                );
+                if let Err(error) = job.terminate_and_wait(u32::MAX) {
+                    let _ = write!(message, "; teardown also failed: {error}");
+                }
+                unsafe {
+                    let _ = CloseHandle(pi.hProcess);
+                    let _ = CloseHandle(pi.hThread);
+                }
+                if let Some(error) = capture_session
+                    .take()
+                    .and_then(|session| session.finish(None).err())
+                {
+                    let _ = write!(message, "; learning-mode teardown also failed: {error}");
+                }
+                return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &message));
+            }
+        };
 
         // The child was created suspended; now that it is in the job object (so
         // every descendant it spawns is captured), resume its main thread.
