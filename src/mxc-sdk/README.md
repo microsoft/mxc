@@ -193,7 +193,9 @@ Windows handles support synchronous I/O only.
 You own the transferred endpoints. Close stdin to send EOF, drain both outputs
 while waiting, and read through EOF after normal exit. IsolationSession requires
 host behavior version 2 or later for stdin EOF. Cancel pending reads
-yourself if you stop early. See [NativeStdio](https://github.com/microsoft/mxc/blob/main/docs/api-reference/rust/v1/types.md#mxc_sdkv1nativestdio)
+yourself if you stop early. With WSLC `v1::spawn`, a stdout or stderr closer
+saved before transfer can still stop that stream and discard queued output.
+See [NativeStdio](https://github.com/microsoft/mxc/blob/main/docs/api-reference/rust/v1/types.md#mxc_sdkv1nativestdio)
 for the platform and ownership rules.
 
 ```rust,no_run

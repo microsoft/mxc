@@ -357,9 +357,13 @@ impl MxcProcess {
     /// After transfer, close stdin to signal EOF and drain both outputs
     /// concurrently with [`wait`](Self::wait), through EOF on normal exit.
     /// IsolationSession requires host behavior version 2 or later for stdin EOF.
-    /// You must cancel pending I/O and close the endpoints on abandonment;
-    /// MXC stream closers cannot cancel native reads. Keep this process for
-    /// termination and waiting.
+    /// If you stop reading, cancel pending I/O and close the endpoints. Keep
+    /// this process for termination and waiting.
+    ///
+    /// MXC stream closers do not cancel native reads. One exception is WSLC
+    /// create-and-run execution: a stdout or stderr closer saved before transfer
+    /// stops forwarding that stream. The pipe reaches EOF after you drain any
+    /// bytes already forwarded. You can lose output still queued in WSLC.
     pub fn take_native_stdio(&mut self) -> std::io::Result<Option<NativeStdio>> {
         match self.stdio_access {
             StdioAccess::Individual => {

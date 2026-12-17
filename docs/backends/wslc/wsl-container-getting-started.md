@@ -335,9 +335,11 @@ Notes and limits:
   you can still take the original streams or retry the transfer.
   `v1::run` gives the command end-of-file. See
   [Sending input (stdin)](#sending-input-stdin).
-- **Native output.** After `take_native_stdio()`, saved stdout and stderr
-  closers have no effect. Cancel pending reads and close the native handles
-  yourself if you stop reading before EOF.
+- **Native output.** With `v1::spawn`, you can save `stdout_closer()` or
+  `stderr_closer()` before `take_native_stdio()`. Calling `close()` on that
+  closer stops forwarding that stream without killing the child. You lose
+  output still queued in WSLC and any later output on that stream. Read the
+  remaining bytes in the pipe to reach EOF, then close the handle.
 - **No host pid.** The process runs inside the WSL VM, so `Sandbox::id()` is `0`;
   use `kill()` (which stops the container and everything in it) to terminate it.
 - **Discovery.** `platform_support()` lists `"wslc"` in `available_methods` only

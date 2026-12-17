@@ -398,7 +398,6 @@ impl PreparedNativeOutput {
             .start
             .take()
             .ok_or_else(|| std::io::Error::other("native output pump is already active"))?;
-        source.detach_closers();
         start
             .send(source)
             .map_err(|_| std::io::Error::other("native output pump stopped before activation"))?;
@@ -972,14 +971,11 @@ mod tests {
     #[test]
     fn native_output_bridge_delivers_bytes_and_eof() {
         let (writer, reader) = crate::wslc_common::stream_buffer::stream_pair();
-        let closer = reader.canceller();
-        writer.write(b"hello ");
         let pipe = prepare_native_output().expect("create native output pipe");
         let (native_reader, pump) = pipe.activate(reader).expect("activate output pump");
         let mut native_reader = File::from(native_reader);
 
-        closer.close();
-        writer.write(b"from wslc");
+        writer.write(b"hello from wslc");
         writer.close();
 
         let mut output = Vec::new();
@@ -988,6 +984,18 @@ mod tests {
             .expect("read bridged output");
         pump.join().expect("output pump");
         assert_eq!(output, b"hello from wslc");
+    }
+
+    #[test]
+    fn saved_closer_ends_native_output_while_the_writer_is_open() {
+        let (_writer, reader) = crate::wslc_common::stream_buffer::stream_pair();
+        let closer = reader.canceller();
+        let pipe = prepare_native_output().expect("create native output pipe");
+        let (native_reader, pump) = pipe.activate(reader).expect("activate output pump");
+
+        closer.close();
+        assert!(read_to_end_within(File::from(native_reader)).is_empty());
+        pump.join().expect("output pump");
     }
 
     #[test]
@@ -1041,12 +1049,13 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut received = Vec::new();
-            let _ = reader.read_to_end(&mut received);
-            let _ = done_tx.send(received);
+            let result = reader.read_to_end(&mut received).map(|_| received);
+            let _ = done_tx.send(result);
         });
         done_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the reader never saw end-of-file")
+            .expect("read pipe to EOF")
     }
 
     #[test]
