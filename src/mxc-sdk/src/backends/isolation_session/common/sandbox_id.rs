@@ -212,6 +212,14 @@ pub(super) fn decode(sandbox_id: &str) -> Result<SandboxIdPayload, MxcError> {
             "sandbox_id payload has an empty `agentUserName`: {sandbox_id:?}"
         )));
     }
+    // Not a charset grammar. The OS name format is not stable, but a control
+    // character is the same `String` to `HSTRING` truncation `appId` rejects.
+    if let Some(c) = payload.agent_user_name.chars().find(|c| c.is_control()) {
+        return Err(MxcError::malformed_id(format!(
+            "sandbox_id payload has a control character in `agentUserName` (U+{:04X}): {sandbox_id:?}",
+            c as u32
+        )));
+    }
     // `appId` is validated at provision, but `sandboxId` is caller-supplied on
     // every later phase, so provision is not the only way a value can arrive.
     // Re-checking here makes the guarantee hold by *value* rather than by
@@ -470,6 +478,47 @@ mod tests {
             "error must name the offending field, got: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn decode_rejects_a_control_character_in_the_agent_user_name() {
+        // `agentUserName` is the OS account key on every later phase. JSON
+        // can carry `\u0000`, and a Windows API that reads the HSTRING as a
+        // raw buffer stops at that character. This is not a charset grammar:
+        // space and punctuation stay legal.
+        for name in [
+            "has\u{0}nul",
+            "has\nnewline",
+            "has\ttab",
+            "has\rcr",
+            "\u{7}",
+        ] {
+            let json = serde_json::json!({
+                "version": CURRENT_VERSION,
+                "agentUserName": name,
+            })
+            .to_string();
+            let id = format!("iso:{}", URL_SAFE_NO_PAD.encode(json.as_bytes()));
+            let err = decode(&id).unwrap_err();
+            assert_eq!(
+                err.code,
+                MxcErrorCode::MalformedId,
+                "expected MalformedId for agentUserName {name:?}"
+            );
+            assert!(
+                err.message.contains("agentUserName"),
+                "error must name the offending field, got: {}",
+                err.message
+            );
+        }
+        let json = serde_json::json!({
+            "version": CURRENT_VERSION,
+            "agentUserName": "has space and :colon",
+        })
+        .to_string();
+        let id = format!("iso:{}", URL_SAFE_NO_PAD.encode(json.as_bytes()));
+        let got = decode(&id).expect("punctuation is not a control character");
+        assert_eq!(got.agent_user_name, "has space and :colon");
     }
 
     #[test]
