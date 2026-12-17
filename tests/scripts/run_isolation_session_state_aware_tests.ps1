@@ -785,33 +785,51 @@ try {
         Assert-True ($msg -match 'newer MXC') "error.message identifies a newer-MXC id (got '$msg')"
     } | Out-Null
 
-    Run-StateAwareTest "malformed_id (every id-consuming phase rejects an undecodable id)" {
+    Run-StateAwareTest "malformed_id (every id-consuming phase rejects a bad id before lookup)" {
         # Run each phase BOTH ways. The real invocation proves the phase itself
         # refuses the id; the --dry-run invocation proves the refusal happens in
         # the validation hook, before the phase runs. Both must agree, or a dry
         # run would report success for a request the real call rejects -- which
         # is the whole point of decoding in all four hooks rather than just one.
-        foreach ($phase in @('start', 'exec', 'stop', 'deprovision')) {
-            $req = @{ phase = $phase; sandboxId = 'iso:not-a-valid-payload' }
-            if ($phase -eq 'exec') { $req.process = @{ commandLine = 'cmd.exe /c echo unreachable' } }
+        # Message, when set, must appear in the diagnostic so a JSON parse
+        # failure cannot satisfy the case. The account-name payload uses a
+        # JSON escape, for the same reason as the invalid appId case below.
+        $nulJson = '{"version":1,"agentUserName":"has\u0000nul"}'
+        $nulB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($nulJson)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        $cases = @(
+            @{ Name = 'undecodable'; SandboxId = 'iso:not-a-valid-payload'; Message = $null }
+            @{ Name = 'control character in agentUserName'; SandboxId = "iso:$nulB64"; Message = 'agentUserName' }
+        )
+        foreach ($case in $cases) {
+            foreach ($phase in @('start', 'exec', 'stop', 'deprovision')) {
+                $label = "$($case.Name) / $phase"
+                $req = @{ phase = $phase; sandboxId = $case.SandboxId }
+                if ($phase -eq 'exec') { $req.process = @{ commandLine = 'cmd.exe /c echo unreachable' } }
 
-            $r = Invoke-StateAware -Request $req
-            Assert-True ($r.ExitCode -ne 0) "$phase (real): exit code is non-zero"
-            $envObj = if ($phase -eq 'exec') {
-                Parse-StderrEnvelope -Stderr $r.Stderr
-            } else {
-                Parse-Envelope -Stdout $r.Stdout
+                $r = Invoke-StateAware -Request $req
+                Assert-True ($r.ExitCode -ne 0) "$label (real): exit code is non-zero"
+                $envObj = if ($phase -eq 'exec') {
+                    Parse-StderrEnvelope -Stderr $r.Stderr
+                } else {
+                    Parse-Envelope -Stdout $r.Stdout
+                }
+                $code = if ($envObj) { $envObj.error.code } else { '<no envelope>' }
+                Assert-True ($code -eq 'malformed_id') "$label (real): error.code is 'malformed_id' (got '$code')"
+                $msg = if ($envObj) { [string]$envObj.error.message } else { '' }
+
+                $d = Invoke-StateAware -Request $req -DryRun
+                Assert-True ($d.ExitCode -ne 0) "$label (--dry-run): exit code is non-zero"
+                $dEnv = Parse-Envelope -Stdout $d.Stdout
+                $dCode = if ($dEnv) { $dEnv.error.code } else { '<no envelope>' }
+                Assert-True ($dCode -eq 'malformed_id') "$label (--dry-run): error.code is 'malformed_id' (got '$dCode')"
+                $dMsg = if ($dEnv) { [string]$dEnv.error.message } else { '' }
+                if ($case.Message) {
+                    Assert-True ($msg -match $case.Message) "$label (real): error.message names $($case.Message) (got '$msg')"
+                    Assert-True ($dMsg -match $case.Message) "$label (--dry-run): error.message names $($case.Message) (got '$dMsg')"
+                }
+                # The command must never run under either invocation.
+                Assert-True ($r.Stdout -notmatch 'unreachable' -and $d.Stdout -notmatch 'unreachable') "$label : the id was refused before the phase body ran"
             }
-            $code = if ($envObj) { $envObj.error.code } else { '<no envelope>' }
-            Assert-True ($code -eq 'malformed_id') "$phase (real): error.code is 'malformed_id' (got '$code')"
-
-            $d = Invoke-StateAware -Request $req -DryRun
-            Assert-True ($d.ExitCode -ne 0) "$phase (--dry-run): exit code is non-zero"
-            $dEnv = Parse-Envelope -Stdout $d.Stdout
-            $dCode = if ($dEnv) { $dEnv.error.code } else { '<no envelope>' }
-            Assert-True ($dCode -eq 'malformed_id') "$phase (--dry-run): error.code is 'malformed_id' (got '$dCode')"
-            # The command must never run under either invocation.
-            Assert-True ($r.Stdout -notmatch 'unreachable' -and $d.Stdout -notmatch 'unreachable') "$phase : the id was refused before the phase body ran"
         }
     } | Out-Null
 
@@ -885,40 +903,6 @@ try {
         Assert-True ($code -eq 'malformed_id') "error.code is 'malformed_id' (got '$code')"
         $msg = if ($envObj) { [string]$envObj.error.message } else { '' }
         Assert-True ($msg -match 'agentUserName') "error.message names agentUserName (got '$msg')"
-    } | Out-Null
-
-    Run-StateAwareTest "malformed_id (control character in agentUserName is refused before lookup)" {
-        # JSON escape, not a raw NUL. A literal control character fails JSON
-        # parse and never reaches the account-name check. Real and --dry-run
-        # must both refuse it before any OS account lookup.
-        $json = '{"version":1,"agentUserName":"has\u0000nul"}'
-        $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
-        $id = "iso:$b64"
-        foreach ($phase in @('start', 'exec', 'stop', 'deprovision')) {
-            $req = @{ phase = $phase; sandboxId = $id }
-            if ($phase -eq 'exec') { $req.process = @{ commandLine = 'cmd.exe /c echo unreachable' } }
-
-            $r = Invoke-StateAware -Request $req
-            Assert-True ($r.ExitCode -ne 0) "$phase (real): exit code is non-zero"
-            $envObj = if ($phase -eq 'exec') {
-                Parse-StderrEnvelope -Stderr $r.Stderr
-            } else {
-                Parse-Envelope -Stdout $r.Stdout
-            }
-            $code = if ($envObj) { $envObj.error.code } else { '<no envelope>' }
-            Assert-True ($code -eq 'malformed_id') "$phase (real): error.code is 'malformed_id' (got '$code')"
-            $msg = if ($envObj) { [string]$envObj.error.message } else { '' }
-            Assert-True ($msg -match 'agentUserName') "$phase (real): error.message names agentUserName (got '$msg')"
-
-            $d = Invoke-StateAware -Request $req -DryRun
-            Assert-True ($d.ExitCode -ne 0) "$phase (--dry-run): exit code is non-zero"
-            $dEnv = Parse-Envelope -Stdout $d.Stdout
-            $dCode = if ($dEnv) { $dEnv.error.code } else { '<no envelope>' }
-            Assert-True ($dCode -eq 'malformed_id') "$phase (--dry-run): error.code is 'malformed_id' (got '$dCode')"
-            $dMsg = if ($dEnv) { [string]$dEnv.error.message } else { '' }
-            Assert-True ($dMsg -match 'agentUserName') "$phase (--dry-run): error.message names agentUserName (got '$dMsg')"
-            Assert-True ($r.Stdout -notmatch 'unreachable' -and $d.Stdout -notmatch 'unreachable') "$phase : the id was refused before the phase body ran"
-        }
     } | Out-Null
 
     Run-StateAwareTest "malformed_id (crafted id carrying an invalid appId is refused)" {
