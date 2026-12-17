@@ -337,9 +337,10 @@ Notes and limits:
   [Sending input (stdin)](#sending-input-stdin).
 - **Native output.** With `v1::spawn`, you can save `stdout_closer()` or
   `stderr_closer()` before `take_native_stdio()`. Calling `close()` on that
-  closer stops forwarding that stream without killing the child. You lose
-  output still queued in WSLC and any later output on that stream. Read the
-  remaining bytes in the pipe to reach EOF, then close the handle.
+  closer discards queued and future output on that stream without killing the
+  child. A pipe write in progress can still finish after `close()` returns.
+  Read through EOF, or cancel pending native I/O and close the handle if you
+  stop reading.
 - **No host pid.** The process runs inside the WSL VM, so `Sandbox::id()` is `0`;
   use `kill()` (which stops the container and everything in it) to terminate it.
 - **Discovery.** `platform_support()` lists `"wslc"` in `available_methods` only

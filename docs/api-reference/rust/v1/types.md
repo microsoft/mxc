@@ -446,11 +446,12 @@ block the child. On normal exit, continue reading through EOF to collect
 buffered data. If you abandon a stream, cancel its pending I/O and close its
 endpoint. A descendant can keep the write end open after the child exits.
 
-MXC stream closers do not cancel native reads, with one exception. For WSLC
-create-and-run execution (`v1::spawn`), calling a stdout or stderr closer
-saved before transfer stops forwarding that stream without killing the child.
-You lose output still queued in WSLC and any later output on that stream.
-After you drain the bytes already in the pipe, reads return EOF.
+MXC stream closers do not cancel native I/O. With WSLC `v1::spawn`, calling
+`close()` on a stdout or stderr closer saved before transfer discards output
+still queued in WSLC and all future output on that stream without killing the
+child. A pipe write in progress can still finish, so you may receive more
+bytes after `close()` returns. Read through EOF, or cancel pending native I/O
+and close the endpoint if you stop reading.
 
 ## `mxc_sdk::v1::NetworkAction`, `mxc_sdk::v1::policy::NetworkAction`
 

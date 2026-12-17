@@ -360,10 +360,10 @@ impl MxcProcess {
     /// If you stop reading, cancel pending I/O and close the endpoints. Keep
     /// this process for termination and waiting.
     ///
-    /// MXC stream closers do not cancel native reads. One exception is WSLC
-    /// create-and-run execution: a stdout or stderr closer saved before transfer
-    /// stops forwarding that stream. The pipe reaches EOF after you drain any
-    /// bytes already forwarded. You can lose output still queued in WSLC.
+    /// MXC stream closers do not cancel native I/O. With WSLC create-and-run
+    /// execution, calling a stdout or stderr closer saved before transfer
+    /// discards queued and future output on that stream. A pipe write in
+    /// progress can still finish, so keep reading through EOF.
     pub fn take_native_stdio(&mut self) -> std::io::Result<Option<NativeStdio>> {
         match self.stdio_access {
             StdioAccess::Individual => {
