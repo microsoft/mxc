@@ -24,11 +24,11 @@ use std::sync::Arc;
 use crate::mxc_common::sandbox_process::StreamCloser;
 
 /// Cancellation state shared between an [`InterruptibleReader`] and the
-/// [`ReadCanceller`]s minted from it: the write end of the self-pipe used to
-/// wake the reader's `poll`, plus a flag so a read after cancellation returns
-/// EOF without touching the data pipe.
+/// [`ReadCanceller`]s minted from it.
 struct CancelState {
     cancelled: AtomicBool,
+    /// A saved closer must not write to a pipe without a reader (SIGPIPE).
+    wake_r: OwnedFd,
     /// Write end of the self-pipe; one byte here wakes the reader's `poll`.
     wake_w: OwnedFd,
 }
@@ -41,10 +41,7 @@ impl CancelState {
         if self.cancelled.swap(true, Ordering::Release) {
             return;
         }
-        // A single byte makes `poll` return. The self-pipe write end is
-        // non-blocking, so this never blocks; ignore the result — `EAGAIN`
-        // (a wake byte is already pending) and `EPIPE` (the reader's end has
-        // been dropped) are both fine.
+        // A full non-blocking pipe already has a wake byte pending.
         let byte = [0u8; 1];
         // SAFETY: `wake_w` is a valid, owned, non-blocking pipe write fd; the
         // buffer is a valid 1-byte local.
@@ -74,8 +71,6 @@ impl StreamCloser for ReadCanceller {
 pub struct InterruptibleReader {
     /// The child's stdout/stderr pipe, set non-blocking.
     fd: OwnedFd,
-    /// Read end of the self-pipe; readable once cancellation writes its byte.
-    wake_r: OwnedFd,
     state: Arc<CancelState>,
 }
 
@@ -100,9 +95,9 @@ impl InterruptibleReader {
 
         Ok(Self {
             fd,
-            wake_r,
             state: Arc::new(CancelState {
                 cancelled: AtomicBool::new(false),
+                wake_r,
                 wake_w,
             }),
         })
@@ -156,7 +151,7 @@ impl Read for InterruptibleReader {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: self.wake_r.as_raw_fd(),
+                    fd: self.state.wake_r.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -281,6 +276,27 @@ mod tests {
 
     #[test]
     fn native_output_stays_nonblocking_and_independent_of_the_stream_closer() {
+        const CHILD: &str = "MXC_NATIVE_OUTPUT_SIGPIPE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.name().unwrap(), "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run host with default SIGPIPE");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "native output host failed: {output:?}"
+            );
+            return;
+        }
+
+        // SAFETY: Only this isolated test host changes its signal disposition.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) },
+            libc::SIG_ERR
+        );
         let (reader, write_end) = reader_with_writer();
         let closer = reader.canceller();
         let mut output = std::fs::File::from(reader.try_clone_owned_fd().unwrap());

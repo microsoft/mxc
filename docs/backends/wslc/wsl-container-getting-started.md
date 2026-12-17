@@ -331,6 +331,8 @@ Notes and limits:
   `wslc` feature, fails with `ErrorCode::UnsupportedContainment`.
 - **Stdin.** `v1::spawn` returns a writable stdin through
   `MxcProcess::take_stdin()`; drop it to give the command end-of-file.
+  If MXC cannot set up the native stdin pipe for `take_native_stdio()`,
+  you can still take the original streams or retry the transfer.
   `v1::run` gives the command end-of-file. See
   [Sending input (stdin)](#sending-input-stdin).
 - **No host pid.** The process runs inside the WSL VM, so `Sandbox::id()` is `0`;

@@ -79,12 +79,21 @@ jobs:
         run: cargo test --locked --release --target aarch64-apple-darwin
              -p mxc-sdk --test streaming
 
+      - name: Stage Seatbelt streaming tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          payload="$(cargo test --locked --release --target aarch64-apple-darwin \
+            -p mxc-sdk --test streaming --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "streaming" and .profile.test) | .executable')"
+          cp "$payload" target/aarch64-apple-darwin/release/streaming
+
       - name: Verify artifact payload
         shell: bash
         run: |
           set -euo pipefail
           bin_dir="target/aarch64-apple-darwin/release"
-          for file in mxc-exec-mac unix-test-proxy libmxc_ffi.dylib mxc-filesystem-probe-tests; do
+          for file in mxc-exec-mac unix-test-proxy libmxc_ffi.dylib mxc-filesystem-probe-tests streaming; do
             if [[ ! -f "$bin_dir/$file" ]]; then
               echo "Missing artifact file: $file" >&2
               exit 1
@@ -100,5 +109,6 @@ jobs:
             src/target/aarch64-apple-darwin/release/unix-test-proxy
             src/target/aarch64-apple-darwin/release/libmxc_ffi.dylib
             src/target/aarch64-apple-darwin/release/mxc-filesystem-probe-tests
+            src/target/aarch64-apple-darwin/release/streaming
           if-no-files-found: error
           retention-days: 1

@@ -32,13 +32,14 @@
 use std::io::{Read, Write};
 use std::sync::mpsc::{sync_channel, SyncSender};
 
+use crate::mxc_common::error::WxcError;
 use crate::mxc_common::logger::{Logger, Mode};
 use crate::mxc_common::models::{ExecutionRequest, ScriptResponse};
 use crate::mxc_common::module_lifetime::pin_current_module;
 use crate::mxc_common::mxc_error::{into_io_error, MxcError};
 use crate::mxc_common::process_util::{
-    create_local_pipe, InterruptiblePipeReader, InterruptiblePipeWriter, PipeWriteCanceller,
-    PipeWriter,
+    create_local_pipe, InterruptiblePipeReader, InterruptiblePipeWriter, OwnedHandle,
+    PipeWriteCanceller, PipeWriter,
 };
 use crate::mxc_common::sandbox_process::{
     boxed_closer, cancel_and_join_discard, spawn_discard, take_boxed_read, take_boxed_write,
@@ -458,21 +459,39 @@ pub(crate) fn prepare_native_output() -> std::io::Result<PreparedNativeOutput> {
 /// `stdin`, registering a closer that ends the pump so the caller's next write
 /// fails once the process is gone. The pump returns any failure other than
 /// the process's stdin closing.
-fn bridge_native_stdin(
-    mut stdin: impl Write + Send + 'static,
+fn bridge_native_stdin<W: Write + Send + 'static>(
+    stdin: &mut Option<W>,
+    create_pipe: fn() -> Result<(OwnedHandle, OwnedHandle), WxcError>,
     register_closer: impl FnOnce(Box<dyn StreamCloser>),
 ) -> std::io::Result<(OwnedPipe, StdinPump)> {
     pin_current_module().map_err(std::io::Error::other)?;
-    let (read, write) = create_local_pipe().map_err(std::io::Error::other)?;
+    let (read, write) = create_pipe().map_err(std::io::Error::other)?;
     let mut reader = InterruptiblePipeReader::new(read);
     let caller_end = write.try_into_std_owned_handle()?;
-    register_closer(Box::new(reader.canceller()));
+    let closer = reader.canceller();
+    // Do not move the process writer into a closure that spawn can discard.
+    let (start, source) = sync_channel::<W>(1);
     let pump = std::thread::Builder::new()
         .name("mxc-wslc-stdin-pump".to_string())
-        .spawn(move || match std::io::copy(&mut reader, &mut stdin) {
-            Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(error),
-            _ => Ok(()),
+        .spawn(move || {
+            let Ok(mut writer) = source.recv() else {
+                return Ok(());
+            };
+            match std::io::copy(&mut reader, &mut writer) {
+                Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(error),
+                _ => Ok(()),
+            }
         })?;
+    let writer = stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("WSLC stdin unavailable"))?;
+    if let Err(error) = start.send(writer) {
+        *stdin = Some(error.0);
+        return Err(std::io::Error::other(
+            "native stdin pump stopped before activation",
+        ));
+    }
+    register_closer(Box::new(closer));
     Ok((caller_end, pump))
 }
 
@@ -502,7 +521,7 @@ impl SandboxProcess for WslcSandboxProcess {
             return Ok(None);
         }
 
-        // Allocate pipes and start idle workers before detaching either source,
+        // Allocate pipes and start idle workers before detaching any source,
         // so setup failure leaves the ordinary stream API untouched.
         let stdout_pipe = self
             .stdout
@@ -515,16 +534,15 @@ impl SandboxProcess for WslcSandboxProcess {
             .map(|_| prepare_native_output())
             .transpose()?;
 
-        // Bridge stdin first: it is the step that can fail after taking a
-        // stream, and the output streams are still untouched if it does.
-        let stdin = match self.stdin.take() {
-            Some(writer) => {
-                let (caller_end, pump) =
-                    bridge_native_stdin(writer, |closer| self.started.add_stdin_closer(closer))?;
-                self.native_stdin_pump = Some(pump);
-                Some(caller_end)
-            }
-            None => None,
+        let stdin = if self.stdin.is_some() {
+            let (caller_end, pump) =
+                bridge_native_stdin(&mut self.stdin, create_local_pipe, |closer| {
+                    self.started.add_stdin_closer(closer)
+                })?;
+            self.native_stdin_pump = Some(pump);
+            Some(caller_end)
+        } else {
+            None
         };
         self.stdin_canceller.take();
 
@@ -1028,14 +1046,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_native_stdin_setup_preserves_the_process_writer() {
+        let (reader, writer) = file_pipe();
+        let mut stdin = Some(InterruptiblePipeWriter::new(writer));
+        let error = bridge_native_stdin(
+            &mut stdin,
+            || Err(WxcError::Process("pipe creation failed".into())),
+            |_| panic!("failed setup must not register a closer"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("pipe creation failed"),
+            "{error}"
+        );
+        stdin
+            .as_mut()
+            .expect("retained stdin")
+            .write_all(b"fallback")
+            .unwrap();
+        drop(stdin);
+        assert_eq!(read_to_end_within(reader), b"fallback");
+    }
+
+    #[test]
     fn bridged_stdin_delivers_bytes_and_eof_when_the_caller_closes_it() {
         let (process_reader, process_writer) = file_pipe();
         let mut closers = Vec::new();
+        let mut stdin = Some(InterruptiblePipeWriter::new(process_writer));
         let (caller, _pump) =
-            bridge_native_stdin(InterruptiblePipeWriter::new(process_writer), |closer| {
-                closers.push(closer)
-            })
-            .expect("bridge stdin");
+            bridge_native_stdin(&mut stdin, create_local_pipe, |closer| closers.push(closer))
+                .expect("bridge stdin");
+        assert!(stdin.is_none());
         let mut caller = File::from(caller);
 
         caller.write_all(b"through the bridge").unwrap();
@@ -1050,7 +1091,10 @@ mod tests {
         let (_process_reader, process_writer) = file_pipe();
         let process_stdin = InterruptiblePipeWriter::new(process_writer);
         let mut closers: Vec<Box<dyn StreamCloser>> = vec![Box::new(process_stdin.canceller())];
-        let (caller, _pump) = bridge_native_stdin(process_stdin, |closer| closers.push(closer))
+        let (caller, _pump) =
+            bridge_native_stdin(&mut Some(process_stdin), create_local_pipe, |closer| {
+                closers.push(closer)
+            })
             .expect("bridge stdin");
         let mut caller = File::from(caller);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1080,7 +1124,10 @@ mod tests {
         let (process_reader, process_writer) = file_pipe();
         let process_stdin = InterruptiblePipeWriter::new(process_writer);
         let mut closers: Vec<Box<dyn StreamCloser>> = vec![Box::new(process_stdin.canceller())];
-        let (_caller, _pump) = bridge_native_stdin(process_stdin, |closer| closers.push(closer))
+        let (_caller, _pump) =
+            bridge_native_stdin(&mut Some(process_stdin), create_local_pipe, |closer| {
+                closers.push(closer)
+            })
             .expect("bridge stdin");
 
         for closer in &closers {
@@ -1103,7 +1150,9 @@ mod tests {
     }
 
     fn bridged_write_failure(kind: std::io::ErrorKind) -> Option<String> {
-        let (caller, pump) = bridge_native_stdin(FailingStdin(kind), |_| {}).expect("bridge stdin");
+        let (caller, pump) =
+            bridge_native_stdin(&mut Some(FailingStdin(kind)), create_local_pipe, |_| {})
+                .expect("bridge stdin");
         let mut caller = File::from(caller);
         let _ = caller.write_all(b"lost input");
         drop(caller);

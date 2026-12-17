@@ -45,7 +45,13 @@ fn server(pipe: OwnedPipe) -> tokio::net::windows::named_pipe::NamedPipeServer {
 }
 
 pub fn assert_async_pipes(mut process: MxcProcess, cancel: bool) {
+    #[cfg(unix)]
+    let saved_closers = [process.stdout_closer(), process.stderr_closer()];
     let pipes: NativeStdio = process.take_native_stdio().unwrap().expect("native pipes");
+    #[cfg(unix)]
+    for closer in saved_closers {
+        closer.expect("output closer before transfer").close();
+    }
     assert!(process.take_native_stdio().unwrap().is_none());
     assert!(process.take_stdout().is_none() && process.take_stderr().is_none());
     assert!(process.take_stdin().is_none());

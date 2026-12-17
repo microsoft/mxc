@@ -592,6 +592,11 @@ the typed API and V1.Dev on `1.0.0` and `1.1.0-alpha`. ProcessContainer
 requires the Rust, .NET, and Node cases. Bubblewrap and Seatbelt run the Rust
 case in their streaming suites and the Node case in `dev.test.js`.
 
+Scheduled Unix jobs run `bubblewrap_native_pipes_support_async_io` from
+`streaming_bubblewrap` and `seatbelt_native_pipes_support_async_io` from
+`streaming`. Both jobs require the named test to pass. Bubblewrap sets
+`MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1` so a missing prerequisite fails the job.
+
 IsolationSession and WSLC require V1.Dev lifecycle, captured/piped exec,
 validation, and cleanup cases. IsolationSession also covers existing-container
 PTYs; its Rust and Node cases check partial capture on timeout with
