@@ -9,10 +9,18 @@ This page describes how the native Windows ProcessContainer runner waits, what a
 `process.timeout` is milliseconds.
 
 - For the native runner's blocking `wait`, `0` and `4294967295` both wait with no deadline. The runner passes `4294967295` to `WaitForSingleObject`, and that value is `INFINITE`. `0` is converted to the same value before the wait.
+
 - For that same `wait`, `1` through `4294967294` are finite waits, in milliseconds.
-- An in-process Node `MxcProcess` measures a positive timeout, including `4294967295`, from handle creation. Polling starts when the handle is created and enforces that deadline until the handle settles.
+
+- An in-process Node `MxcProcess` measures a positive timeout, including `4294967295`, from handle creation. Polling starts when the handle is created. It stops when a poll sees the root exit, before native cleanup finishes. Root exit is checked before the deadline, so a poll that runs after the deadline and sees the root already exited reports a normal exit.
+
 - Node ProcessContainer `spawnWithPty` does not start that deadline. It passes the request to `wxc-exec`, so the native runner rules above apply on that path. `0` and `4294967295` have no deadline there.
-- A .NET `MxcProcess`, including its PTY handle, measures a positive timeout, including `4294967295`, from handle creation. `0` sets no managed deadline. The deadline is checked only while `Wait` or `WaitAsync` runs. `TryGetExitCode` does not enforce it, so a process that is not being waited on can run past the deadline.
+
+- A .NET `MxcProcess` measures a positive timeout, including `4294967295`, from handle creation. `0` sets no managed deadline. The deadline is checked only while `Wait` or `WaitAsync` runs, and only when that wait still sees the root running. A poll that finds the root already exited returns that exit and does not time out. `TryGetExitCode` does not enforce the deadline, so a process that is not being waited on can run past it. `SpawnWithPty` rejects ProcessContainer before a sandbox starts, so this page has no .NET PTY handle.
+
+Cancelling .NET `WaitAsync` abandons that wait. It does not stop the sandbox. Call `Kill` or `Dispose` to tear it down. Cleanup that has already started keeps running, and a later wait can still return it.
+
+Cancelling `RunAsync` stops waiting for the result and leaves the native run going. That call returns no process handle, so there is nothing to `Kill`. Use `process.timeout` to bound the run. A cancelled task is not evidence the sandbox stopped.
 
 When a finite wait expires inside blocking `wait`, the run result is a timeout (`script timed out after <ms>ms`). That result does not, by itself, mean the process tree has exited.
 
