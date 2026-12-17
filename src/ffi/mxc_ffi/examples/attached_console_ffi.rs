@@ -11,10 +11,7 @@
 //! cargo run -p mxc_ffi --features isolation_session --example attached_console_ffi -- [<command line> [<timeout ms>]]
 //! ```
 //!
-//! Defaults to `powershell.exe -NoLogo` and a one-hour timeout. Look for what
-//! the SDK-level `isolation_session_console` example asks for: the prompt draws
-//! and redraws, input works, and `exit 7` comes back as `exit_code: 7`. Running
-//! both isolates whether a failure is in the ABI or beneath it.
+//! Defaults to `powershell.exe -NoLogo` and a one-hour timeout.
 //!
 //! The driver exits with the workload's exit code.
 //!

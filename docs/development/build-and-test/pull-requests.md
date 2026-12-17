@@ -136,7 +136,7 @@ backend's cases without rebuilding.
 ### .NET SDK validation
 
 The SDK, behavioral tests, and Native AOT smoke test target `net8.0` and
-`net10.0`; samples and the console driver target `net10.0`. Use the .NET 10 SDK
+`net10.0`; samples target `net10.0`. Use the .NET 10 SDK
 selected by the root `global.json`; its Microsoft.Testing.Platform runner
 selection also applies to `dotnet test`. Windows test bundles explicitly
 publish `net10.0`; the Azure two-branch template selects `net8.0` for older
