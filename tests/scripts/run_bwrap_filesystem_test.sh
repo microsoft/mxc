@@ -40,7 +40,7 @@ fi
 
 # Check nested restrictions and reject parent segments through the executor.
 POLICY_DIR=$(mktemp -d /tmp/mxc-bwrap-policy-paths.XXXXXX)
-ROOT_HOME=$(mktemp -d "$HOME/.mxc-bwrap-root.XXXXXX")
+ROOT_HOME=$(mktemp -d "$RW_DIR/.mxc-bwrap-root.XXXXXX")
 trap 'rm -rf -- "$POLICY_DIR" "$ROOT_HOME"; sudo rm -rf -- "$RW_DIR" "$RO_DIR" "$DENIED_DIR"' EXIT
 mkdir -p "$POLICY_DIR/work/secret" "$POLICY_DIR/work/a" "$POLICY_DIR/work/b"
 CANARY="$POLICY_DIR/work/secret/canary.txt"
@@ -131,10 +131,8 @@ echo "PASS: parent segments rejected; canonical nested policies preserved."
 
 mkdir "$ROOT_HOME/workspace"
 ROOT_PATH="/mxc-root-control-$(basename "$ROOT_HOME")"
-for NETWORK_CONFIG in \
-    '"network": {"egress": {"default": "deny"}},' \
-    '"network": {"egress": {"default": "allow"}},' \
-    '"runtimeConfig": {"networkProxy": "http://127.0.0.1:9"},'; do
+check_root_write_restrictions() {
+    local NETWORK_CONFIG="$1" OUTPUT
     if ! OUTPUT=$(cat <<EOF | "$LXC_EXEC" --experimental --config /dev/stdin 2>&1
 {
   "version": "1.0.0",
@@ -164,4 +162,14 @@ EOF
         exit 1
     fi
     echo "PASS: uncovered root and home reject writes; grants, private /tmp, /dev, and /proc remain usable with $NETWORK_CONFIG"
-done
+}
+
+check_root_write_restrictions '"network": {"egress": {"default": "deny"}},'
+
+if ! command -v slirp4netns >/dev/null 2>&1; then
+    echo "SKIP: networked filesystem cases require slirp4netns; isolated filesystem checks passed."
+    exit 77
+fi
+
+check_root_write_restrictions '"network": {"egress": {"default": "allow"}},'
+check_root_write_restrictions '"runtimeConfig": {"networkProxy": "http://127.0.0.1:9"},'

@@ -466,6 +466,18 @@ Policy validation and the resolution of denied and granted paths use the shared
 [filesystem probe deadlines](../../schema.md#filesystem-probe-timeouts).
 A stalled probe rejects startup rather than leaving a policy check unenforced.
 
+Without an explicit policy for `/`, the sandbox root and uncovered parent
+directories are synthetic and read-only.  Writable grants remain writable,
+and `/tmp` is private writable temporary storage unless a filesystem policy
+overrides it.  Use `readwritePaths` for workspace files or other persistent
+writable storage.  Writes to uncovered synthetic directories fail even when
+the corresponding host directory is writable.  An explicit policy entry for
+`/` retains its requested permissions.
+
+This enforcement correction applies to existing contract versions without a
+schema change.  Workloads that previously wrote into an uncovered synthetic
+directory must use private `/tmp` or an explicit writable grant.
+
 | Field | bwrap Mapping | Description |
 |-------|---------------|-------------|
 | `readwritePaths` | `--bind <real path> <real path>` | Read-write bind mount (overrides base RO) |

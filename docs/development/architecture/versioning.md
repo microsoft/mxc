@@ -329,6 +329,14 @@ left unchanged so the release contract stays auditable; newer schemas
 document the corrected default. Consumers that need the legacy behavior
 must set the field explicitly.
 
+Bubblewrap's read-only synthetic root is another runtime enforcement
+correction applied to existing contract versions without changing their
+schemas.  Uncovered synthetic directories no longer provide writable storage.
+Private `/tmp` and explicit writable grants remain available, and an explicit
+policy for `/` retains its requested permissions.  See
+[Bubblewrap filesystem policy](../../backends/bwrap/bubblewrap-backend.md#filesystem-policy)
+for the supported writable-storage choices.
+
 ### Approved telemetry behavior change
 
 The four Required events described in [Telemetry](../../telemetry.md) apply

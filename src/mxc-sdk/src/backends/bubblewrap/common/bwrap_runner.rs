@@ -740,7 +740,12 @@ impl BubblewrapScriptRunner {
                 return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
             }
         };
-        bwrap_command::seal_synthetic_root(&mut args, &mounts);
+
+        // Network pin mounts need their mountpoints created before the root becomes read-only.
+        if let Err(error) = bwrap_command::seal_synthetic_root(&mut args, &mounts) {
+            stop_proxy_network(&mut proxy_network, logger);
+            return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
+        }
         let _ = writeln!(
             logger,
             "Bubblewrap: spawning bwrap with {} args",

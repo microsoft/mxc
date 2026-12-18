@@ -29,7 +29,9 @@ use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
 use nix::unistd::{access, dup2, pipe2, AccessFlags, Pid};
 use tempfile::TempDir;
 
-use crate::bwrap_common::bwrap_command::{path_is_denied, PolicyMount, COMMAND_TAIL};
+#[cfg(test)]
+use crate::bwrap_common::bwrap_command::COMMAND_TAIL;
+use crate::bwrap_common::bwrap_command::{command_separator, path_is_denied, PolicyMount};
 use crate::bwrap_common::host_tools::{self, LookupError};
 use crate::bwrap_common::identity::{read_as_workload, RootIdentity};
 use crate::bwrap_common::network_rules::{
@@ -1771,21 +1773,6 @@ fn policy_names_path(policy: &ContainerPolicy, target: &str) -> bool {
         .any(|mount| mount.path.trim_end_matches('/') == target)
 }
 
-/// Index of the separator that ends bwrap's options and begins the command.
-///
-/// Scanning for the first `--` would find a caller-controlled value instead:
-/// `process.env` of `FOO=--` is emitted as `--setenv FOO --` ahead of the real
-/// separator, and splicing there would shift the pin's three arguments into
-/// that option's operands. Scanning for the *last* one is no better -- the
-/// script is arbitrary text. The command is appended last with a fixed shape,
-/// so that trailing shape is what identifies it.
-fn command_separator(args: &[String]) -> Result<usize, String> {
-    args.len()
-        .checked_sub(COMMAND_TAIL.len() + 1)
-        .filter(|&separator| args[separator..separator + COMMAND_TAIL.len()] == COMMAND_TAIL[..])
-        .ok_or_else(|| "Bubblewrap: argument list has no command separator".to_string())
-}
-
 /// Splice a pin's bind in just before the command separator.
 ///
 /// bwrap applies mounts in argument order and the last mount at a path wins,
@@ -3183,6 +3170,44 @@ mod tests {
 
         assert!(pin > policy, "pin must be applied after the policy mount");
         assert!(pin < separator, "pin must precede the command separator");
+    }
+
+    #[test]
+    fn hostname_and_resolver_pins_precede_the_final_root_seal() {
+        use crate::bwrap_common::bwrap_command::{build_args, policy_mounts, seal_synthetic_root};
+        use crate::mxc_common::models::ExecutionRequest;
+
+        let request = ExecutionRequest {
+            script_code: "echo hello".into(),
+            working_directory: "/home/user".into(),
+            ..Default::default()
+        };
+        let mut args = build_args(&request, None);
+        insert_hosts_bind(&mut args, 17).expect("insert the /etc/hosts pin");
+        insert_pin_bind(&mut args, 19, "/etc/resolv.conf")
+            .expect("insert the /etc/resolv.conf pin");
+        seal_synthetic_root(&mut args, &policy_mounts(&request.policy))
+            .expect("seal the root after inserting both pins");
+
+        let root_remount = args
+            .windows(2)
+            .position(|window| window == ["--remount-ro", "/"])
+            .unwrap_or_else(|| panic!("no final read-only root remount: {args:?}"));
+        for (descriptor, destination) in [("17", "/etc/hosts"), ("19", "/etc/resolv.conf")] {
+            let pin = args
+                .windows(3)
+                .position(|window| window == ["--ro-bind-data", descriptor, destination])
+                .unwrap_or_else(|| panic!("no pin for {destination}: {args:?}"));
+            assert!(
+                pin < root_remount,
+                "{destination} must be mounted before the root is sealed: {args:?}"
+            );
+        }
+        assert_eq!(
+            &args[root_remount + 2..],
+            command_tail().as_slice(),
+            "the final root seal must precede the unchanged trailing workload: {args:?}"
+        );
     }
 
     #[test]

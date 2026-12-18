@@ -15,11 +15,15 @@ use crate::mxc_common::models::{ExecutionRequest, NetworkAction, ProxyAddress};
 use crate::mxc_common::proxy_env::{is_managed_proxy_key, PROXY_SET_KEYS};
 
 /// The fixed prefix of the command bwrap is asked to run.
-///
-/// `build_args` appends this last, so its position identifies where the
-/// options end -- unlike a bare `--` token, which a caller-supplied
-/// environment value can also be. Shared so the two cannot drift apart.
 pub(crate) const COMMAND_TAIL: [&str; 3] = ["--", "sh", "-c"];
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn command_separator(args: &[String]) -> Result<usize, String> {
+    args.len()
+        .checked_sub(COMMAND_TAIL.len() + 1)
+        .filter(|&separator| args[separator..separator + COMMAND_TAIL.len()] == COMMAND_TAIL[..])
+        .ok_or_else(|| "Bubblewrap: argument list has no command separator".to_string())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PolicyMount {
@@ -1008,14 +1012,18 @@ pub(crate) fn build_args_classified_with_mode(
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn seal_synthetic_root(args: &mut Vec<String>, mounts: &[PolicyMount]) {
+pub(crate) fn seal_synthetic_root(
+    args: &mut Vec<String>,
+    mounts: &[PolicyMount],
+) -> Result<(), String> {
     if !mounts.iter().any(|mount| mount.destination == "/") {
-        let command_index = args.len() - COMMAND_TAIL.len() - 1;
+        let command_index = command_separator(args)?;
         args.splice(
             command_index..command_index,
             ["--remount-ro".into(), "/".into()],
         );
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2957,7 +2965,7 @@ mod tests {
                 link_args.to_vec()
             },
         );
-        seal_synthetic_root(&mut args, &policy_mounts(&request.policy));
+        seal_synthetic_root(&mut args, &policy_mounts(&request.policy)).unwrap();
 
         let position = |expected: &[&str]| {
             args.windows(expected.len())
@@ -2992,11 +3000,23 @@ mod tests {
     }
 
     #[test]
+    fn sealing_without_a_trailing_command_reports_an_error() {
+        let mut args = vec!["--tmpfs".to_string(), "/".to_string()];
+        let error = seal_synthetic_root(&mut args, &[])
+            .expect_err("sealing --tmpfs / without a command must fail");
+
+        assert_eq!(
+            error, "Bubblewrap: argument list has no command separator",
+            "commandless arguments must be rejected: {args:?}"
+        );
+    }
+
+    #[test]
     fn an_explicit_readwrite_root_grant_stays_writable() {
         let mut request = base_request();
         request.policy.readwrite_paths = vec!["/".into()];
         let mut args = build_args(&request, None);
-        seal_synthetic_root(&mut args, &policy_mounts(&request.policy));
+        seal_synthetic_root(&mut args, &policy_mounts(&request.policy)).unwrap();
 
         policy_mount_pos(&args, "--bind", "/");
         assert!(
@@ -3012,7 +3032,7 @@ mod tests {
         let mut request = base_request();
         request.policy.readonly_paths = vec!["/".into()];
         let mut args = build_args(&request, None);
-        seal_synthetic_root(&mut args, &policy_mounts(&request.policy));
+        seal_synthetic_root(&mut args, &policy_mounts(&request.policy)).unwrap();
 
         assert!(
             args.windows(3)
@@ -3026,7 +3046,7 @@ mod tests {
         let mut request = base_request();
         request.policy.denied_paths = vec!["/".into()];
         let mut args = build_args(&request, None);
-        seal_synthetic_root(&mut args, &policy_mounts(&request.policy));
+        seal_synthetic_root(&mut args, &policy_mounts(&request.policy)).unwrap();
 
         let mask = policy_mount_pos(&args, "--tmpfs", "/");
         let remount = args
