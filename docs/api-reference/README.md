@@ -14,10 +14,12 @@ See the [consumer glossary](../glossary.md) for terminology.
 | Rust | [V1](rust/v1/README.md) | `mxc_sdk::v1` |
 | .NET | [V1](dotnet/v1/README.md) | `Microsoft.Mxc.Sdk.V1` |
 | Node | [V1](node/v1/README.md) | `@microsoft/mxc-sdk/v1` |
+| Python | [V1](python/v1/README.md) | `mxc.v1` / `mxc.v1.aio` |
 
 V1.Dev JSON APIs are listed in [Rust](https://github.com/microsoft/mxc/blob/main/docs/api-reference/rust/v1/dev.md),
 [.NET](https://github.com/microsoft/mxc/blob/main/docs/api-reference/dotnet/v1/dev.md),
-and [Node](https://github.com/microsoft/mxc/blob/main/docs/api-reference/node/v1/dev.md). They accept complete
+[Node](https://github.com/microsoft/mxc/blob/main/docs/api-reference/node/v1/dev.md),
+and [Python](python/v1/dev.md). They accept complete
 MXC request JSON with a caller-declared contract version registered in the
 MXC build. Experimental backends require a separate invocation option.
 Prefer typed V1 when it can express the request. Development-contract
@@ -37,7 +39,8 @@ production dependencies.
 Choose captured output, live standard pipes, or an interactive terminal using
 the launch tables for [Rust](rust/v1/api.md#choosing-a-launch-operation),
 [.NET](dotnet/v1/api.md#choosing-a-launch-operation), and
-[Node](node/v1/api.md#choosing-a-launch-operation). Requests describe the workload
+[Node](node/v1/api.md#choosing-a-launch-operation), and
+[Python](python/v1/api.md#choosing-a-launch-operation). Requests describe the workload
 and policy; operation options control invocation behavior. PTY options include
 the initial size; resize is a method on the returned terminal process.
 
@@ -55,12 +58,13 @@ Filesystem discovery helpers follow the same distinction for their host
 environment input. Native validation decides which policies the backend can
 enforce.
 
-Invocation telemetry belongs to operation options and is always subject to
-persisted MXC consent and administrative restrictions.
+Invocation telemetry belongs to operation options. Supported contracts collect
+Required events independently of request opt-in, consent and administrative
+policy; see [telemetry](../telemetry.md) for the applicable consent behavior.
 
 ## Language conventions
 
-Rust execution is synchronous. .NET and Node also expose asynchronous
+Rust execution is synchronous. .NET, Node, and Python also expose asynchronous
 operations; their signature pages identify which have synchronous
 counterparts. .NET cancellation tokens are trailing parameters. Casing,
 constructors, enums, and discriminated unions follow each language's conventions.
@@ -68,7 +72,7 @@ constructors, enums, and discriminated unions follow each language's conventions
 ## Contributor guidance: keeping references current
 
 Update the affected signature and type pages whenever a public SDK API changes.
-Review the corresponding APIs in all three SDKs, including options, defaults,
+Review the corresponding APIs in all four SDKs, including options, defaults,
 nullability, ownership, platform gates, and examples.
 
 Breaking changes to a published SDK API require a new versioned (V*) API
