@@ -222,6 +222,14 @@ binary outputs.
 The .NET Linux SDK test job also enables those package scenarios through its
 existing test command.
 
+For the LXC package scenarios, a fixture-local `lxc-start` wrapper enables DEBUG
+logging and snapshots the container configuration before startup. A failed
+start prints that evidence, cgroup and identity information, and bounded
+service and kernel/AppArmor diagnostics before SDK cleanup destroys the
+container. Diagnostic failures are reported without replacing the original
+startup failure. The wrapper and temporary files are removed after use;
+production SDK behavior and the package-absence scenarios are unchanged.
+
 Do not enable these tests on a development host.
 
 ## The catalog

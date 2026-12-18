@@ -38,6 +38,14 @@ cleanup()
 {
     local status=$?
     trap - EXIT
+    if [[ -n "${diagnostic_bin:-}" ]]; then
+        if ! rm -f -- "$diagnostic_bin/lxc-start" || ! rmdir -- "$diagnostic_bin"; then
+            echo "Failed to remove the LXC diagnostic wrapper in $diagnostic_bin." >&2
+            if (( status == 0 )); then
+                status=1
+            fi
+        fi
+    fi
     if ! install_all_backends; then
         echo "Failed to restore the installed Linux containment packages and LXC service." >&2
         if (( status == 0 )); then
@@ -52,6 +60,9 @@ apt-get update
 
 # Register cached package files with apt before testing their removal.
 install_all_backends
+
+diagnostic_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lxc-start-diagnostics.sh"
+diagnostic_bin="$(mktemp -d)"
 
 for scenario in neither bubblewrap lxc both missing-proxy-tools; do
     apt-get remove -y bubblewrap lxc '?exact-name(lxc-utils)' lxc-templates slirp4netns
@@ -80,5 +91,13 @@ for scenario in neither bubblewrap lxc both missing-proxy-tools; do
 
     export MXC_PLATFORM_SUPPORT_TEST_SCENARIO="$scenario"
     echo "Testing platform support: $scenario"
-    "$@"
+    if [[ "$scenario" == lxc || "$scenario" == both ]]; then
+        real_lxc_start="$(command -v lxc-start)"
+        printf '#!/usr/bin/env bash\nexec bash %q %q "$@"\n' \
+            "$diagnostic_helper" "$real_lxc_start" > "$diagnostic_bin/lxc-start"
+        chmod +x "$diagnostic_bin/lxc-start"
+        env "PATH=$diagnostic_bin:$PATH" "$@"
+    else
+        "$@"
+    fi
 done
