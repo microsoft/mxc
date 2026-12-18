@@ -174,8 +174,8 @@ entrypoints under `backend_modules::bubblewrap::common::identity::tests` are:
 
 | Entrypoint | Required behavior |
 |------------|-------------------|
-| `unprivileged_sdk_wait_retires_the_namespace` | Public wait and exit polling report kill, launcher crash and timeout only after namespace exit, through pipes and PTY. |
-| `unprivileged_sdk_host_policy_preserves_spawn` | Fatal caller-only `fchmod` and `pidfd_open` policies preserve execution. After exit polling reports an exit, wait needs no new descriptors or socketpair and makes no `read` or `lseek` call on any thread. Inherited launches preserve closed and restored stdin. |
+| `unprivileged_sdk_wait_retires_the_namespace` | Public wait reports kill, launcher crash and timeout only after namespace exit, through pipes and PTY, while exit polling still reports the launcher's status before then. |
+| `unprivileged_sdk_host_policy_preserves_spawn` | Fatal caller-only `fchmod` and `pidfd_open` policies preserve execution; after exit polling reports an exit, wait needs no new descriptors or socketpair. Inherited launches preserve closed and restored stdin. |
 | `unprivileged_sdk_confirmation_failure_remains_an_error` | Failed exit observation remains a cleanup error, including after timeout and on repeated wait and exit polling, through pipes and PTY. |
 
 These scenarios need an unprivileged caller, working Bubblewrap, `/proc`,
@@ -185,18 +185,17 @@ required. Missing prerequisites, including a root caller, fail strict validation
 ordinary local runs may skip root callers or unavailable Bubblewrap/ptrace support.
 
 The retirement test holds a descendant at its ptrace exit event, while it
-still owns a FIFO writer. Neither terminal wait nor exit polling may report a
-result until the test releases that exit, and the FIFO must report EOF
-immediately afterward. A repeated wait must return the same result.
+still owns a FIFO writer. Terminal wait must not return until the test releases
+that exit, while exit polling already reports the launcher's status; the FIFO
+must report EOF immediately when wait returns. A repeated wait must return the
+same result.
 The backend retains the process-status file opened for startup's capability
 check rather than reopening a numeric PID path. Linux finishes namespace
 descendant cleanup before publishing init's zombie state; the retained proc
 inode also reports `ESRCH` after that particular process is reaped.
-Confirmation runs on the calling thread before a result is reported, so later
-calls never repeat it. The host-policy test installs fatal `read` and `lseek`
-filters on every thread after exit polling reports the exit; wait must still
-return it. Confirmation-error cases synchronize an errno filter across threads
-to exercise real observation failure.
+Wait confirms namespace exit on the calling thread without creating a thread,
+process or descriptor. Confirmation-error cases synchronize an errno filter
+across threads to exercise real observation failure.
 
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 
@@ -579,8 +578,9 @@ unchanged. It then repeats as a root caller whose primary GID is 1000 and
 whose standard input is closed. Both the build and scheduled validation
 require these cases; missing prerequisites do not count as passing coverage.
 An isolated timeout case denies watchdog reaping only after the launcher has
-been reaped. The first and repeated public waits, and subsequent exit polling,
-must preserve the root caller's existing timeout result and error kind.
+been reaped. The first public wait must still report the root caller's timeout;
+repeated waits and exit polling must report the cleanup failure as an error, as
+they did before.
 The root fixture also requires each strict unprivileged lifecycle entrypoint
 to fail for a root caller, rather than silently skipping its assertions.
 The same payload runs `root_backend_hostname_pin_uses_mapped_identity` against

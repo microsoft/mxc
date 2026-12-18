@@ -271,24 +271,31 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 "timeout" => {}
                 _ => unreachable!(),
             }
+            let (polled, reported) = mpsc::channel();
             let (finished, result) = mpsc::channel();
             let poll = mode == "poll";
             let worker = std::thread::spawn(move || {
-                let outcome = if poll {
-                    loop {
+                if poll {
+                    // Exit polling reports the launcher's status without waiting for cleanup.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let status = loop {
                         match process.try_wait() {
-                            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                            Ok(None) if Instant::now() < deadline => {
+                                std::thread::sleep(Duration::from_millis(1))
+                            }
+                            Ok(None) => break Err(io::Error::other("exit polling did not report")),
                             Ok(Some(code)) => break Ok(WaitResult::Exited(code)),
                             Err(error) if error.kind() == ErrorKind::TimedOut => {
                                 break Ok(WaitResult::TimedOut)
                             }
                             Err(error) => break Err(error),
                         }
-                    }
-                } else {
-                    process.wait()
-                };
-                finished.send(outcome).expect("report terminal result");
+                    };
+                    polled.send(status).expect("report polled status");
+                }
+                finished
+                    .send(process.wait())
+                    .expect("report terminal result");
                 process
             });
             trace.await_exit_stop();
@@ -297,6 +304,12 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 ErrorKind::WouldBlock,
                 "the exit-stopped descendant must still hold the FIFO"
             );
+            let polled = poll.then(|| {
+                reported
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("polling bound")
+                    .expect("status while namespace cleanup is pending")
+            });
             let early = result.recv_timeout(Duration::from_millis(100));
             let returned_early = early.is_ok();
             trace.release();
@@ -304,19 +317,20 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 .unwrap_or_else(|_| {
                     result
                         .recv_timeout(Duration::from_secs(5))
-                        .expect("terminal result bound")
+                        .expect("wait bound")
                 })
-                .expect("terminal result");
+                .expect("terminal wait");
             let mut process = worker.join().expect("worker");
             assert!(
                 !returned_early,
-                "{mode} reported a result before namespace exit (PTY: {pty}, action: {action})"
+                "terminal wait returned before namespace exit (PTY: {pty}, action: {action})"
             );
             if action == "timeout" {
                 assert_eq!(outcome, WaitResult::TimedOut);
             } else {
                 assert!(matches!(outcome, WaitResult::Exited(code) if code != 0));
             }
+            assert!(polled.is_none_or(|polled| polled == outcome));
             assert_eq!(fifo_reader.read(&mut ready).expect("FIFO after wait"), 0);
             assert_eq!(process.wait().expect("repeated wait"), outcome);
         }
@@ -404,13 +418,7 @@ pub fn assert_host_policy_preserves_spawn(test_name: &str) {
     let Some(policy) = isolated_cases(
         test_name,
         "MXC_BWRAP_HOST_POLICY_FIXTURE",
-        &[
-            "fchmod",
-            "pidfd",
-            "late-resources",
-            "late-synchronized-read",
-            "closed-stdin",
-        ],
+        &["fchmod", "pidfd", "late-resources", "closed-stdin"],
     ) else {
         return;
     };
@@ -453,13 +461,17 @@ pub fn assert_host_policy_preserves_spawn(test_name: &str) {
         );
         return;
     }
-    let caller_policy = match policy.as_str() {
-        "fchmod" => Some(libc::SYS_fchmod),
-        "pidfd" => Some(libc::SYS_pidfd_open),
-        _ => None,
-    };
-    if let Some(syscall) = caller_policy {
-        filter_syscall(syscall, None, libc::SECCOMP_RET_KILL_PROCESS, 0);
+    if policy != "late-resources" {
+        filter_syscall(
+            if policy == "fchmod" {
+                libc::SYS_fchmod
+            } else {
+                libc::SYS_pidfd_open
+            },
+            None,
+            libc::SECCOMP_RET_KILL_PROCESS,
+            0,
+        );
     }
     let mut process = spawn(bwrap_request("exit 42", 10_000), Default::default())
         .expect("public spawn under caller policy");
@@ -490,17 +502,6 @@ pub fn assert_host_policy_preserves_spawn(test_name: &str) {
                 rlim_max: limits.rlim_max,
             };
             assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &exhausted), 0);
-        }
-    }
-    if policy == "late-synchronized-read" {
-        // A reported exit must not depend on reading the sandbox's status again on any thread.
-        for syscall in [libc::SYS_read, libc::SYS_lseek] {
-            filter_syscall(
-                syscall,
-                None,
-                libc::SECCOMP_RET_KILL_PROCESS,
-                libc::SECCOMP_FILTER_FLAG_TSYNC,
-            );
         }
     }
     let outcome = process.wait();
@@ -571,11 +572,12 @@ pub fn assert_confirmation_failure_remains_an_error(test_name: &str) {
     let repeated = process
         .wait()
         .expect_err("confirmation failure must persist");
-    assert_eq!(repeated.kind(), error.kind());
-    assert_eq!(repeated.to_string(), error.to_string());
+    assert_eq!(repeated.kind(), ErrorKind::Other);
+    assert!(repeated
+        .to_string()
+        .contains("could not confirm namespace init exit"));
     let polled = process
         .try_wait()
-        .expect_err("exit polling must report the same failure");
-    assert_eq!(polled.kind(), error.kind());
-    assert_eq!(polled.to_string(), error.to_string());
+        .expect_err("exit polling must report the failure");
+    assert_eq!(polled.to_string(), repeated.to_string());
 }

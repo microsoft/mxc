@@ -870,7 +870,7 @@ impl BubblewrapScriptRunner {
                     // another host UID.
                     NamespaceRetirement::Watchdog(identity.watch_sandbox(child_pid, child.id())?)
                 } else {
-                    NamespaceRetirement::for_process(status)
+                    NamespaceRetirement::ProcessStatus(status)
                 });
                 match proxy_network.as_mut() {
                     Some(network) => {
@@ -998,7 +998,7 @@ struct BwrapChild {
     timeout: Option<Duration>,
     started: Instant,
     timed_out: bool,
-    termination_error: Option<(std::io::ErrorKind, String)>,
+    termination_error: Option<String>,
 }
 
 impl BwrapChild {
@@ -1013,6 +1013,8 @@ impl BwrapChild {
         self.monitor.take();
 
         // Launcher exit can precede namespace init finishing its descendant cleanup.
+        // Slirp is the sandbox's only route out, so stopping it still cuts off a
+        // sandbox whose exit could not be confirmed.
         let stopped = self
             .retirement
             .take()
@@ -1092,38 +1094,6 @@ impl BubblewrapSandboxProcess {
             }
             std::thread::sleep(nap);
             interval = (interval * 2).min(MAX_POLL);
-        }
-    }
-
-    /// Holds back an unprivileged sandbox's terminal result until its PID
-    /// namespace has exited, so a reported result never needs a later check.
-    fn after_namespace_exit(
-        &mut self,
-        outcome: std::io::Result<i32>,
-    ) -> std::io::Result<Option<i32>> {
-        let Some(NamespaceRetirement::ProcessStatus(status)) = self.inner.retirement.as_mut()
-        else {
-            return outcome.map(Some);
-        };
-        // A timeout has already blocked to kill and reap the launcher, so finish
-        // it; an exit found by polling stays pending instead.
-        let exited = if self.inner.timed_out {
-            status.wait().map(|()| true)
-        } else {
-            status.exited()
-        };
-        match exited {
-            Ok(false) => Ok(None),
-            Ok(true) => {
-                self.inner.retirement = None;
-                outcome.map(Some)
-            }
-            Err(error) => {
-                self.inner.retirement = None;
-                let error = cleanup_failure(outcome, error, false);
-                self.inner.termination_error = Some((error.kind(), error.to_string()));
-                Err(error)
-            }
         }
     }
 
@@ -1251,18 +1221,17 @@ impl SandboxProcess for BubblewrapSandboxProcess {
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
-        if let Some((kind, error)) = self.inner.termination_error.as_ref() {
-            return Err(std::io::Error::new(*kind, error.clone()));
+        if let Some(error) = self.inner.termination_error.as_ref() {
+            return Err(std::io::Error::other(error.clone()));
         }
         if self.inner.timed_out {
-            return self.after_namespace_exit(Err(std::io::Error::new(
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "Bubblewrap: script timed out",
-            )));
+            ));
         }
-        let exited = self.inner.lock_child().try_wait()?;
-        if let Some(status) = exited {
-            return self.after_namespace_exit(Ok(status.code().unwrap_or(-1)));
+        if let Some(status) = self.inner.lock_child().try_wait()? {
+            return Ok(Some(status.code().unwrap_or(-1)));
         }
         if self
             .inner
@@ -1274,14 +1243,14 @@ impl SandboxProcess for BubblewrapSandboxProcess {
                     "Bubblewrap: script timed out, and the process group could not be terminated: \
                      {error}"
                 );
-                self.inner.termination_error = Some((std::io::ErrorKind::Other, error.clone()));
+                self.inner.termination_error = Some(error.clone());
                 return Err(std::io::Error::other(error));
             }
             self.inner.timed_out = true;
-            return self.after_namespace_exit(Err(std::io::Error::new(
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "Bubblewrap: script timed out",
-            )));
+            ));
         }
         Ok(None)
     }
@@ -1356,8 +1325,8 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             Err(std::io::Error::other(format!(
                 "Bubblewrap: failed to prepare PTY output draining: {error}"
             )))
-        } else if let Some((kind, error)) = self.inner.termination_error.as_ref() {
-            Err(std::io::Error::new(*kind, error.clone()))
+        } else if let Some(error) = self.inner.termination_error.as_ref() {
+            Err(std::io::Error::other(error.clone()))
         } else if self.inner.timed_out {
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -1377,8 +1346,7 @@ impl SandboxProcess for BubblewrapSandboxProcess {
                     if let Err(error) = self.kill_for_timeout() {
                         let error =
                             format!("Bubblewrap: script timed out, and teardown failed: {error}");
-                        self.inner.termination_error =
-                            Some((std::io::ErrorKind::Other, error.clone()));
+                        self.inner.termination_error = Some(error.clone());
                         Err(std::io::Error::other(error))
                     } else {
                         self.inner.timed_out = true;
@@ -1407,32 +1375,24 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             pty.finish_native_bridge();
         }
         cancel_and_join_discard(pty_thread, &pty_canceller);
-        let root = matches!(
+        let unprivileged = matches!(
             self.inner.retirement,
-            Some(NamespaceRetirement::Watchdog(_))
+            Some(NamespaceRetirement::ProcessStatus(_))
         );
         if let Err(error) = self.run_teardown() {
-            let error = cleanup_failure(result, error, root);
-            self.inner.termination_error = Some((error.kind(), error.to_string()));
-            return Err(error);
+            self.inner.termination_error = Some(error.clone());
+            return Err(match result {
+                Ok(_) => std::io::Error::other(error),
+                // An unconfirmed namespace exit is a cleanup failure, not a timeout.
+                Err(previous) if unprivileged => {
+                    std::io::Error::other(format!("{previous}; {error}"))
+                }
+                Err(previous) => {
+                    std::io::Error::new(previous.kind(), format!("{previous}; {error}"))
+                }
+            });
         }
         result
-    }
-}
-
-/// Adds a cleanup failure to a terminal result. Root keeps the result's V1 error
-/// kind; unconfirmed unprivileged namespace exit is always a backend error.
-fn cleanup_failure(result: std::io::Result<i32>, error: String, keep_kind: bool) -> std::io::Error {
-    match result {
-        Ok(_) => std::io::Error::other(error),
-        Err(previous) => std::io::Error::new(
-            if keep_kind {
-                previous.kind()
-            } else {
-                std::io::ErrorKind::Other
-            },
-            format!("{previous}; {error}"),
-        ),
     }
 }
 

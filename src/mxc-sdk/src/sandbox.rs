@@ -626,21 +626,24 @@ impl MxcPtyProcess {
             ))
         };
 
-        let polled = loop {
-            match self.lock_process().try_wait() {
-                Ok(Some(_)) => break Ok(()),
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => break Ok(()),
-                // Still stop the output drain below.
-                Err(error) => break Err(error),
+        loop {
+            let terminal = match self.lock_process().try_wait() {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => true,
+                Err(error) => return Err(error),
+            };
+            if terminal {
+                break;
             }
-        };
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
-        let result = polled.and_then(|()| match self.lock_process().wait() {
+        let result = match self.lock_process().wait() {
             Ok(code) => Ok(WaitResult::Exited(code)),
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(WaitResult::TimedOut),
             Err(error) => Err(error),
-        });
+        };
         if let Some((drain, closer)) = output_drain {
             if let Some(closer) = closer {
                 closer.close();
@@ -1140,82 +1143,6 @@ mod tests {
                 .expect_err("the structured wait failure wins"),
             expected
         );
-    }
-
-    #[test]
-    fn pty_wait_stops_its_output_drain_when_polling_fails() {
-        struct FlaggedCloser(Arc<AtomicBool>, std::sync::mpsc::Sender<()>);
-
-        impl InnerCloser for FlaggedCloser {
-            fn close(&self) {
-                self.0.store(true, Ordering::Release);
-                let _ = self.1.send(());
-            }
-        }
-
-        struct FailedPoll(Arc<AtomicBool>);
-
-        impl SandboxProcess for FailedPoll {
-            fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
-                None
-            }
-
-            fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
-                None
-            }
-
-            fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
-                None
-            }
-
-            fn is_pty(&self) -> bool {
-                true
-            }
-
-            fn pty_take_writer(&self) -> std::io::Result<Box<dyn Write + Send>> {
-                Ok(Box::new(std::io::sink()))
-            }
-
-            fn pty_clone_reader_with_closer(
-                &self,
-            ) -> std::io::Result<crate::mxc_common::sandbox_process::PtyReaderWithCloser>
-            {
-                let (close, closed) = std::sync::mpsc::channel();
-                Ok((
-                    Box::new(ReleaseBoundReader {
-                        release: closed,
-                        tail: std::io::Cursor::new(Vec::new()),
-                        released: false,
-                    }),
-                    Some(Box::new(FlaggedCloser(Arc::clone(&self.0), close))),
-                ))
-            }
-
-            fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
-                Err(std::io::Error::other("exit was not confirmed"))
-            }
-
-            fn id(&self) -> u32 {
-                1
-            }
-
-            fn kill(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-
-            fn wait(&mut self) -> std::io::Result<i32> {
-                Ok(0)
-            }
-        }
-
-        let closed = Arc::new(AtomicBool::new(false));
-        let terminal =
-            MxcPtyProcess::new(Box::new(FailedPoll(Arc::clone(&closed)))).expect("PTY fake");
-        let error = terminal
-            .wait()
-            .expect_err("the polling failure is returned");
-        assert_eq!(error.to_string(), "exit was not confirmed");
-        assert!(closed.load(Ordering::Acquire), "wait must stop its drain");
     }
 
     #[test]

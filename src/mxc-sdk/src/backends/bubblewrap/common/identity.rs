@@ -739,42 +739,27 @@ impl Drop for SandboxWatchdog {
 
 pub(crate) enum NamespaceRetirement {
     Watchdog(SandboxWatchdog),
-    ProcessStatus(NamespaceStatus),
+    ProcessStatus(File),
 }
 
 impl NamespaceRetirement {
-    pub(crate) fn for_process(file: File) -> Self {
-        Self::ProcessStatus(NamespaceStatus {
-            file,
-            deadline: None,
-        })
-    }
-
     pub(crate) fn confirm(self) -> Result<(), String> {
         match self {
             Self::Watchdog(watchdog) => watchdog.stop(),
-            Self::ProcessStatus(mut status) => status.wait(),
+            Self::ProcessStatus(file) => wait_for_namespace_exit(file),
         }
     }
 }
 
-/// The status file that startup's capability check opened for namespace init.
-pub(crate) struct NamespaceStatus {
-    file: File,
-    deadline: Option<Instant>,
-}
-
-impl NamespaceStatus {
-    /// Whether namespace init has exited. Call only after its launcher has
-    /// exited; the first call starts the exit deadline.
-    pub(crate) fn exited(&mut self) -> Result<bool, String> {
-        let deadline = *self
-            .deadline
-            .get_or_insert_with(|| Instant::now() + PROBE_TIMEOUT);
-        let status = match capability_check::read_status(&mut self.file) {
+/// Waits for namespace init, whose status file startup's capability check opened,
+/// to exit after its launcher.
+fn wait_for_namespace_exit(mut file: File) -> Result<(), String> {
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        let status = match capability_check::read_status(&mut file) {
             Ok(status) => status,
             // The open proc inode identifies this process even after PID reuse.
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(true),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
             Err(error) => {
                 return Err(format!(
                     "Bubblewrap: could not confirm namespace init exit: {error}"
@@ -788,21 +773,15 @@ impl NamespaceStatus {
             .ok_or_else(|| "Bubblewrap: namespace init process status has no state".to_string())?;
         // Namespace init finishes killing and reaping its children before becoming a zombie.
         if matches!(state, "Z" | "X") {
-            return Ok(true);
+            return Ok(());
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(format!(
                 "Bubblewrap: namespace init did not exit within {PROBE_TIMEOUT:?} after its launcher"
             ));
         }
-        Ok(false)
-    }
-
-    pub(crate) fn wait(&mut self) -> Result<(), String> {
-        while !self.exited()? {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Ok(())
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
     }
 }
 
@@ -1342,11 +1321,16 @@ mod tests {
                 process.wait().expect("root timeout kind"),
                 WaitResult::TimedOut
             );
-            assert_eq!(
-                process.wait().expect("repeated root timeout"),
-                WaitResult::TimedOut
+            // Later calls report the cleanup failure itself, as before this change.
+            let repeated = process
+                .wait()
+                .expect_err("repeated wait reports the watchdog failure");
+            assert_eq!(repeated.kind(), ErrorKind::Other);
+            assert!(
+                repeated.to_string().contains("sandbox watchdog"),
+                "{repeated}"
             );
-            assert_eq!(process.try_wait().unwrap_err().kind(), ErrorKind::TimedOut);
+            assert_eq!(process.try_wait().unwrap_err().kind(), ErrorKind::Other);
             return;
         }
         let command = "set -e; test \"$(id -u)\" = 1000; test \"$(id -g)\" = 1000; \
