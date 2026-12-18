@@ -165,8 +165,8 @@ pub struct ExecSandboxProcess {
     /// the first [`wait`](SandboxProcess::wait) / successful
     /// [`try_wait`](SandboxProcess::try_wait).
     waiter: Option<JoinHandle<Result<ExecOutcome, MxcError>>>,
-    /// Kills the process tree. Taken by the first [`kill`](SandboxProcess::kill)
-    /// or by `Drop`.
+    /// Requests termination through the backend. Taken by the first
+    /// [`kill`](SandboxProcess::kill) or by `Drop`.
     terminator: Option<Box<dyn FnOnce() -> Result<(), MxcError> + Send>>,
     /// Owned duplicates reserved for a possible native stdio transfer.
     native_stdio: Option<PreparedNativeStdio>,

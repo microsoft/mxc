@@ -73,6 +73,29 @@ describe('macOS Seatbelt Container', {
     assert.ok(seatbelt.capabilities?.includes('captureDenials'), output);
   });
 
+  it('recovers platform support after a rejected MXC_FFI_DIR is corrected', () => {
+    const script =
+      "const { getPlatformSupport } = await import('@microsoft/mxc-sdk/v1');" +
+      'const original = process.env.MXC_FFI_DIR;' +
+      "process.env.MXC_FFI_DIR = 'relative/ffi';" +
+      'const rejected = getPlatformSupport();' +
+      'if (original === undefined) delete process.env.MXC_FFI_DIR; else process.env.MXC_FFI_DIR = original;' +
+      'console.log(JSON.stringify({ rejected, recovered: getPlatformSupport() }));';
+    const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: new URL('.', import.meta.url),
+      encoding: 'utf-8',
+      timeout: 30000,
+    });
+    const { rejected, recovered } = JSON.parse(output) as {
+      rejected: { isSupported: boolean; reason?: string };
+      recovered: { isSupported: boolean; availableMethods: string[] };
+    };
+    assert.strictEqual(rejected.isSupported, false, output);
+    assert.match(rejected.reason ?? '', /MXC_FFI_DIR must be an absolute path/);
+    assert.ok(recovered.isSupported, `seatbelt must be supported after the override is corrected: ${output}`);
+    assert.deepStrictEqual(recovered.availableMethods, ['seatbelt']);
+  });
+
   it('should execute hello world in seatbelt sandbox', async () => {
     const result = await sdk.runRequestForTest(
       "echo 'Hello from seatbelt'",

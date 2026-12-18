@@ -143,21 +143,23 @@ run() {
     MARKERS=()
 }
 
+# refused PATH EXPECTED [FIELD]: a policy naming PATH in FIELD (readwritePaths by
+# default) must be rejected before the workload runs, with EXPECTED in the error.
 refused() {
-    local path=$1 expected=$2 field=${3:-readwritePaths} config output
+    local grant=$1 expected=$2 field=${3:-readwritePaths} config output
     config=$(printf '{"version":"1.0.0","containment":"bubblewrap","process":{"commandLine":"echo GRANT_WORKLOAD_RAN"},"filesystem":{"%s":[%s]}}' \
-        "$field" "$(json "$path")")
-    echo "Running Bubblewrap grant-alias test: invalid $field path $path..."
+        "$field" "$(json "$grant")")
+    echo "Running Bubblewrap grant-alias test: refused $field entry $grant..."
     if output=$("$LXC_EXEC" --experimental --config-base64 "$(printf '%s' "$config" | base64 -w0)" 2>&1); then
         echo "$output"
-        fail "the sandbox started with the invalid $field path $path."
+        fail "the sandbox started with the $field entry $grant."
     fi
     echo "$output"
     if grep -qF GRANT_WORKLOAD_RAN <<<"$output"; then
-        fail "the workload ran with the invalid $field path $path."
+        fail "the workload ran with the $field entry $grant."
     fi
-    grep -qF "$expected" <<<"$output" || fail "the refusal of $path does not say: $expected"
-    echo "PASS: invalid $field path $path"
+    grep -qF "$expected" <<<"$output" || fail "the refusal of $grant does not say: $expected"
+    echo "PASS: refused $field entry $grant"
 }
 
 host_holds() {
@@ -274,6 +276,7 @@ for parent in /tmp "$(cd "$HOME" && pwd -P)"; do
         "{\"readwritePaths\":[$(json "$R/home"),$(json "$R/home/climbing"),$(json "$R/home/relative")],\"deniedPaths\":[$(json "$R/real/secret.txt")]}" \
         "$R/home/climbing"
 
+    # Relative policy paths use lxc-exec's directory, not process.cwd.
     mkdir -p "$R/work/sub/shared" "$R/work/shared"
     echo DECOY_CONTENT >"$R/work/sub/shared/m"
     echo SECRET_CONTENT >"$R/work/shared/m"
@@ -290,7 +293,6 @@ for parent in /tmp "$(cd "$HOME" && pwd -P)"; do
     run "relative denial inside an absolute grant" \
         "{\"readwritePaths\":[$(json "$R/work")],\"deniedPaths\":[\"shared/m\"]}" \
         "$R/work/sub" env -C "$R/work"
-
     for field in readwritePaths readonlyPaths deniedPaths; do
         for path in "$R/alias/../shared-dir" "$R/real/sub/../protected" ../shared ../shared/m; do
             refused "$path" \

@@ -38,6 +38,8 @@ Output read failures reject capture without waiting for the workload to exit.
 For executor-backed ProcessContainer PTY, `timeoutMs` reaches `wxc-exec`,
 but its exit channel does not distinguish a timeout from an ordinary exit:
 `wait().timedOut` is `false` when the executor exits in either case.
+The request reaches `wxc-exec` through the `MXC_CONFIG_BASE64` environment
+variable, not its command line.
 
 Read the terminal output concurrently rather than only after waiting. On macOS
 a workload cannot exit while its terminal output is still unread, so a caller
