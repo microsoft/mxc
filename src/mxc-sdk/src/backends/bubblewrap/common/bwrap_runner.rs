@@ -13,9 +13,10 @@
 //! ruleless deny uses `--unshare-net` without additional network tooling.
 //! A runtime proxy uses the private namespace and a caller-managed endpoint.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as FmtWrite;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
@@ -25,8 +26,10 @@ use std::time::{Duration, Instant};
 use crate::mxc_common::filesystem_object::FilesystemPolicyError;
 use crate::mxc_common::filesystem_symlink::{is_policy_path_error, resolve_through_symlinks};
 use crate::mxc_common::interruptible_reader::{wrap_pipe, InterruptibleReader, ReadCanceller};
-use crate::mxc_common::logger::Logger;
-use crate::mxc_common::models::{ContainerPolicy, ExecutionRequest, FailurePhase, ScriptResponse};
+use crate::mxc_common::logger::{Logger, Mode};
+use crate::mxc_common::models::{
+    ContainerPolicy, ExecutionRequest, FailurePhase, ProxyAddress, ScriptResponse,
+};
 use crate::mxc_common::sandbox_process::{
     boxed_closer, cancel_and_join_discard, duplicate_and_take_native_stdio, group_kill,
     spawn_discard, take_boxed_read, take_boxed_write, wait_with_timeout, NativeStdio, PtySize,
@@ -50,7 +53,8 @@ use crate::bwrap_common::{
 };
 
 const DNS_PORT: u16 = 53;
-const BWRAP_ARGUMENT_LIMIT: usize = 1_000;
+const BWRAP_ARGUMENT_LIMIT: usize = 5_000;
+const DRY_RUN_FD: RawFd = -1;
 
 // SDK v2: Rejected -> rejected (policy_validation), Lookup -> failed(LaunchFailed).
 // See docs/development/plans/sdk-v2-error-codes.md.
@@ -99,10 +103,9 @@ impl SandboxBackend for BubblewrapScriptRunner {
 
     fn validate(&self, request: &ExecutionRequest) -> Result<(), ScriptResponse> {
         let launch = self.validate_prepared(request)?;
-        let use_case = match ResolvedNetworkMode::from_request(
-            request,
-            request.policy.network_proxy.is_enabled(),
-        ) {
+        let network_mode =
+            ResolvedNetworkMode::from_request(request, request.policy.network_proxy.is_enabled());
+        let use_case = match network_mode {
             ResolvedNetworkMode::ProxyOnly => {
                 Some(proxy_network::PrivateNetworkUse::ProxyOnlyEgress)
             }
@@ -117,6 +120,76 @@ impl SandboxBackend for BubblewrapScriptRunner {
                     .map_err(|error| ScriptResponse::error(&error))?;
             }
         }
+        let mut logger = Logger::new(Mode::Buffer);
+        let ResolvedFilesystem {
+            request,
+            denied_files,
+            aliased_grants,
+            private_tmp,
+        } = Self::resolve_filesystem(request, launch.root_identity, &mut logger)?;
+        let baseline_links = bwrap_command::baseline_links(host_link_target).map_err(|error| {
+            ScriptResponse::failed(FailurePhase::LaunchFailed, &format!("Bubblewrap: {error}"))
+        })?;
+        let resolver_file =
+            ResolverFile::for_host(&request.policy, launch.root_identity, &mut logger);
+        let mut mounts = bwrap_command::policy_mounts(&request.policy);
+        let resolver_args = match &resolver_file {
+            Some(resolver) => resolver
+                .mount_args(&mut mounts, &denied_files)
+                .map_err(|error| ScriptResponse::error(&format!("Bubblewrap: {error}")))?,
+            None => Vec::new(),
+        };
+        let _deny_mountpoints = missing_denials::prepare(
+            &mut mounts,
+            &baseline_links,
+            launch.bwrap_version,
+            launch.bwrap_is_setuid,
+        )
+        .map_err(|error| error.into_response())?;
+        let configured_proxy = request.policy.network_proxy.address.as_ref();
+        let mut startup_args = proxy_network::BwrapStartupArgs {
+            info_fd: DRY_RUN_FD,
+            block_fd: DRY_RUN_FD,
+            userns_fd: network_mode.uses_external_userns().then_some(DRY_RUN_FD),
+            hosts_fd: None,
+            resolver: None,
+        };
+        match network_mode {
+            ResolvedNetworkMode::ProxyOnly => {
+                if let Some(address) = configured_proxy {
+                    let (needs_lookup, _) =
+                        proxy_network::SandboxProxy::inspect_without_resolving(address);
+                    startup_args.hosts_fd = needs_lookup.then_some(DRY_RUN_FD);
+                }
+            }
+            ResolvedNetworkMode::FirewallEnforced => {
+                startup_args.resolver = proxy_network::ResolverPin::for_host(
+                    &request.policy,
+                    &mounts,
+                    launch.root_identity,
+                    &mut logger,
+                )
+                .map(|resolver| (DRY_RUN_FD, resolver.destination().to_owned()));
+            }
+            _ => {}
+        }
+        Self::build_arguments(
+            &request,
+            &denied_files,
+            &baseline_links,
+            &aliased_grants,
+            private_tmp,
+            configured_proxy,
+            network_mode,
+            &resolver_args,
+            &mounts,
+            DRY_RUN_FD,
+            launch.root_identity,
+            launch.root_identity.map(|_| DRY_RUN_FD),
+            &startup_args,
+            StdioMode::Inherit,
+            &mut logger,
+        )?;
         Ok(())
     }
 
@@ -137,85 +210,21 @@ impl SandboxBackend for BubblewrapScriptRunner {
         if let Some(plan) = launch.egress_plan.as_ref() {
             warn_unreachable_v6_targets(plan, logger);
         }
-        // Tighten aliases of the same host object to the strictest intent
-        // (deny > ro > rw). Done here, close to mount, to minimize the TOCTOU
-        // window; an unresolvable path with deniedPaths present fails closed.
-        let normalized;
-        let request = match crate::mxc_common::filesystem_object::normalize_object_conflicts(
-            &request.policy,
-            logger,
-        ) {
-            Ok(Some(policy)) => {
-                normalized = ExecutionRequest {
-                    policy,
-                    ..request.clone()
-                };
-                &normalized
-            }
-            Ok(None) => request,
-            Err(error) => return Err(error.into_response()),
-        };
-        // Reject any policy path the invoking user cannot access, so the sandbox
-        // never gains access the caller lacks. Runs after object normalization
-        // so it sees the already-tightened intents.
-        crate::mxc_common::filesystem_access::check_delegation(&request.policy)
-            .map_err(|error| error.into_response())?;
-        if let Some(identity) = launch.root_identity {
-            identity
-                .check_delegation(&request.policy)
-                .map_err(|error| error.into_response())?;
-        }
-        // Resolve denied paths that traverse a symlink to their real host path
-        // and classify each as a file/dir mask (see [`resolve_denied_paths`]).
-        // Only clones the request when a path needs rewriting (common case:
-        // none). See docs/backends/bwrap/bubblewrap-backend.md.
-        let plan = resolve_denied_paths(&request.policy, logger).map_err(|e| e.into_response())?;
-        let resolved;
-        let request = match plan.paths {
-            Some(denied_paths) => {
-                let mut policy = request.policy.clone();
-                policy.denied_paths = denied_paths;
-                resolved = ExecutionRequest {
-                    policy,
-                    ..request.clone()
-                };
-                &resolved
-            }
-            None => request,
-        };
-        let grants =
-            resolve_granted_paths(&request.policy, logger).map_err(|e| e.into_response())?;
-        // The masks are built from the list above, not from the one the caller
-        // wrote, so the pin conflict has to be judged against it too.
-        if let Err(msg) = check_pin_against_denied_hosts(request) {
-            // SDK v2: rejected (policy_validation). See docs/development/plans/sdk-v2-error-codes.md.
-            return Err(ScriptResponse::error(&msg));
-        }
-        warn_resolver_mount_hint(request, logger);
-        warn_cwd_mount_hint(request, logger);
-
-        // The checks above compare grants as the caller spelled them, which the
-        // recreated grant links keep reachable.
-        let granted;
-        let request = match grants.policy {
-            Some(policy) => {
-                granted = ExecutionRequest {
-                    policy,
-                    ..request.clone()
-                };
-                &granted
-            }
-            None => request,
-        };
+        let ResolvedFilesystem {
+            request,
+            denied_files,
+            aliased_grants,
+            private_tmp,
+        } = Self::resolve_filesystem(request, launch.root_identity, logger)?;
         let baseline_links = bwrap_command::baseline_links(host_link_target).map_err(|error| {
             ScriptResponse::failed(FailurePhase::LaunchFailed, &format!("Bubblewrap: {error}"))
         })?;
         let child = self.spawn_bwrap(
-            request,
-            &plan.files,
+            &request,
+            &denied_files,
             &baseline_links,
-            &grants.aliased,
-            !grants.replaces_private_tmp,
+            &aliased_grants,
+            private_tmp,
             launch,
             logger,
             stdio,
@@ -223,6 +232,13 @@ impl SandboxBackend for BubblewrapScriptRunner {
         )?;
         Ok(Box::new(BubblewrapSandboxProcess::new(child)))
     }
+}
+
+struct ResolvedFilesystem<'a> {
+    request: Cow<'a, ExecutionRequest>,
+    denied_files: HashSet<String>,
+    aliased_grants: Vec<bwrap_command::AliasedGrant>,
+    private_tmp: bool,
 }
 
 /// What validation checked, so the launch runs exactly that instead of looking
@@ -238,6 +254,135 @@ struct ValidatedLaunch {
 }
 
 impl BubblewrapScriptRunner {
+    fn resolve_filesystem<'a>(
+        request: &'a ExecutionRequest,
+        root_identity: Option<RootIdentity>,
+        logger: &mut Logger,
+    ) -> Result<ResolvedFilesystem<'a>, ScriptResponse> {
+        let mut request = Cow::Borrowed(request);
+        if let Some(policy) = crate::mxc_common::filesystem_object::normalize_object_conflicts(
+            &request.policy,
+            logger,
+        )
+        .map_err(|error| error.into_response())?
+        {
+            request.to_mut().policy = policy;
+        }
+        crate::mxc_common::filesystem_access::check_delegation(&request.policy)
+            .map_err(|error| error.into_response())?;
+        if let Some(identity) = root_identity {
+            identity
+                .check_delegation(&request.policy)
+                .map_err(|error| error.into_response())?;
+        }
+        let denied =
+            resolve_denied_paths(&request.policy, logger).map_err(|error| error.into_response())?;
+        if let Some(paths) = denied.paths {
+            request.to_mut().policy.denied_paths = paths;
+        }
+        let grants = resolve_granted_paths(&request.policy, logger)
+            .map_err(|error| error.into_response())?;
+        check_pin_against_denied_hosts(&request).map_err(|error| ScriptResponse::error(&error))?;
+        warn_resolver_mount_hint(&request, logger);
+        warn_cwd_mount_hint(&request, logger);
+        if let Some(policy) = grants.policy {
+            request.to_mut().policy = policy;
+        }
+        Ok(ResolvedFilesystem {
+            request,
+            denied_files: denied.files,
+            aliased_grants: grants.aliased,
+            private_tmp: !grants.replaces_private_tmp,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_arguments(
+        request: &ExecutionRequest,
+        denied_files: &HashSet<String>,
+        baseline_links: &[bwrap_command::BaselineLink],
+        aliased_grants: &[bwrap_command::AliasedGrant],
+        private_tmp: bool,
+        proxy_address: Option<&ProxyAddress>,
+        network_mode: ResolvedNetworkMode,
+        resolver_args: &[String],
+        mounts: &[bwrap_command::PolicyMount],
+        seccomp_fd: RawFd,
+        root_identity: Option<RootIdentity>,
+        workload_userns_fd: Option<RawFd>,
+        startup: &proxy_network::BwrapStartupArgs,
+        stdio: StdioMode,
+        logger: &mut Logger,
+    ) -> Result<Vec<String>, ScriptResponse> {
+        let mut unavailable_links = Vec::new();
+        let bwrap_args = bwrap_command::build_args_with_counts(
+            request,
+            proxy_address,
+            denied_files,
+            network_mode,
+            Some(seccomp_fd),
+            baseline_links,
+            resolver_args,
+            mounts,
+            private_tmp,
+            |mount_args| {
+                let plan = bwrap_command::plan_grant_links(mount_args, aliased_grants);
+                unavailable_links = plan.unavailable;
+                plan.args
+            },
+        );
+        let mut args = bwrap_args.args;
+        for link in &unavailable_links {
+            logger.warning_line(&format!(
+                "WARNING: Bubblewrap: a filesystem grant is named through {}, \
+                 which cannot be recreated inside the sandbox, so paths through it are \
+                 unavailable there. Use {} instead.",
+                link.path, link.target
+            ));
+        }
+        if let Some(identity) = root_identity {
+            identity.configure_args(&mut args);
+            if startup.userns_fd.is_none() {
+                let namespace = workload_userns_fd.ok_or_else(|| {
+                    ScriptResponse::failed(
+                        FailurePhase::LaunchFailed,
+                        "Bubblewrap: mapped workload user namespace is missing",
+                    )
+                })?;
+                args.splice(0..0, ["--userns".into(), namespace.to_string()]);
+            }
+        }
+        if stdio == StdioMode::Inherit {
+            args.insert(0, "--new-session".into());
+        }
+        startup
+            .configure_args(&mut args, logger)
+            .map_err(|error| ScriptResponse::failed(FailurePhase::LaunchFailed, &error))?;
+        if args.len() >= BWRAP_ARGUMENT_LIMIT {
+            let other_argument_count = args.len()
+                - bwrap_args.readwrite_argument_count
+                - bwrap_args.readonly_argument_count
+                - bwrap_args.denied_argument_count;
+            return Err(ScriptResponse::rejected(&format!(
+                "Bubblewrap: expanded argument count {} must be less than \
+                 {BWRAP_ARGUMENT_LIMIT}.  Filesystem policy: \
+                 readwritePaths={} paths ({} arguments), \
+                 readonlyPaths={} paths ({} arguments), \
+                 deniedPaths={} paths ({} arguments).  \
+                 Other arguments: {other_argument_count}.  \
+                 Reduce filesystem paths or environment entries.",
+                args.len(),
+                request.policy.readwrite_paths.len(),
+                bwrap_args.readwrite_argument_count,
+                request.policy.readonly_paths.len(),
+                bwrap_args.readonly_argument_count,
+                request.policy.denied_paths.len(),
+                bwrap_args.denied_argument_count,
+            )));
+        }
+        Ok(args)
+    }
+
     /// Validate the request and prepare its egress plan and host tools.
     fn validate_prepared(
         &self,
@@ -689,51 +834,9 @@ impl BubblewrapScriptRunner {
                 return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
             }
         };
-        let mut unavailable_links = Vec::new();
-        let bwrap_args = bwrap_command::build_args_with_counts(
-            request,
-            proxy_address,
-            denied_files,
-            network_mode,
-            Some(seccomp_filter.as_raw_fd()),
-            baseline_links,
-            &resolver_args,
-            &mounts,
-            private_tmp,
-            |mount_args| {
-                let plan = bwrap_command::plan_grant_links(mount_args, aliased_grants);
-                unavailable_links = plan.unavailable;
-                plan.args
-            },
-        );
-        let mut args = bwrap_args.args;
-        for link in &unavailable_links {
-            logger.warning_line(&format!(
-                "WARNING: Bubblewrap: a filesystem grant is named through {}, \
-                 which cannot be recreated inside the sandbox, so paths through it are \
-                 unavailable there. Use {} instead.",
-                link.path, link.target
-            ));
-        }
-
-        if let Some(identity) = root_identity {
-            identity.configure_args(&mut args);
-            if proxy_network.is_none() {
-                let namespace = workload_userns.as_ref().ok_or_else(|| {
-                    ScriptResponse::failed(
-                        FailurePhase::LaunchFailed,
-                        "Bubblewrap: mapped workload user namespace is missing",
-                    )
-                })?;
-                args.splice(0..0, ["--userns".into(), namespace.as_raw_fd().to_string()]);
-            }
-        }
-        if stdio == StdioMode::Inherit {
-            args.insert(0, "--new-session".into());
-        }
         let startup = match proxy_network.as_ref() {
-            Some(network) => network.configure_bwrap(&mut args, logger),
-            None => proxy_network::BwrapStartup::configure(&mut args),
+            Some(network) => network.prepare_bwrap(),
+            None => proxy_network::BwrapStartup::new(),
         };
         let mut startup = match startup {
             Ok(startup) => startup,
@@ -742,29 +845,31 @@ impl BubblewrapScriptRunner {
                 return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
             }
         };
-        if args.len() >= BWRAP_ARGUMENT_LIMIT {
-            stop_proxy_network(&mut proxy_network, logger);
-            let other_argument_count = args.len()
-                - bwrap_args.readwrite_argument_count
-                - bwrap_args.readonly_argument_count
-                - bwrap_args.denied_argument_count;
-            return Err(ScriptResponse::rejected(&format!(
-                "Bubblewrap: expanded argument count {} must be less than \
-                 {BWRAP_ARGUMENT_LIMIT}.  Filesystem policy: \
-                 readwritePaths={} paths ({} arguments), \
-                 readonlyPaths={} paths ({} arguments), \
-                 deniedPaths={} paths ({} arguments).  \
-                 Other arguments: {other_argument_count}.  \
-                 Reduce filesystem paths or environment entries.",
-                args.len(),
-                request.policy.readwrite_paths.len(),
-                bwrap_args.readwrite_argument_count,
-                request.policy.readonly_paths.len(),
-                bwrap_args.readonly_argument_count,
-                request.policy.denied_paths.len(),
-                bwrap_args.denied_argument_count,
-            )));
-        }
+        let args = match Self::build_arguments(
+            request,
+            denied_files,
+            baseline_links,
+            aliased_grants,
+            private_tmp,
+            proxy_address,
+            network_mode,
+            &resolver_args,
+            &mounts,
+            seccomp_filter.as_raw_fd(),
+            root_identity,
+            workload_userns
+                .as_ref()
+                .map(|namespace| namespace.as_raw_fd()),
+            &startup.arguments,
+            stdio,
+            logger,
+        ) {
+            Ok(args) => args,
+            Err(error) => {
+                stop_proxy_network(&mut proxy_network, logger);
+                return Err(error);
+            }
+        };
         let _ = writeln!(
             logger,
             "Bubblewrap: spawning bwrap with {} args",

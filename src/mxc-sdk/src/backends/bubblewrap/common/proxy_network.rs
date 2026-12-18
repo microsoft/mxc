@@ -334,7 +334,7 @@ impl SandboxProxy {
     /// also exactly when a hosts pin is created -- an IP literal resolves to
     /// `Ok(None)` from [`ProxyAddress::host_pin`]. Callers use the flag to
     /// reason about the pin without duplicating that classification.
-    fn inspect_without_resolving(
+    pub(crate) fn inspect_without_resolving(
         configured: &ProxyAddress,
     ) -> (bool, Result<(), ProxyResolveError>) {
         let asked_to_resolve = Cell::new(false);
@@ -603,8 +603,55 @@ fn ipv6_unsupported(host: &str) -> String {
     )
 }
 
+pub(crate) struct BwrapStartupArgs {
+    pub(crate) info_fd: RawFd,
+    pub(crate) block_fd: RawFd,
+    pub(crate) userns_fd: Option<RawFd>,
+    pub(crate) hosts_fd: Option<RawFd>,
+    pub(crate) resolver: Option<(RawFd, String)>,
+}
+
+impl BwrapStartupArgs {
+    pub(crate) fn configure_args(
+        &self,
+        args: &mut Vec<String>,
+        logger: &mut Logger,
+    ) -> Result<(), String> {
+        if let Some(fd) = self.hosts_fd {
+            if insert_hosts_bind(args, fd)? {
+                logger.log_line(
+                    "Bubblewrap: the proxy host pin overrides an earlier mount of \
+                     /etc/hosts; the sandbox sees the pinned file",
+                );
+            }
+        }
+        if let Some((fd, destination)) = &self.resolver {
+            if insert_pin_bind(args, *fd, destination)? {
+                logger.log_line(&format!(
+                    "Bubblewrap: the resolver pin overrides an earlier mount of {destination}; \
+                     the sandbox sees the pinned file"
+                ));
+            }
+        }
+        args.splice(
+            0..0,
+            [
+                "--info-fd".to_string(),
+                self.info_fd.to_string(),
+                "--block-fd".to_string(),
+                self.block_fd.to_string(),
+            ],
+        );
+        if let Some(fd) = self.userns_fd {
+            args.splice(0..0, ["--userns".into(), fd.to_string()]);
+        }
+        Ok(())
+    }
+}
+
 /// Runtime file descriptors Bubblewrap needs while establishing its child.
 pub(crate) struct BwrapStartup {
+    pub(crate) arguments: BwrapStartupArgs,
     info_reader: File,
     info_writer: Option<OwnedFd>,
     gate_reader: Option<OwnedFd>,
@@ -616,20 +663,18 @@ pub(crate) struct BwrapStartup {
 }
 
 impl BwrapStartup {
-    pub(crate) fn configure(args: &mut Vec<String>) -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         let (info_reader, info_writer) = pipe_above_stdio()?;
         let (gate_reader, gate_writer) = pipe_above_stdio()?;
-        args.splice(
-            0..0,
-            [
-                "--info-fd".to_string(),
-                info_writer.as_raw_fd().to_string(),
-                "--block-fd".to_string(),
-                gate_reader.as_raw_fd().to_string(),
-            ],
-        );
 
         Ok(Self {
+            arguments: BwrapStartupArgs {
+                info_fd: info_writer.as_raw_fd(),
+                block_fd: gate_reader.as_raw_fd(),
+                userns_fd: None,
+                hosts_fd: None,
+                resolver: None,
+            },
             inheritable: vec![info_writer.as_raw_fd(), gate_reader.as_raw_fd()],
             info_reader: File::from(info_reader),
             info_writer: Some(info_writer),
@@ -948,45 +993,31 @@ impl ProxyNetworkNamespace {
         self.resolver.is_some()
     }
 
-    /// Add the dynamic namespace and startup-barrier descriptors to bwrap.
-    pub(crate) fn configure_bwrap(
-        &self,
-        args: &mut Vec<String>,
-        logger: &mut Logger,
-    ) -> Result<BwrapStartup, String> {
+    pub(crate) fn prepare_bwrap(&self) -> Result<BwrapStartup, String> {
         let userns = self
             .userns
             .as_ref()
             .ok_or_else(|| "Bubblewrap: proxy user namespace is already handed off".to_string())?;
 
         let mut pins = Vec::new();
+        let mut hosts_fd = None;
+        let mut resolver_arg = None;
         if let Some(hosts) = &self.hosts {
             let file = open_pin(hosts)?;
-            if insert_hosts_bind(args, file.as_raw_fd())? {
-                logger.log_line(
-                    "Bubblewrap: the proxy host pin overrides an earlier mount of \
-                     /etc/hosts; the sandbox sees the pinned file",
-                );
-            }
+            hosts_fd = Some(file.as_raw_fd());
             pins.push(file);
         }
 
         if let Some((source, destination)) = &self.resolver {
             let file = open_pin(Path::new(source))?;
-            if insert_pin_bind(args, file.as_raw_fd(), destination)? {
-                logger.log_line(&format!(
-                    "Bubblewrap: the resolver pin overrides an earlier mount of {destination}; \
-                     the sandbox sees the pinned file"
-                ));
-            }
+            resolver_arg = Some((file.as_raw_fd(), destination.clone()));
             pins.push(file);
         }
 
-        let mut startup = BwrapStartup::configure(args)?;
-        args.splice(
-            0..0,
-            ["--userns".to_string(), userns.as_raw_fd().to_string()],
-        );
+        let mut startup = BwrapStartup::new()?;
+        startup.arguments.userns_fd = Some(userns.as_raw_fd());
+        startup.arguments.hosts_fd = hosts_fd;
+        startup.arguments.resolver = resolver_arg;
         startup.inheritable.push(userns.as_raw_fd());
         startup
             .inheritable
@@ -1484,6 +1515,10 @@ pub(crate) struct ResolverPin {
 }
 
 impl ResolverPin {
+    pub(crate) fn destination(&self) -> &str {
+        &self.destination
+    }
+
     pub(crate) fn for_host(
         policy: &ContainerPolicy,
         mounts: &[PolicyMount],
@@ -2612,6 +2647,13 @@ mod tests {
     #[test]
     fn child_information_failure_keeps_the_launcher_unreaped_for_cleanup() {
         let mut startup = BwrapStartup {
+            arguments: BwrapStartupArgs {
+                info_fd: -1,
+                block_fd: -1,
+                userns_fd: None,
+                hosts_fd: None,
+                resolver: None,
+            },
             info_reader: File::open("/dev/null").expect("empty child information"),
             info_writer: None,
             gate_reader: None,
@@ -6619,9 +6661,7 @@ exec sleep 30
             script_timeout_ms: 0,
         };
         let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
-        let mut startup = network
-            .configure_bwrap(&mut Vec::new(), &mut logger)
-            .expect("startup descriptors");
+        let mut startup = network.prepare_bwrap().expect("startup descriptors");
         let gate = startup.gate_reader.take().expect("gate reader");
         set_nonblocking(gate.as_raw_fd()).expect("nonblocking gate");
         let mut gate = File::from(gate);

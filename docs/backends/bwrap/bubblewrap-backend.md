@@ -468,7 +468,9 @@ A stalled probe rejects startup rather than leaving a policy check unenforced.
 
 Bubblewrap has logic to expland the configuration entries into arguments passed to bubblewrap.  This expansion
 can cause the number of arguments to ballon into the thousands.  MXC throws an exception when the expansion leads to
-1000+ arguments.  Consider reducing the number of denied IO paths.
+5000+ arguments.  Consider reducing the number of denied IO paths.
+
+The same expansion and argument limit apply to `--dry-run`, without running the command.
 
 | Field | bwrap Mapping | Description |
 |-------|---------------|-------------|
