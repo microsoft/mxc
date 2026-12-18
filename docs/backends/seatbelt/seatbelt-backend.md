@@ -708,8 +708,9 @@ MXC sends stop signals to matching processes before it sends kill signals,
 to limit new processes during cleanup. If a process changes its executable
 between discovery and signalling, MXC rechecks it instead of assuming the
 signal was delivered. Blocking wait checks that identified processes have
-exited, including those signalled by an earlier `kill()` or timeout. It
-continues scanning for additional members while it checks.
+exited, including those signalled by an earlier `kill()` or timeout. It can
+still see a process that has left the live process list while macOS releases
+its resources. It continues scanning for additional members while it checks.
 
 ### Limits
 
