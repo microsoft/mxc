@@ -246,13 +246,11 @@ ranges, and the SDK command runs in a delegated user scope.  The original
 configuration and home permissions are restored when the command exits,
 including on failure.
 System-LXC networking fixtures remain in the privileged LXC E2E jobs.
-The discovery fixture elevates itself and installs missing runtime tools if
-needed. Each scenario hides tools in a private mount namespace using overlay
-whiteouts, without uninstalling host packages. Rust and .NET assert genuine
-missing-tool diagnostics separately from the `failed-lxc-probe` scenario, which
-binds a non-executable file over `lxc-ls`. Test builds remain separate from
-published binary outputs. The .NET Linux SDK test job enables the same scenarios
-through its existing test command.
+The package fixture elevates itself to run scenarios that install and remove
+backend packages and proxy tools.  Test builds remain separate from published
+binary outputs.
+The .NET Linux SDK test job also enables those package scenarios through its
+existing test command.
 
 Do not enable these tests on a development host.
 
