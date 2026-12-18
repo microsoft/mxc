@@ -129,6 +129,78 @@ for field in readwritePaths readonlyPaths deniedPaths; do
 done
 echo "PASS: parent segments rejected; canonical nested policies preserved."
 
+# Give the caller a writable / in a private host root.
+ROOT_HOST=$(sudo mktemp -d "$RO_DIR/.mxc-bwrap-host.XXXXXX")
+sudo unshare --mount --propagation private -- \
+    bash -s -- "$ROOT_HOST" "$LXC_EXEC" "$RESOLVER_TARGET" <<'HOST_SETUP'
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+host_root="$1"
+mount --bind "$host_root" "$host_root"
+mkdir -p "$host_root/oldroot" "$host_root/tmp" "$host_root$(dirname "$3")"
+cp -L /etc/resolv.conf "$host_root$3"
+for path in /usr /bin /sbin /lib* /etc /sys; do
+    mkdir -p "$host_root$path"
+    mount --rbind "$path" "$host_root$path"
+    mount -o remount,bind,ro "$host_root$path"
+done
+for path in /dev /proc; do
+    mkdir -p "$host_root$path"
+    mount --rbind "$path" "$host_root$path"
+done
+install -m 0555 "$2" "$host_root/lxc-exec"
+chmod 1777 "$host_root/tmp"
+chown nobody "$host_root"
+cd "$host_root"
+
+# Switch roots without requiring the optional pivot_root executable.
+python3 - <<'PIVOT_ROOT'
+import ctypes
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.pivot_root.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+if libc.pivot_root(b".", b"oldroot"):
+    raise OSError(ctypes.get_errno(), "pivot_root failed")
+PIVOT_ROOT
+umount -l /oldroot
+rmdir /oldroot
+runuser -u nobody -- env HOME=/tmp bash -s <<'ROOT_CASES'
+set -euo pipefail
+ROOT_CANARY=/root-grant.txt
+for field in readwritePaths readonlyPaths; do
+    echo HOST_ORIGINAL > "$ROOT_CANARY"
+    if ! OUTPUT=$(cat <<EOF | /lxc-exec --experimental --config /dev/stdin 2>&1
+{
+  "version": "1.0.0",
+  "containment": "bubblewrap",
+  "network": {"egress": {"default": "deny"}},
+  "process": {
+    "cwd": "/",
+    "commandLine": "set -eu; grep -qx HOST_ORIGINAL '$ROOT_CANARY'; if echo MODIFIED > '$ROOT_CANARY'; then echo ROOT_WRITE_SUCCEEDED; else echo ROOT_WRITE_REJECTED; fi",
+    "timeout": 30000
+  },
+  "filesystem": {"$field": ["/"]}
+}
+EOF
+    ); then
+        echo "$OUTPUT"
+        echo "FAIL: explicit / $field workload did not run."
+        exit 1
+    fi
+    EXPECTED_ROOT_CONTENT=HOST_ORIGINAL
+    if [[ "$field" == readwritePaths ]]; then
+        EXPECTED_ROOT_CONTENT=MODIFIED
+    fi
+    if ! grep -qFx "$EXPECTED_ROOT_CONTENT" "$ROOT_CANARY"; then
+        echo "$OUTPUT"
+        echo "FAIL: explicit / $field must leave the host fixture as $EXPECTED_ROOT_CONTENT."
+        exit 1
+    fi
+    echo "PASS: explicit / $field leaves the host fixture as $EXPECTED_ROOT_CONTENT."
+done
+ROOT_CASES
+HOST_SETUP
+
 mkdir "$ROOT_HOME/workspace"
 ROOT_PATH="/mxc-root-control-$(basename "$ROOT_HOME")"
 check_root_write_restrictions() {

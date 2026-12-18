@@ -17,6 +17,7 @@ use crate::mxc_common::proxy_env::{is_managed_proxy_key, PROXY_SET_KEYS};
 /// The fixed prefix of the command bwrap is asked to run.
 pub(crate) const COMMAND_TAIL: [&str; 3] = ["--", "sh", "-c"];
 
+// Find the separator by the fixed command tail; `--` can be an environment value or the script.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn command_separator(args: &[String]) -> Result<usize, String> {
     args.len()
