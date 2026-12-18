@@ -263,9 +263,13 @@ a timeout from a program's own result.
 With live execution, close owned stdin writers for EOF and drain stdout/stderr
 concurrently. Each stream has an 8 MiB pending-output queue in addition to pump
 and pipe buffers. An unread stream can overflow and fail with `output_truncated`,
-preserving its queued prefix. Dropping a reader discards later output for that
-stream but does not clear an existing overflow. Retained readers can drain queued
-output after completion, even after a failed wait and process disposal.
+preserving its queued prefix. MXC detects reader closure asynchronously through
+writes to the output pipe. Output queued before detection can
+still exceed the limit and cause `output_truncated`, even if the caller has
+already dropped the reader. After detection, later output for that stream is
+discarded. Dropping a reader does not clear an existing overflow. Retained readers
+can drain queued output after completion, even after a failed wait and process
+disposal.
 
 The executor and live example allow five seconds to drain host output after
 completion; undelivered output fails with `host_output_undelivered`. A blocked
