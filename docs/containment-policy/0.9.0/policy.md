@@ -137,7 +137,7 @@ Backend availability depends on the platform, build, and host capabilities.
 | `processContainer.ui` | Optional `isolation` (`container`, `desktop`, `handles`, `atoms`), `desktopSystemControl` and `ime` booleans, and `systemSettings` (`none`, `parameters`, `display`, `all`). |
 | `lxc` | `distribution` and `release` strings, both required if this section is present. |
 | `seatbelt` (or `macos_sandbox`) | Optional `profileOverride` (raw profile), `guiAccess`, `nestedPty`, `keychainAccess` (booleans), and `extraMachLookups` (string array). |
-| `wslc` | Optional `image`, `imageTarPath`, `storagePath`, `targetOs` (strings), `cpuCount` and `memoryMb` (non-negative integers), `gpu` (boolean), and `portMappings` (array of `windowsPort` / `containerPort`, 1-65535, optional `protocol`: TCP only). These are create-and-run settings. The contract accepts any `targetOs` string, but the WSLc backend rejects values other than `"linux"`; omit it or use `"linux"`. |
+| `wslc` | Optional `image`, `imageTarPath`, `storagePath`, `targetOs` (strings), `cpuCount` and `memoryMb` (non-negative integers), `gpu` (boolean), and `portMappings` (array of `windowsPort` / `containerPort`, 1-65535, optional `protocol`: TCP only). These are create-and-run settings. The contract accepts any `targetOs` string, but the WSLc backend rejects values other than `"linux"`; omit it or use `"linux"`. A non-empty `imageTarPath` without `image` is rejected. A rootfs tar is stored under `image` only when that name is not already cached. A `docker save` archive keeps its tags, so `image` must match one of them. |
 
 For Seatbelt, `profileOverride` replaces the generated profile, so
 `filesystem`, `network`, and `ui` restrictions in the request are not
@@ -166,7 +166,7 @@ optional `$schema`, `_comment`, and `telemetry.enabled`.
 | Phase | Allowed request fields besides the common fields |
 |---|---|
 | `provision` / `isolation_session` | Required all-allow `network`; optional `isolationSession.provision.appId` (string). No filesystem, UI, or proxy. |
-| `provision` / `wslc` | Optional `filesystem`, `network`, and `wslc.provision.image` / `imageTarPath`. Provision port mappings are **not** available in 0.9. |
+| `provision` / `wslc` | Optional `filesystem`, `network`, and `wslc.provision.image` / `imageTarPath`. A non-empty `imageTarPath` without `image` is rejected. Provision port mappings are **not** available in 0.9. |
 | `start`, `stop`, `deprovision` | Required `sandboxId`; no process or policy sections. |
 | `exec` | Required `sandboxId` and `process` (non-empty `commandLine`); optional `network` and `runtimeConfig` in the JSON shape. Both backends reject supplied network policy at exec and inherit the provision posture. IsolationSession rejects a proxy; WSLc accepts an exec proxy. |
 

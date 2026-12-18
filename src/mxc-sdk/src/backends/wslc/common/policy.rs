@@ -607,6 +607,27 @@ fn reject_filesystem_policy(request: &ExecutionRequest) -> Result<(), MxcError> 
     Ok(())
 }
 
+/// Reject a non-empty tar that has no image name.
+///
+/// A blank name is the same as an omitted one. An empty tar path is not a tar.
+pub(crate) fn reject_unnamed_image_tar(
+    image: Option<&str>,
+    image_tar_path: Option<&str>,
+    image_field: &str,
+    tar_field: &str,
+) -> Result<(), MxcError> {
+    let tar_set = image_tar_path.is_some_and(|path| !path.trim().is_empty());
+    let image_set = image.is_some_and(|name| !name.trim().is_empty());
+    if tar_set && !image_set {
+        return Err(MxcError::policy_validation(format!(
+            "{tar_field} requires {image_field}. A rootfs tar (docker export) is imported \
+             under that name. A docker save archive keeps its own tags, and the container \
+             runs only when {image_field} matches one of them."
+        )));
+    }
+    Ok(())
+}
+
 /// Reject any supplied UI policy: WSLc cannot enforce UI restrictions.
 pub(crate) fn reject_ui_policy(request: &ExecutionRequest) -> Result<(), MxcError> {
     if request.policy.ui_specified {

@@ -684,6 +684,8 @@ pub struct ProvisionOptions {
 
 Typed lifecycle provision request.
 
+`wslc(None, Some(tar))` is rejected. An explicit image name imports the tar only when that name is not already cached. A cached name, including `Some("alpine:latest")`, skips the tar. A rootfs tar takes the name; a `docker save` archive keeps its own tags.
+
 ```rust
 pub struct ProvisionRequest {
 
@@ -1094,6 +1096,8 @@ impl Default for SeatbeltConfig {
 ## `mxc_sdk::v1::configs::WslcConfig`
 
 WSL Container settings carried by [crate::v1::Containment::Wslc].
+
+`image` defaults to `alpine:latest` and cannot represent an omitted name. The tar is imported under that string only when the name is not already cached. A cached name skips the tar. A JSON or lifecycle request that omits the name and sets a tar is rejected. A rootfs tar is imported under `image`. A `docker save` archive keeps its own tags.
 
 ```rust
 pub struct WslcConfig {

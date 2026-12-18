@@ -122,7 +122,6 @@ function buildWslcContainerConfig(
     config.containerId = containerId;
 
     config.wslc = {
-        image: 'alpine:latest',
         gpu: false,
     };
 

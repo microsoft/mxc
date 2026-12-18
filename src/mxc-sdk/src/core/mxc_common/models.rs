@@ -932,6 +932,14 @@ pub struct WslcConfig {
     pub storage_path: Option<String>,
     /// Host↔container port mappings.
     pub port_mappings: Vec<PortMapping>,
+    /// True when the request omitted `image`.
+    ///
+    /// `image` still holds the backend default so the policy hash matches an
+    /// explicit `alpine:latest`. The Windows WSLc runner reads this before it
+    /// applies that default to a tar import.
+    #[serde(skip)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) image_omitted: bool,
 }
 
 impl Default for WslcConfig {
@@ -945,6 +953,7 @@ impl Default for WslcConfig {
             gpu: false,
             storage_path: None,
             port_mappings: Vec::new(),
+            image_omitted: false,
         }
     }
 }

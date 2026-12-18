@@ -334,9 +334,15 @@ function wslcPortMapping(mapping: PortMapping): WirePortMapping {
 function wslc(config: ContainerConfig): OneShotWslc {
   const source: WslcConfig = config.wslc ?? {};
   const output: OneShotWslc = {
-    image: source.image ?? 'alpine:latest',
     gpu: source.gpu ?? false,
   };
+  // A tar with no image must stay unnamed. Filling alpine:latest here makes
+  // the backend treat that default as the caller's choice.
+  if (source.image !== undefined) {
+    output.image = source.image;
+  } else if (source.imageTarPath === undefined) {
+    output.image = 'alpine:latest';
+  }
   if (source.cpuCount !== undefined) output.cpuCount = source.cpuCount;
   if (source.memoryMb !== undefined) output.memoryMb = source.memoryMb;
   if (source.imageTarPath !== undefined) output.imageTarPath = source.imageTarPath;
