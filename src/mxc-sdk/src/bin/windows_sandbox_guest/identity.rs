@@ -30,9 +30,9 @@ use windows::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, CREATE_NEW, DELETE, FILE_ATTRIBUTE_NORMAL,
-    FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE,
+    CreateDirectoryW, CreateFileW, CREATE_NEW, DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -76,6 +76,15 @@ impl Drop for Secret {
 }
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
+
+fn workload_launch_access(writable: bool) -> FILE_ACCESS_RIGHTS {
+    if writable {
+        // Opening a status file through the non-listable parent also needs attribute access.
+        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES
+    } else {
+        FILE_GENERIC_READ
+    }
+}
 
 impl Descriptor {
     fn new(sddl: &str) -> Result<Self> {
@@ -327,9 +336,10 @@ impl WorkloadIdentity {
 
     pub(crate) fn create_launch_file(&self, path: &Path, writable: bool) -> Result<std::fs::File> {
         let sid = sid_string(raw(&self.token))?;
-        let access = if writable { "GW" } else { "GR" };
+        let access = workload_launch_access(writable);
         Descriptor::new(&format!(
-            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;{access};;;{sid})"
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x{:x};;;{sid})",
+            access.0
         ))?
         .create_file(path)
     }
@@ -479,5 +489,35 @@ mod tests {
         drop(file);
         assert!(!moved.exists(), "owned file was not deleted on handle close");
         assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn write_only_launch_file_supports_worker_status_updates() {
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.unwrap();
+        let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+        let sid = sid_string(raw(&token)).unwrap();
+        let descriptor = Descriptor::new(&format!(
+            "D:P(A;;0x{:x};;;{sid})",
+            workload_launch_access(true).0
+        ))
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status");
+        let mut owned = descriptor.create_file(&path).unwrap();
+        {
+            let mut writer = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap();
+            std::io::Write::write_all(&mut writer, b"updated").unwrap();
+        }
+        assert!(std::fs::File::open(&path).is_err());
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut owned, &mut bytes).unwrap();
+        assert_eq!(bytes, b"updated");
+        drop(owned);
+        assert!(!path.exists());
     }
 }

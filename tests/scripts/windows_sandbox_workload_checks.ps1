@@ -28,21 +28,35 @@ try {
     $commandPath = $launchFiles[0]
     $commandFile = [IO.File]::Open($commandPath, [IO.FileMode]::Open,
         [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-    $commandFile.Dispose()
-    foreach ($operation in 'write', 'delete', 'rename') {
-        $denied = $false
-        try {
-            switch ($operation) {
-                'write' {
-                    $file = [IO.File]::Open($commandPath, [IO.FileMode]::Open,
-                        [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-                    $file.Dispose()
+    $reader = [IO.StreamReader]::new($commandFile)
+    try { $statusPath = ($reader.ReadToEnd() | ConvertFrom-Json).status }
+    finally { $reader.Dispose() }
+    if ([IO.Path]::GetDirectoryName($statusPath) -ne 'C:\MxcController') {
+        throw 'Status file is outside protected controller staging'
+    }
+    $statusFile = [IO.File]::Open($statusPath, [IO.FileMode]::Open,
+        [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    $statusFile.Dispose()
+    foreach ($probe in @(
+        @{ Path = $commandPath; DeniedAccess = 'Write' },
+        @{ Path = $statusPath; DeniedAccess = 'Read' }
+    )) {
+        foreach ($operation in 'open', 'delete', 'rename') {
+            $denied = $false
+            try {
+                switch ($operation) {
+                    'open' {
+                        $file = [IO.File]::Open($probe.Path, [IO.FileMode]::Open,
+                            [IO.FileAccess]$probe.DeniedAccess,
+                            [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                        $file.Dispose()
+                    }
+                    'delete' { [IO.File]::Delete($probe.Path) }
+                    'rename' { [IO.File]::Move($probe.Path, $probe.Path + '.moved') }
                 }
-                'delete' { [IO.File]::Delete($commandPath) }
-                'rename' { [IO.File]::Move($commandPath, $commandPath + '.moved') }
-            }
-        } catch [UnauthorizedAccessException] { $denied = $true }
-        if (-not $denied) { throw "Workload command-file $operation was not denied" }
+            } catch [UnauthorizedAccessException] { $denied = $true }
+            if (-not $denied) { throw "Workload launch-file $operation was not denied" }
+        }
     }
     $temporary = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
     try { [IO.File]::WriteAllText($temporary, 'writable-user-temp') }
@@ -59,6 +73,33 @@ try {
         Remove-Item -LiteralPath $probe
     } catch [UnauthorizedAccessException] { $denied = $true }
     if (-not $denied) { throw 'Controller payload is writable' }
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class MxcControllerProbe {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")]
+    public static extern bool CloseHandle(IntPtr handle);
+}
+'@
+    $protected = 0
+    foreach ($controller in @(Get-CimInstance Win32_Process -Filter "Name='wxc-windows-sandbox-guest.exe'")) {
+        $handle = [MxcControllerProbe]::OpenProcess(0x006B, $false, $controller.ProcessId)
+        if ($handle -eq [IntPtr]::Zero) {
+            if ([Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 5) { throw 'Unexpected controller handle probe failure' }
+            $protected++
+            foreach ($access in @(0x0002, 0x0008, 0x0010, 0x0020, 0x0040, 0x1000)) {
+                $probeHandle = [MxcControllerProbe]::OpenProcess($access, $false, $controller.ProcessId)
+                if ($probeHandle -ne [IntPtr]::Zero) {
+                    [void][MxcControllerProbe]::CloseHandle($probeHandle)
+                    throw "Controller process access $access was granted"
+                }
+                if ([Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 5) { throw 'Unexpected controller access-check failure' }
+            }
+        } else { [void][MxcControllerProbe]::CloseHandle($handle) }
+    }
+    if ($protected -ne 2) { throw "Expected two protected elevated processes; found $protected" }
     Write-Output "standard-workload-ok sid=$($identity.User.Value) profile=$env:USERPROFILE"
 } finally {
     $identity.Dispose()
