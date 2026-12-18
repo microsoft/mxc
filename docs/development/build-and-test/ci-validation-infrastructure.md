@@ -206,6 +206,11 @@ uploaded either way — see [Log collection](#log-collection).
 
 Linux Rust test jobs run the SDK and FFI suites without elevation, with
 `MXC_PLATFORM_SUPPORT_HOST_TESTS=1` on the normal test command.
+GitHub Actions selects `lxc`, `mxc-sdk`, and `mxc_ffi`. Azure Pipelines selects
+those packages plus `unix_test_proxy`, `mxc-wslc-gateway`, and `mxc_schema_gen`.
+Both exclude workspace tools that are unsupported on Linux. Selecting
+`mxc_schema_gen` enables `mxc-sdk`'s `schema-gen` feature in Azure's test command;
+the corresponding GitHub Actions command does not enable that feature.
 A temporary per-user LXC configuration uses the runner's subordinate UID/GID
 ranges, and the SDK command runs in a delegated user scope.  The original
 configuration and home permissions are restored when the command exits,
