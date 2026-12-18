@@ -132,12 +132,13 @@ fn run_proxy_command(request: ExecutionRequest) -> String {
         let mut output = String::new();
         stdout.read_to_string(&mut output).map(|_| output)
     })
+    .0
 }
 
 fn run_proxy_command_with_stdout(
     mut request: ExecutionRequest,
     read_stdout: impl FnOnce(Box<dyn Read + Send>) -> io::Result<String> + Send,
-) -> String {
+) -> (String, String) {
     let working_directory = tempfile::tempdir().unwrap();
     request.working_directory = working_directory.path().to_str().unwrap().to_string();
     request.policy.readwrite_paths = vec![request.working_directory.clone()];
@@ -167,7 +168,7 @@ fn run_proxy_command_with_stdout(
     let stdout = stdout.unwrap();
     let stderr = stderr.unwrap();
     assert_eq!(status.unwrap(), 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
-    stdout
+    (stdout, logger.get_buffer().to_string())
 }
 
 #[test]
@@ -181,6 +182,53 @@ fn runtime_proxy_launches_child() {
     let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let output = run_proxy_command(runtime_proxy_request(&proxy));
     assert_eq!(output.trim(), "proxy-launched");
+}
+
+#[test]
+fn runtime_proxy_diagnostic_uses_a_credential_free_numeric_endpoint() {
+    if !BaseContainerRunner::supports_identityless_loopback_proxy()
+        .expect("query identity-less loopback proxy support")
+    {
+        eprintln!("SKIPPED: native proxy diagnostics require PSEC 1.0 support");
+        return;
+    }
+    let proxy_url = "http://pr1964-user:pr1964-password@127.0.0.1:80";
+    let config = json!({
+        "version": "0.9.0-alpha",
+        "containment": "processcontainer",
+        "process": {
+            "commandLine": "cmd.exe /d /c echo proxy-launched",
+            "timeout": 30000,
+        },
+        "network": {
+            "egress": { "default": "deny" },
+            "ingress": { "default": "allow", "hostLoopback": "allow" },
+        },
+        "runtimeConfig": { "networkProxy": proxy_url },
+        "ui": { "disable": false },
+    });
+    let MxcRequest::OneShot(request) =
+        load_mxc_request_from_json(&config.to_string(), &mut Logger::new(Mode::Buffer))
+            .expect("parse credential-bearing ProcessContainer proxy request")
+    else {
+        panic!("expected a one-shot request for {proxy_url}");
+    };
+    let (output, diagnostics) = run_proxy_command_with_stdout(request, |mut stdout| {
+        let mut output = String::new();
+        stdout.read_to_string(&mut output).map(|_| output)
+    });
+
+    assert_eq!(output.trim(), "proxy-launched", "{proxy_url}");
+    assert!(
+        diagnostics.lines().any(|line| {
+            line.to_ascii_lowercase().contains("proxy") && line.contains("127.0.0.1:80")
+        }),
+        "no proxy diagnostic reports numeric port 80 for {proxy_url}:\n{diagnostics}"
+    );
+    assert!(
+        !diagnostics.contains("pr1964-user") && !diagnostics.contains("pr1964-password"),
+        "proxy diagnostics exposed credentials for {proxy_url}:\n{diagnostics}"
+    );
 }
 
 #[test]
@@ -396,7 +444,7 @@ fn host_to_container_loopback_connects() {
     direct.policy.network_egress.as_mut().unwrap().default = NetworkAction::Allow;
     eprintln!("Checking native full-ingress host-to-container control");
     assert_eq!(
-        run_proxy_command_with_stdout(direct, read_stdout).trim(),
+        run_proxy_command_with_stdout(direct, read_stdout).0.trim(),
         "host-connected"
     );
 }

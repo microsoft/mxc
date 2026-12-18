@@ -54,6 +54,7 @@ use crate::mxc_common::process_util::{
     create_std_pipes, InterruptiblePipeReader, OwnedHandle, PipeReadCanceller, PipeWriter,
     SendOwnedHandle,
 };
+use crate::mxc_common::proxy_env::redact_proxy_url;
 use crate::mxc_common::sandbox_process::{
     boxed_closer, cancel_and_join_discard, duplicate_and_take_native_stdio, spawn_discard,
     take_boxed_read, take_boxed_write, NativeStdio, SandboxBackend, SandboxProcess, StdioMode,
@@ -692,7 +693,11 @@ impl BaseContainerRunner {
         let psec_version = Self::supported_security_environment_version(request)?;
 
         if let Some(addr) = request.policy.network_proxy.address.as_ref() {
-            let _ = writeln!(logger, "effective proxy: {}", addr.to_url());
+            let _ = writeln!(
+                logger,
+                "effective proxy: {}",
+                redact_proxy_url(&addr.to_url())
+            );
             let _ = writeln!(
                 logger,
                 "warning: proxy support on Windows is best-effort -- only scripts that use \
