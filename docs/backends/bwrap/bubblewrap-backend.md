@@ -495,9 +495,11 @@ When a missing denied path needs a private overlay, the executor masks the
 overlay backing directory at its normal path and at any writable bind-mount
 alias found in `/proc/self/mountinfo`. The mount list is read with the
 filesystem-probe deadline and bounded to 1 MiB and 4096 entries; startup fails
-closed if it cannot be read or parsed. If the read-only source contains a
-nested host mount, startup also fails before the workload starts rather than
-exposing the directory underneath that mount.
+closed if it cannot be read or parsed. Namespace bind mounts are supported:
+their roots can be namespace identifiers such as `net:[4026531992]`, while
+their mountpoints must still be absolute paths. If the read-only source
+contains a nested host mount, startup also fails before the workload starts
+rather than exposing the directory underneath that mount.
 
 **Denied paths are resolved through symlinks before masking.** bwrap creates a
 mask by mounting over the destination path, and it cannot create a mount point

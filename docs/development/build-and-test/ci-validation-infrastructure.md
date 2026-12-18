@@ -572,7 +572,9 @@ that the resolver is not a regular file. It then makes the fixture readable
 and `0600`; only the readable contents may reach the workload.
 `root_missing_denied_path_overlay_uses_mapped_identity` denies a missing path
 beneath a read-only grant under umask `077`, which makes MXC's private overlay
-storage owner-only. With bwrap 0.11 or newer the workload must see an
+storage owner-only. It keeps a network-namespace bind mount present to check
+that an `nsfs` namespace identifier in `/proc/self/mountinfo` does not prevent
+overlay preparation. With bwrap 0.11 or newer the workload must see an
 empty, read-only mask and the host must stay unchanged; older bwrap must
 reject the launch.
 `root_launch_fails_closed_when_the_watchdog_cannot_open_the_sandbox` and

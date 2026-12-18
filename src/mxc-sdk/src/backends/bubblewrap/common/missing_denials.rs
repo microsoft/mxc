@@ -296,19 +296,33 @@ fn parse_mountinfo(contents: &str) -> Result<Vec<MountInfoEntry>, String> {
                     index + 1
                 )
             })?;
-        let root = PathBuf::from(unescape_mountinfo_path(fields[3]).ok_or_else(|| {
+        let root = unescape_mountinfo_path(fields[3]).ok_or_else(|| {
             format!(
                 "mount information entry {} has an invalid root path",
                 index + 1
             )
-        })?);
+        })?;
+        // nsfs roots name namespace objects, such as net:[4026531992], not paths.
+        let namespace_root = filesystem_fields.split_whitespace().next() == Some("nsfs")
+            && root
+                .strip_suffix(']')
+                .and_then(|root| root.split_once(":["))
+                .is_some_and(|(namespace, inode)| {
+                    !namespace.is_empty()
+                        && namespace
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                        && inode.bytes().all(|byte| byte.is_ascii_digit())
+                        && inode.parse::<u64>().is_ok()
+                });
+        let root = PathBuf::from(root);
         let mountpoint = PathBuf::from(unescape_mountinfo_path(fields[4]).ok_or_else(|| {
             format!(
                 "mount information entry {} has an invalid mountpoint",
                 index + 1
             )
         })?);
-        if !root.is_absolute() || !mountpoint.is_absolute() {
+        if (!root.is_absolute() && !namespace_root) || !mountpoint.is_absolute() {
             return Err(format!(
                 "mount information entry {} contains a non-absolute path",
                 index + 1
