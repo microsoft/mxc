@@ -310,7 +310,7 @@ fn parse_mountinfo(contents: &str) -> Result<Vec<MountInfoEntry>, String> {
         })?);
         if !root.is_absolute() || !mountpoint.is_absolute() {
             return Err(format!(
-                "mount information entry {} contains a non-absolute path",
+                "mount information entry {} contains a non-absolute path: {line}",
                 index + 1
             ));
         }
