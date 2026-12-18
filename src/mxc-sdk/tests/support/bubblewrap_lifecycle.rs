@@ -226,12 +226,17 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
     let Some(mode) = isolated_cases(
         test_name,
         "MXC_BWRAP_NAMESPACE_WAIT_FIXTURE",
-        &["wait", "poll"],
+        &["wait", "poll", "drop"],
     ) else {
         return;
     };
+    let actions: &[&str] = if mode == "drop" {
+        &["drop"]
+    } else {
+        &["kill", "crash", "timeout"]
+    };
     for pty in [false, true] {
-        for action in ["kill", "crash", "timeout"] {
+        for &action in actions {
             let directory = tempfile::tempdir_in("/tmp").expect("fixture directory");
             let fifo = directory.path().join("descendant.fifo");
             mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("FIFO");
@@ -269,6 +274,34 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 )
                 .expect("kill this fixture's launcher"),
                 "timeout" => {}
+                "drop" => {
+                    // Dropping a live handle kills the sandbox and must wait for its namespace.
+                    let (dropped, finished) = mpsc::channel();
+                    let worker = std::thread::spawn(move || {
+                        drop(process);
+                        dropped.send(()).expect("report drop");
+                    });
+                    trace.await_exit_stop();
+                    assert_eq!(
+                        fifo_reader.read(&mut ready).unwrap_err().kind(),
+                        ErrorKind::WouldBlock,
+                        "the exit-stopped descendant must still hold the FIFO"
+                    );
+                    let returned_early = finished.recv_timeout(Duration::from_millis(100)).is_ok();
+                    trace.release();
+                    if !returned_early {
+                        finished
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("drop bound");
+                    }
+                    worker.join().expect("dropping worker");
+                    assert!(
+                        !returned_early,
+                        "dropping the handle returned before namespace exit (PTY: {pty})"
+                    );
+                    assert_eq!(fifo_reader.read(&mut ready).expect("FIFO after drop"), 0);
+                    continue;
+                }
                 _ => unreachable!(),
             }
             let (polled, reported) = mpsc::channel();

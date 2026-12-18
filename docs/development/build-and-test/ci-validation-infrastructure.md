@@ -174,7 +174,7 @@ entrypoints under `backend_modules::bubblewrap::common::identity::tests` are:
 
 | Entrypoint | Required behavior |
 |------------|-------------------|
-| `unprivileged_sdk_wait_retires_the_namespace` | Public wait reports kill, launcher crash and timeout only after namespace exit, through pipes and PTY, while exit polling still reports the launcher's status before then. |
+| `unprivileged_sdk_wait_retires_the_namespace` | Public wait reports kill, launcher crash and timeout only after namespace exit, and dropping a live handle waits for it, through pipes and PTY. Exit polling still reports the launcher's status before then. |
 | `unprivileged_sdk_host_policy_preserves_spawn` | Fatal caller-only `fchmod` and `pidfd_open` policies preserve execution; after exit polling reports an exit, wait needs no new descriptors or socketpair. Inherited launches preserve closed and restored stdin. |
 | `unprivileged_sdk_confirmation_failure_remains_an_error` | Failed exit observation remains a cleanup error, including after timeout and on repeated wait and exit polling, through pipes and PTY. |
 
@@ -185,10 +185,10 @@ required. Missing prerequisites, including a root caller, fail strict validation
 ordinary local runs may skip root callers or unavailable Bubblewrap/ptrace support.
 
 The retirement test holds a descendant at its ptrace exit event, while it
-still owns a FIFO writer. Terminal wait must not return until the test releases
-that exit, while exit polling already reports the launcher's status; the FIFO
-must report EOF immediately when wait returns. A repeated wait must return the
-same result.
+still owns a FIFO writer. Neither terminal wait nor dropping a live handle may
+return until the test releases that exit, while exit polling already reports
+the launcher's status; the FIFO must report EOF immediately when they return.
+A repeated wait must return the same result.
 The backend retains the process-status file opened for startup's capability
 check rather than reopening a numeric PID path. Linux finishes namespace
 descendant cleanup before publishing init's zombie state; the retained proc
