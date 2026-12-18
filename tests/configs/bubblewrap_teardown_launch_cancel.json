@@ -1,0 +1,9 @@
+{
+  "$schema": "../../schemas/stable/mxc-config.schema.1.0.0.json",
+  "version": "1.0.0",
+  "containerId": "CLI-Bubblewrap-Teardown-Launch-Cancel",
+  "containment": "bubblewrap",
+  "process": {
+    "commandLine": "echo LAUNCH_CANCEL_STARTED; sleep 984"
+  }
+}

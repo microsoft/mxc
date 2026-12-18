@@ -107,6 +107,75 @@ assert_no_survivors() {
 assert_no_survivors "a timed-out run leaves no descendant or orphaned bwrap" \
     "bubblewrap_teardown_timeout.json" "sleep 987"
 
+# The executor can die while a launch is still in progress (a cancelled
+# request, a killed caller). `--die-with-parent` only helps once bwrap has armed
+# it, so a bwrap started too late to see its parent alive was never told to die:
+# it set up the sandbox and ran the workload with nobody left to stop it. A shim
+# holds bwrap stopped just before its first instruction to make that window
+# deterministic. The workload's unique sleep is the survivor probe.
+assert_launch_cancel_leaves_no_survivors() {
+    local label="a launch cancelled before bwrap starts leaves no sandbox behind"
+    local marker="sleep 984"
+    echo "Running Bubblewrap teardown test: $label..."
+
+    local real_bwrap shim_dir
+    real_bwrap=$(command -v bwrap) || fail "$label (bwrap is not installed)"
+    shim_dir=$(mktemp -d)
+    cat >"$shim_dir/bwrap" <<SHIM
+#!/bin/bash
+# Only the real launch (the one given --block-fd) is held; probes pass through.
+for arg in "\$@"; do
+    if [ "\$arg" = --block-fd ]; then
+        echo \$\$ >"$shim_dir/held.pid"
+        kill -STOP \$\$
+        break
+    fi
+done
+exec "$real_bwrap" "\$@"
+SHIM
+    chmod +x "$shim_dir/bwrap"
+
+    local exec_pid="" held=""
+    PATH="$shim_dir:$PATH" "$LXC_EXEC" --experimental \
+        "$REPO_DIR/tests/configs/bubblewrap_teardown_launch_cancel.json" >"$shim_dir/out" 2>&1 &
+    exec_pid=$!
+
+    # Wait until the launch is held, so the kill below lands mid-launch.
+
+    for _ in $(seq 100); do
+        if [ -s "$shim_dir/held.pid" ]; then
+            held=$(cat "$shim_dir/held.pid")
+            [ "$(awk '{print $3}' "/proc/$held/stat" 2>/dev/null)" = T ] && break
+        fi
+        sleep 0.1
+    done
+    if [ -z "$held" ] || [ "$(awk '{print $3}' "/proc/$held/stat" 2>/dev/null)" != T ]; then
+        kill -9 "$exec_pid" 2>/dev/null || true
+        cat "$shim_dir/out"
+        rm -rf "$shim_dir"
+        fail "$label (the launch never reached bwrap, so this proves nothing)"
+    fi
+
+    kill -9 "$exec_pid"
+    wait "$exec_pid" 2>/dev/null || true
+    kill -CONT "$held" 2>/dev/null || true
+
+    # Let a bwrap that was told to die finish dying, and one that was not
+    # finish setting up and start its workload.
+    sleep 2
+
+    if pgrep -f "$marker" >/dev/null 2>&1; then
+        pgrep -af "$marker" || true
+        pkill -9 -f "$marker" || true
+        rm -rf "$shim_dir"
+        fail "$label (the sandbox outlived the executor that launched it)"
+    fi
+    rm -rf "$shim_dir"
+    echo "PASS: $label"
+}
+
+assert_launch_cancel_leaves_no_survivors
+
 # The private-namespace path additionally stands up slirp4netns, which is the
 # other thing that could outlive the run.
 if command -v slirp4netns >/dev/null 2>&1; then
