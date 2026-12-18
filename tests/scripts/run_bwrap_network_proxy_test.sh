@@ -164,19 +164,64 @@ run_one() {
 
 run_one "runtime proxy" "bubblewrap_network_proxy_builtin.json" "PROXY_OK"
 
-# Check default proxy ports without contacting a privileged listener.
+# HTTP port 80 carries a real request; HTTPS port 443 checks only the environment.
 for proxy in http://127.0.0.1:80 https://127.0.0.1:443; do
     echo "Running Bubblewrap explicit default proxy port test ($proxy)..."
+    DEFAULT_PORT_COMMAND="env"
+    if [ "$proxy" = http://127.0.0.1:80 ]; then
+        DEFAULT_PORT_COMMAND="sh -c 'env; curl -fsS --max-time 10 http://mxc-test.invalid/'"
+    fi
     cat >"$CONTROL_DIR/proxy-default-port.json" <<CONFIG
 {
   "version": "0.9.0-alpha",
   "containment": "bubblewrap",
-  "process": { "commandLine": "env" },
+  "process": { "commandLine": "$DEFAULT_PORT_COMMAND" },
   "network": { "egress": { "default": "deny" } },
   "runtimeConfig": { "networkProxy": "$proxy" }
 }
 CONFIG
-    if ! DEFAULT_PORT_OUT=$("$LXC_EXEC" --experimental "$CONTROL_DIR/proxy-default-port.json" 2>&1); then
+    if ! DEFAULT_PORT_OUT=$(
+        if [ "$proxy" = http://127.0.0.1:80 ]; then
+
+            # Keep the caller's UID and grant capabilities only in private namespaces.
+            timeout --signal=KILL 45s unshare --map-current-user --keep-caps \
+                --net --pid --mount-proc --kill-child \
+                bash -euo pipefail -s -- "$LXC_EXEC" "$CONTROL_DIR" <<'HTTP80'
+CONTROL_DIR="$2"
+ip link set lo up
+
+# Python keeps the scheme and hostname in absolute-form request paths.
+mkdir -p "$CONTROL_DIR/http80/http:/mxc-test.invalid"
+printf 'MXC_HTTP80_PROXY_%s\n' "${CONTROL_DIR##*/}" \
+    >"$CONTROL_DIR/http80/http:/mxc-test.invalid/index.html"
+python3 -u -m http.server 80 --bind 127.0.0.1 --directory "$CONTROL_DIR/http80" \
+    >"$CONTROL_DIR/http80.log" 2>&1 &
+HTTP80_PID=$!
+trap 'kill "$HTTP80_PID" 2>/dev/null || true; wait "$HTTP80_PID" 2>/dev/null || true' EXIT
+trap 'exit 1' HUP INT TERM
+for _ in $(seq 1 100); do
+    if ! kill -0 "$HTTP80_PID" 2>/dev/null; then
+        cat "$CONTROL_DIR/http80.log"
+        echo "FAIL: HTTP80 proxy listener exited before becoming ready."
+        exit 1
+    fi
+    grep -qF "Serving HTTP on 127.0.0.1 port 80 " "$CONTROL_DIR/http80.log" && break
+    sleep 0.1
+done
+if ! grep -qF "Serving HTTP on 127.0.0.1 port 80 " "$CONTROL_DIR/http80.log"; then
+    cat "$CONTROL_DIR/http80.log"
+    echo "FAIL: HTTP80 proxy listener did not become ready."
+    exit 1
+fi
+
+# Drop fixture-only capabilities before starting the sandbox.
+setpriv --ambient-caps=-all --inh-caps=-all \
+    "$1" --experimental "$CONTROL_DIR/proxy-default-port.json"
+HTTP80
+        else
+            "$LXC_EXEC" --experimental "$CONTROL_DIR/proxy-default-port.json"
+        fi 2>&1
+    ); then
         echo "$DEFAULT_PORT_OUT"
         echo "FAIL: explicit default proxy port ($proxy): workload did not run"
         exit 1
@@ -190,6 +235,12 @@ CONFIG
             exit 1
         fi
     done
+    if [ "$proxy" = http://127.0.0.1:80 ] &&
+        ! grep -Fxq -f "$CONTROL_DIR/http80/http:/mxc-test.invalid/index.html" <<<"$DEFAULT_PORT_OUT"; then
+        echo "$DEFAULT_PORT_OUT"
+        echo "FAIL: explicit default HTTP proxy port: the workload did not receive the controlled response."
+        exit 1
+    fi
     echo "PASS: explicit default proxy port ($proxy): PROXY_DEFAULT_PORT_OK"
 done
 

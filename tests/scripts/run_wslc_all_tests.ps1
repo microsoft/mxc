@@ -678,42 +678,86 @@ Invoke-WslcMappedRun "wslc_network_egress_port_mapping_network_proxy.json" ([ord
         PROXY_ENV = "http://one\.one\.one\.one:8080"; RESOLVED = "10\.231\.1\.254"; VIA_PROXY = "[1-5]\d\d"; DIRECT = "BLOCKED"
     })
 
-# Windows 127.0.0.1 servers answering every connection with an HTTP 200. The
-# second port is never relayed to the workload.
+# Windows 127.0.0.1 servers for host loopback and the default-port custom proxy.
 $HostLoopbackPort = 18890
 $UnrelayedPort = 18892
-$hostLoopbackServers = foreach ($port in $HostLoopbackPort, $UnrelayedPort) {
-    Start-Job -ArgumentList $port -ScriptBlock {
-        param($Port)
-        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
-        $listener.Start()
-        $reply = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
-        $buffer = [byte[]]::new(4096)
-        while ($true) {
-            $client = $listener.AcceptTcpClient()
-            try {
-                $stream = $client.GetStream()
-                $stream.ReadTimeout = 2000
-                try { $null = $stream.Read($buffer, 0, $buffer.Length) } catch {}
-                $stream.Write($reply, 0, $reply.Length)
-                $client.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)
-            } catch {
-            } finally {
-                $client.Dispose()
+$CustomProxyPort = 80
+$HostLoopbackResponse = [guid]::NewGuid().ToString("N")
+$hostLoopbackServers = @()
+try
+{
+    foreach ($port in $HostLoopbackPort, $UnrelayedPort, $CustomProxyPort)
+    {
+        $hostLoopbackServers += Start-Job -ArgumentList $port, $HostLoopbackResponse -ScriptBlock `
+        {
+            param($Port, $ResponseToken)
+            $ErrorActionPreference = "Stop"
+            $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
+            try
+            {
+                $listener.ExclusiveAddressUse = $true
+                $listener.Start()
+                $body = "${Port}:$ResponseToken"
+                $reply = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n$body")
+                $buffer = [byte[]]::new(4096)
+                Write-Output "READY"
+                while ($true)
+                {
+                    if (-not $listener.Pending())
+                    {
+                        Start-Sleep -Milliseconds 50
+                        continue
+                    }
+                    $client = $listener.AcceptTcpClient()
+                    try
+                    {
+                        $stream = $client.GetStream()
+                        $stream.ReadTimeout = 2000
+                        try
+                        {
+                            $null = $stream.Read($buffer, 0, $buffer.Length)
+                        }
+                        catch {}
+                        $stream.Write($reply, 0, $reply.Length)
+                        $client.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)
+                    }
+                    catch {}
+                    finally
+                    {
+                        $client.Dispose()
+                    }
+                }
+            }
+            finally
+            {
+                $listener.Stop()
             }
         }
     }
-}
-function Test-HostLoopbackServers {
-    (Test-WslcTcpConnect "127.0.0.1" $HostLoopbackPort) -and (Test-WslcTcpConnect "127.0.0.1" $UnrelayedPort)
-}
-$deadline = (Get-Date).AddSeconds(30)
-while (-not (Test-HostLoopbackServers) -and (Get-Date) -lt $deadline) { Start-Sleep 1 }
-try {
-    if (-not (Test-HostLoopbackServers)) {
+    function Test-HostLoopbackServers
+    {
+        foreach ($server in $hostLoopbackServers)
+        {
+            if ($server.State -ne "Running" -or
+                "READY" -notin @($server | Receive-Job -Keep -ErrorAction SilentlyContinue))
+            {
+                return $false
+            }
+        }
+        return $true
+    }
+    $deadline = (Get-Date).AddSeconds(30)
+    while (-not (Test-HostLoopbackServers) -and (Get-Date) -lt $deadline)
+    {
+        Start-Sleep 1
+    }
+    if (-not (Test-HostLoopbackServers))
+    {
         $null = $results.Add(@{ Name = "host loopback tests"; Pass = $false; Skipped = $false
-            Reason = "Windows 127.0.0.1:$HostLoopbackPort or :$UnrelayedPort never accepted connections" })
-    } else {
+            Reason = "Owned Windows loopback servers on :$HostLoopbackPort, :$UnrelayedPort, and :$CustomProxyPort did not become ready: $($hostLoopbackServers.ChildJobs.JobStateInfo.Reason -join '; ')" })
+    }
+    else
+    {
         # host.wslc.internal reaches the server directly and through the proxy;
         # the workload's own loopback stays denied.
         $null = $results.Add((Run-WslcTest "wslc_network_egress_host_loopback.json" -ForceDebug -OutputNotContains $NotClean `
@@ -732,9 +776,10 @@ try {
         # A custom proxy on Windows 127.0.0.1 doesn't expose host.wslc.internal,
         # and the built-in proxy relays only the custom proxy's port.
         $null = $results.Add((Run-WslcTest "wslc_network_egress_custom_proxy_loopback.json" -ForceDebug -OutputNotContains $NotClean `
-            -OutputContains "Built-in proxy ready at http://10.231.1.254:18890/", $Clean `
+            -OutputContains "Built-in proxy ready", $Clean `
             -Probes ([ordered]@{
-                PROXY_ENV = "http://10\.231\.1\.254:18890/"; VIA_PROXY = "200"; OTHER_PORT = "BLOCKED"
+                PROXY_ENV = "http://10\.231\.1\.254:80/ http://10\.231\.1\.254:80/"
+                VIA_PROXY = "${CustomProxyPort}:$HostLoopbackResponse"; OTHER_PORT = "BLOCKED"
                 HOST_DNS = "REFUSED"; DIRECT = "BLOCKED"
             })))
         # With a custom proxy, a proxy-aware client reaches host.wslc.internal
@@ -746,9 +791,17 @@ try {
                 DIRECT = "BLOCKED"
             })))
     }
-} finally {
-    $hostLoopbackServers | Stop-Job
-    $hostLoopbackServers | Remove-Job
+}
+finally
+{
+    try
+    {
+        $hostLoopbackServers | Stop-Job
+    }
+    finally
+    {
+        $hostLoopbackServers | Remove-Job -Force
+    }
 }
 
 # Rejected before any container is created.

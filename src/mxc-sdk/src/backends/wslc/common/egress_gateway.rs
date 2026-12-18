@@ -951,6 +951,11 @@ mod tests {
             "http://user:pw@10.231.1.254:8080/"
         );
         assert_eq!(
+            workload_proxy_url(Some(&ip("http://user:pw@1.1.1.1:80", 80)), SUBNETS).unwrap(),
+            "http://user:pw@10.231.1.254:80/",
+            "http://user:pw@1.1.1.1:80 must retain credentials and numeric port 80"
+        );
+        assert_eq!(
             workload_proxy_url(Some(&ip("socks5://1.1.1.1:1080", 1080)), SUBNETS).unwrap(),
             "socks5://10.231.1.254:1080"
         );
