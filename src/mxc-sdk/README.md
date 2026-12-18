@@ -195,10 +195,8 @@ process.wait()?;
 ```
 
 For host discovery, use
-`mxc_sdk::v1::platform_support` and `mxc_sdk::v1::available_backends`.
-On Linux, `platform_support().reason` explains which backends failed and why,
-even when the host is supported.  SDK errors are returned as
-`mxc_sdk::v1::Error` with an `ErrorCode`.
+`mxc_sdk::v1::platform_support` and `mxc_sdk::v1::available_backends`. Errors are
+returned as `mxc_sdk::v1::Error` with an `ErrorCode`.
 Telemetry and policy helpers are also under `v1`. The
 [launch-choice table](https://github.com/microsoft/mxc/blob/main/docs/api-reference/rust/v1/api.md#choosing-a-launch-operation)
 compares captured, piped, and terminal execution.

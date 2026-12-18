@@ -19,7 +19,7 @@ without a second SDK timeout that interrupts service completion.
 The SDK targets `net8.0` and `net10.0`. Applications targeting .NET 8 or .NET 9
 use the .NET 8 assembly; applications targeting .NET 10 use the .NET 10 assembly.
 The behavioral tests and Native AOT smoke test validate both .NET 8 and
-.NET 10. Samples and the console driver target .NET 10.
+.NET 10. Samples target .NET 10.
 
 Building from source requires the .NET 10 SDK and the Rust toolchain selected
 by `src/rust-toolchain.toml`. The repository's `global.json` selects the latest
@@ -334,9 +334,6 @@ and `EphemeralWorkspacePath` are required non-null strings.
 sandbox on the current host. `MxcPlatform.GetAvailableBackends()` reports
 host backend capabilities; availability is advisory and launch-time
 validation still applies.
-
-On Linux, `Reason` explains which backends failed and why, even when
-`IsSupported` is true.
 
 On Windows, ProcessContainer is reported only when native PSEC is available;
 other backends are detected independently. Available MicroVM support is

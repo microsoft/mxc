@@ -512,9 +512,11 @@ When a missing denied path needs a private overlay, the executor masks the
 overlay backing directory at its normal path and at any writable bind-mount
 alias found in `/proc/self/mountinfo`. The mount list is read with the
 filesystem-probe deadline and bounded to 1 MiB and 4096 entries; startup fails
-closed if it cannot be read or parsed. If the read-only source contains a
-nested host mount, startup also fails before the workload starts rather than
-exposing the directory underneath that mount.
+closed if it cannot be read or parsed. Namespace bind mounts are supported:
+their roots can be namespace identifiers such as `net:[4026531992]`, while
+their mountpoints must still be absolute paths. If the read-only source
+contains a nested host mount, startup also fails before the workload starts
+rather than exposing the directory underneath that mount.
 
 **Denied paths are resolved through symlinks before masking.** bwrap creates a
 mask by mounting over the destination path, and it cannot create a mount point
@@ -1135,16 +1137,20 @@ proxy-only egress, and a `warnings` entry explaining why when it cannot:
 ]
 ```
 
-From the TypeScript SDK, `getAvailableBackends()` exposes the same capabilities
-and warnings.
+From the TypeScript SDK, `getPlatformSupport()` surfaces the same fact as
+`bubblewrapNetwork`; from Rust, `mxc_engine::platform_support()` surfaces it as
+`bubblewrap_network`. Both are reported **fail closed** — if the probe cannot
+run, the result is `unsupported`, never "unknown".
 
-Capability discovery is advisory, not a launch gate.  The runner checks the
-dependencies again at launch, after host configuration may have changed.
+This check is advisory, not a gate. The runner still probes the dependencies at
+launch: the probe runs in a different process and at an earlier time, so a
+package can be removed in between.
 
-The capability pre-flight walk is bounded to a few seconds in total, tighter
-than the per-tool timeout the launch path allows itself.  If that budget
-expires, proxy enforcement is not advertised, and the warnings include the
-timeout.  Launch uses its own budget and may still succeed.
+The pre-flight walk is bounded to a few seconds in total, tighter than the
+per-tool timeout the launch path allows itself, so `getPlatformSupport()`
+answers promptly. A host slow enough to exhaust that budget is reported
+`unsupported` with a warning naming the timeout — the run itself is not
+subject to that budget, so such a host may still launch successfully.
 
 It is also not exhaustive. It confirms `slirp4netns`, the `iptables` tooling and
 a usable backend, and that the kernel actually grants the unprivileged user and

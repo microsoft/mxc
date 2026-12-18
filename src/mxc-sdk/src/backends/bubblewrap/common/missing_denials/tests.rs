@@ -137,9 +137,49 @@ fn mountinfo_decodes_nested_mountpoints() {
 }
 
 #[test]
+fn namespace_mounts_preserve_nested_mount_and_alias_checks() {
+    let mountinfo = concat!(
+        "1 0 8:1 / / rw - ext4 /dev/root rw\n",
+        "2 1 8:1 /tmp /tmp-alias rw - ext4 /dev/root rw\n",
+        "3 1 0:4 net:[4026531992] /mnt/source/netns rw - nsfs nsfs rw\n",
+        "4 1 0:4 net:[4026531992] /run/netns/alias rw - nsfs nsfs rw\n",
+        "5 1 0:4 mnt:[4026531993] /run/mountns rw - nsfs nsfs rw\n"
+    );
+    let entries = parse_mountinfo(mountinfo).unwrap();
+    assert_eq!(
+        nested_mountpoint(Path::new("/mnt/source"), &entries),
+        Some(Path::new("/mnt/source/netns"))
+    );
+    assert_eq!(
+        mount_aliases(Path::new("/mnt/source/netns"), &entries).unwrap(),
+        BTreeSet::from([PathBuf::from("/run/netns/alias")])
+    );
+    let mut mounts = vec![mount(Path::new("/tmp-alias"), FsIntent::ReadWrite)];
+    add_alias_masks(Path::new("/tmp/private-storage"), &entries, &mut mounts).unwrap();
+    assert!(mounts.iter().any(|mount| {
+        mount.destination == "/tmp-alias/private-storage" && mount.intent == FsIntent::Denied
+    }));
+}
+
+#[test]
 fn malformed_or_oversized_mountinfo_is_rejected() {
     assert!(parse_mountinfo("not mount information").is_err());
     assert!(parse_mountinfo("1 0 8:1 /bad\\999 / rw - ext4 /dev/root rw").is_err());
+    for (root, mountpoint, filesystem) in [
+        ("relative", "/", "ext4"),
+        ("net:[4026531992]", "/run/netns/test", "ext4"),
+        ("relative", "/run/netns/test", "nsfs"),
+        ("../net:[4026531992]", "/run/netns/test", "nsfs"),
+        (":[4026531992]", "/run/netns/test", "nsfs"),
+        ("net:[]", "/run/netns/test", "nsfs"),
+        ("net:[+4026531992]", "/run/netns/test", "nsfs"),
+        ("net:[invalid]", "/run/netns/test", "nsfs"),
+        ("net:[4026531992", "/run/netns/test", "nsfs"),
+        ("net:[4026531992]", "relative", "nsfs"),
+    ] {
+        let contents = format!("1 0 0:4 {root} {mountpoint} rw - {filesystem} none rw\n");
+        assert!(parse_mountinfo(&contents).is_err(), "{contents}");
+    }
     let entry = "1 0 8:1 / / rw - ext4 /dev/root rw\n";
     let contents = entry.repeat(MAX_MOUNTINFO_ENTRIES + 1);
     assert!(parse_mountinfo(&contents)

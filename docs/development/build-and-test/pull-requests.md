@@ -136,7 +136,7 @@ backend's cases without rebuilding.
 ### .NET SDK validation
 
 The SDK, behavioral tests, and Native AOT smoke test target `net8.0` and
-`net10.0`; samples and the console driver target `net10.0`. Use the .NET 10 SDK
+`net10.0`; samples target `net10.0`. Use the .NET 10 SDK
 selected by the root `global.json`; its Microsoft.Testing.Platform runner
 selection also applies to `dotnet test`. Windows test bundles explicitly
 publish `net10.0`; the Azure two-branch template selects `net8.0` for older
@@ -154,7 +154,12 @@ that its managed SDK assembly matches the package asset for its target
 framework. An unsupported-host result is valid; native loading, interop, and
 deserialization exceptions still fail the check. These package checks do not
 require an available containment backend. Each consumer also checks that
-execution fails when its packaged native library is removed.
+execution fails when its packaged native library is removed. In Release, it
+must still fail when a copy is available only through `MXC_FFI_DIR` or an
+enclosing checkout's `src/target/release`, or on Windows only on `PATH` or in
+the working directory. The job also runs the script with a Debug package, where
+an absolute `MXC_FFI_DIR` must load and relative values (on Windows, also
+root-relative and drive-relative ones) must fail with `DllNotFoundException`.
 
 From `sdk/dotnet`, run:
 
@@ -247,8 +252,11 @@ package's `wxc-test-proxy.exe`; .NET and Rust require an already-running proxy a
 | `sdk/dotnet` | `dotnet test Microsoft.Mxc.Sdk.Tests/Microsoft.Mxc.Sdk.Tests.csproj --filter FullyQualifiedName~MxcContainerProxyE2ETests` |
 | `src` | `cargo test -p mxc-sdk --test streaming_processcontainer processcontainer_unpackaged_proxy_reaches_origin -- --ignored --test-threads=1` |
 
-Select the current native build using `MXC_FFI_DIR` for Node and the managed
-prebuilt-native MSBuild properties for .NET. These are opt-in host tests, not
+Select the current native build by setting `MXC_FFI_DIR` to its absolute
+directory for Node and the managed prebuilt-native MSBuild properties for .NET.
+Node rejects a relative `MXC_FFI_DIR` and ignores a relative `MXC_BIN_DIR`. Only
+Debug builds of the .NET SDK read `MXC_FFI_DIR` (absolute paths only) or search
+the checkout's `src/target`. These are opt-in host tests, not
 substitutes for the PR build matrix.
 
 ### Local Windows capture diagnostics benchmark
@@ -300,6 +308,10 @@ Only someone with Contributor access to the shine-oss Mxc project can run the se
 1. Run the [**MXC-Update-Feed-Dependencies**](https://dev.azure.com/shine-oss/mxc/_build?definitionId=33)
    pipeline in shine-oss using the **Run pipeline** button, with `prNumber` set to the PR's number.
 2. Re-run the failed Rust job.
+
+The pipeline seeds only crates whose `Cargo.lock` source is crates.io. It fails before
+contacting the feed if any of them has a name that doesn't match crates.io's name syntax or a
+version that isn't valid semver syntax.
 
 ### Why two feeds
 

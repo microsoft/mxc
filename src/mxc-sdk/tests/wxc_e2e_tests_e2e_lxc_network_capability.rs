@@ -24,60 +24,34 @@ fn invalid_identity_mapping_configurations_are_rejected() {
         return;
     }
 
-    let default_config =
-        fs::read_to_string("/etc/lxc/default.conf").expect("read top-level LXC configuration");
-    let [(uid_start, uid_count), (gid_start, gid_count)] = ["u", "g"].map(|kind| {
-        let prefix = format!("lxc.idmap = {kind} 0 ");
-        let mut range = default_config
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(&prefix))
-            .expect("find configured identity mapping")
-            .split_whitespace()
-            .map(|value| value.parse::<u32>().expect("numeric identity mapping"));
-        (
-            range.next().expect("configured mapping start"),
-            range.next().expect("configured mapping count"),
-        )
-    });
-
     for (case, mapping, succeeds, expected) in [
         (
             "shifted",
-            format!(
-                "lxc.idmap = u 0 {uid_start} {uid_count}\n\
-                 lxc.idmap = g 0 {gid_start} {gid_count}"
-            ),
+            "lxc.idmap = u 0 100000 65536\n\
+             lxc.idmap = g 0 100000 65536",
             true,
             &[] as &[&str],
         ),
         (
             "host-root",
-            format!(
-                "lxc.idmap = u 0 {uid_start} {uid_count}\n\
-                 lxc.idmap = g 0 0 1\n\
-                 lxc.idmap = g 1 {} {}",
-                gid_start + 1,
-                gid_count - 1
-            ),
+            "lxc.idmap = u 0 100000 65536\n\
+             lxc.idmap = g 0 0 1\n\
+             lxc.idmap = g 1 100001 65535",
             false,
             &["/gid_map:", "maps to outside ID 0"],
         ),
         (
             "host-root-user",
-            format!(
-                "lxc.idmap = u 0 {uid_start} 1\n\
-                 lxc.idmap = u 1 0 1\n\
-                 lxc.idmap = u 2 {} {}\n\
-                 lxc.idmap = g 0 {gid_start} {gid_count}",
-                uid_start + 2,
-                uid_count - 2
-            ),
+            "lxc.idmap = u 0 100000 1\n\
+             lxc.idmap = u 1 0 1\n\
+             lxc.idmap = u 2 100002 65534\n\
+             lxc.idmap = g 0 100000 65536",
             false,
             &["/uid_map:", "maps to outside ID 0"],
         ),
         (
             "garbled",
-            "lxc.idmap = g garbled".to_owned(),
+            "lxc.idmap = g garbled",
             false,
             &[
                 "Failed to parse id mappings",

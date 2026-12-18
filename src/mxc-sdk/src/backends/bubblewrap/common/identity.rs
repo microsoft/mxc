@@ -1838,7 +1838,17 @@ mod tests {
         };
         request.policy.readonly_paths = vec![grant.path().display().to_string()];
         request.policy.denied_paths = vec![denied.display().to_string()];
+        let namespace_mount = tempfile::NamedTempFile::new().unwrap();
+        nix::mount::mount(
+            Some(Path::new("/proc/self/ns/net")),
+            namespace_mount.path(),
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
         let result = run_backend(&request, &mut Logger::new(Mode::Buffer));
+        nix::mount::umount(namespace_mount.path()).unwrap();
         assert!(
             !denied.exists(),
             "the private overlay created {} on the host",

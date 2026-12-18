@@ -3,9 +3,9 @@
 > **Audience:** MXC developers
 
 This directory contains convenience scripts for running MXC end-to-end tests
-locally and in CI. The Rust executor E2E tests run through
-`cargo test -p mxc-sdk --tests`, alongside the package's other tests.
-They invoke the MXC binaries directly instead of shelling through these scripts.
+locally and in CI. The primary Rust executor E2E path is
+`cargo test -p wxc_e2e_tests`, which invokes the MXC binaries directly instead
+of shelling through these scripts.
 
 Arguments and build-profile defaults vary by suite. Use the script's help or
 header comment for its supported parameters.
@@ -232,23 +232,6 @@ executed zero tests always fails, since it substantiates nothing.
 with no network section without root.  Neither `run_lxc_all_tests.sh` nor CI
 runs it, because it adds a temporary user account to the machine.  Run it
 manually with `sudo bash tests/scripts/run_lxc_rootless_no_network_test.sh`.
-
-### Manual smoke tests
-
-Manual smokes are visual-inspection scripts for rendering and event-propagation
-behavior that has no automated pass/fail oracle. They must run on a real
-`cmd.exe` console on the test host (not via PowerShell, not via PSSession),
-and the operator observes the output to confirm healthy behavior.
-
-| Script | Description | Prerequisites |
-|--------|-------------|---------------|
-| `run_isolation_session_resize_smoke.ps1` | Ruler-line loop inside an isolation session; resize the window and verify `cols=` / `rows=` track the resize and the trailing `|` stays at the actual right edge. Ctrl-C to exit. | `wxc-exec.exe` (built with `--features isolation_session`), real `cmd.exe` console, IsolationSession backend available |
-
-Invoke from `cmd.exe`:
-
-```cmd
-powershell -ExecutionPolicy Bypass -File tests\scripts\run_isolation_session_resize_smoke.ps1
-```
 
 ### Deployment helpers
 
