@@ -28,8 +28,10 @@ use crate::mxc_common::validator::{
 };
 
 #[cfg(unix)]
+/// An owned Unix file descriptor.
 pub type OwnedPipe = std::os::fd::OwnedFd;
 #[cfg(windows)]
+/// An owned Windows pipe handle.
 pub type OwnedPipe = std::os::windows::io::OwnedHandle;
 
 /// A boxed reader for a pseudo-terminal's merged output.
@@ -49,13 +51,19 @@ pub type PtyReaderWithCloser = (PtyReader, Option<Box<dyn StreamCloser>>);
 /// Unsupported streams remain `None`; the process retains only lifecycle
 /// control, and its normal `take_*` methods return `None` afterward.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct NativeStdio {
+    /// Write to the child. Drop this endpoint when done. IsolationSession
+    /// requires host behavior version 2 or later to deliver stdin EOF.
     pub stdin: Option<OwnedPipe>,
+    /// Read the child's standard output.
     pub stdout: Option<OwnedPipe>,
+    /// Read standard error, absent for merged output.
     pub stderr: Option<OwnedPipe>,
 }
 
 impl NativeStdio {
+    /// Returns true if there are no endpoints to transfer.
     pub fn is_empty(&self) -> bool {
         self.stdin.is_none() && self.stdout.is_none() && self.stderr.is_none()
     }
@@ -591,6 +599,9 @@ pub enum StdioMode {
     /// `None`. Served only by backends that create the child's handles
     /// directly; others refuse it.
     MergedPipes,
+    /// Only native access is valid for these asynchronous host handles.
+    #[cfg(windows)]
+    OverlappedPipes,
 }
 
 /// A containment backend that spawns a sandboxed process and hands back a

@@ -18,6 +18,7 @@ Attached execution in an existing container is not exposed by the V1 SDK.
 | Capture stdout and stderr | `v1::run` | `v1::container::run_in_container` | `ExecutionResult` |
 | Live standard pipes | `v1::spawn` | `v1::container::spawn_in_container` | `MxcProcess` |
 | Live stdout and stderr in one pipe (ProcessContainer) | `v1::spawn_with_extended_options` with `SpawnStdio::MergedPipes` | — | `MxcProcess` |
+| Overlapped host handles (Windows ProcessContainer) | `v1::spawn_with_extended_options` with `SpawnStdio::OverlappedPipes` | — | `MxcProcess` |
 | Interactive terminal | `v1::spawn_with_pty` | `v1::container::spawn_in_container_with_pty` | `MxcPtyProcess` |
 | The caller's own stdin, stdout, and stderr | `v1::spawn_with_extended_options` with `SpawnStdio::Inherit` | — | `MxcProcess` |
 
@@ -305,6 +306,14 @@ With `SpawnStdio::MergedPipes`, ProcessContainer connects both output handles
 to one pipe returned by `take_stdout()`, and `take_stderr()` returns `None`.
 Stdin and process ownership are unchanged. Other backends reject the mode with
 `ErrorCode::UnsupportedContainment` before creating a container.
+
+On Windows, `SpawnStdio::OverlappedPipes` gives the ProcessContainer child
+synchronous standard handles. Call [`take_native_stdio()`](types.md#mxc_sdkv1nativestdio)
+to take the three overlapped host handles before calling `wait()` or
+`wait_detailed()`. Otherwise `wait()` returns `InvalidInput` and you can take
+the handles and retry. Avoid `wait_with_output` and its detailed variant:
+they consume the process even on error and cannot capture native streams.
+Other backends reject this mode before launch.
 
 ```rust
 pub fn spawn_with_extended_options(

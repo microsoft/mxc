@@ -184,6 +184,21 @@ buffering still determines when writes reach that pipe. Other backends reject
 this mode before creating a container. It uses the normal ProcessContainer
 host prerequisites and needs no newer Windows API.
 
+For event-driven I/O, call `MxcProcess::take_native_stdio()` before taking
+individual streams. Seatbelt and Bubblewrap supply nonblocking stdout and
+stderr descriptors with the default pipes. For ProcessContainer on Windows,
+set `options.stdio = SpawnStdio::OverlappedPipes` before spawning. The default
+Windows handles support synchronous I/O only.
+
+You own the transferred endpoints. Close stdin to send EOF, drain both outputs
+while waiting, and read through EOF after normal exit. IsolationSession requires
+host behavior version 2 or later for stdin EOF. Cancel pending reads
+yourself if you stop early. With WSLC `v1::spawn`, calling a stdout or stderr
+closer saved before transfer discards queued and future output on that stream.
+A pipe write in progress can still finish.
+See [NativeStdio](https://github.com/microsoft/mxc/blob/main/docs/api-reference/rust/v1/types.md#mxc_sdkv1nativestdio)
+for the platform and ownership rules.
+
 ```rust,no_run
 use mxc_sdk::v1::{self, SpawnStdio, SpawnExtendedOptions};
 

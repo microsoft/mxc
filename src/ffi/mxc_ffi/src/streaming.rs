@@ -616,6 +616,12 @@ pub unsafe extern "C" fn mxc_sandbox_take_stderr(handle: *mut MxcSandbox) -> *mu
 /// adopted by the language runtime or closed with [`mxc_native_pipe_close`].
 /// Backends may duplicate existing native pipes or synthesize pipes from live
 /// callback-backed streams. Unsupported directions use the platform sentinel.
+///
+/// For WSLC create-and-run execution, calling a stdout or stderr closer
+/// obtained before transfer discards queued and future output on that stream.
+/// A pipe write in progress can still finish. Read through EOF, or cancel
+/// pending native I/O and close the endpoint if you stop reading.
+///
 /// Returns [`MXC_STATUS_BACKEND_UNAVAILABLE`] if the backend cannot expose
 /// native endpoints or the endpoints were already transferred. Returns
 /// [`MXC_STATUS_BACKEND_ERROR`] if an individual stream was already taken or

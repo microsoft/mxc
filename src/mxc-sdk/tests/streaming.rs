@@ -10,11 +10,21 @@
 #![cfg(target_os = "macos")]
 
 mod inherited_stdio_contract;
+mod native_stdio_contract;
 mod unix_pty_contract;
 
 use mxc_sdk::v1::{
-    spawn, spawn_with_pty, ContainerRequest, FilesystemPolicy, SpawnWithPtyOptions, WaitResult,
+    self, spawn, spawn_with_pty, ContainerRequest, FilesystemPolicy, SpawnWithPtyOptions,
+    WaitResult,
 };
+
+#[test]
+fn seatbelt_native_pipes_support_async_io() {
+    native_stdio_contract::assert_unix_pipes(seatbelt_request(
+        native_stdio_contract::COMMAND,
+        30_000,
+    ));
+}
 
 #[test]
 fn seatbelt_inherited_stdio_uses_caller_stdio() {

@@ -209,6 +209,7 @@ function Invoke-ProcessContainerStreamingTests {
     }
 
     foreach ($rustCase in 'streaming_processcontainer_bidirectional_stdio', 'dev_json_processcontainer_capture_and_pipes',
+        'processcontainer_overlapped_pipes_support_async_io',
         'dev_json_processcontainer_policy_feedback_restricts_current_request',
         'inherited_stdio_processcontainer_uses_caller_stdio',
         'merged_pipes_processcontainer_preserves_order_and_stdin_eof',

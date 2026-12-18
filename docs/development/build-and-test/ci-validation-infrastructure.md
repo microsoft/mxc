@@ -596,6 +596,11 @@ the typed API and V1.Dev on `1.0.0` and `1.1.0-alpha`. ProcessContainer
 requires the Rust, .NET, and Node cases. Bubblewrap and Seatbelt run the Rust
 case in their streaming suites and the Node case in `dev.test.js`.
 
+Scheduled Unix jobs run `bubblewrap_native_pipes_support_async_io` from
+`streaming_bubblewrap` and `seatbelt_native_pipes_support_async_io` from
+`streaming`. Both jobs require the named test to pass. Bubblewrap sets
+`MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1` so a missing prerequisite fails the job.
+
 IsolationSession and WSLC require V1.Dev lifecycle, captured/piped exec,
 validation, and cleanup cases. IsolationSession also covers existing-container
 PTYs; its Rust and Node cases check partial capture on timeout with
@@ -751,6 +756,18 @@ these gates, including negative cases that omit required discovered tests or
 execution markers. The fixtures do not start VMs.
 
 ### ProcessContainer SDK streaming
+
+Windows PR tests run `overlapped_pipes_transfer_interactive_stdio_and_reach_eof`
+with a fake security environment and a real child process. The test checks
+handle inheritance, reads both responses before closing stdin, then checks
+output EOF and the exit code.
+
+The scheduled `processcontainer_overlapped_pipes_support_async_io` case
+checks that unrelated Tokio blocking work completes with both output reads
+pending and a two-thread blocking pool. It exercises stdin EOF, normal
+output drain and cancellation through the Rust typed and JSON APIs.
+The Seatbelt and Bubblewrap streaming suites run the same I/O checks with
+nonblocking Unix output descriptors.
 
 Every scheduled `process` job downloads the architecture-matched Windows SDK
 test bundle. The bundle contains native test executables, self-contained .NET

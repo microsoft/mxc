@@ -10,10 +10,11 @@
 #![cfg(target_os = "windows")]
 
 mod inherited_stdio_contract;
+mod native_stdio_contract;
 
 use mxc_sdk::v1::configs::ProcessContainerConfig;
-use mxc_sdk::v1::WaitResult;
-use mxc_sdk::v1::{spawn, ContainerRequest, Containment, FilesystemPolicy};
+use mxc_sdk::v1::{self, spawn, ContainerRequest, Containment, FilesystemPolicy};
+use mxc_sdk::v1::{MxcProcess, SpawnStdio, WaitResult};
 
 #[test]
 fn processcontainer_relative_denied_path_rejected_before_run_and_spawn() {
@@ -122,7 +123,7 @@ fn inherited_stdio_processcontainer_uses_caller_stdio() {
 #[test]
 fn merged_pipes_rejects_unsupported_backends_before_launch() {
     use mxc_sdk::v1::dev::{self, SpawnExtendedJsonOptions};
-    use mxc_sdk::v1::{ErrorCode, SpawnStdio};
+    use mxc_sdk::v1::ErrorCode;
 
     let workspace = tempfile::tempdir().expect("workspace");
     let executed = workspace.path().join("executed.txt");
@@ -140,29 +141,87 @@ fn merged_pipes_rejects_unsupported_backends_before_launch() {
         })
         .to_string();
         let mut options = SpawnExtendedJsonOptions::default();
-        options.stdio = SpawnStdio::MergedPipes;
-        let error = dev::spawn_with_extended_options_json(&request, options)
-            .err()
-            .expect("unsupported backend must reject merged pipes");
-        assert_eq!(
-            error.code,
-            ErrorCode::UnsupportedContainment,
-            "{backend}: {error}"
-        );
-        assert!(error.message.contains("merged-stdio"), "{error}");
-        assert!(!executed.exists(), "rejected request launched its workload");
+        for (mode, label) in [
+            (SpawnStdio::MergedPipes, "merged-stdio"),
+            (SpawnStdio::OverlappedPipes, "overlapped-stdio"),
+        ] {
+            options.stdio = mode;
+            let error = dev::spawn_with_extended_options_json(&request, options)
+                .err()
+                .expect("unsupported backend must reject the pipe mode");
+            assert_eq!(
+                error.code,
+                ErrorCode::UnsupportedContainment,
+                "{backend}: {error}"
+            );
+            assert!(error.message.contains(label), "{error}");
+            assert!(!executed.exists(), "rejected request launched its workload");
+        }
     }
+}
+
+fn spawn_typed_pipes(workspace: &std::path::Path, command: &str, stdio: SpawnStdio) -> MxcProcess {
+    use mxc_sdk::v1::{spawn_with_extended_options, SpawnExtendedOptions};
+
+    let request = ContainerRequest {
+        containment: Containment::ProcessContainer(ProcessContainerConfig::default()),
+        working_directory: Some(workspace.to_string_lossy().into_owned()),
+        filesystem: Some(FilesystemPolicy {
+            readwrite_paths: vec![workspace.to_string_lossy().into_owned()],
+            readonly_paths: vec![std::env::var("SystemRoot").expect("Windows directory")],
+            ..Default::default()
+        }),
+        timeout_ms: Some(30_000),
+        ..ContainerRequest::new(command)
+    };
+    let mut options = SpawnExtendedOptions::default();
+    options.stdio = stdio;
+    spawn_with_extended_options(request, options).expect("typed spawn")
+}
+
+fn spawn_json_pipes(workspace: &std::path::Path, command: &str, stdio: SpawnStdio) -> MxcProcess {
+    use mxc_sdk::v1::dev::{self, SpawnExtendedJsonOptions};
+
+    let windows = std::env::var("SystemRoot").expect("Windows directory");
+    let json = serde_json::json!({
+        "version": "1.0.0",
+        "containment": "processcontainer",
+        "process": { "commandLine": command, "timeout": 30000, "cwd": workspace },
+        "filesystem": { "readwritePaths": [workspace], "readonlyPaths": [windows] },
+    });
+    let mut options = SpawnExtendedJsonOptions::default();
+    options.stdio = stdio;
+    dev::spawn_with_extended_options_json(&json.to_string(), options).expect("JSON spawn")
+}
+
+#[test]
+#[ignore = "requires a PSEC-capable Windows host"]
+fn processcontainer_overlapped_pipes_support_async_io() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let command = native_stdio_contract::COMMAND;
+    let mut process = spawn_typed_pipes(workspace.path(), command, SpawnStdio::OverlappedPipes);
+    assert!(process.take_stdout().is_none());
+    assert_eq!(
+        process.wait().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    native_stdio_contract::assert_async_pipes(process, false);
+
+    let mut process = spawn_json_pipes(workspace.path(), command, SpawnStdio::OverlappedPipes);
+    assert!(process
+        .wait_detailed()
+        .unwrap_err()
+        .message
+        .contains("take_native_stdio"));
+    native_stdio_contract::assert_async_pipes(process, true);
 }
 
 #[test]
 #[ignore = "requires a PSEC-capable Windows host"]
 fn merged_pipes_processcontainer_preserves_order_and_stdin_eof() {
-    use mxc_sdk::v1::dev::{self, SpawnExtendedJsonOptions};
-    use mxc_sdk::v1::{spawn_with_extended_options, SpawnExtendedOptions, SpawnStdio};
     use std::io::{Read, Write};
 
     let workspace = tempfile::tempdir().expect("workspace");
-    let windows = std::env::var("SystemRoot").expect("Windows directory");
     let writes = (1..=64)
         .map(|i| format!("echo out-{i}& echo err-{i} 1>&2"))
         .collect::<Vec<_>>()
@@ -170,32 +229,9 @@ fn merged_pipes_processcontainer_preserves_order_and_stdin_eof() {
     let command = format!("cmd.exe /d /c \"more & {writes}& exit /b 7\"");
     for api in ["typed", "json", "native"] {
         let mut process = if api == "typed" {
-            let request = ContainerRequest {
-                containment: Containment::ProcessContainer(ProcessContainerConfig::default()),
-                working_directory: Some(workspace.path().to_string_lossy().into_owned()),
-                filesystem: Some(FilesystemPolicy {
-                    readwrite_paths: vec![workspace.path().to_string_lossy().into_owned()],
-                    readonly_paths: vec![windows.clone()],
-                    ..Default::default()
-                }),
-                timeout_ms: Some(30_000),
-                ..ContainerRequest::new(&command)
-            };
-            let mut options = SpawnExtendedOptions::default();
-            options.stdio = SpawnStdio::MergedPipes;
-            spawn_with_extended_options(request, options).expect("spawn merged typed request")
+            spawn_typed_pipes(workspace.path(), &command, SpawnStdio::MergedPipes)
         } else {
-            let request = serde_json::json!({
-                "version": "1.0.0",
-                "containment": "processcontainer",
-                "process": { "commandLine": command, "timeout": 30000, "cwd": workspace.path() },
-                "filesystem": { "readwritePaths": [workspace.path()], "readonlyPaths": [windows] },
-            })
-            .to_string();
-            let mut options = SpawnExtendedJsonOptions::default();
-            options.stdio = SpawnStdio::MergedPipes;
-            dev::spawn_with_extended_options_json(&request, options)
-                .expect("spawn merged JSON request")
+            spawn_json_pipes(workspace.path(), &command, SpawnStdio::MergedPipes)
         };
         assert!(process.stderr_closer().is_none());
         let (mut stdin, mut stdout): (Box<dyn Write + Send>, Box<dyn Read + Send>) =
@@ -257,7 +293,7 @@ fn merged_pipes_processcontainer_preserves_order_and_stdin_eof() {
 #[test]
 #[ignore = "requires a PSEC-capable Windows host"]
 fn merged_pipes_processcontainer_keeps_other_output_handle_open() {
-    use mxc_sdk::v1::{spawn_with_extended_options, SpawnExtendedOptions, SpawnStdio};
+    use mxc_sdk::v1::{spawn_with_extended_options, SpawnExtendedOptions};
     use std::io::Read;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Storage::FileSystem::WriteFile;

@@ -79,6 +79,7 @@ remains deny rather than inheriting ingress allow.
 | Proxy peer identity pinning | ❌ | Rejected — not supported |
 | Named containers, attach, lifecycle | ❌ | Not applicable — process-scoped |
 | Caller-controlled PTY | ✅ | Incompatible with `guiAccess` |
+| Rust [native pipes](../../api-reference/rust/v1/types.md#mxc_sdkv1nativestdio) | ✅ | Nonblocking stdout and stderr; the caller owns cancellation and cleanup |
 | SDK inherited stdio (`spawn_with_extended_options` with `SpawnStdio::Inherit`) | ✅ | Keeps the caller's terminal session; the only SDK mode that accepts `guiAccess` |
 
 The short version: **Seatbelt gives you an on/off switch for outbound network

@@ -3,8 +3,10 @@
 
 #![cfg(all(windows, feature = "wslc"))]
 
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use mxc_sdk::v1::configs::WslcConfig;
 use mxc_sdk::v1::container::{
@@ -27,6 +29,38 @@ fn streaming_wslc_spawn_forwards_stdin() {
     let process = spawn(wslc_request(SPAWN_COMMAND), Default::default()).expect("spawn");
     let output = write_stdin_and_read_to_end(process, b"SPAWN_INPUT\n");
     assert_read_a_stdin_pipe(&output, "SPAWN_INPUT");
+
+    let mut process = spawn(wslc_request("sh -c 'cat >&2'"), Default::default())
+        .expect("spawn with native pipes");
+    let stdout_closer = process.stdout_closer().expect("stdout closer");
+    let pipes = process
+        .take_native_stdio()
+        .expect("transfer stdio")
+        .expect("native pipes");
+    let stdout = File::from(pipes.stdout.expect("native stdout"));
+    let stderr = File::from(pipes.stderr.expect("native stderr"));
+    let mut stdin = File::from(pipes.stdin.expect("native stdin"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out = std::thread::spawn(move || {
+        let _ = tx.send(std::io::read_to_string(stdout));
+    });
+    let err = std::thread::spawn(move || std::io::read_to_string(stderr));
+
+    // Keep cat waiting for input so only the saved closer can cause stdout EOF.
+    stdout_closer.close();
+    let stdout = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("saved stdout closer did not release the native read")
+        .expect("read stdout");
+    out.join().expect("stdout thread");
+    assert_eq!(stdout, "");
+    assert_eq!(process.try_wait().expect("poll child"), None);
+
+    stdin.write_all(b"NATIVE_INPUT\n").expect("write stdin");
+    drop(stdin);
+    assert_eq!(process.wait().expect("wait"), WaitResult::Exited(0));
+    let stderr = err.join().expect("stderr thread").expect("read stderr");
+    assert_eq!(stderr, "NATIVE_INPUT\n");
 }
 
 #[test]

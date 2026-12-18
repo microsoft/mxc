@@ -38,6 +38,15 @@ run_filesystem_probe_tests() {
     done
 }
 
+run_native_pipe_test() {
+    local executable="$binary_directory/$1"
+    local test_name="${backend}_native_pipes_support_async_io"
+    chmod +x "$executable"
+    # libtest also exits zero for a missing or ignored test.
+    "$executable" --exact "$test_name" --format pretty --color never |
+        awk -v expected="test $test_name ... ok" '{ print } $0 == expected { passed = 1 } END { exit !passed }'
+}
+
 case "$backend" in
     microvm)
         # Keep unwired commands explicit so accidental activation fails loudly.
@@ -47,6 +56,7 @@ case "$backend" in
         ;;
     bubblewrap)
         run_filesystem_probe_tests
+        MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1 run_native_pipe_test streaming_bubblewrap
         # Existing Linux shell tests locate binaries under src/target/release.
         test -x "$binary_directory/lxc-exec"
         test -f "$binary_directory/unix-test-proxy"
@@ -147,6 +157,7 @@ case "$backend" in
         ;;
     seatbelt)
         run_filesystem_probe_tests
+        run_native_pipe_test streaming
         test -x "$binary_directory/mxc-exec-mac"
         test -x "$binary_directory/unix-test-proxy"
         mkdir -p "$release_directory"

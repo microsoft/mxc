@@ -51,8 +51,8 @@ use crate::mxc_common::models::{
 };
 use crate::mxc_common::mxc_error::MxcError;
 use crate::mxc_common::process_util::{
-    create_std_pipes, InterruptiblePipeReader, OwnedHandle, PipeReadCanceller, PipeWriter,
-    SendOwnedHandle,
+    create_overlapped_std_pipes, create_std_pipes, InterruptiblePipeReader, OwnedHandle,
+    PipeReadCanceller, PipeWriter, SendOwnedHandle,
 };
 use crate::mxc_common::sandbox_process::{
     boxed_closer, cancel_and_join_discard, duplicate_and_take_native_stdio, spawn_discard,
@@ -675,7 +675,10 @@ impl BaseContainerRunner {
         logger: &mut Logger,
         stdio: StdioMode,
     ) -> Result<BaseChild, ScriptResponse> {
-        let capture = matches!(stdio, StdioMode::Pipes | StdioMode::MergedPipes);
+        let capture = matches!(
+            stdio,
+            StdioMode::Pipes | StdioMode::MergedPipes | StdioMode::OverlappedPipes
+        );
         let _ = writeln!(
             logger,
             "{EMOJI_SECTION} SECTION: Backend runner 'BaseContainer'"
@@ -787,14 +790,20 @@ impl BaseContainerRunner {
         // Parent's stdin write-end; in capture mode it is handed to the caller
         // so they can write to the child.
         let mut captured_stdin_write: Option<OwnedHandle> = None;
+        let mut overlapped_stdio = None;
 
         if pipe_mode {
             if capture {
-                let (stdin_read, stdin_write) = match create_std_pipes(false) {
+                let create_pipe = if stdio == StdioMode::OverlappedPipes {
+                    create_overlapped_std_pipes
+                } else {
+                    create_std_pipes
+                };
+                let (stdin_read, stdin_write) = match create_pipe(false) {
                     Ok(p) => p,
                     Err(e) => return Err(ScriptResponse::error(&format!("stdin pipe: {e}"))),
                 };
-                let (stdout_read, stdout_write) = match create_std_pipes(true) {
+                let (stdout_read, stdout_write) = match create_pipe(true) {
                     Ok(p) => p,
                     Err(e) => return Err(ScriptResponse::error(&format!("stdout pipe: {e}"))),
                 };
@@ -826,7 +835,7 @@ impl BaseContainerRunner {
                     capture_child_ends.push(stderr_write);
                     None
                 } else {
-                    let (stderr_read, stderr_write) = match create_std_pipes(true) {
+                    let (stderr_read, stderr_write) = match create_pipe(true) {
                         Ok(p) => p,
                         Err(e) => return Err(ScriptResponse::error(&format!("stderr pipe: {e}"))),
                     };
@@ -837,8 +846,22 @@ impl BaseContainerRunner {
 
                 capture_child_ends.push(stdin_read);
                 capture_child_ends.push(stdout_write);
-                captured_stdin_write = Some(stdin_write);
-                capture_reads = Some((stdout_read, stderr_read));
+                if stdio == StdioMode::OverlappedPipes {
+                    // Never pass overlapped handles to the synchronous ReadFile/WriteFile wrappers.
+                    let transfer = |handle: OwnedHandle| {
+                        handle.try_into_std_owned_handle().map_err(|error| {
+                            ScriptResponse::error(&format!("overlapped stdio: {error}"))
+                        })
+                    };
+                    overlapped_stdio = Some(NativeStdio {
+                        stdin: Some(transfer(stdin_write)?),
+                        stdout: Some(transfer(stdout_read)?),
+                        stderr: stderr_read.map(transfer).transpose()?,
+                    });
+                } else {
+                    captured_stdin_write = Some(stdin_write);
+                    capture_reads = Some((stdout_read, stderr_read));
+                }
             } else {
                 h_stdin = match unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
                     Ok(h) => h,
@@ -1268,6 +1291,7 @@ impl BaseContainerRunner {
             stdin_write: captured_stdin_write,
             stdout_read,
             stderr_read,
+            overlapped_stdio,
             timeout_ms: get_timeout_milliseconds(request.script_timeout),
             preserve_policy: request.lifecycle.preserve_policy,
             identity,
@@ -1331,6 +1355,7 @@ struct BaseChild {
     stdin_write: Option<OwnedHandle>,
     stdout_read: Option<OwnedHandle>,
     stderr_read: Option<OwnedHandle>,
+    overlapped_stdio: Option<NativeStdio>,
     timeout_ms: u32,
     preserve_policy: bool,
     identity: String,
@@ -1427,6 +1452,7 @@ struct BaseContainerSandboxProcess {
     stdin: Option<PipeWriter>,
     stdout: Option<InterruptiblePipeReader>,
     stderr: Option<InterruptiblePipeReader>,
+    overlapped_stdio: Option<NativeStdio>,
     /// Cancellers for the stdout/stderr reads, kept so the `SandboxProcess`
     /// closers can mint a [`StreamCloser`] even after the stream is taken.
     stdout_canceller: Option<PipeReadCanceller>,
@@ -1479,6 +1505,7 @@ impl BaseContainerSandboxProcess {
             _thread: thread,
             job: child.job.take(),
             pid: child.pid,
+            overlapped_stdio: child.overlapped_stdio.take(),
             stdin,
             stdout,
             stderr,
@@ -1923,6 +1950,9 @@ impl SandboxProcess for BaseContainerSandboxProcess {
     }
 
     fn take_native_stdio(&mut self) -> std::io::Result<Option<NativeStdio>> {
+        if let Some(stdio) = self.overlapped_stdio.take() {
+            return Ok(Some(stdio));
+        }
         let stdio = duplicate_and_take_native_stdio(
             &mut self.stdin,
             &mut self.stdout,

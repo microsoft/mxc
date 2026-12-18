@@ -331,8 +331,16 @@ Notes and limits:
   `wslc` feature, fails with `ErrorCode::UnsupportedContainment`.
 - **Stdin.** `v1::spawn` returns a writable stdin through
   `MxcProcess::take_stdin()`; drop it to give the command end-of-file.
+  If MXC cannot set up the native stdin pipe for `take_native_stdio()`,
+  you can still take the original streams or retry the transfer.
   `v1::run` gives the command end-of-file. See
   [Sending input (stdin)](#sending-input-stdin).
+- **Native output.** With `v1::spawn`, you can save `stdout_closer()` or
+  `stderr_closer()` before `take_native_stdio()`. Calling `close()` on that
+  closer discards queued and future output on that stream without killing the
+  child. A pipe write in progress can still finish after `close()` returns.
+  Read through EOF, or cancel pending native I/O and close the handle if you
+  stop reading.
 - **No host pid.** The process runs inside the WSL VM, so `Sandbox::id()` is `0`;
   use `kill()` (which stops the container and everything in it) to terminate it.
 - **Discovery.** `platform_support()` lists `"wslc"` in `available_methods` only

@@ -153,6 +153,10 @@ mod core_modules;
 #[path = "../tests/support/linux_host_tests.rs"]
 mod linux_host_tests;
 
+#[cfg(all(test, windows))]
+#[path = "../tests/native_stdio_contract/mod.rs"]
+mod native_stdio_contract;
+
 #[doc(hidden)]
 pub use backend_modules::bubblewrap::common as bwrap_common;
 #[doc(hidden)]
@@ -235,6 +239,7 @@ pub mod v1 {
         pub use crate::dev::*;
     }
 
+    pub use crate::mxc_common::sandbox_process::{NativeStdio, OwnedPipe};
     pub use crate::mxc_engine::{
         available_backends, platform_support, AvailableBackend, BackendCapability,
         BubblewrapNetworkSupport, Error, ErrorCode, PlatformSupport, ProxyEnforcement,
@@ -359,7 +364,7 @@ pub mod v1 {
     ) -> Result<MxcProcess, Error> {
         let prepared = crate::policy::prepare_creation_request(&request, options.telemetry)?;
         crate::mxc_engine::spawn_with_stdio(&prepared.inner, options.stdio.into())
-            .map(MxcProcess::new)
+            .map(|process| MxcProcess::with_stdio(process, options.stdio))
     }
 
     /// Run a [`ContainerRequest`] to completion and capture its output.
@@ -622,7 +627,7 @@ pub mod __ffi {
         stdio: v1::SpawnStdio,
     ) -> Result<MxcProcess, Error> {
         crate::mxc_engine::spawn_one_shot_with_stdio_json(request_json, experimental, stdio.into())
-            .map(MxcProcess::new)
+            .map(|process| MxcProcess::with_stdio(process, stdio))
     }
 
     /// Run a raw exact-version JSON container request to completion and capture

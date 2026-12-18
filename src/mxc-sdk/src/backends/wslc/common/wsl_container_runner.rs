@@ -263,8 +263,8 @@ impl IoContext {
             OutputMode::Stream(StdioMode::Pty(_)) => {
                 unreachable!("PTY mode is rejected before WSLC I/O setup")
             }
-            OutputMode::Stream(StdioMode::MergedPipes) => {
-                unreachable!("merged stdio is rejected before WSLC I/O setup")
+            OutputMode::Stream(StdioMode::MergedPipes | StdioMode::OverlappedPipes) => {
+                unreachable!("unsupported pipe modes are rejected before WSLC I/O setup")
             }
         };
         (
@@ -1248,12 +1248,7 @@ impl WSLContainerRunner {
             io_ctx,
             sdk,
             pipes: io_wiring.pipes,
-            stdin_closers: Arc::new(Mutex::new(
-                stdin
-                    .iter()
-                    .map(|writer| Box::new(writer.canceller()) as Box<dyn StreamCloser>)
-                    .collect(),
-            )),
+            stdin_closers: SharedStdinClosers::new(stdin.as_ref()),
             exit_event: Mutex::new(None),
             stdin,
             pumps: Mutex::new(io_wiring.pumps),
@@ -1771,13 +1766,35 @@ impl ContainerStopper {
     }
 }
 
-/// Closes every carrier of a process's stdin registered so far.
-struct SharedStdinClosers(Arc<Mutex<Vec<Box<dyn StreamCloser>>>>);
+type StdinClosers = Vec<Box<dyn StreamCloser>>;
+
+/// The exit watch can close stdin before native transfer registers its pump.
+#[derive(Clone)]
+struct SharedStdinClosers(Arc<Mutex<Option<StdinClosers>>>);
+
+impl SharedStdinClosers {
+    fn new(stdin: Option<&InterruptiblePipeWriter>) -> Self {
+        let closers = stdin
+            .map(|writer| Box::new(writer.canceller()) as Box<dyn StreamCloser>)
+            .into_iter()
+            .collect();
+        Self(Arc::new(Mutex::new(Some(closers))))
+    }
+
+    fn add(&self, closer: Box<dyn StreamCloser>) {
+        match lock(&self.0).as_mut() {
+            Some(closers) => closers.push(closer),
+            None => closer.close(),
+        }
+    }
+}
 
 impl StreamCloser for SharedStdinClosers {
     fn close(&self) {
-        for closer in lock(&self.0).iter() {
-            closer.close();
+        if let Some(closers) = lock(&self.0).take() {
+            for closer in closers {
+                closer.close();
+            }
         }
     }
 }
@@ -1814,7 +1831,7 @@ pub(crate) struct StartedContainer {
     pub(crate) stdin: Option<InterruptiblePipeWriter>,
 
     /// Close whatever carries the process's stdin, wherever it was taken to.
-    stdin_closers: Arc<Mutex<Vec<Box<dyn StreamCloser>>>>,
+    stdin_closers: SharedStdinClosers,
 
     /// The process's exit event, fetched once because the SDK does not say
     /// whether each fetch hands back a new handle.
@@ -1932,18 +1949,18 @@ impl StartedContainer {
     }
 
     pub(crate) fn add_stdin_closer(&self, closer: Box<dyn StreamCloser>) {
-        lock(&self.stdin_closers).push(closer);
+        self.stdin_closers.add(closer);
     }
 
     /// Close the process's stdin, ending any write blocked on it.
     pub(crate) fn close_stdin(&self) {
-        self.stdin_closer().close();
+        self.stdin_closers.close();
     }
 
     /// A closer for the process's stdin that also closes whatever is
     /// registered with [`add_stdin_closer`](Self::add_stdin_closer) later.
     pub(crate) fn stdin_closer(&self) -> Box<dyn StreamCloser> {
-        Box::new(SharedStdinClosers(Arc::clone(&self.stdin_closers)))
+        Box::new(self.stdin_closers.clone())
     }
 
     /// A copy of the process's exit event that stays valid after this
@@ -2260,6 +2277,27 @@ impl StartedContainer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stdin_bridge_registered_after_exit_is_cancelled() {
+        use crate::mxc_common::process_util::{
+            create_local_pipe, InterruptiblePipeReader, PipeWriter,
+        };
+        use std::io::Write;
+
+        let closers = SharedStdinClosers::new(None);
+        let watch = closers.clone();
+        watch.close();
+        let (read, write) = create_local_pipe().unwrap();
+        PipeWriter::new(write).write_all(b"x").unwrap();
+        let mut reader = InterruptiblePipeReader::new(read);
+        closers.add(Box::new(reader.canceller()));
+        assert_eq!(
+            reader.read(&mut [0]).unwrap(),
+            0,
+            "expected cancellation EOF"
+        );
+    }
 
     #[test]
     fn run_rejects_unsupported_target_os_before_sdk_load() {
