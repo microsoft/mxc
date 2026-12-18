@@ -545,9 +545,6 @@ pub struct ExecutionMetadata {
 
 Platform support information — the Rust analogue of the SDK PlatformSupport type.
 
-On Linux, `reason` explains why each unavailable backend failed its check,
-even when another backend works.  It is an empty string when both checks pass.
-
 ```rust
 pub struct PlatformSupport {
   pub is_supported: bool,

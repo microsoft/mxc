@@ -914,12 +914,7 @@ impl LxcContainer {
         let mut cmd = self.lxc_command("lxc-destroy");
 
         cmd.arg("-f");
-        Self::run_release_tool(cmd).map_err(|error| {
-            format!(
-                "{error}; if LXC container '{}' still exists in '{}', remove it manually",
-                self.name, self.lxc_path
-            )
-        })?;
+        Self::run_release_tool(cmd)?;
         if let Err(error) = crate::lxc_common::network_address::release(self) {
             report_warning(&error);
         }

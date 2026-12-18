@@ -1934,7 +1934,6 @@ where
         ));
     };
 
-    crate::mxc_common::module_lifetime::pin_current_module()?;
     let (sender, receiver) = mpsc::sync_channel(1);
     let worker = thread::Builder::new()
         .name("mxc-proxy-preflight".to_string())

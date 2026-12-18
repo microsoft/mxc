@@ -201,25 +201,26 @@ pub fn has_lxc_exe() -> bool {
     }
 }
 
-/// Return whether this host can run the privileged system-LXC fixtures.
-#[cfg(target_os = "linux")]
+/// Return whether this host can start a system container.
+///
+/// [`has_lxc_exe`] is not enough: the Linux build lane builds the binary and
+/// never installs LXC.
+///
+/// A lane provisioned to run these tests reports a skip as success, so the gate
+/// would go green having tested nothing. `MXC_LXC_TESTS_REQUIRE_EXECUTION` is
+/// the same switch the shell suite reads.
 pub fn has_lxc_host() -> bool {
-    let reason = if !nix::unistd::geteuid().is_root() {
-        Some("system-LXC network fixtures require root")
-    } else {
-        match Command::new("lxc-start").arg("--version").output() {
-            Ok(output) if output.status.success() => None,
-            _ => Some("lxc-start not installed — this host cannot start a system container"),
+    match Command::new("lxc-start").arg("--version").output() {
+        Ok(output) if output.status.success() => true,
+        _ => {
+            let reason = "lxc-start not installed — this host cannot start a system container";
+            if std::env::var("MXC_LXC_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0") {
+                panic!("strict mode: {reason}");
+            }
+            println!("SKIPPED: {reason}");
+            false
         }
-    };
-    let Some(reason) = reason else {
-        return true;
-    };
-    if std::env::var("MXC_LXC_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0") {
-        panic!("strict mode: {reason}");
     }
-    println!("SKIPPED: {reason}");
-    false
 }
 
 /// Return whether the isolation-session tests must run rather than skip.

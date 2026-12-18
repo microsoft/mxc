@@ -34,9 +34,6 @@ of forcing an exit.  Stop and destroy commands retain their 120-second limits;
 the startup timer does not interrupt cleanup.  A successfully started workload
 has no one-minute runtime limit.
 
-If platform discovery cannot destroy its test container, the warning names the
-container and its storage directory.  Remove that container manually if it still exists.
-
 ## Prerequisites
 
 - Linux kernel >= 2.6.32, or >= 3.12 to run unprivileged
