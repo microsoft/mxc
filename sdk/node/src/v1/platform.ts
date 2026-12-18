@@ -14,6 +14,7 @@ import {
 } from './types.js';
 import { diagLog } from '../diagnostic.js';
 import { readAvailableBackendsJson, callPlatformSupportInMXC } from '../bindings/probe.js';
+import { isFullyQualifiedPath } from '../native-library.js';
 import { MxcError } from './errors.js';
 
 const discoveryBackends: readonly ContainmentBackend[] = [
@@ -280,7 +281,7 @@ function computeSupport(windowsProbe: ProbeRunner = probeRunner): { support: Pla
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       support.reason = `Seatbelt availability could not be read from the native probe: ${message}`;
-      return { support, transientFailure: false };
+      return { support, transientFailure: true };
     }
     if (backends.some((entry) => entry.backend === 'seatbelt')) {
       support.isSupported = true;
@@ -408,6 +409,19 @@ function getRustTargetTriple(): string {
   return arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc';
 }
 
+/** MXC_BIN_DIR is honored only as an absolute path, so lookups never depend on the working directory. */
+function binDirOverride(): string | undefined {
+  const binDir = process.env.MXC_BIN_DIR;
+  if (!binDir) {
+    return undefined;
+  }
+  if (!isFullyQualifiedPath(binDir)) {
+    diagLog(`MXC_BIN_DIR ignored: '${binDir}' is not an absolute path`);
+    return undefined;
+  }
+  return binDir;
+}
+
 /**
  * Find the wxc-exec executable
  * Searches in common locations relative to the SDK package,
@@ -415,7 +429,7 @@ function getRustTargetTriple(): string {
  * @returns Path to wxc-exec.exe if found, null otherwise
  */
 export function findWxcExecutable(): string | null {
-  const binDir = process.env.MXC_BIN_DIR;
+  const binDir = binDirOverride();
   const overridePath = binDir
     ? path.join(binDir, getSdkArch(), 'wxc-exec.exe')
     : undefined;

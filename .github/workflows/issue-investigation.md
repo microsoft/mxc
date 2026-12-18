@@ -34,11 +34,23 @@ safe-outputs:
     auto-close-issue: false
     fallback-as-issue: false
     allowed-branches: ["investigate/**"]
+    # Pushes with GITHUB_TOKEN do not start CI; a maintainer reviews the draft before running it.
+    github-token: ${{ secrets.GITHUB_TOKEN }}
+    github-token-for-extra-empty-commit: ${{ '' }}
+    # Source and data files only: no CI scripts, e2e configs, or build/package files.
     allowed-files:
-      - "docs/**"
-      - "tests/**"
-      - "sdk/node/tests/**"
-      - "sdk/dotnet/Microsoft.Mxc.Sdk.Tests/**"
+      - "docs/*.md"
+      - "docs/**/*.md"
+      - "tests/*.md"
+      - "tests/**/*.md"
+      - "tests/policy/*.json"
+      - "tests/policy/**/*.json"
+      - "tests/fixtures/*.json"
+      - "tests/fixtures/**/*.json"
+      - "sdk/node/tests/*.ts"
+      - "sdk/node/tests/**/*.ts"
+      - "sdk/dotnet/Microsoft.Mxc.Sdk.Tests/*.cs"
+      - "sdk/dotnet/Microsoft.Mxc.Sdk.Tests/**/*.cs"
     protected-files: blocked
 timeout-minutes: 20
 max-ai-credits: 1000
@@ -69,8 +81,8 @@ assess, classify, request diagnostics, create a PR, or repeat sensitive details.
 
 For a non-security issue touching credentials, permissions, host isolation,
 containment behavior, schemas, generated SDK artifacts, production code, CI,
-dependencies, build scripts, versioning, releases, or publishing, investigate
-and report normally but do not create a pull request.
+test scripts, dependencies, build scripts, versioning, releases, or publishing,
+investigate and report normally but do not create a pull request.
 
 ## Investigation
 
@@ -104,7 +116,12 @@ and report normally but do not create a pull request.
 ## Draft PR rule
 
 Create one draft pull request only when the fix is documentation- or test-only,
-small, unambiguous, and every changed path matches the safe-output allowlist.
+small, unambiguous, and every changed path matches the safe-output allowlist:
+Markdown under `docs/` or `tests/`, JSON under `tests/policy/` or
+`tests/fixtures/`, Node SDK test `.ts` files, or .NET SDK test `.cs` files.
+Files named `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`,
+`CODE_OF_CONDUCT.md`, `DESIGN.md`, `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` are
+protected in every directory and cannot be changed.
 Run relevant formatting, linting, and targeted tests first, and record the exact
 commands and outcomes in the PR body. Otherwise do not create a PR: state the
 reason in the investigation comment. If a tool or inspection fails, name the

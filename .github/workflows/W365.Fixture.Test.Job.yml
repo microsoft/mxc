@@ -77,13 +77,16 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Building the W365 fixture executor failed' }
             $env:MXC_W365_TEST_EXECUTOR = (Resolve-Path "$fixtureDirectory/$target/debug/wxc-exec.exe").Path
           }
-          cargo build --locked -p mxc-sdk --example w365_execution --target $target --target-dir $fixtureDirectory --features test-support
+          cargo build --locked -p mxc-sdk --example w365_execution --example w365_lifecycle_fixture --target $target --target-dir $fixtureDirectory --features test-support
           if ($LASTEXITCODE -ne 0) { throw 'Building the W365 execution example failed' }
 
           $required = @(
             'loopback_tls_fixture_serves_both_address_families',
             'lifecycle_contract_and_recovery_fixture', 'transport_deadlines_fixture',
+            'lifecycle_fresh_sdk_process_fixture', 'routing::selection_deadline_fixture',
+            'routing::routing_retirement_fixture', 'routing::service_url_fixture',
             'readiness_contract_fixture', 'execution::native_execution_streams_fixture',
+            'execution::data_plane_credentials_fixture',
             'execution::native_execution_backpressure_fixture',
             'execution::native_execution_failure_and_disposal_fixture',
             'execution::execution_upgrade_validation_fixture'

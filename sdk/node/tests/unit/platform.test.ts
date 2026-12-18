@@ -150,6 +150,17 @@ describe('native backend discovery', () => {
     assert.strictEqual(unloaded, true);
   });
 
+  it('rejects a relative MXC_FFI_DIR before loading any library', () => {
+    const previous = process.env.MXC_FFI_DIR;
+    process.env.MXC_FFI_DIR = path.join('relative', 'ffi');
+    try {
+      assert.throws(() => getAvailableBackends(), /MXC_FFI_DIR must be an absolute path/);
+    } finally {
+      if (previous === undefined) delete process.env.MXC_FFI_DIR;
+      else process.env.MXC_FFI_DIR = previous;
+    }
+  });
+
   it('frees owned results even if decoding fails', () => {
     for (const decode of [
       () => undefined,
@@ -932,6 +943,15 @@ describe('findWxcExecutable failure modes', () => {
     process.env.MXC_BIN_DIR = '';
     const result = findWxcExecutable();
     assert.ok(result === null || typeof result === 'string');
+  });
+
+  it('ignores a relative MXC_BIN_DIR', () => {
+    const override = path.join('relative', 'bin');
+    process.env.MXC_BIN_DIR = override;
+    _setWxcExecutableVerifier(() => true);
+
+    const resolved = findWxcExecutable();
+    assert.ok(resolved && path.isAbsolute(resolved) && !resolved.startsWith(override), `got: ${resolved}`);
   });
 
   it('does not cache a failed executable lookup', () => {

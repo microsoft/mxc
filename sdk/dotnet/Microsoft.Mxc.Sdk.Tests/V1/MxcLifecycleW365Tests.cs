@@ -25,7 +25,9 @@ public class MxcLifecycleW365Tests
     private const string Session = "22222222-2222-2222-2222-222222222222";
     private const string Id = $"w365:{Pool}:{Session}";
     private const string Provision =
-        $$$$"""{"version":"1.1.0-alpha","phase":"provision","containment":"w365_agents","w365Agents":{"provision":{"poolId":"{{{{Pool}}}}"}}}""";
+        $$$$"""{"version":"1.1.0-alpha","phase":"provision","containment":"w365_agents","w365Agents":{"provision":{"poolId":"{{{{Pool}}}}","userObjectId":"{{{{Session}}}}"}}}""";
+    private const string Checkout =
+        $$"""{"sessionId":"{{Session}}","status":"Succeeded","computerUrl":"https://localhost/computers/{{Session}}?api-version=1.0"}""";
 
     private static string Request(string phase) =>
         $$"""{"version":"1.1.0-alpha","phase":"{{phase}}","sandboxId":"{{Id}}"}""";
@@ -62,11 +64,47 @@ public class MxcLifecycleW365Tests
             () => Dev.MxcLifecycle.SpawnInContainerJson(exec, options));
         Assert.Equal(ErrorCode.MalformedId, execution.Code);
         Assert.Empty(fixture.Requests);
+        foreach (var userType in new[] { "Local", "HumanUser", "Agentic" })
+        {
+            var missingUser = Provision.Replace($"\"userObjectId\":\"{Session}\"",
+                $"\"userType\":\"{userType}\"", StringComparison.Ordinal);
+            Assert.Throws<MxcException>(() => Dev.MxcLifecycle.ProvisionContainerJson(missingUser, options));
+            var nilUser = Provision.Replace(Session, "00000000-0000-0000-0000-000000000000",
+                StringComparison.Ordinal).Replace("\"provision\":{",
+                $"\"provision\":{{\"userType\":\"{userType}\",", StringComparison.Ordinal);
+            Assert.Throws<MxcException>(() => Dev.MxcLifecycle.ProvisionContainerJson(nilUser, options));
+        }
+        Assert.Throws<MxcException>(() => Dev.MxcLifecycle.ProvisionContainerJson(
+            Provision.Replace(Pool, "00000000-0000-0000-0000-000000000000", StringComparison.Ordinal), options));
+        foreach (var token in new string?[] { null, "", "invalid token" })
+        {
+            SetEnvironmentVariable("W365A_GRAPH_TOKEN", token);
+            Assert.Throws<MxcException>(() => Dev.MxcLifecycle.ProvisionContainerJson(Provision, options));
+        }
+        SetEnvironmentVariable("W365A_GRAPH_TOKEN", "synthetic-graph-token");
+        SetEnvironmentVariable("W365A_GRAPH_ENVIRONMENT", "unsupported");
+        Assert.Throws<MxcException>(() => Dev.MxcLifecycle.ProvisionContainerJson(Provision, options));
+        SetEnvironmentVariable("W365A_GRAPH_ENVIRONMENT", "public");
+        Assert.Equal(0, fixture.GraphRequests);
+        Assert.Empty(fixture.Requests);
 
-        fixture.Reply(200, $$"""{"sessionId":"{{Session}}","status":"Succeeded"}""");
+        fixture.Reply(429, "{}", retryAfter: "17");
+        var throttled = Assert.Throws<MxcException>(
+            () => Dev.MxcLifecycle.ProvisionContainerJson(Provision, options));
+        Assert.Contains("retryAfter=17", throttled.Message);
+        Assert.Single(fixture.Requests);
+        fixture.Requests.Clear();
+        fixture.Reply(200, Checkout);
         using var provision = JsonDocument.Parse(
-            await Dev.MxcLifecycle.ProvisionContainerJsonAsync(Provision, options));
+            await Dev.MxcLifecycle.ProvisionContainerJsonAsync(
+                Provision.Replace($"\"poolId\":\"{Pool}\",", "", StringComparison.Ordinal), options));
         Assert.Equal(Id, provision.RootElement.GetProperty("result").GetProperty("sandboxId").GetString());
+        using var routing = JsonDocument.Parse(File.ReadAllText(fixture.RoutingRecordPath));
+        Assert.Equal(2, routing.RootElement.GetProperty("version").GetInt32());
+        Assert.Equal($"https://localhost/api/pools/{Pool}/sessions",
+            routing.RootElement.GetProperty("controlPlaneUrl").GetString());
+        Assert.Equal($"https://localhost/computers/{Session}?api-version=1.0",
+            routing.RootElement.GetProperty("computerUrl").GetString());
         foreach (var phase in new[] { "stop", "deprovision" })
         {
             fixture.Reply(204, "");
@@ -76,7 +114,12 @@ public class MxcLifecycleW365Tests
             using var released = JsonDocument.Parse(result);
             Assert.True(released.RootElement.GetProperty("result").GetProperty("metadata")
                 .GetProperty("releaseRequested").GetBoolean());
+            Assert.Equal(phase == "stop", File.Exists(fixture.RoutingRecordPath));
         }
+        var afterRemoval = fixture.Requests.Count;
+        Assert.Throws<MxcException>(() => Dev.MxcLifecycle.StartContainerJson(Request("start"), options));
+        Assert.Throws<MxcException>(() => Dev.MxcLifecycle.DeprovisionContainerJson(Request("deprovision"), options));
+        Assert.Equal(afterRemoval, fixture.Requests.Count);
 
         foreach (var knownId in new[] { true, false })
         {
@@ -113,6 +156,9 @@ public class MxcLifecycleW365Tests
         await using var fixture = new Fixture(TimeSpan.FromSeconds(60));
         var options = new Dev.JsonOptions { Experimental = true };
         var ct = TestContext.Current.CancellationToken;
+        fixture.Reply(200, Checkout);
+        await Dev.MxcLifecycle.ProvisionContainerJsonAsync(Provision, options);
+        fixture.Requests.Clear();
         fixture.Reply(200, """{"status":"Live"}""");
         fixture.Reply(200, """{"status":"Ready"}""");
         using var ready = JsonDocument.Parse(
@@ -254,20 +300,31 @@ public class MxcLifecycleW365Tests
         private readonly X509Certificate2 certificate;
         private readonly TcpListener[] listeners = [];
         private readonly CancellationTokenSource cancellation;
-        private readonly ConcurrentQueue<(int Status, string Body)> replies = new();
+        private readonly ConcurrentQueue<(int Status, string Body, string? RetryAfter)> replies = new();
         private readonly ConcurrentQueue<(Func<SslStream, Task> Script, uint? TimeoutMs)> executions = new();
         private readonly Task worker;
+        private int graphRequests;
+        public int GraphRequests => Volatile.Read(ref graphRequests);
         public ConcurrentQueue<string> Requests { get; } = new();
+        public string RoutingRecordPath =>
+            Path.Combine(directory, "state", "Microsoft", "MXC", "w365", Pool, Session, "connection.json");
 
         public Fixture(TimeSpan? timeout = null)
         {
             cancellation = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(30));
-            environment = new[] { "W365A_CONTROLPLANE_URL", "W365A_CP_TOKEN",
+            environment = new[] { "W365A_CP_TOKEN",
                 "W365A_DP_SUFFIX", "W365A_DP_TOKEN",
+                "W365A_GRAPH_TOKEN", "W365A_GRAPH_ENVIRONMENT",
+                "MXC_W365_TEST_STATE_ROOT", "MXC_W365_TEST_GRAPH_LOCALHOST",
+                "MXC_W365_TEST_STATE_WRITE_FAIL", "MXC_W365_TEST_STATE_DELETE_FAIL",
+                "MXC_W365_TEST_SELECTION_BUDGET_MS",
                 "MXC_W365_TEST_CA", "MXC_W365_TEST_PORT" }
                 .ToDictionary(key => key, key => (
                     Managed: Environment.GetEnvironmentVariable(key),
                     Native: OperatingSystem.IsWindows() ? null : Marshal.PtrToStringUTF8(GetEnv(key))));
+            SetEnvironmentVariable("MXC_W365_TEST_STATE_WRITE_FAIL", null);
+            SetEnvironmentVariable("MXC_W365_TEST_STATE_DELETE_FAIL", null);
+            SetEnvironmentVariable("MXC_W365_TEST_SELECTION_BUDGET_MS", null);
             using var key = RSA.Create(2048);
             var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256,
                 RSASignaturePadding.Pkcs1);
@@ -292,10 +349,15 @@ public class MxcLifecycleW365Tests
             try
             {
                 Directory.CreateDirectory(directory);
+                var state = Path.Combine(directory, "state");
+                Directory.CreateDirectory(state);
+                SetEnvironmentVariable("MXC_W365_TEST_STATE_ROOT", state);
+                SetEnvironmentVariable("W365A_GRAPH_TOKEN", "synthetic-graph-token");
+                SetEnvironmentVariable("W365A_GRAPH_ENVIRONMENT", "public");
+                SetEnvironmentVariable("MXC_W365_TEST_GRAPH_LOCALHOST", "1");
                 var ca = Path.Combine(directory, "certificate.pem");
                 File.WriteAllText(ca, certificate.ExportCertificatePem());
                 listeners = StartListeners();
-                SetEnvironmentVariable("W365A_CONTROLPLANE_URL", "localhost");
                 SetEnvironmentVariable("W365A_CP_TOKEN", "fixture-token");
                 SetEnvironmentVariable("W365A_DP_SUFFIX", "localhost");
                 SetEnvironmentVariable("W365A_DP_TOKEN", "synthetic-data-plane-token");
@@ -364,7 +426,8 @@ public class MxcLifecycleW365Tests
             Assert.EndsWith("\r\n\r\nloopback-ready", response);
         }
 
-        public void Reply(int status, string body) => replies.Enqueue((status, body));
+        public void Reply(int status, string body, string? retryAfter = null) =>
+            replies.Enqueue((status, body, retryAfter));
         public void Exec(Func<SslStream, Task> script, uint? expectedTimeoutMs = null) =>
             executions.Enqueue((script, expectedTimeoutMs));
 
@@ -419,7 +482,28 @@ public class MxcLifecycleW365Tests
                 var headers = new StringBuilder();
                 while (await reader.ReadLineAsync(cancellation.Token) is { Length: > 0 } line)
                     headers.AppendLine(line);
-                Requests.Enqueue(headers.ToString());
+                var listPools = headers.ToString().StartsWith("GET /beta/me/cloudPcPools ", StringComparison.Ordinal);
+                if (listPools || headers.ToString().StartsWith(
+                    $"GET /beta/deviceManagement/virtualEndpoint/cloudPcPools/{Pool} ", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref graphRequests);
+                    Assert.Contains("Bearer synthetic-graph-token", headers.ToString());
+                    var body = listPools
+                        ? $$"""{"value":[{"id":"{{Pool}}"}]}"""
+                        : $$$"""{"id":"{{{Pool}}}","poolUrl":"https://localhost/api/pools/{{{Pool}}}/sessions","sessionUsage":{"availableSessionsCount":1}}""";
+                    await stream.WriteAsync(Encoding.UTF8.GetBytes(
+                        $"HTTP/1.1 200 Fixture\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}"), cancellation.Token);
+                    await stream.FlushAsync(cancellation.Token);
+                    continue;
+                }
+                var contentLength = headers.ToString().Split('\n')
+                    .Where(line => line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                    .Select(line => int.Parse(line.Split(':', 2)[1])).SingleOrDefault();
+                var content = new char[contentLength];
+                if (contentLength != 0)
+                    Assert.Equal(contentLength,
+                        await reader.ReadBlockAsync(content.AsMemory(), cancellation.Token));
+                Requests.Enqueue(headers.ToString() + new string(content));
                 if (headers.ToString().Contains("/microsoft.exec?api-version=1.0", StringComparison.Ordinal))
                 {
                     Assert.Contains("Upgrade: exec", headers.ToString(), StringComparison.OrdinalIgnoreCase);
@@ -438,8 +522,9 @@ public class MxcLifecycleW365Tests
                     continue;
                 }
                 Assert.True(replies.TryDequeue(out var reply), "unexpected W365 service request");
+                var retryAfter = reply.RetryAfter is { } retry ? $"Retry-After: {retry}\r\n" : "";
                 var response = Encoding.UTF8.GetBytes(
-                    $"HTTP/1.1 {reply.Status} Fixture\r\nContent-Length: {Encoding.UTF8.GetByteCount(reply.Body)}\r\nx-ms-request-id: fixture-request\r\nConnection: close\r\n\r\n{reply.Body}");
+                    $"HTTP/1.1 {reply.Status} Fixture\r\nContent-Length: {Encoding.UTF8.GetByteCount(reply.Body)}\r\nx-ms-request-id: fixture-request\r\n{retryAfter}Connection: close\r\n\r\n{reply.Body}");
                 await stream.WriteAsync(response, cancellation.Token);
                 await stream.FlushAsync(cancellation.Token);
             }
