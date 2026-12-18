@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
 
-use super::run_marker::RunMarker;
+use super::run_marker::{process_identity, signal, ProcessIdentity, RunMarker};
 
 const SIGNALS: [Signal; 3] = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP];
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -122,8 +122,8 @@ fn stop_run(mut wake: UnixStream) -> ! {
     }
     // A launch still blocked means nothing started and the executor cannot
     // finish, so there is nothing to wait for. Holding the lock until exit
-    // keeps the launch from ending, so the main thread cannot reap a child
-    // and free its PID while `kill_children` signals it.
+    // keeps the launch from ending, so the main thread cannot go on to wait
+    // for or clean up the children while `kill_children` signals them.
     let spawning = spawning();
     let stuck = *spawning;
     if !stuck {
@@ -158,31 +158,42 @@ fn stop_run(mut wake: UnixStream) -> ! {
     unsafe { libc::_exit(128 + RECEIVED.load(Ordering::SeqCst)) }
 }
 
-/// SIGKILLs this process's children. A launch stuck before `exec` has a child
-/// that `sandbox_init` has not marked yet, so `kill_members` cannot find it,
-/// and it would start the workload after the executor exits. A child that
-/// leads its own process group, like the `captureDenials` log collector, is
-/// killed with its group, which holds the processes it started.
+/// SIGKILLs this process's children and everything they started. A launch
+/// stuck before `exec` has a child that `sandbox_init` has not marked yet, so
+/// `kill_members` cannot find it, and it would start the workload after the
+/// executor exits. The `captureDenials` log collector's `log stream` is
+/// killed this way too.
 fn kill_children() {
+    // SAFETY: `getpid` has no preconditions.
+    if let Ok(Some(executor)) = process_identity(unsafe { libc::getpid() }) {
+        kill_descendants(&executor);
+    }
+}
+
+/// Stops each child, kills its descendants, then kills it. Processes are
+/// signaled by audit token, and only if `parent` started them, so a PID that
+/// is freed and reused during the walk is never signaled.
+fn kill_descendants(parent: &ProcessIdentity) {
     let mut pids = [0 as libc::pid_t; 256];
-    // SAFETY: `pids` is writable for exactly the size passed. The caller
-    // holds `SPAWNING`, so the main thread cannot reap the children.
+    // SAFETY: `pids` is writable for exactly the size passed.
     let count = unsafe {
         libc::proc_listchildpids(
-            libc::getpid(),
+            parent.token.pid(),
             pids.as_mut_ptr().cast(),
             std::mem::size_of_val(&pids) as libc::c_int,
         )
     };
     for &pid in pids.iter().take(count.max(0) as usize) {
-        if pid > 0 {
-            // SAFETY: `getpgid` has no memory-safety requirements.
-            let leads_group = unsafe { libc::getpgid(pid) } == pid;
-            // While the child is unreaped, no other group can take its PID.
-            let target = if leads_group { -pid } else { pid };
-            // SAFETY: `kill` has no memory-safety requirements.
-            unsafe { libc::kill(target, libc::SIGKILL) };
+        let Ok(Some(child)) = process_identity(pid) else {
+            continue;
+        };
+        if child.parent_unique_id != parent.unique_id {
+            continue;
         }
+        // A stopped child cannot start more processes or reap the ones it has.
+        signal(child.token, libc::SIGSTOP, &mut None);
+        kill_descendants(&child);
+        signal(child.token, libc::SIGKILL, &mut None);
     }
 }
 
