@@ -52,7 +52,9 @@ use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 #[cfg(test)]
 use crate::seatbelt_common::default_env::DEFAULT_SANDBOX_PATH;
 use crate::seatbelt_common::default_env::{env_pairs, resolved_env};
-use crate::seatbelt_common::denial_capture::{CollectedEvents, DenialCollector, MAX_TRACE_BYTES};
+use crate::seatbelt_common::denial_capture::{
+    time_since, CollectedEvents, DenialCollector, MAX_TRACE_BYTES,
+};
 #[cfg(test)]
 use crate::seatbelt_common::profile_builder::build_profile_with_proxy;
 use crate::seatbelt_common::profile_builder::{build_profile_with_terminals, ProfileError};
@@ -302,12 +304,12 @@ fn spawn_exec(
     command.current_dir(cwd);
     command.env("PWD", cwd);
 
-    // Fail closed: never run a capture request without a live log stream.
-    if capture_plan.as_ref().is_some_and(|plan| plan.allow_mode) {
-        logger.warning_line(ALLOW_MODE_WARNING);
+    // Fail closed: never run a capture request unless reports reach the log.
+    if let Some(plan) = capture_plan.as_ref().filter(|plan| plan.allow_mode) {
+        logger.warning_line(&allow_mode_warning(&plan.output_path));
     }
     let capture = capture_plan
-        .map(|plan| plan.start())
+        .map(|plan| plan.start(logger.progress_notes_enabled()))
         .transpose()
         .map_err(launch_failed_response)?;
 
@@ -409,7 +411,7 @@ struct DenialCapturePlan {
 }
 
 impl DenialCapturePlan {
-    fn start(self) -> Result<ActiveDenialCapture, String> {
+    fn start(self, progress_notes: bool) -> Result<ActiveDenialCapture, String> {
         let trace = match &self.trace_path {
             // Owner-only, like the reports: the trace holds the same paths.
             Some(path) => Some(
@@ -427,7 +429,7 @@ impl DenialCapturePlan {
             ),
             None => None,
         };
-        match DenialCollector::start(&self.tag, trace) {
+        match DenialCollector::start(&self.tag, trace, progress_notes) {
             Ok(collector) => Ok(ActiveDenialCapture {
                 collector,
                 output_path: self.output_path,
@@ -447,7 +449,7 @@ struct ActiveDenialCapture {
     trace_path: Option<PathBuf>,
 }
 
-/// Stops `log stream` and deletes the trace when the workload never ran.
+/// Discards the capture and deletes the trace when the workload never ran.
 fn discard_capture(
     capture: Option<ActiveDenialCapture>,
     mut response: ScriptResponse,
@@ -467,7 +469,7 @@ fn discard_capture(
 }
 
 impl ActiveDenialCapture {
-    /// Stops `log stream`. Returns the collected events and the trace path if
+    /// Reads the run's reports. Returns the collected events and the trace path if
     /// the trace was fully written; a partly written trace is removed.
     fn stop(self) -> (std::io::Result<CollectedEvents>, PathBuf, Option<PathBuf>) {
         let collected = self.collector.finish().map_err(|error| {
@@ -529,9 +531,15 @@ fn plan_denial_capture(
 
 const TRACE_SUFFIX: &str = "seatbelt.log";
 
-const ALLOW_MODE_WARNING: &str = "Seatbelt captureDenials mode 'allow' ran the workload without \
-     enforcing default-denied operations, including blocks from settings the config leaves out \
-     (such as keychainAccess or ui.clipboard); denials.json lists what would have been blocked";
+fn allow_mode_warning(output_path: &Path) -> String {
+    format!(
+        "Seatbelt captureDenials mode 'allow' ran the workload without enforcing \
+         default-denied operations, including blocks from settings the config leaves out \
+         (such as keychainAccess or ui.clipboard); the denials report {} lists what would \
+         have been blocked",
+        output_path.display()
+    )
+}
 
 const GUI_ACCESS_WARNING: &str = "Seatbelt guiAccess is deprecated: it allows all Mach lookups \
      and registrations, IOKit user clients, and POSIX shared memory, plus write access to \
@@ -581,7 +589,7 @@ struct SeatbeltSandboxProcess {
     members_cleaned: bool,
     /// Reported through `warnings()`, so the exit code is kept.
     cleanup_failures: Vec<String>,
-    /// Live `captureDenials` log stream; consumed by `wait()`.
+    /// Pending `captureDenials` collection; consumed by `wait()`.
     capture: Option<ActiveDenialCapture>,
     /// A failed capture, replayed by later `wait()` calls.
     capture_error: Option<(std::io::ErrorKind, String)>,
@@ -590,7 +598,7 @@ struct SeatbeltSandboxProcess {
 }
 
 impl SeatbeltSandboxProcess {
-    /// Drains the capture stream after the child exits and writes denials.json.
+    /// Collects the run's reports after the child exits and writes the denials report.
     fn finish_capture(&mut self, exit_code: Option<i32>) -> std::io::Result<()> {
         if let Some((kind, message)) = &self.capture_error {
             return Err(std::io::Error::new(*kind, message.clone()));
@@ -655,12 +663,30 @@ impl SeatbeltSandboxProcess {
         trace_path: Option<&Path>,
         exit_code: Option<i32>,
     ) -> std::io::Result<()> {
-        if !collected.drained {
-            self.capture_warnings.push(
-                "Seatbelt captureDenials could not confirm that all sandbox log events were \
-                 received; denials.json may be incomplete"
-                    .to_string(),
-            );
+        if let Some(since) = collected.kernel_log_quarantined {
+            self.capture_warnings.push(format!(
+                "macOS stopped saving kernel logs {} ago after a burst of logging triggered quarantine. \
+                 The denials report now contains the denials captured live from the macOS \
+                 log buffer. The buffer can drop denials under heavy load, so the denials report may be \
+                 incomplete. To restore saving, restart the Mac or run 'sudo killall logd'",
+                time_since(since)
+            ));
+        } else {
+            if collected.missed_by_log_store > 0 {
+                self.capture_warnings.push(format!(
+                    "{} of this run's denials were missing from the macOS log store when MXC \
+                     read it. They were captured live and added to the denials report, which \
+                     may still be incomplete",
+                    collected.missed_by_log_store
+                ));
+            }
+            if !collected.drained() {
+                self.capture_warnings.push(format!(
+                    "Seatbelt captureDenials could not confirm that all sandbox log events were \
+                     received; the denials report {} may be incomplete",
+                    output_path.display()
+                ));
+            }
         }
         if let (true, Some(path)) = (collected.trace_truncated, trace_path) {
             self.capture_warnings.push(format!(
@@ -2063,11 +2089,13 @@ os.close(fd)
         assert_eq!(process.wait().unwrap(), 3);
 
         assert_eq!(stdout, "visible");
-        assert!(logger.warnings().contains(&ALLOW_MODE_WARNING.to_string()));
         let pointer = process
             .output_metadata()
             .and_then(|metadata| metadata.capture_denials.as_ref())
             .expect("capture pointer");
+        assert!(logger
+            .warnings()
+            .contains(&allow_mode_warning(Path::new(&pointer.output_path))));
         let document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&pointer.output_path).unwrap()).unwrap();
         assert_eq!(document["summary"]["exitCode"], 3);
@@ -2095,7 +2123,7 @@ os.close(fd)
             trace_path,
             allow_mode: false,
         }
-        .start()
+        .start(false)
         .expect("log stream");
         SeatbeltSandboxProcess {
             child: Command::new("/usr/bin/true").spawn().unwrap(),
@@ -2126,7 +2154,7 @@ os.close(fd)
         use crate::seatbelt_common::denial_capture::test_tools;
 
         test_tools::set(test_tools::TestTools {
-            log: Some(vec![
+            stream: Some(vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
                 log.to_string(),
@@ -2211,7 +2239,7 @@ os.close(fd)
             trace_path: Some(trace_path.clone()),
             allow_mode: false,
         }
-        .start()
+        .start(false)
         .expect("log stream");
         assert!(trace_path.exists());
 
@@ -2300,11 +2328,18 @@ os.close(fd)
 
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("captureDenials"), "{error}");
-        let warnings = process.warnings();
+        // A host whose kernel log saving stopped adds an incomplete-report warning.
+        let failures = |process: &SeatbeltSandboxProcess| -> Vec<String> {
+            let warnings = process.warnings().into_iter();
+            warnings
+                .filter(|warning| warning.contains("failed"))
+                .collect()
+        };
+        let warnings = failures(&process);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("failed after the run timed out"));
         process.wait().unwrap_err();
-        assert_eq!(process.warnings().len(), 1, "later waits don't repeat it");
+        assert_eq!(failures(&process).len(), 1, "later waits don't repeat it");
     }
 
     #[test]
