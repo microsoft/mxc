@@ -2726,6 +2726,30 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_an_environment_entry_with_no_name_before_the_environment_probe() {
+        // bwrap cannot setenv an empty name. Left to bwrap, the launch dies
+        // mid-startup and the error blames the host's namespace limits.
+        for inherit_default_env in [false, true] {
+            let mut req = base_request();
+            req.env = Some(vec!["API_KEY=secret".into(), "=value".into()]);
+            req.inherit_default_env = inherit_default_env;
+
+            let runner = BubblewrapScriptRunner::new();
+            let err = runner
+                .validate_prepared_with_probe(&req, || {
+                    panic!("environment probe must not run for invalid input")
+                })
+                .unwrap_err();
+            assert!(
+                err.error_message.contains("empty variable name"),
+                "{}",
+                err.error_message
+            );
+            assert!(!err.error_message.contains("secret"), "{}", err.error_message);
+        }
+    }
+
+    #[test]
     fn validate_rejects_a_credential_bearing_proxy_url_before_the_environment_probe() {
         // The parser's credential guard only covers requests the parser built.
         // `ExecutionRequest` and `ProxyAddress::from_url` are both public, so a
