@@ -26,6 +26,8 @@ pub(crate) struct WsbPolicyPlan {
 pub(crate) fn plan_policy(request: &ExecutionRequest) -> Result<WsbPolicyPlan, OneShotError> {
     validate_network(request)?;
     let mapped_folders = plan_filesystem(request)?;
+    let guest_dir = super::vm::current_exe_dir().map_err(OneShotError::Launch)?;
+    validate_payload_mappings(&guest_dir, &mapped_folders).map_err(OneShotError::Policy)?;
 
     Ok(WsbPolicyPlan { mapped_folders })
 }
@@ -163,6 +165,35 @@ pub(crate) fn validate_guest_mapping(path: &str) -> Result<(), String> {
         if components.starts_with(&trusted) || trusted.starts_with(&components) {
             return Err(format!(
                 "mapped path {path:?} overlaps reserved Windows Sandbox path {reserved:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_payload_mappings(
+    guest_dir: &Path,
+    mapped: &[MappedFolder],
+) -> Result<(), String> {
+    if mapped.iter().all(|folder| folder.read_only) {
+        return Ok(());
+    }
+    let payload = std::fs::canonicalize(guest_dir).map_err(|error| {
+        format!("resolve Windows Sandbox payload directory {guest_dir:?}: {error}")
+    })?;
+    let payload_components = path_components(&strip_verbatim_prefix(&payload.to_string_lossy()));
+    for folder in mapped.iter().filter(|folder| !folder.read_only) {
+        let source = std::fs::canonicalize(&folder.host).map_err(|error| {
+            format!("resolve read-write mapped path {:?}: {error}", folder.host)
+        })?;
+        let source_components = path_components(&strip_verbatim_prefix(&source.to_string_lossy()));
+        if source_components.starts_with(&payload_components)
+            || payload_components.starts_with(&source_components)
+        {
+            return Err(format!(
+                "read-write mapped path {:?} overlaps Windows Sandbox payload directory \
+                 {guest_dir:?}; move writable data outside the directory containing the MXC binaries",
+                folder.host
             ));
         }
     }

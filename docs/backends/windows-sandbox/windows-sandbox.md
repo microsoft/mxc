@@ -165,6 +165,10 @@ and conflicting read-only/read-write entries are rejected.
 Mappings overlapping the guest's Windows directory, controller payload,
 rendezvous, controller-private state, workload work directory, or controller
 and workload profiles are rejected.
+Read-write host mappings must also be outside the directory containing the
+MXC binaries: equal, parent, and child directories are rejected, including
+junction aliases. Keep writable data in a separate directory. Read-only
+mappings of the binary directory remain supported.
 
 ### Container lifecycle operations
 

@@ -35,6 +35,15 @@ const LAUNCH_PROOF_TIMEOUT_SECS: u64 = 30;
 
 const LAUNCH_PROOF_POLL_INTERVAL_MS: u64 = 500;
 
+/// Directory containing the host executable and its guest payload.
+pub(crate) fn current_exe_dir() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map_err(|e| format!("current_exe: {e}"))?
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| "current_exe has no parent directory".to_string())
+}
+
 /// Generate a .wsb file that starts the read-only guest payload directly.
 pub fn generate_wsb(
     guest_dir: &Path,
@@ -42,6 +51,9 @@ pub fn generate_wsb(
     output_dir: &Path,
     extra_mapped: &[MappedFolder],
 ) -> Result<PathBuf> {
+    // Recheck persisted mappings against this install, not only provision-time policy.
+    super::policy::validate_payload_mappings(guest_dir, extra_mapped)
+        .map_err(anyhow::Error::msg)?;
     let mut mapped_xml = String::new();
     for folder in extra_mapped {
         super::policy::validate_guest_mapping(&folder.sandbox).map_err(anyhow::Error::msg)?;
@@ -356,17 +368,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let guest_dir = dir.path().join("guest");
         let rendezvous_dir = dir.path().join("rendezvous");
+        let writable = dir.path().join("work");
+        let readonly = dir.path().join("reference");
         std::fs::create_dir_all(&guest_dir).unwrap();
         std::fs::create_dir_all(&rendezvous_dir).unwrap();
+        std::fs::create_dir(&writable).unwrap();
+        std::fs::create_dir(&readonly).unwrap();
 
         let mapped = vec![
             MappedFolder {
-                host: r"C:\work\proj".to_string(),
+                host: writable.to_string_lossy().into_owned(),
                 sandbox: r"C:\work\proj".to_string(),
                 read_only: false,
             },
             MappedFolder {
-                host: r"C:\data\ref".to_string(),
+                host: readonly.to_string_lossy().into_owned(),
                 sandbox: r"C:\data\ref".to_string(),
                 read_only: true,
             },
@@ -378,6 +394,98 @@ mod tests {
         // The read-only flag is rendered per folder.
         assert!(content.contains("<ReadOnly>true</ReadOnly>"));
         assert!(content.contains("<ReadOnly>false</ReadOnly>"));
+    }
+
+    #[test]
+    fn generate_wsb_rejects_writable_payload_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let guest_dir = dir.path().join("payload");
+        let nested = guest_dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        for host in [guest_dir.as_path(), dir.path(), nested.as_path()] {
+            let mapped = [MappedFolder {
+                host: host.to_string_lossy().into_owned(),
+                sandbox: r"C:\workspace".to_string(),
+                read_only: false,
+            }];
+            let error = generate_wsb(&guest_dir, dir.path(), dir.path(), &mapped).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("overlaps Windows Sandbox payload directory"),
+                "{error:#}"
+            );
+            assert!(!dir.path().join("wxc-windows-sandbox.wsb").exists());
+        }
+    }
+
+    #[test]
+    fn generate_wsb_rejects_writable_payload_junctions() {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = dir.path().join("trusted");
+        let guest_dir = trusted.join("bin");
+        let nested = guest_dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let alias = dir.path().join("alias");
+        let output = std::process::Command::new(
+            crate::mxc_common::system_dir::system_directory().join("cmd.exe"),
+        )
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&alias)
+        .arg(&trusted)
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "create payload junction: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for (payload, host) in [
+            (guest_dir.clone(), alias.clone()),
+            (guest_dir.clone(), alias.join("bin")),
+            (guest_dir.clone(), alias.join("bin").join("nested")),
+            (alias.join("bin"), trusted),
+        ] {
+            let mapped = [MappedFolder {
+                host: host.to_string_lossy().into_owned(),
+                sandbox: r"C:\workspace".to_string(),
+                read_only: false,
+            }];
+            let error = generate_wsb(&payload, dir.path(), dir.path(), &mapped).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("overlaps Windows Sandbox payload directory"),
+                "{error:#}"
+            );
+            assert!(!dir.path().join("wxc-windows-sandbox.wsb").exists());
+        }
+        std::fs::remove_dir(alias).unwrap();
+    }
+
+    #[test]
+    fn generate_wsb_allows_readonly_payload_and_unrelated_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let guest_dir = dir.path().join("payload");
+        let writable = dir.path().join("payload-data");
+        std::fs::create_dir(&guest_dir).unwrap();
+        std::fs::create_dir(&writable).unwrap();
+        let mapped = [
+            MappedFolder {
+                host: guest_dir.to_string_lossy().into_owned(),
+                sandbox: r"C:\payload-copy".to_string(),
+                read_only: true,
+            },
+            MappedFolder {
+                host: writable.to_string_lossy().into_owned(),
+                sandbox: r"C:\workspace".to_string(),
+                read_only: false,
+            },
+        ];
+        let path = generate_wsb(&guest_dir, dir.path(), dir.path(), &mapped).unwrap();
+        let content = std::fs::read_to_string(path).unwrap();
+        assert!(content.contains(r"<SandboxFolder>C:\payload-copy</SandboxFolder>"));
+        assert!(content.contains(r"<SandboxFolder>C:\workspace</SandboxFolder>"));
     }
 
     #[test]
