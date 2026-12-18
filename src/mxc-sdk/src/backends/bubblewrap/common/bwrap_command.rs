@@ -817,6 +817,25 @@ pub fn build_args_classified(
     )
 }
 
+fn expand_denied_paths_to_arguments<'a>(
+    paths: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut directories = Vec::new();
+    for (path, is_file) in paths {
+        if is_file {
+            args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+        } else {
+            args.extend(["--tmpfs".into(), path.into()]);
+            directories.push(path);
+        }
+    }
+    for path in directories {
+        args.extend(["--remount-ro".into(), path.into()]);
+    }
+    args
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct BwrapArgs {
     pub args: Vec<String>,
@@ -945,7 +964,18 @@ pub(crate) fn build_args_with_counts(
     // precedence. `resolve_mount_order` assumes object normalization already ran
     // (it does, in the runner before `build_args`), so exact same-path conflicts
     // are already collapsed to the strictest intent.
-    let mut denied_directories = Vec::new();
+    let mut denied_arguments = expand_denied_paths_to_arguments(
+        mounts
+            .iter()
+            .filter(|mount| mount.intent == FsIntent::Denied)
+            .map(|mount| {
+                (
+                    mount.destination.as_str(),
+                    denied_files.contains(&mount.source),
+                )
+            }),
+    )
+    .into_iter();
     for mount in mounts {
         let mount_arg_start = args.len();
         match mount.intent {
@@ -977,16 +1007,12 @@ pub(crate) fn build_args_with_counts(
                 ]),
             },
             FsIntent::Denied => {
-                if denied_files.contains(&mount.source) {
-                    args.extend([
-                        "--ro-bind".into(),
-                        "/dev/null".into(),
-                        mount.destination.clone(),
-                    ]);
+                let mask_argument_count = if denied_files.contains(&mount.source) {
+                    3
                 } else {
-                    args.extend(["--tmpfs".into(), mount.destination.clone()]);
-                    denied_directories.push(&mount.destination);
-                }
+                    2
+                };
+                args.extend(denied_arguments.by_ref().take(mask_argument_count));
             }
         }
         let argument_count = args.len() - mount_arg_start;
@@ -1004,9 +1030,7 @@ pub(crate) fn build_args_with_counts(
 
     // Child mounts need their mountpoints created before the masks become read-only.
     let denied_remount_arg_start = args.len();
-    for destination in denied_directories {
-        args.extend(["--remount-ro".into(), destination.clone()]);
-    }
+    args.extend(denied_arguments);
     bwrap_args.denied_argument_count += args.len() - denied_remount_arg_start;
 
     // -- Working directory -------------------------------------------------

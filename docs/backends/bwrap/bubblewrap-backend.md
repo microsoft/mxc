@@ -470,7 +470,8 @@ Bubblewrap has logic to expland the configuration entries into arguments passed 
 can cause the number of arguments to ballon into the thousands.  MXC throws an exception when the expansion leads to
 5000+ arguments.  Consider reducing the number of denied IO paths.
 
-The same expansion and argument limit apply to `--dry-run`, without running the command.
+Dry run checks expanded policy arguments without running the command.  Execution also checks
+the final argument list after launch options are added.
 
 | Field | bwrap Mapping | Description |
 |-------|---------------|-------------|
