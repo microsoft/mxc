@@ -208,6 +208,8 @@ Linux Rust test jobs run the SDK and FFI suites without elevation, with
 `MXC_PLATFORM_SUPPORT_HOST_TESTS=1` on the normal test command.
 GitHub Actions and Azure Pipelines explicitly select `lxc`, `mxc-sdk`, and
 `mxc_ffi`, excluding Windows-only workspace tools from the Linux test run.
+Azure Pipelines also includes Linux tools such as `unix_test_proxy` and
+`mxc-wslc-gateway` in the same command.
 A temporary per-user LXC configuration uses the runner's subordinate UID/GID
 ranges, and the SDK command runs in a delegated user scope.  The original
 configuration and home permissions are restored when the command exits,
