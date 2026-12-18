@@ -88,7 +88,8 @@ function Run-SandboxTest {
         [string]$OutputContains = "",
         [switch]$ExpectNonZero,
         [string]$CommandLine,
-        [string]$WorkingDirectory = ''
+        [string]$WorkingDirectory = '',
+        [hashtable]$Filesystem
     )
 
     $configPath = Join-Path $TestConfigs $ConfigFile
@@ -114,11 +115,22 @@ function Run-SandboxTest {
     if ($CommandLine) {
         $request = @{ version = '1.1.0-alpha'; containment = 'windows_sandbox';
             process = @{ commandLine = $CommandLine; timeout = 30000; cwd = $WorkingDirectory } }
+        if ($Filesystem) { $request.filesystem = $Filesystem }
         $json = $request | ConvertTo-Json -Compress -Depth 6
         $requestArgs = @('--config-base64', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
     }
-    $output = & $WxcExec --debug --experimental @requestArgs 2>&1 | Out-String
-    $exitCode = $LASTEXITCODE
+    $previousPreference = $ErrorActionPreference
+    try {
+        # Windows PowerShell treats captured native stderr as PowerShell errors.
+        $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = $null
+        $output = & $WxcExec --debug --experimental @requestArgs 2>&1 |
+            ForEach-Object { $_.ToString() } | Out-String
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    if ($null -eq $exitCode) { throw "Executor did not return an exit code: $output" }
 
     # Build a combined string: raw output + any decoded base64 lines.
     $decoded = $output
@@ -185,6 +197,12 @@ Write-Host "Using fresh-VM-per-call one-shot path (no pre-spawned daemon).`n" -F
 
 # Run tests
 [System.Collections.ArrayList]$results = @()
+
+Write-Host "--- Policy Rejection ---" -ForegroundColor Cyan
+$payloadParent = Split-Path -Parent (Split-Path -Parent (Resolve-Path $WxcExec).Path)
+$null = $results.Add((Run-SandboxTest 'writable payload ancestor rejected' `
+    -CommandLine 'echo must-not-run' -Filesystem @{ readwritePaths = @($payloadParent) } `
+    -ExpectNonZero -OutputContains 'overlaps Windows Sandbox payload directory'))
 
 Write-Host "--- Basic Tests ---" -ForegroundColor Cyan
 $null = $results.Add((Run-SandboxTest "windows_sandbox_echo.json" -OutputContains "Hello from sandbox!"))
