@@ -138,6 +138,12 @@ if [ -n "$TARGET_TRIPLE" ]; then
     cp "$SRC_DIR/target/$BUILD_TYPE/libmxc_ffi.so" "$BIN_DIR/" 2>/dev/null || \
     cp "$SRC_DIR/target/$TARGET_TRIPLE/$BUILD_TYPE/libmxc_ffi.so" "$BIN_DIR/" 2>/dev/null || \
     echo "Warning: Could not find libmxc_ffi.so to copy"
+
+    cp "$SRC_DIR/target/$BUILD_TYPE/mxc-process-probe" "$BIN_DIR/" 2>/dev/null || \
+    cp "$SRC_DIR/target/$TARGET_TRIPLE/$BUILD_TYPE/mxc-process-probe" "$BIN_DIR/" 2>/dev/null || {
+        echo "Error: Could not find mxc-process-probe to copy" >&2
+        exit 1
+    }
 fi
 
 # Build SDK

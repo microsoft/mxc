@@ -211,14 +211,18 @@ jobs:
     displayName: Stage Linux x64 native runtime for NuGet
     inputs:
       sourceFolder: $(linuxX64NativeDir)
-      contents: libmxc_ffi.so
+      contents: |
+        libmxc_ffi.so
+        mxc-process-probe
       targetFolder: $(packageRoot)\runtimes\linux-x64\native
 
   - task: CopyFiles@2
     displayName: Stage Linux ARM64 native runtime for NuGet
     inputs:
       sourceFolder: $(linuxArm64NativeDir)
-      contents: libmxc_ffi.so
+      contents: |
+        libmxc_ffi.so
+        mxc-process-probe
       targetFolder: $(packageRoot)\runtimes\linux-arm64\native
 
   - task: CopyFiles@2

@@ -397,6 +397,15 @@ impl SyscallListener {
     }
 
     fn respond(&self, notification: &libc::seccomp_notif, errno: Option<i32>) {
+        self.try_respond(notification, errno)
+            .expect("respond to live notification");
+    }
+
+    fn try_respond(
+        &self,
+        notification: &libc::seccomp_notif,
+        errno: Option<i32>,
+    ) -> io::Result<()> {
         let (error, flags) = match errno {
             Some(errno) => (-errno, 0),
             None => (
@@ -411,18 +420,18 @@ impl SyscallListener {
             flags,
         };
         // SAFETY: the initialized response identifies the syscall received from this listener.
-        assert_eq!(
-            unsafe {
-                libc::ioctl(
-                    self.0.as_raw_fd(),
-                    libc::_IOWR::<libc::seccomp_notif_resp>(u32::from(b'!'), 1),
-                    &response,
-                )
-            },
-            0,
-            "{}",
-            io::Error::last_os_error(),
-        );
+        let result = unsafe {
+            libc::ioctl(
+                self.0.as_raw_fd(),
+                libc::_IOWR::<libc::seccomp_notif_resp>(u32::from(b'!'), 1),
+                &response,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 }
 
@@ -605,6 +614,12 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
             "caller-sigpending-kill",
             "caller-socketpair-kill",
             "caller-sendto-kill",
+            "bootstrap-open-kill",
+            "small-file-limit",
+            "restrictive-umask",
+            "fork-without-exec",
+            "native-assets",
+            "exec-stall-batch",
             "memfd-kill",
             "memfd-eperm",
             "memfd-eacces",
@@ -616,11 +631,11 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
             "setpgid-unused",
             "exec-eacces",
             "exec-eperm",
-            "sealed-exec-eperm",
             "exec-enoent",
             "exec-enoexec",
             "exec-kill",
             "deferred-launcher",
+            "exited-launcher",
             "post-authorization-sigmask",
             "terminal-signals",
             "poll-eintr",
@@ -636,6 +651,7 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
             "probe-kill",
             "probe-kill-strict",
         ] {
+            eprintln!("running pidfd policy fixture: {policy}");
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--include-ignored", "--exact", test_name, "--nocapture"])
                 .env(FIXTURE, policy)
@@ -681,6 +697,14 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         .expect("initialize the launcher thread before caller-only policy");
     assert_eq!(warmup.wait().expect("warmup wait"), WaitResult::Exited(0));
     println!("pidfd policy fixture: {policy}");
+    if policy == "native-assets" {
+        assert_native_probe_assets(test_name);
+        return;
+    }
+    if policy == "exec-stall-batch" {
+        assert_pending_preparations_bounded();
+        return;
+    }
     if policy == "custom-shell" {
         assert_custom_shell_starts_without_bin_sh();
         return;
@@ -695,6 +719,41 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
     }
     if matches!(
         policy.as_str(),
+        "bootstrap-open-kill" | "small-file-limit" | "restrictive-umask"
+    ) {
+        let mut request = bwrap_request("exit 42", 10_000);
+        grant_resolver_input(&mut request);
+        match policy.as_str() {
+            "bootstrap-open-kill" => filter_caller_syscall_argument_at(
+                libc::SYS_openat,
+                3,
+                0o700,
+                libc::SECCOMP_RET_KILL_PROCESS,
+            ),
+            "small-file-limit" => {
+                let limit = libc::rlimit {
+                    rlim_cur: 4096,
+                    rlim_max: 4096,
+                };
+                // SAFETY: limits and signal disposition affect only this isolated fixture.
+                unsafe {
+                    assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_DFL), libc::SIG_ERR);
+                    assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+                }
+            }
+            "restrictive-umask" => {
+                // SAFETY: this fixture is a separate process, not the test runner.
+                unsafe { libc::umask(0o777) };
+            }
+            _ => unreachable!(),
+        }
+        let mut process = spawn(request, Default::default()).expect("compatible V1 startup");
+        assert_eq!(process.wait().expect("wait"), WaitResult::Exited(42));
+        assert!(process.process_tree_exit_confirmed());
+        return;
+    }
+    if matches!(
+        policy.as_str(),
         "timer-stall"
             | "timer-disarm-kill"
             | "caller-setfd-kill"
@@ -704,11 +763,12 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
             | "setpgid-unused"
             | "exec-eacces"
             | "exec-eperm"
-            | "sealed-exec-eperm"
             | "exec-enoent"
             | "exec-enoexec"
             | "exec-kill"
             | "deferred-launcher"
+            | "exited-launcher"
+            | "fork-without-exec"
     ) {
         assert_probe_notification_policy(&policy);
         return;
@@ -800,7 +860,9 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
         );
         return;
     }
-    if policy == "caller-sigpending-kill" {
+    if policy == "caller-kill" {
+        filter_caller_syscall(libc::SYS_pidfd_open, libc::SECCOMP_RET_KILL_PROCESS);
+    } else if policy == "caller-sigpending-kill" {
         filter_caller_syscall(libc::SYS_rt_sigpending, libc::SECCOMP_RET_KILL_PROCESS);
     } else if policy == "caller-socketpair-kill" {
         filter_caller_syscall(libc::SYS_socketpair, libc::SECCOMP_RET_KILL_PROCESS);
@@ -848,13 +910,16 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
     let confirmed = matches!(
         policy.as_str(),
         "close-range-eperm"
-            | "caller-kill"
             | "caller-memfd-exec-kill"
+            | "caller-memfd-kill"
+            | "memfd-kill"
+            | "memfd-eperm"
+            | "memfd-eacces"
             | "caller-sigpending-kill"
             | "caller-socketpair-kill"
             | "caller-sendto-kill"
     );
-    if !confirmed && !policy.contains("memfd-") {
+    if !confirmed && !policy.contains("memfd-") && policy != "caller-kill" {
         filter_syscall(libc::SYS_pidfd_open, action);
     }
     forbid_caller_positive_pid_kill();
@@ -866,21 +931,186 @@ pub fn assert_pidfd_policy_preserves_unprivileged_spawn(test_name: &str) {
     let mut process = spawn(request, Default::default()).expect("legacy spawn under pidfd denial");
     assert_eq!(process.wait().expect("wait"), WaitResult::Exited(42));
     assert_eq!(process.process_tree_exit_confirmed(), confirmed);
-    let warning = if policy.contains("memfd-") && !confirmed {
-        "memfd_create"
-    } else {
-        "pidfd_open"
-    };
     assert_eq!(
         process
             .warnings()
             .iter()
-            .any(|message| message.contains(warning)),
+            .any(|message| message.contains("pidfd_open")),
         !confirmed
     );
     if policy.starts_with("probe-") {
         assert_namespace_retired_after_kill_or_launcher_crash();
     }
+}
+
+fn assert_native_probe_assets(test_name: &str) {
+    use std::process::Command;
+
+    const ASSET: &str = "MXC_BWRAP_NATIVE_ASSET_CASE";
+    if let Ok(case) = std::env::var(ASSET) {
+        let mut process =
+            spawn(bwrap_request("exit 42", 10_000), Default::default()).expect("relocated SDK");
+        assert_eq!(
+            process.wait().expect("relocated wait"),
+            WaitResult::Exited(42)
+        );
+        assert_eq!(process.process_tree_exit_confirmed(), case == "present");
+        assert_eq!(
+            process
+                .warnings()
+                .iter()
+                .any(|message| message.contains("namespace init exit helper")),
+            case != "present",
+        );
+        return;
+    }
+    let executable = std::env::current_exe().unwrap();
+    let directory = tempfile::tempdir_in(executable.parent().unwrap()).unwrap();
+    for case in ["present", "missing", "not-executable"] {
+        let root = directory.path().join(case);
+        std::fs::create_dir(&root).unwrap();
+        let relocated = root.join("sdk-tests");
+        std::fs::hard_link(&executable, &relocated).unwrap();
+        if case != "missing" {
+            let helper = root.join("mxc-process-probe");
+            std::fs::copy(executable.with_file_name("mxc-process-probe"), &helper).unwrap();
+            std::fs::set_permissions(
+                &helper,
+                std::os::unix::fs::PermissionsExt::from_mode(if case == "present" {
+                    0o755
+                } else {
+                    0o644
+                }),
+            )
+            .unwrap();
+        }
+        let output = Command::new(relocated)
+            .args(["--include-ignored", "--exact", test_name, "--nocapture"])
+            .env(ASSET, case)
+            .output()
+            .unwrap();
+        assert_one_test_passed(output);
+    }
+}
+
+fn assert_pending_preparations_bounded() {
+    use std::sync::mpsc;
+
+    const REQUESTS: usize = 32;
+    let (listener_tx, listener_rx) = mpsc::sync_channel(1);
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let (next_tx, next_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        listener_tx
+            .send(SyscallListener::install(&[libc::SYS_execve]))
+            .unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..REQUESTS {
+                if next_rx.recv().is_err() {
+                    break;
+                }
+                let finished = finished_tx.clone();
+                scope.spawn(move || {
+                    let result = spawn(bwrap_request("exit 42", 10_000), Default::default())
+                        .map_err(|error| error.to_string())
+                        .and_then(|mut process| process.wait().map_err(|error| error.to_string()));
+                    finished.send(result).unwrap();
+                });
+            }
+        });
+    });
+    let listener = listener_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut remaining = REQUESTS;
+    let mut start_next = || {
+        if remaining > 0 {
+            next_tx.send(()).unwrap();
+            remaining -= 1;
+        }
+    };
+    start_next();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut held = Vec::new();
+    let mut outcomes = Vec::new();
+    while outcomes.len() < REQUESTS && Instant::now() < deadline {
+        for result in finished_rx.try_iter() {
+            outcomes.push(result);
+            start_next();
+        }
+        if outcomes.len() == REQUESTS {
+            break;
+        }
+        let Some(notification) = listener.receive() else {
+            continue;
+        };
+        let name = std::fs::read_to_string(format!("/proc/{}/comm", notification.pid)).unwrap();
+        if name.trim() == "mxc-pidfd-owner" {
+            assert_eq!(process_parent(notification.pid), std::process::id());
+            held.push(notification);
+            // Serialize capability probes, not the suspended observer preparations.
+            start_next();
+        } else {
+            listener.respond(&notification, None);
+        }
+    }
+    let returned_while_suspended = outcomes.len();
+    drop(next_tx);
+    for notification in &held {
+        listener.respond(notification, Some(libc::EPERM));
+    }
+    let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+    while !worker.is_finished() {
+        assert!(
+            Instant::now() < cleanup_deadline,
+            "preparation callers did not settle"
+        );
+        if let Some(notification) = listener.receive() {
+            listener.respond(&notification, Some(libc::EPERM));
+        }
+    }
+    worker.join().expect("bounded preparation callers");
+    for notification in &held {
+        assert_child_reaped(notification.pid);
+    }
+    assert_eq!(
+        returned_while_suspended,
+        REQUESTS,
+        "every public spawn must return before releasing {} held helpers: {outcomes:?}",
+        held.len(),
+    );
+    assert!(outcomes.iter().all(Result::is_err), "{outcomes:?}");
+    assert_eq!(
+        held.len(),
+        16,
+        "stalled preparations must fill, but not exceed, the shared capacity",
+    );
+    assert!(
+        outcomes.iter().any(|result| result
+            .as_ref()
+            .is_err_and(|error| { error.contains("startup cleanup slots are still occupied") })),
+        "excess requests must report startup capacity exhaustion: {outcomes:?}",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let owners = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter(|task| {
+                std::fs::read_to_string(task.as_ref().unwrap().path().join("comm"))
+                    .is_ok_and(|name| name.trim() == "mxc-pidfd-owner")
+            })
+            .count();
+        if owners == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{owners} probe owners did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut recovered =
+        spawn(bwrap_request("exit 42", 10_000), Default::default()).expect("capacity recovers");
+    assert_eq!(recovered.wait().unwrap(), WaitResult::Exited(42));
+    assert!(recovered.process_tree_exit_confirmed());
 }
 
 fn assert_startup_has_no_post_authorization_signal_calls() {
@@ -924,11 +1154,19 @@ fn assert_startup_has_no_post_authorization_signal_calls() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut authorized = false;
     let mut late_signal_call = false;
-    let outcome = loop {
-        match finished_rx.try_recv() {
-            Ok(result) => break result,
-            Err(mpsc::TryRecvError::Disconnected) => panic!("startup policy worker exited"),
-            Err(mpsc::TryRecvError::Empty) => {}
+    let caller_task = std::path::PathBuf::from(format!("/proc/self/task/{caller}"));
+    let mut outcome = None;
+    loop {
+        if outcome.is_none() {
+            match finished_rx.try_recv() {
+                Ok(result) => outcome = Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("startup policy worker exited"),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // pthread teardown also changes the signal mask after sending the result.
+        if outcome.is_some() && !caller_task.try_exists().expect("observe worker exit") {
+            break;
         }
         assert!(Instant::now() < deadline, "startup signal-policy deadline");
         let Some(notification) = listener.receive() else {
@@ -938,7 +1176,7 @@ fn assert_startup_has_no_post_authorization_signal_calls() {
         if notification.pid == caller {
             if matches!(syscall, libc::SYS_write | libc::SYS_sendto)
                 && notification.data.args[0] > 2
-                && notification.data.args[2] > 1
+                && notification.data.args[2] == 1
             {
                 let target =
                     std::fs::read_link(format!("/proc/self/fd/{}", notification.data.args[0]))
@@ -958,10 +1196,12 @@ fn assert_startup_has_no_post_authorization_signal_calls() {
             }
         }
         listener.respond(&notification, None);
-    };
+    }
     worker.join().expect("startup policy worker");
     assert!(authorized, "the authorization write was not observed");
-    let (result, confirmed) = outcome.expect("authorization must not report a later signal error");
+    let (result, confirmed) = outcome
+        .expect("startup policy worker result")
+        .expect("authorization must not report a later signal error");
     assert_eq!(result, WaitResult::Exited(42));
     assert!(confirmed);
     assert!(
@@ -1069,7 +1309,8 @@ fn assert_probe_notification_policy(policy: &str) {
             "caller-setfd-kill" => libc::SYS_fcntl,
             "poll-eintr" => libc::SYS_ppoll,
             "setpgid-unused" => libc::SYS_setpgid,
-            "deferred-launcher" => libc::SYS_close_range,
+            "deferred-launcher" | "exited-launcher" => libc::SYS_close_range,
+            "fork-without-exec" => libc::SYS_pidfd_open,
             _ => libc::SYS_execve,
         };
         let syscalls = if worker_policy == "poll-eintr" {
@@ -1080,19 +1321,39 @@ fn assert_probe_notification_policy(policy: &str) {
         listener_tx
             .send(SyscallListener::install(syscalls))
             .unwrap();
-        if worker_policy == "deferred-launcher" {
+        if matches!(
+            worker_policy.as_str(),
+            "deferred-launcher" | "exited-launcher"
+        ) {
             deny_caller_group_kill();
         }
-        forbid_caller_positive_pid_kill();
+        if worker_policy != "fork-without-exec" {
+            forbid_caller_positive_pid_kill();
+        }
         let started = Instant::now();
-        let command = if worker_policy == "timer-disarm-kill" {
+        let command = if worker_policy == "exited-launcher" {
+            format!("touch '{}'; sleep 60", worker_marker.display())
+        } else if matches!(
+            worker_policy.as_str(),
+            "timer-disarm-kill" | "deferred-launcher"
+        ) {
             format!("touch '{}'; exit 42", worker_marker.display())
         } else {
             "exit 42".to_owned()
         };
-        let process = existing
-            .map(Ok)
-            .unwrap_or_else(|| spawn(bwrap_request(&command, 10_000), Default::default()));
+        let process = existing.map(Ok).unwrap_or_else(|| {
+            spawn(
+                bwrap_request(
+                    &command,
+                    if worker_policy == "fork-without-exec" {
+                        2000
+                    } else {
+                        10_000
+                    },
+                ),
+                Default::default(),
+            )
+        });
         let outcome = process
             .map_err(|error| error.to_string())
             .and_then(|mut process| {
@@ -1114,8 +1375,23 @@ fn assert_probe_notification_policy(policy: &str) {
     let mut outcome = None;
     let mut held = None;
     let mut stopped = None;
+    let mut blocked_namespace = None;
     let mut denied = 0;
     let mut timer_calls = 0;
+    struct InheritedDescriptors {
+        pid: libc::pid_t,
+        release: OwnedFd,
+    }
+    impl Drop for InheritedDescriptors {
+        fn drop(&mut self) {
+            nix::unistd::write(&self.release, &[1]).expect("release forked fixture");
+            let mut status = 0;
+            // SAFETY: this is the fixture's own direct child.
+            assert_eq!(unsafe { libc::waitpid(self.pid, &mut status, 0) }, self.pid);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        }
+    }
+    let mut inherited = None;
     while Instant::now() < deadline {
         match finished_rx.try_recv() {
             Ok(result) => {
@@ -1135,15 +1411,42 @@ fn assert_probe_notification_policy(policy: &str) {
                 name.trim() == "mxc-pidfd-owner"
                     && notification.data.args[1] == libc::F_SETFD as u64
             }
-            "exec-stall" | "exec-eacces" | "exec-eperm" | "exec-enoent" | "exec-enoexec" => {
-                name.trim() == "mxc-pidfd-owner"
-            }
-            "deferred-launcher" => {
+            "exec-stall" | "exec-eacces" | "exec-eperm" | "exec-enoent" | "exec-enoexec"
+            | "exec-kill" => name.trim() == "mxc-pidfd-owner",
+            "deferred-launcher" | "exited-launcher" => {
                 notification.data.args[0] == 2 && is_process_probe(notification.pid)
             }
             _ => is_process_probe(notification.pid),
         };
         if !target {
+            listener.respond(&notification, None);
+            continue;
+        }
+        if policy == "fork-without-exec" {
+            assert!(inherited.is_none(), "one held fork");
+            let (read, write) =
+                nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("fork fixture pipe");
+            // SAFETY: the child performs only async-signal-safe operations before _exit.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                unsafe {
+                    libc::close(write.as_raw_fd());
+                    let mut byte = 0_u8;
+                    let count = loop {
+                        let count = libc::read(read.as_raw_fd(), (&raw mut byte).cast(), 1);
+                        if count >= 0 || *libc::__errno_location() != libc::EINTR {
+                            break count;
+                        }
+                    };
+                    libc::_exit(if count == 1 { 0 } else { 1 });
+                }
+            }
+            assert!(pid > 0, "{}", io::Error::last_os_error());
+            drop(read);
+            inherited = Some(InheritedDescriptors {
+                pid,
+                release: write,
+            });
             listener.respond(&notification, None);
             continue;
         }
@@ -1173,34 +1476,41 @@ fn assert_probe_notification_policy(policy: &str) {
             listener.respond(&notification, error);
             continue;
         }
-        if policy == "deferred-launcher" {
+        if matches!(policy, "deferred-launcher" | "exited-launcher") {
             assert!(stopped.is_none(), "one failed launcher");
-            let child = other_sdk_child(notification.pid);
-            assert_eq!(process_parent(child), std::process::id());
+            let launcher = other_sdk_child(notification.pid);
+            assert_eq!(process_parent(launcher), std::process::id());
+            let children =
+                std::fs::read_to_string(format!("/proc/{launcher}/task/{launcher}/children"))
+                    .expect("blocked namespace init");
+            let children: Vec<u32> = children
+                .split_whitespace()
+                .map(|pid| pid.parse().unwrap())
+                .collect();
+            assert_eq!(children.len(), 1, "one blocked namespace init");
+            let child = if policy == "exited-launcher" {
+                children[0]
+            } else {
+                blocked_namespace = Some(pin_process(children[0]));
+                launcher
+            };
             let file = pin_process(child);
             signal_process(&file, libc::SIGSTOP);
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                // SAFETY: waitid observes this direct child's stop without consuming it.
-                let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                assert_eq!(
-                    unsafe {
-                        libc::waitid(
-                            libc::P_PID,
-                            child,
-                            &mut status,
-                            libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT,
-                        )
-                    },
-                    0,
-                    "{}",
-                    io::Error::last_os_error()
-                );
-                if unsafe { status.si_pid() } != 0 {
+                let status = std::fs::read_to_string(format!("/proc/{child}/status"))
+                    .expect("stopped startup process");
+                if status.lines().any(|line| {
+                    line.strip_prefix("State:")
+                        .is_some_and(|state| state.trim_start().starts_with('T'))
+                }) {
                     break;
                 }
                 assert!(Instant::now() < deadline, "launcher did not stop");
                 std::thread::sleep(Duration::from_millis(1));
+            }
+            if policy == "exited-launcher" {
+                signal_process(&pin_process(launcher), libc::SIGKILL);
             }
             stopped = Some((child, file));
             signal_process(&pin_process(notification.pid), libc::SIGSYS);
@@ -1208,7 +1518,7 @@ fn assert_probe_notification_policy(policy: &str) {
         }
         let errno = match policy {
             "exec-eacces" => Some(libc::EACCES),
-            "exec-eperm" | "sealed-exec-eperm" => Some(libc::EPERM),
+            "exec-eperm" => Some(libc::EPERM),
             "exec-enoent" => Some(libc::ENOENT),
             "exec-enoexec" => Some(libc::ENOEXEC),
             _ => None,
@@ -1234,10 +1544,22 @@ fn assert_probe_notification_policy(policy: &str) {
     }
     let bounded = outcome.is_some();
     if let Some((notification, _)) = &held {
-        listener.respond(notification, Some(libc::EPERM));
+        if let Err(error) = listener.try_respond(notification, Some(libc::EPERM)) {
+            assert_eq!(error.raw_os_error(), Some(libc::ENOENT), "{error}");
+        }
     }
     if let Some((_, file)) = &stopped {
         signal_process(file, libc::SIGCONT);
+        std::thread::sleep(Duration::from_millis(50));
+        let ran = marker.exists();
+        signal_process(file, libc::SIGKILL);
+        if let Some(namespace) = &blocked_namespace {
+            signal_process(namespace, libc::SIGKILL);
+        }
+        assert!(
+            !ran,
+            "deferred cleanup must keep the resumed launcher unauthorized",
+        );
     }
     let (result, elapsed) = outcome.unwrap_or_else(|| {
         finished_rx
@@ -1245,6 +1567,15 @@ fn assert_probe_notification_policy(policy: &str) {
             .expect("released policy worker")
     });
     worker.join().expect("probe policy worker");
+    if let Some(inherited) = inherited {
+        // SAFETY: WNOHANG observes only this fixture's direct child.
+        assert_eq!(
+            unsafe { libc::waitpid(inherited.pid, std::ptr::null_mut(), libc::WNOHANG) },
+            0,
+            "startup must finish while the unrelated fork still holds its descriptors"
+        );
+        drop(inherited);
+    }
     if let Some((_, child)) = &held {
         assert_child_reaped(*child);
     }
@@ -1255,16 +1586,18 @@ fn assert_probe_notification_policy(policy: &str) {
         bounded,
         "SDK call did not return while {policy} remained suspended"
     );
-    if policy == "deferred-launcher" {
+    if matches!(policy, "deferred-launcher" | "exited-launcher") {
         assert!(
             stopped.is_some(),
             "the pending workload launcher was not stopped"
         );
         let error = result.expect_err("failed preparation must reject startup");
-        assert!(
-            error.contains("Bubblewrap startup did not exit within 2 seconds"),
-            "{error}"
-        );
+        if policy == "deferred-launcher" {
+            assert!(
+                error.contains("Bubblewrap startup did not exit within 2 seconds"),
+                "{error}"
+            );
+        }
         assert!(
             error.contains("failed to terminate Bubblewrap startup"),
             "{error}"
@@ -1289,7 +1622,7 @@ fn assert_probe_notification_policy(policy: &str) {
     } else {
         let (result, confirmed, warnings) = result.expect("compatible spawn and terminal wait");
         assert_eq!(result, WaitResult::Exited(42));
-        if policy.starts_with("exec-") || policy == "sealed-exec-eperm" {
+        if policy.starts_with("exec-") {
             assert!(
                 denied > 0,
                 "native payload execution must actually be denied"

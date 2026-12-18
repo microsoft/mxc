@@ -7,9 +7,11 @@
 use std::io;
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::mxc_common::worker_gate::{WorkerGate, WorkerPermit};
 
 enum SpawnRequest {
     Spawn(Box<Command>, Sender<io::Result<Child>>),
@@ -18,11 +20,32 @@ enum SpawnRequest {
 
 struct DeferredChild {
     child: Child,
-    reported_wait_error: bool,
+    scope: ReapScope,
+    reported_error: bool,
+    _resources: Box<dyn Send>,
+}
+
+pub(crate) enum ReapScope {
+    Child,
+    BlockedNamespace(Option<u32>),
 }
 
 static SPAWNER: Mutex<Option<Sender<SpawnRequest>>> = Mutex::new(None);
 static DEFERRED: Mutex<Vec<DeferredChild>> = Mutex::new(Vec::new());
+
+pub(crate) fn startup_permit(deadline: Instant) -> io::Result<Arc<WorkerPermit>> {
+    static GATE: OnceLock<Arc<WorkerGate>> = OnceLock::new();
+    crate::mxc_common::module_lifetime::pin_current_module().map_err(io::Error::other)?;
+    GATE.get_or_init(|| WorkerGate::new(16))
+        .acquire(deadline)
+        .map(Arc::new)
+        .map_err(|limit| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Bubblewrap: all {limit} startup cleanup slots are still occupied"),
+            )
+        })
+}
 
 /// Spawn `command` from the process-lifetime spawner thread.
 ///
@@ -49,8 +72,12 @@ pub(crate) fn spawn(command: Command) -> io::Result<Child> {
 }
 
 /// Keep ownership after a bounded cleanup stops waiting.
-pub(crate) fn defer_reap(child: Child) -> io::Result<()> {
-    retain_child(child);
+pub(crate) fn defer_reap(
+    child: Child,
+    resources: impl Send + 'static,
+    scope: ReapScope,
+) -> io::Result<()> {
+    retain_child(child, resources, scope);
     if spawner()?.send(SpawnRequest::Reap).is_err() {
         forget_spawner();
         spawner()?.send(SpawnRequest::Reap).map_err(|_| {
@@ -60,13 +87,15 @@ pub(crate) fn defer_reap(child: Child) -> io::Result<()> {
     Ok(())
 }
 
-fn retain_child(child: Child) {
+fn retain_child(child: Child, resources: impl Send + 'static, scope: ReapScope) {
     DEFERRED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(DeferredChild {
             child,
-            reported_wait_error: false,
+            scope,
+            reported_error: false,
+            _resources: Box::new(resources),
         });
 }
 
@@ -75,27 +104,55 @@ fn reap_deferred() -> bool {
     let mut index = 0;
     while index < children.len() {
         let pending = &mut children[index];
-        match pending.child.try_wait() {
-            Ok(Some(_)) => {
+        let reaped = match pending.child.try_wait() {
+            Ok(status) => Ok(status.is_some()),
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Ok(true),
+            Err(error) => Err(error),
+        };
+        let complete = reaped.and_then(|reaped| {
+            if !reaped {
+                return Ok(false);
+            }
+            match pending.scope {
+                ReapScope::Child => Ok(true),
+                ReapScope::BlockedNamespace(Some(pid)) => namespace_exited(pid),
+                ReapScope::BlockedNamespace(None) => Err(io::Error::other(
+                    "the blocked namespace PID is unknown; retaining startup resources",
+                )),
+            }
+        });
+        match complete {
+            Ok(true) => {
                 children.swap_remove(index);
             }
-            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
-                children.swap_remove(index);
-            }
-            Ok(None) => index += 1,
+            Ok(false) => index += 1,
             Err(error) => {
-                if !pending.reported_wait_error {
+                if !pending.reported_error {
                     eprintln!(
                         "Bubblewrap: deferred cleanup retains child {} after a wait error: {error}",
                         pending.child.id(),
                     );
-                    pending.reported_wait_error = true;
+                    pending.reported_error = true;
                 }
                 index += 1;
             }
         }
     }
     !children.is_empty()
+}
+
+fn namespace_exited(pid: u32) -> io::Result<bool> {
+    let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(status) => status,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let state = status
+        .lines()
+        .find_map(|line| line.strip_prefix("State:"))
+        .and_then(|state| state.split_whitespace().next())
+        .ok_or_else(|| io::Error::other("the blocked namespace has no process state"))?;
+    Ok(matches!(state, "Z" | "X"))
 }
 
 fn spawner() -> io::Result<Sender<SpawnRequest>> {
@@ -120,7 +177,7 @@ fn spawner() -> io::Result<Sender<SpawnRequest>> {
                         // the caller resumes, as an inline spawn's scope would.
                         drop(command);
                         if let Err(mpsc::SendError(Ok(child))) = reply.send(result) {
-                            retain_child(child);
+                            retain_child(child, (), ReapScope::Child);
                         }
                     }
                     Ok(SpawnRequest::Reap) | Err(RecvTimeoutError::Timeout) => {}
@@ -182,7 +239,7 @@ mod tests {
         let mut child = spawn(command).expect("spawn deferred child");
         let pid = child.id();
         let mut input = child.stdin.take().expect("child input");
-        defer_reap(child).expect("retain child for deferred cleanup");
+        defer_reap(child, (), ReapScope::Child).expect("retain child for deferred cleanup");
         input.write_all(b"exit\n").expect("release deferred child");
         drop(input);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -190,5 +247,37 @@ mod tests {
             assert!(Instant::now() < deadline, "deferred child was not reaped");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn deferred_cleanup_retains_resources_until_the_blocked_namespace_exits() {
+        struct Retained(Sender<()>);
+        impl Drop for Retained {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+            }
+        }
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "read answer"]).stdin(Stdio::piped());
+        let mut namespace = spawn(command).expect("blocked namespace fixture");
+        let input = namespace.stdin.take().unwrap();
+        let child = spawn(Command::new("true")).expect("exiting launcher fixture");
+        let (released, resources) = mpsc::channel();
+        defer_reap(
+            child,
+            Retained(released),
+            ReapScope::BlockedNamespace(Some(namespace.id())),
+        )
+        .expect("retain startup resources");
+        assert!(matches!(
+            resources.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        drop(input);
+        namespace.wait().expect("reap namespace fixture");
+        resources
+            .recv_timeout(Duration::from_secs(2))
+            .expect("release resources after namespace exit");
     }
 }

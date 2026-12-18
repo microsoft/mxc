@@ -182,10 +182,12 @@ under `backend_modules::bubblewrap::common::identity::tests`, are:
 unprivileged user with `MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1`. The host needs
 Bubblewrap, enabled unprivileged user namespaces, `/proc`, a shell and coreutils,
 plus working seccomp notifications, pidfds, anonymous temporary files and sealed
-memfds for fault injection and confirmation. Missing binaries, undiscovered tests
+memfds for resolver and fault-injection fixtures. Missing binaries, undiscovered tests
 and unavailable prerequisites fail strict validation rather than skip coverage.
-The Linux build embeds the native observer and preload-constructor fixture;
-staged execution requires neither a compiler nor development headers.
+The Linux build stages `mxc-process-probe` beside executors, the FFI library and
+SDK test binaries, and embeds the preload-constructor fixture. Restore the
+observer's executable permission after downloading artifacts. Staged execution
+requires neither a compiler nor development headers.
 
 **Required assertions:**
 
@@ -196,25 +198,27 @@ staged execution requires neither a compiler nor development headers.
 
 - **Admission:** failed preparation or authorization must reject startup without
   workload or preload-constructor writes, even when group termination is denied
-  and caller positive-PID `kill` is fatal. Readiness and seccomp authorization use
-  separate pipes with retained readers, preventing SIGPIPE even after the child
-  exits. Authorization publishes one complete filter as the final atomic write;
-  its size must fit `PIPE_BUF` and Bubblewrap 0.5's 4079-byte initial read.
-  Closing an unauthorized channel must reject exec. No shell guard is required,
+  and caller positive-PID `kill` is fatal. Bubblewrap reads a complete filter
+  from an unlinked file, so an unrelated fork retaining descriptors cannot
+  delay filter EOF. The final authorization is one readiness byte; a retained
+  reader prevents SIGPIPE even after the child exits. A failed write must retain
+  the gate writer through deferred launcher cleanup, because Bubblewrap also
+  accepts gate EOF. No shell guard is required,
   and a separately granted PATH shell must work with `/bin/sh` denied.
   Startup must neither query pending signals nor restore a signal mask after
   publishing authorization, including when a concurrent waiter consumes a
   process-pending SIGPIPE. Caller-only fatal `socketpair` and `sendto` policies
   must preserve ordinary execution and confirmation.
 
-- **Fallback versus failure:** unavailable anonymous staging, denied observer
-  execution (`EACCES`, `EPERM`, `ENOENT`, `ENOEXEC`, `SIGSYS`), denied actual memfd
-  creation flags, and unavailable pidfd acquisition must preserve exit code 42,
-  warn and leave confirmation false. Mandatory sealing, descriptor cleanup,
+- **Fallback versus failure:** a missing or nonexecutable native asset, denied observer
+  execution (`EACCES`, `EPERM`, `ENOENT`, `ENOEXEC`, `SIGSYS`), and unavailable
+  pidfd acquisition must preserve exit code 42, warn and leave confirmation
+  false. Relocating the SDK and its asset together must retain confirmation.
+  Mandatory descriptor cleanup,
   timer and parent-death preparation failures must reject startup. Pidfd opening
   and subsequent timer disarm are acknowledged separately, so a fatal disarm
-  cannot become optional fallback. Denying only `close_range`, or unused
-  `MFD_EXEC`, must preserve confirmation.
+  cannot become optional fallback. Denying only `close_range`, unused memfd
+  creation or image-sealing operations must preserve confirmation.
 
 - **Host isolation:** fatal observer policies must not kill the SDK host or
   expose its copied memory. The observer executes with an empty environment and
@@ -227,15 +231,24 @@ staged execution requires neither a compiler nor development headers.
 - **Ownership and deadlines:** the owner retains process creation, channels and
   eventual reaping across suspended native calls. Startup must return within its
   deadline before held exec or timer operations are released; the released direct
-  child must then be reaped. Dropping a probe blocked on its living caller must
+  child must then be reaped. Pending startup and cleanup share a 16-slot worker
+  gate; suspended preparations retain capacity, and saturation fails with an
+  explicit timeout. A batch of 32 suspended public spawns must return without
+  creating more than 16 observers, reap them after release, and recover capacity.
+  Successfully admitted workloads do not retain startup permits. Dropping a probe blocked on its living caller must
   return within two seconds. Failed startup must also retain a launcher stopped
-  beyond its two-second reap deadline and reap it after resumption.
+  beyond its two-second reap deadline, keep it unauthorized after resumption,
+  and reap it after termination. If group termination fails, an already-exited
+  launcher must not release a stopped namespace init. Retain the authorization
+  writer until that namespace exits; if its PID is unknown, retain resources
+  and capacity rather than authorize an unobserved namespace.
 
-- **Image and terminal resources:** bootstrap creation uses `O_TMPFILE | O_EXCL`
-  and must never publish even a transient filename. Its read-only descriptor is
-  executed before a fresh native image creates, seals and executes the memfd.
-  Seals prevent writes during observation and after helper exit. Concurrent
-  launches must retain confirmation despite fork-inherited writer aliases.
+- **Image and terminal resources:** the SDK executes its shipped native asset;
+  it does not create or write an executable in the SDK host. A fatal
+  executable-temporary-file policy, default SIGXFSZ with `RLIMIT_FSIZE=4096`,
+  and umask `0777` must preserve public V1 spawn, exit code 42 and confirmation.
+  The running executable rejects writable aliases. Concurrent launches must
+  retain confirmation despite unrelated forks that do not exec.
   Replacing shared TMPDIR contents or TMPDIR itself must not replace the observer.
   Terminal wait must use preallocated resources when image creation, socketpair,
   polling or file-descriptor allocation is subsequently denied.

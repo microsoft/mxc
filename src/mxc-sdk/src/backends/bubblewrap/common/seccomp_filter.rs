@@ -3,12 +3,14 @@
 
 //! Builds Bubblewrap's always-on seccomp filter.
 
-#[cfg(all(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::io::{Seek, SeekFrom, Write};
 #[cfg(all(target_os = "linux", test))]
 use std::os::fd::{AsRawFd, FromRawFd};
 
-#[cfg(all(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use super::proxy_network::above_stdio;
 
 const BPF_LD_W_ABS: u16 = 0x20;
@@ -145,6 +147,17 @@ pub(crate) fn program_bytes() -> Result<Vec<u8>, String> {
     }
 
     Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn create_file() -> Result<File, String> {
+    let prepare = || -> std::io::Result<File> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&program_bytes().map_err(std::io::Error::other)?)?;
+        file.seek(SeekFrom::Start(0))?;
+        above_stdio(file).map_err(std::io::Error::from)
+    };
+    prepare().map_err(|error| format!("Bubblewrap: could not prepare the seccomp filter: {error}"))
 }
 
 pub(crate) fn unsupported_architecture(architecture: &str) -> Option<String> {

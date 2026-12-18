@@ -57,6 +57,7 @@ jobs:
           lxc-exec
           unix-test-proxy
           libmxc_ffi.so
+          mxc-process-probe
 
       # Paths
       targetTriple: $(triplet)

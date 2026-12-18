@@ -61,8 +61,10 @@
     <MxcCargoPackages>-p mxc_ffi</MxcCargoPackages>
 
     <MxcNativeUnitFileNames>$(MxcNativeFileName)</MxcNativeUnitFileNames>
+    <MxcNativeUnitFileNames Condition="$([MSBuild]::IsOSPlatform('Linux'))">$(MxcNativeUnitFileNames), mxc-process-probe</MxcNativeUnitFileNames>
     <MxcNativeUnitFileNames Condition="'$(MxcWithWslc)' == 'true' and $([MSBuild]::IsOSPlatform('Windows'))">$(MxcNativeUnitFileNames), wxc-wslc-daemon.exe, wslcsdk.dll, and mxc-wslc-gateway.tar</MxcNativeUnitFileNames>
     <MxcNativeUnitExpectedCount>1</MxcNativeUnitExpectedCount>
+    <MxcNativeUnitExpectedCount Condition="$([MSBuild]::IsOSPlatform('Linux'))">2</MxcNativeUnitExpectedCount>
     <MxcNativeUnitExpectedCount Condition="'$(MxcWithWslc)' == 'true' and $([MSBuild]::IsOSPlatform('Windows'))">4</MxcNativeUnitExpectedCount>
     <MxcIsolationSessionFeatureBit>0</MxcIsolationSessionFeatureBit>
     <MxcIsolationSessionFeatureBit Condition="'$(MxcWithIsolationSession)' == 'true'">1</MxcIsolationSessionFeatureBit>
@@ -197,6 +199,9 @@
       <MxcFfiArtifact Include="@(MxcCargoArtifact)"
                       Condition="'%(Filename)%(Extension)' == '$(MxcNativeFileName)'" />
       <MxcNativeUnit Include="@(MxcFfiArtifact)" />
+      <MxcProcessProbe Include="@(MxcFfiArtifact->'%(RootDir)%(Directory)mxc-process-probe')"
+                       Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
+      <MxcNativeUnit Include="@(MxcProcessProbe)" />
       <MxcWslcDaemon Include="@(MxcCargoArtifact)"
                      Condition="'$(MxcWithWslc)' == 'true' and '%(Filename)%(Extension)' == 'wxc-wslc-daemon.exe'" />
       <MxcWslcSdkDll Include="@(MxcFfiArtifact->'%(RootDir)%(Directory)wslcsdk.dll')"
@@ -206,6 +211,8 @@
       <MxcNativeUnit Include="@(MxcWslcDaemon);@(MxcWslcSdkDll);@(MxcWslcGatewayImage)"
                      Condition="'$(MxcWithWslc)' == 'true'" />
     </ItemGroup>
+    <Error Condition="$([MSBuild]::IsOSPlatform('Linux')) and !Exists('@(MxcProcessProbe)')"
+           Text="mxc: the Linux cargo build did not stage mxc-process-probe beside mxc_ffi." />
     <Error Condition="'$(MxcWithWslc)' == 'true' and !Exists('@(MxcWslcSdkDll)')"
            Text="mxc: the WSLC-enabled cargo build did not stage wslcsdk.dll beside mxc_ffi." />
     <Error Condition="'$(MxcWithWslc)' == 'true' and !Exists('@(MxcWslcGatewayImage)')"
@@ -221,6 +228,8 @@
            Text="mxc: prebuilt native mode requires generated bindings at $(MxcGeneratedBindings)." />
     <Error Condition="!Exists('$(MxcPrebuiltNativeDir)/$(MxcNativeFileName)')"
            Text="mxc: prebuilt native directory '$(MxcPrebuiltNativeDir)' is missing $(MxcNativeFileName)." />
+    <Error Condition="$([MSBuild]::IsOSPlatform('Linux')) and !Exists('$(MxcPrebuiltNativeDir)/mxc-process-probe')"
+           Text="mxc: prebuilt native directory '$(MxcPrebuiltNativeDir)' is missing mxc-process-probe." />
     <Error Condition="'$(MxcWithWslc)' == 'true' and $([MSBuild]::IsOSPlatform('Windows')) and !Exists('$(MxcPrebuiltNativeDir)/wxc-wslc-daemon.exe')"
            Text="mxc: prebuilt native directory '$(MxcPrebuiltNativeDir)' is missing wxc-wslc-daemon.exe." />
     <Error Condition="'$(MxcWithWslc)' == 'true' and $([MSBuild]::IsOSPlatform('Windows')) and !Exists('$(MxcPrebuiltNativeDir)/wslcsdk.dll')"
@@ -229,6 +238,8 @@
            Text="mxc: prebuilt native directory '$(MxcPrebuiltNativeDir)' is missing mxc-wslc-gateway.tar." />
     <ItemGroup>
       <MxcNativeUnit Include="$(MxcPrebuiltNativeDir)/$(MxcNativeFileName)" />
+      <MxcNativeUnit Include="$(MxcPrebuiltNativeDir)/mxc-process-probe"
+                     Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
       <MxcNativeUnit Include="$(MxcPrebuiltNativeDir)/wxc-wslc-daemon.exe;$(MxcPrebuiltNativeDir)/wslcsdk.dll;$(MxcPrebuiltNativeDir)/mxc-wslc-gateway.tar"
                      Condition="'$(MxcWithWslc)' == 'true' and $([MSBuild]::IsOSPlatform('Windows'))" />
     </ItemGroup>
@@ -281,6 +292,9 @@
        These are package payload only: a dev build stages the freshly built unit
        at the output root instead. -->
   <ItemGroup>
+    <None Include="../Microsoft.Mxc.Sdk.Package/buildTransitive/Microsoft.Mxc.Sdk.targets"
+          Pack="true"
+          PackagePath="build/;buildTransitive/" />
     <None Include="runtimes/**/*"
           Exclude="runtimes/$(MxcHostRid)/native/*;runtimes/*/mxc-build-features.txt"
           Condition="'$(MxcPackSingleRid)' != 'true'"
@@ -304,7 +318,7 @@
     <!-- Native assets are shared by both frameworks; emit them only once. -->
     <TfmSpecificPackageFile Include="@(MxcNativeUnit)"
                             Condition="'$(TargetFramework)' == 'net8.0'">
-      <PackagePath>runtimes/$(MxcPackageRid)/native/%(Filename)%(Extension)</PackagePath>
+      <PackagePath>runtimes/$(MxcPackageRid)/native/</PackagePath>
     </TfmSpecificPackageFile>
   </ItemGroup>
   <ReadLinesFromFile File="runtimes/$(MxcOtherWindowsRid)/mxc-build-features.txt"
@@ -326,4 +340,5 @@
          Text="mxc: pre-staged $(MxcOtherWindowsRid) uses optional backends '$(MxcOtherRidFeatureStamp)', but this pack uses '$(MxcExpectedOptionalBackendStamp)'. Rebuild both RIDs with the same switches." />
   </Target>
 
+  <Import Project="../Microsoft.Mxc.Sdk.Package/buildTransitive/Microsoft.Mxc.Sdk.targets" />
 </Project>

@@ -192,40 +192,31 @@ workload exits. On kernels before 5.3, which lack `pidfd_open`, root launches
 fail before the workload starts.
 
 Unprivileged callers keep their existing UID/GID behavior and do not require
-subordinate allocations. On Linux 5.3 or later, MXC obtains an exit handle
-for the namespace init before releasing the workload. Terminal wait confirms
-the init has exited even if Bubblewrap was killed or exited unexpectedly.
+subordinate allocations. On Linux 5.3 or later, MXC uses the bundled
+`mxc-process-probe` to obtain an exit handle before releasing the workload.
+Keep this executable beside the Rust executor or native SDK library when
+deploying Linux SDK files manually; the SDK packages include it.
+Terminal wait confirms the namespace init has exited even if Bubblewrap was
+killed or exited unexpectedly.
 If exit cannot be confirmed, wait reports an error, not a workload timeout.
 Nonblocking exit polling still reports the launcher status. If the calling
 process itself dies, parent-death cleanup still applies, but no terminal wait
 result can be returned.
-When the kernel does not provide `pidfd_open` or host policy denies it, MXC
-warns that it cannot confirm namespace exit and retains the existing
-parent-death cleanup. A successful wait on these hosts does not certify
-process-tree exit. The same warning fallback applies if host policy stops
-exit-handle acquisition after initialization or prevents execution of MXC's
-embedded observer (`ENOENT`, `ENOEXEC`, `EACCES`, `EPERM` or fatal execution policy).
-No separate helper installation is required. Confirmation needs an executable
-host temporary filesystem with anonymous-file support and executable memfd
-support. If the filesystem, kernel or host policy prevents these capabilities,
-the warning fallback preserves ordinary execution without confirmation.
 
-The observer and its communication channels are prepared before the workload
-starts. It remains alive until namespace exit or cancellation; terminal wait
-does not launch another helper or allocate file descriptors. If a host
-supervisor suspends process creation or mandatory initialization, startup
-returns a bounded failure while retaining ownership of cleanup until the
-supervisor releases the operation.
+If the kernel lacks `pidfd_open`, host policy denies acquisition, or the bundled
+executable is missing or cannot run, MXC warns and preserves ordinary execution
+with parent-death cleanup. A successful wait in this case does not certify
+process-tree exit; `process_tree_exit_confirmed()` remains false.
 
-Other acquisition or initialization failures, including resource exhaustion
-and failure to prepare the helper image, prevent the workload from starting.
-If confirmation fails after the workload starts, terminal wait reports a
-cleanup error without terminating the SDK host; it does not report a workload
-timeout or certify process-tree exit.
+Other acquisition or initialization failures, including resource exhaustion,
+prevent the workload from starting. A supervisor-suspended observer startup
+returns a bounded failure; MXC retains pending cleanup rather than admitting
+the workload. If confirmation fails after execution starts, terminal wait
+reports a cleanup error without terminating the SDK host or claiming that the
+process tree exited.
 
 Initialization failure cancels execution before the requested shell or its
-dynamic loader runs. Startup uses Bubblewrap's native seccomp-loading step,
-not an extra shell. The command keeps its normal environment and `sh` lookup
+dynamic loader runs. The command keeps its normal environment and `sh` lookup
 through its requested PATH, including when `/bin/sh` is denied.
 
 ### Host tool lookup
