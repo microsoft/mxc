@@ -818,16 +818,16 @@ fn streaming_bubblewrap_wait_retires_namespace_after_kill_or_launcher_crash() {
 }
 
 #[test]
-fn streaming_bubblewrap_pidfd_policy_preserves_unprivileged_spawn() {
-    lifecycle::assert_pidfd_policy_preserves_unprivileged_spawn(
-        "streaming_bubblewrap_pidfd_policy_preserves_unprivileged_spawn",
+fn streaming_bubblewrap_host_policy_preserves_unprivileged_spawn() {
+    lifecycle::assert_host_policy_preserves_spawn(
+        "streaming_bubblewrap_host_policy_preserves_unprivileged_spawn",
     );
 }
 
 #[test]
-fn streaming_bubblewrap_pidfd_confirmation_failure_after_timeout_remains_an_error() {
-    lifecycle::assert_pidfd_confirmation_failure_after_timeout_remains_an_error(
-        "streaming_bubblewrap_pidfd_confirmation_failure_after_timeout_remains_an_error",
+fn streaming_bubblewrap_confirmation_failure_after_timeout_remains_an_error() {
+    lifecycle::assert_confirmation_failure_remains_an_error(
+        "streaming_bubblewrap_confirmation_failure_after_timeout_remains_an_error",
     );
 }
 

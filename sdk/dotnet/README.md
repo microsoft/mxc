@@ -28,9 +28,6 @@ require the runtime for their application target; self-contained applications
 include their runtime.
 Backend-specific operating-system requirements still apply.
 
-See the [Bubblewrap cleanup guarantees](https://github.com/microsoft/mxc/blob/main/docs/backends/bwrap/bubblewrap-backend.md)
-for Linux startup and process-tree cleanup behavior.
-
 ## MicroVM JSON requests
 
 On Windows x64 with Windows Hypervisor Platform enabled, install the optional

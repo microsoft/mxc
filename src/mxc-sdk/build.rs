@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#[path = "build/build_bubblewrap_process_probe.rs"]
-mod build_bubblewrap_process_probe;
 #[path = "build/build_isolation_session_bindings.rs"]
 mod build_isolation_session_bindings;
 #[allow(dead_code)]
@@ -21,7 +19,6 @@ mod build_wslc_gateway_image;
 mod verify_nvx_runtime_signatures;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    build_bubblewrap_process_probe::run()?;
     build_isolation_session_bindings::run();
     build_mxc_telemetry::run();
     verify_nvx_runtime_signatures::run()?;

@@ -41,11 +41,12 @@ use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 use crate::bwrap_common::{
     bwrap_command::{self, ResolvedNetworkMode},
     bwrap_version, capability_check,
-    identity::{NamespaceRetirement, RetirementAvailability, RootIdentity},
+    identity::{NamespaceRetirement, RootIdentity},
     lifetime_spawner, missing_denials, network_rules,
     provider_monitor::ProviderMonitor,
     proxy_network,
     resolver_file::{self, ResolverFile},
+    seccomp_filter,
 };
 
 const DNS_PORT: u16 = 53;
@@ -680,12 +681,20 @@ impl BubblewrapScriptRunner {
             None => None,
         };
 
+        let seccomp_filter = match seccomp_filter::create_file() {
+            Ok(file) => file,
+            Err(error) => {
+                stop_proxy_network(&mut proxy_network, logger);
+                return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
+            }
+        };
         let mut unavailable_links = Vec::new();
         let mut args = bwrap_command::build_args_classified_with_mode(
             request,
             proxy_address,
             denied_files,
             network_mode,
+            Some(seccomp_filter.as_raw_fd()),
             baseline_links,
             &resolver_args,
             &mounts,
@@ -731,15 +740,6 @@ impl BubblewrapScriptRunner {
                 return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
             }
         };
-        let mut descriptors = Vec::new();
-        if proxy_network.is_none() {
-            if let Some(namespace) = &workload_userns {
-                descriptors.push(namespace.as_raw_fd());
-            }
-        }
-        if let Some(fd) = resolver_file.as_ref().and_then(ResolverFile::snapshot_fd) {
-            descriptors.push(fd);
-        }
         let _ = writeln!(
             logger,
             "Bubblewrap: spawning bwrap with {} args",
@@ -820,6 +820,15 @@ impl BubblewrapScriptRunner {
             }
         }
         startup.prepare_command(&mut command);
+        let mut descriptors = vec![seccomp_filter.as_raw_fd()];
+        if proxy_network.is_none() {
+            if let Some(namespace) = &workload_userns {
+                descriptors.push(namespace.as_raw_fd());
+            }
+        }
+        if let Some(fd) = resolver_file.as_ref().and_then(ResolverFile::snapshot_fd) {
+            descriptors.push(fd);
+        }
         proxy_network::inherit_descriptors(&mut command, descriptors);
 
         // `--die-with-parent` binds bwrap to the forking *thread*, so fork from
@@ -845,12 +854,6 @@ impl BubblewrapScriptRunner {
             network.userns_handed_off();
         }
         let mut retirement = None;
-        let mut namespace_pid = None;
-        let mut startup_termination = if root_identity.is_none() {
-            StartupTermination::BlockedGroup
-        } else {
-            StartupTermination::LeaderFirst
-        };
         let startup_result = startup
             .child_pid(&child)
             .map_err(|error| {
@@ -860,31 +863,14 @@ impl BubblewrapScriptRunner {
                 )
             })
             .and_then(|child_pid| {
-                namespace_pid = Some(child_pid);
-                capability_check::wait_for_capability_drop(child_pid, &child)?;
-                retirement = if let Some(identity) = root_identity {
+                let status = capability_check::wait_for_capability_drop(child_pid, &child)?;
+                retirement = Some(if let Some(identity) = root_identity {
                     // Bubblewrap's parent-death signal cannot reach a sandbox running as
                     // another host UID.
-                    Some(NamespaceRetirement::Watchdog(
-                        identity.watch_sandbox(child_pid, child.id())?,
-                    ))
+                    NamespaceRetirement::Watchdog(identity.watch_sandbox(child_pid, child.id())?)
                 } else {
-                    match NamespaceRetirement::for_unprivileged_init(
-                        child_pid,
-                        Path::new(&bwrap),
-                        startup.permit(),
-                    )? {
-                        RetirementAvailability::Available(handle) => Some(handle),
-                        RetirementAvailability::Unavailable(reason) => {
-                            logger.warning_line(&format!(
-                                "WARNING: Bubblewrap cannot confirm namespace exit: \
-                                 pidfd_open confirmation is unavailable: {reason}."
-                            ));
-                            None
-                        }
-                    }
-                };
-                startup.prepared();
+                    NamespaceRetirement::ProcessStatus(status)
+                });
                 match proxy_network.as_mut() {
                     Some(network) => {
                         network.attach(child_pid, logger)?;
@@ -893,26 +879,27 @@ impl BubblewrapScriptRunner {
                     None => Ok(()),
                 }
             })
-            .and_then(|()| {
-                startup.release()?;
-                startup_termination = StartupTermination::LeaderFirst;
-                Ok(())
-            });
+            .and_then(|()| startup.release());
 
+        // Closing --block-fd releases the child before --die-with-parent is armed.
         if let Err(mut error) = startup_result {
-            let pending = stop_failed_startup(
-                &mut child,
-                retirement,
-                namespace_pid,
-                startup_termination,
-                &mut error,
-            );
-            let mut error = match proxy_network::startup_output(&mut child, pty.as_ref()) {
+            if let Err(cleanup_error) = group_kill(&mut child) {
+                error.push_str(&format!(
+                    "; failed to terminate Bubblewrap startup: {cleanup_error}"
+                ));
+            }
+            if let Err(cleanup_error) = child.wait() {
+                error.push_str(&format!(
+                    "; failed to reap Bubblewrap startup: {cleanup_error}"
+                ));
+            }
+            drop(retirement);
+            drop(startup);
+            let error = match proxy_network::startup_output(&mut child, pty.as_ref()) {
                 Ok(detail) if !detail.is_empty() => format!("{error}: {detail}"),
                 Ok(_) => error,
                 Err(detail) => format!("{error}; {detail}"),
             };
-            retain_failed_startup(child, pending, startup, &mut error);
             stop_proxy_network(&mut proxy_network, logger);
             return Err(ScriptResponse::failed(
                 FailurePhase::PostLaunchFailed,
@@ -936,23 +923,17 @@ impl BubblewrapScriptRunner {
                     (out, out_canceller, err, err_canceller)
                 }
                 (out_result, err_result) => {
-                    let error = out_result.err().or(err_result.err());
-                    let mut reason = format!(
-                        "Bubblewrap: failed to wrap stdio pipes: {}",
-                        error.map_or_else(|| "unknown error".to_string(), |e| e.to_string()),
-                    );
-                    let pending = stop_failed_startup(
-                        &mut child,
-                        retirement,
-                        namespace_pid,
-                        StartupTermination::LeaderFirst,
-                        &mut reason,
-                    );
-                    retain_failed_startup(child, pending, startup, &mut reason);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(retirement);
                     stop_proxy_network(&mut proxy_network, logger);
+                    let error = out_result.err().or(err_result.err());
                     return Err(ScriptResponse::failed(
                         FailurePhase::PostLaunchFailed,
-                        &reason,
+                        &format!(
+                            "Bubblewrap: failed to wrap stdio pipes: {}",
+                            error.map_or_else(|| "unknown error".to_string(), |e| e.to_string()),
+                        ),
                     ));
                 }
             };
@@ -1024,22 +1005,21 @@ impl BwrapChild {
         self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn cleanup(&mut self, logger: &mut Logger) -> Result<bool, String> {
+    fn cleanup(&mut self, logger: &mut Logger) -> Result<(), String> {
         // Stopping the supervisor closes the descriptor the monitor watches, so
         // disarming first is what keeps a normal teardown from reading as a
         // provider that died.
         self.monitor.take();
 
-        // Reaping the launcher can precede the namespace init's exit.
+        // Launcher exit can precede namespace init finishing its descendant cleanup.
         let stopped = self
             .retirement
             .take()
-            .map(NamespaceRetirement::confirm)
-            .transpose();
+            .map_or(Ok(()), NamespaceRetirement::confirm);
         if let Some(mut network) = self.proxy_network.take() {
             network.stop(logger);
         }
-        stopped.map(|retired| retired.is_some())
+        stopped
     }
 }
 
@@ -1049,7 +1029,6 @@ impl BwrapChild {
 struct BubblewrapSandboxProcess {
     inner: BwrapChild,
     teardown_done: bool,
-    process_tree_exit_confirmed: bool,
 }
 
 impl BubblewrapSandboxProcess {
@@ -1057,7 +1036,6 @@ impl BubblewrapSandboxProcess {
         Self {
             inner: child,
             teardown_done: false,
-            process_tree_exit_confirmed: false,
         }
     }
 
@@ -1067,8 +1045,7 @@ impl BubblewrapSandboxProcess {
         }
         self.teardown_done = true;
         let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
-        self.process_tree_exit_confirmed = self.inner.cleanup(&mut logger)?;
-        Ok(())
+        self.inner.cleanup(&mut logger)
     }
 
     fn provider_lost(&self) -> bool {
@@ -1136,10 +1113,6 @@ enum BwrapOutcome {
 }
 
 impl SandboxProcess for BubblewrapSandboxProcess {
-    fn process_tree_exit_confirmed(&self) -> bool {
-        self.process_tree_exit_confirmed
-    }
-
     fn take_native_stdio(&mut self) -> std::io::Result<Option<NativeStdio>> {
         if let Some(pty) = self.inner.pty.as_ref() {
             let stdio = pty.take_native_stdio()?;
@@ -1400,17 +1373,15 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             pty.finish_native_bridge();
         }
         cancel_and_join_discard(pty_thread, &pty_canceller);
-        let pidfd_confirmation = matches!(
+        let unprivileged = matches!(
             self.inner.retirement,
-            Some(NamespaceRetirement::PidFd { .. })
+            Some(NamespaceRetirement::ProcessStatus(_))
         );
         if let Err(error) = self.run_teardown() {
-            // Failed pidfd confirmation is not an ordinary timeout; preserve
-            // the existing V1 error kind for root/watchdog teardown.
             let error = match result {
                 Ok(_) => std::io::Error::other(error),
                 Err(previous) => std::io::Error::new(
-                    if pidfd_confirmation {
+                    if unprivileged {
                         std::io::ErrorKind::Other
                     } else {
                         previous.kind()
@@ -1437,87 +1408,6 @@ impl Drop for BubblewrapSandboxProcess {
         let _ = self.kill();
         let _ = self.inner.lock_child().wait();
         let _ = self.run_teardown();
-    }
-}
-
-enum StartupTermination {
-    BlockedGroup,
-    LeaderFirst,
-}
-
-fn stop_failed_startup(
-    child: &mut Child,
-    retirement: Option<NamespaceRetirement>,
-    namespace_pid: Option<u32>,
-    termination: StartupTermination,
-    reason: &mut String,
-) -> Option<lifetime_spawner::ReapScope> {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let stopped = match termination {
-        StartupTermination::BlockedGroup => {
-            // The held gate prevents a workload from resuming between group members'
-            // exits; unlike a running shell, startup needs no positive-PID kill first.
-            i32::try_from(child.id())
-                .map_err(std::io::Error::other)
-                .and_then(|pid| {
-                    match nix::sys::signal::killpg(
-                        nix::unistd::Pid::from_raw(pid),
-                        nix::sys::signal::Signal::SIGKILL,
-                    ) {
-                        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
-                        Err(error) => Err(std::io::Error::from(error)),
-                    }
-                })
-        }
-        StartupTermination::LeaderFirst => group_kill(child),
-    };
-    let terminated = stopped.is_ok();
-    if let Err(error) = stopped {
-        let _ = write!(reason, "; failed to terminate Bubblewrap startup: {error}");
-    }
-    let pending = match wait_with_timeout(
-        child,
-        Some(deadline.saturating_duration_since(Instant::now())),
-    ) {
-        Ok(_) => false,
-        Err(WaitError::Timeout) => {
-            let _ = write!(reason, "; Bubblewrap startup did not exit within 2 seconds");
-            true
-        }
-        Err(WaitError::Io(error)) => {
-            let _ = write!(reason, "; failed to reap Bubblewrap startup: {error}");
-            true
-        }
-    };
-    let confirmed = match retirement
-        .map(|retirement| retirement.confirm_until(deadline))
-        .transpose()
-    {
-        Ok(result) => result.is_some(),
-        Err(error) => {
-            let _ = write!(reason, "; {error}");
-            false
-        }
-    };
-    if !terminated && !confirmed {
-        // Launcher exit alone cannot authorize an init still blocked before PDEATHSIG.
-        Some(lifetime_spawner::ReapScope::BlockedNamespace(namespace_pid))
-    } else {
-        pending.then_some(lifetime_spawner::ReapScope::Child)
-    }
-}
-
-fn retain_failed_startup(
-    child: Child,
-    pending: Option<lifetime_spawner::ReapScope>,
-    startup: proxy_network::BwrapStartup,
-    reason: &mut String,
-) {
-    if let Some(scope) = pending {
-        startup.defer();
-        if let Err(error) = lifetime_spawner::defer_reap(child, startup, scope) {
-            let _ = write!(reason, "; deferred Bubblewrap cleanup: {error}");
-        }
     }
 }
 

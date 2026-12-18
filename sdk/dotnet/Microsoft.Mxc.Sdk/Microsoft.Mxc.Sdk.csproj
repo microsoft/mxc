@@ -304,7 +304,7 @@
     <!-- Native assets are shared by both frameworks; emit them only once. -->
     <TfmSpecificPackageFile Include="@(MxcNativeUnit)"
                             Condition="'$(TargetFramework)' == 'net8.0'">
-      <PackagePath>runtimes/$(MxcPackageRid)/native/</PackagePath>
+      <PackagePath>runtimes/$(MxcPackageRid)/native/%(Filename)%(Extension)</PackagePath>
     </TfmSpecificPackageFile>
   </ItemGroup>
   <ReadLinesFromFile File="runtimes/$(MxcOtherWindowsRid)/mxc-build-features.txt"

@@ -1,21 +1,26 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::fs::File;
+use std::io::{self, Read, Seek};
 use std::process::Child;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::bwrap_common::proxy_network::{has_exited_unreaped, STARTUP_TIMEOUT};
 
-pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Result<(), String> {
+pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Result<File, String> {
     let path = format!("/proc/{child_pid}/status");
+    let mut file = File::open(&path).map_err(|error| {
+        format!("Bubblewrap: could not open the sandbox's process status at {path}: {error}")
+    })?;
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
-        let status = std::fs::read_to_string(&path).map_err(|error| {
+        let status = read_status(&mut file).map_err(|error| {
             format!("Bubblewrap: could not read the sandbox's capabilities from {path}: {error}")
         })?;
         if capabilities_dropped(&status)? {
-            return Ok(());
+            return Ok(file);
         }
         if has_exited_unreaped(launcher.id())
             .map_err(|error| format!("Bubblewrap: failed to inspect bwrap startup: {error}"))?
@@ -34,6 +39,13 @@ pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Resu
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+pub(crate) fn read_status(file: &mut File) -> io::Result<String> {
+    file.rewind()?;
+    let mut status = String::new();
+    file.read_to_string(&mut status)?;
+    Ok(status)
 }
 
 fn capabilities_dropped(status: &str) -> Result<bool, String> {

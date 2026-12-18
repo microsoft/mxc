@@ -32,13 +32,25 @@ fn pin_platform_module() -> Result<(), String> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pin_platform_module() -> Result<(), String> {
     use std::ffi::CStr;
+    use std::ptr;
 
+    let address = pin_platform_module as *const () as *const libc::c_void;
     #[cfg(target_os = "linux")]
-    if address_in_main_executable(pin_platform_module as *const () as *const libc::c_void) {
+    if address_in_main_executable(address) {
         return Ok(());
     }
 
-    let image = platform_module_info()?;
+    let mut image = libc::Dl_info {
+        dli_fname: ptr::null(),
+        dli_fbase: ptr::null_mut(),
+        dli_sname: ptr::null(),
+        dli_saddr: ptr::null_mut(),
+    };
+
+    // SAFETY: address is in this image and image is a writable loader-info record.
+    if unsafe { libc::dladdr(address, &mut image) } == 0 || image.dli_fname.is_null() {
+        return Err("could not locate the native module for detached workers".to_string());
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -77,22 +89,6 @@ fn pin_platform_module() -> Result<(), String> {
     Err(format!(
         "could not pin the native module for detached workers: {detail}"
     ))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn platform_module_info() -> Result<libc::Dl_info, String> {
-    let mut image = libc::Dl_info {
-        dli_fname: std::ptr::null(),
-        dli_fbase: std::ptr::null_mut(),
-        dli_sname: std::ptr::null(),
-        dli_saddr: std::ptr::null_mut(),
-    };
-    let address = pin_platform_module as *const () as *const libc::c_void;
-    // SAFETY: address is in this image and image is a writable loader-info record.
-    if unsafe { libc::dladdr(address, &mut image) } == 0 || image.dli_fname.is_null() {
-        return Err("could not locate the native module for detached workers".to_string());
-    }
-    Ok(image)
 }
 
 #[cfg(target_os = "linux")]

@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
+use std::sync::{mpsc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,9 +34,8 @@ use crate::bwrap_common::identity::{read_as_workload, RootIdentity};
 use crate::bwrap_common::network_rules::{
     payload_file_name, render_filter_payloads, EgressPlan, IngressPlan, RuleFamily,
 };
+use crate::bwrap_common::probe_exec;
 use crate::bwrap_common::resolver_file::{resolver_target_is_denied, sandbox_mount_path};
-use crate::bwrap_common::seccomp_filter;
-use crate::bwrap_common::{lifetime_spawner, probe_exec};
 
 pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a single `iptables` call may block on the host's `/run/xtables.lock`.
@@ -608,10 +607,8 @@ fn ipv6_unsupported(host: &str) -> String {
 pub(crate) struct BwrapStartup {
     info_reader: File,
     info_writer: Option<OwnedFd>,
-    _gate_reader: OwnedFd,
-    gate_writer: Option<File>,
-    seccomp: File,
-    permit: Arc<lifetime_spawner::StartupPermit>,
+    gate_reader: Option<OwnedFd>,
+    gate_writer: Option<OwnedFd>,
     /// Descriptors bwrap must inherit, cleared of `FD_CLOEXEC` in the child
     /// only. See [`inherit_descriptors`].
     inheritable: Vec<RawFd>,
@@ -620,11 +617,8 @@ pub(crate) struct BwrapStartup {
 
 impl BwrapStartup {
     pub(crate) fn configure(args: &mut Vec<String>) -> Result<Self, String> {
-        let permit = lifetime_spawner::startup_permit(Instant::now() + STARTUP_TIMEOUT)
-            .map_err(|error| error.to_string())?;
         let (info_reader, info_writer) = pipe_above_stdio()?;
         let (gate_reader, gate_writer) = pipe_above_stdio()?;
-        let seccomp = seccomp_filter::create_file()?;
         args.splice(
             0..0,
             [
@@ -632,23 +626,15 @@ impl BwrapStartup {
                 info_writer.as_raw_fd().to_string(),
                 "--block-fd".to_string(),
                 gate_reader.as_raw_fd().to_string(),
-                "--seccomp".to_string(),
-                seccomp.as_raw_fd().to_string(),
             ],
         );
 
         Ok(Self {
-            inheritable: vec![
-                info_writer.as_raw_fd(),
-                gate_reader.as_raw_fd(),
-                seccomp.as_raw_fd(),
-            ],
+            inheritable: vec![info_writer.as_raw_fd(), gate_reader.as_raw_fd()],
             info_reader: File::from(info_reader),
             info_writer: Some(info_writer),
-            _gate_reader: gate_reader,
-            gate_writer: Some(File::from(gate_writer)),
-            seccomp,
-            permit,
+            gate_reader: Some(gate_reader),
+            gate_writer: Some(gate_writer),
             _pins: Vec::new(),
         })
     }
@@ -659,21 +645,10 @@ impl BwrapStartup {
         inherit_descriptors(command, self.inheritable.clone());
     }
 
-    /// Keep the gate reader pinned so admission cannot generate SIGPIPE.
+    /// Close the parent copies of the descriptors inherited by Bubblewrap.
     pub(crate) fn child_spawned(&mut self) {
         self.info_writer.take();
-    }
-
-    pub(crate) fn permit(&self) -> Arc<lifetime_spawner::StartupPermit> {
-        Arc::clone(&self.permit)
-    }
-
-    pub(crate) fn prepared(&self) {
-        self.permit.prepared();
-    }
-
-    pub(crate) fn defer(&self) {
-        self.permit.defer();
+        self.gate_reader.take();
     }
 
     /// Wait for Bubblewrap to report the host-visible PID of its sandbox child.
@@ -721,24 +696,11 @@ impl BwrapStartup {
     pub(crate) fn release(&mut self) -> Result<(), String> {
         let writer = self
             .gate_writer
-            .as_mut()
+            .take()
             .ok_or_else(|| "Bubblewrap: workload startup gate is already closed".to_string())?;
-        self.seccomp
-            .seek(SeekFrom::Start(0))
-            .map_err(|error| format!("Bubblewrap: failed to commit workload startup: {error}"))?;
-        if let Err(error) = writer.write_all(&[1]) {
-            self.seccomp.seek(SeekFrom::End(-1)).map_err(|rollback| {
-                format!(
-                    "Bubblewrap: failed to release workload startup: {error}; \
-                     failed to revoke committed startup: {rollback}"
-                )
-            })?;
-            return Err(format!(
-                "Bubblewrap: failed to release workload startup: {error}"
-            ));
-        }
-        self.gate_writer.take();
-        Ok(())
+        File::from(writer)
+            .write_all(&[1])
+            .map_err(|error| format!("Bubblewrap: failed to release workload startup: {error}"))
     }
 }
 
@@ -2648,8 +2610,54 @@ mod tests {
     use crate::bwrap_common::bwrap_command::{COMPAT_RUN_LINK, COMPAT_RUN_TARGET};
 
     #[test]
+    fn closed_startup_reader_reports_failure_before_release() {
+        const FIXTURE: &str = "MXC_BWRAP_CLOSED_STARTUP_READER";
+        const TEST: &str = concat!(
+            "backend_modules::bubblewrap::common::proxy_network::tests::",
+            "closed_startup_reader_reports_failure_before_release"
+        );
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(FIXTURE, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        // SAFETY: this re-executed fixture alone uses ignored SIGPIPE, like an embedding caller.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) },
+            libc::SIG_ERR
+        );
+        let mut startup = BwrapStartup::configure(&mut Vec::new()).unwrap();
+        startup.child_spawned();
+        let error = startup
+            .release()
+            .expect_err("no sandbox-side gate readers remain");
+        assert!(
+            error.contains(&std::io::Error::from_raw_os_error(libc::EPIPE).to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn child_information_failure_keeps_the_launcher_unreaped_for_cleanup() {
-        let mut startup = BwrapStartup::configure(&mut Vec::new()).expect("startup descriptors");
+        let mut startup = BwrapStartup {
+            info_reader: File::open("/dev/null").expect("empty child information"),
+            info_writer: None,
+            gate_reader: None,
+            gate_writer: None,
+            inheritable: Vec::new(),
+            _pins: Vec::new(),
+        };
         let mut child = Command::new("sh")
             .args(["-c", "exit 7"])
             .spawn()
@@ -2666,120 +2674,6 @@ mod tests {
             "startup reaped the process-group leader before cleanup: {exited_unreaped:?}"
         );
         assert_eq!(status.code(), Some(7));
-    }
-
-    #[test]
-    fn startup_pins_preserve_sigpipe_state() {
-        use nix::sys::signal::{pthread_sigmask, SigSet, SigmaskHow, Signal};
-
-        const FIXTURE: &str = "MXC_BWRAP_STARTUP_SIGPIPE_FIXTURE";
-        const TEST: &str = concat!(
-            "backend_modules::bubblewrap::common::proxy_network::tests::",
-            "startup_pins_preserve_sigpipe_state"
-        );
-        let Ok(policy) = std::env::var(FIXTURE) else {
-            for policy in ["clear", "pending"] {
-                let output = Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", TEST, "--nocapture"])
-                    .env(FIXTURE, policy)
-                    .output()
-                    .unwrap();
-                assert!(
-                    output.status.success()
-                        && String::from_utf8_lossy(&output.stdout)
-                            .contains("test result: ok. 1 passed"),
-                    "{policy}: {}\n{}\n{}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr),
-                );
-            }
-            return;
-        };
-        // SAFETY: disposition changes are confined to the re-executed fixture.
-        assert_ne!(
-            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) },
-            libc::SIG_ERR
-        );
-        let pending = policy == "pending";
-        if pending {
-            let mut pipe_signal = SigSet::empty();
-            pipe_signal.add(Signal::SIGPIPE);
-            pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&pipe_signal), None).unwrap();
-            // SAFETY: SIGPIPE is blocked in this fixture thread.
-            assert_eq!(unsafe { libc::raise(libc::SIGPIPE) }, 0);
-        }
-        let mut previous = SigSet::empty();
-        pthread_sigmask(SigmaskHow::SIG_BLOCK, None, Some(&mut previous)).unwrap();
-        let mut startup = BwrapStartup::configure(&mut Vec::new()).unwrap();
-        startup.child_spawned();
-        startup
-            .release()
-            .expect("pinned readers keep abandoned startup writes signal-safe");
-        let mut restored = SigSet::empty();
-        pthread_sigmask(SigmaskHow::SIG_BLOCK, None, Some(&mut restored)).unwrap();
-        assert_eq!(restored, previous, "caller signal mask must be preserved");
-        let mut remaining = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-        let mut disposition = std::mem::MaybeUninit::<libc::sigaction>::uninit();
-        // SAFETY: both queries initialize their output before it is read.
-        unsafe {
-            assert_eq!(libc::sigpending(remaining.as_mut_ptr()), 0);
-            assert_eq!(
-                libc::sigismember(remaining.as_ptr(), libc::SIGPIPE),
-                i32::from(pending),
-                "only a pre-existing SIGPIPE may remain pending",
-            );
-            assert_eq!(
-                libc::sigaction(libc::SIGPIPE, std::ptr::null(), disposition.as_mut_ptr()),
-                0,
-            );
-            assert_eq!(disposition.assume_init().sa_sigaction, libc::SIG_DFL);
-        }
-    }
-
-    #[test]
-    fn startup_gate_stays_blocked_until_authorized() {
-        for authorize in [false, true] {
-            let mut args = vec![
-                "--".into(),
-                "sh".into(),
-                "-c".into(),
-                "printf payload; exit 42".into(),
-            ];
-            let mut startup = BwrapStartup::configure(&mut args).expect("startup gate");
-            if authorize {
-                startup.release().expect("authorize payload");
-            }
-            let mut first = [0];
-            let mut gate = File::from(startup._gate_reader.try_clone().unwrap());
-            set_nonblocking(gate.as_raw_fd()).unwrap();
-            if authorize {
-                assert_eq!(gate.read(&mut first).unwrap(), 1);
-                assert_eq!(first, [1]);
-            } else {
-                assert_eq!(
-                    gate.read(&mut first).unwrap_err().kind(),
-                    ErrorKind::WouldBlock
-                );
-            }
-            let mut program = Vec::new();
-            let expected = seccomp_filter::program_bytes().unwrap();
-            assert_eq!(
-                startup.seccomp.metadata().unwrap().len(),
-                expected.len() as u64
-            );
-            startup.seccomp.read_to_end(&mut program).unwrap();
-            if authorize {
-                assert_eq!(program, expected);
-            } else {
-                assert_eq!(program, &expected[expected.len() - 1..]);
-                assert_ne!(
-                    program.len() % 8,
-                    0,
-                    "EOF must reject an uncommitted filter"
-                );
-            }
-        }
     }
 
     #[test]
@@ -6767,7 +6661,7 @@ exec sleep 30
         let mut startup = network
             .configure_bwrap(&mut Vec::new(), &mut logger)
             .expect("startup descriptors");
-        let gate = startup._gate_reader.try_clone().expect("gate reader");
+        let gate = startup.gate_reader.take().expect("gate reader");
         set_nonblocking(gate.as_raw_fd()).expect("nonblocking gate");
         let mut gate = File::from(gate);
 

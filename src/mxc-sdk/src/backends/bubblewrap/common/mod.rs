@@ -36,8 +36,6 @@ pub(crate) mod missing_denials;
 pub(crate) mod network_rules;
 /// Shared by the `bwrap` version probe and the proxy dependency walk.
 pub(crate) mod probe_exec;
-#[cfg(target_os = "linux")]
-mod probe_status;
 /// Watches the private-namespace network provider for the run's lifetime.
 #[cfg(target_os = "linux")]
 pub(crate) mod provider_monitor;

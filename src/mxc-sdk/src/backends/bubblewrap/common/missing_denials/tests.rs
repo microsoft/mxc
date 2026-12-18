@@ -198,6 +198,7 @@ fn overlays_are_emitted_before_child_grants_and_deny_masks() {
         None,
         &std::collections::HashSet::new(),
         bwrap_command::ResolvedNetworkMode::Isolated,
+        None,
         &[],
         &[],
         &mounts,

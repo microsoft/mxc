@@ -139,27 +139,21 @@ enum NativeArchitecture {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn program_bytes() -> Result<Vec<u8>, String> {
+pub(crate) fn create_file() -> Result<File, String> {
     let program = native_program()?;
     let mut bytes = Vec::with_capacity(program.len() * 8);
     for instruction in program {
         instruction.encode(&mut bytes);
     }
 
-    Ok(bytes)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn create_file() -> Result<File, String> {
-    let prepare = || -> std::io::Result<File> {
-        let mut file = tempfile::tempfile()?;
-        file.write_all(&program_bytes().map_err(std::io::Error::other)?)?;
-        // Only the final byte is readable until authorization. SDK-exit EOF
-        // therefore rejects the filter without changing its bytes or size.
-        file.seek(SeekFrom::End(-1))?;
-        above_stdio(file).map_err(std::io::Error::from)
-    };
-    prepare().map_err(|error| format!("Bubblewrap: could not prepare the seccomp filter: {error}"))
+    let mut file = tempfile::tempfile()
+        .map_err(|error| format!("Bubblewrap: failed to create seccomp filter file: {error}"))?;
+    file.write_all(&bytes)
+        .map_err(|error| format!("Bubblewrap: failed to write seccomp filter: {error}"))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("Bubblewrap: failed to rewind seccomp filter: {error}"))?;
+    above_stdio(file)
+        .map_err(|error| format!("Bubblewrap: failed to move seccomp filter descriptor: {error}"))
 }
 
 pub(crate) fn unsupported_architecture(architecture: &str) -> Option<String> {

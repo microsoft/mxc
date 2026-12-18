@@ -16,7 +16,6 @@ mod config_deserialize;
 #[allow(dead_code)]
 #[path = "../../src/core/mxc_common/filesystem_probe.rs"]
 mod filesystem_probe;
-#[allow(dead_code)]
 #[path = "../../src/core/mxc_common/module_lifetime.rs"]
 mod module_lifetime;
 #[cfg(windows)]
