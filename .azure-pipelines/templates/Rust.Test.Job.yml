@@ -98,7 +98,7 @@ jobs:
             bash ../scripts/ci/run-lxc-user-tests.sh \
             cargo test --locked --release --target "$(targetTriple)" \
               -p lxc -p mxc-sdk -p mxc_ffi \
-              -p unix_test_proxy -p mxc-wslc-gateway $(testArgs)
+              -p unix_test_proxy -p mxc-wslc-gateway -p mxc_schema_gen $(testArgs)
         displayName: Test native packages
         workingDirectory: $(Build.SourcesDirectory)/src
         env:
