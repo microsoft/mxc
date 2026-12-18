@@ -3,7 +3,7 @@
 
 //! Native standard-user launch with ownership established before execution.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -29,16 +29,9 @@ struct WorkloadCommand {
     directory: String,
 }
 
-struct LaunchData(PathBuf);
-
-impl Drop for LaunchData {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.0) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("[guest] remove workload launch data: {error}");
-            }
-        }
-    }
+struct LaunchData {
+    path: PathBuf,
+    _file: std::fs::File,
 }
 
 /// This mode never initializes controller authority and refuses elevated callers.
@@ -53,7 +46,6 @@ pub(crate) fn run_workload(path: &std::path::Path) -> Result<i32> {
         "workload launch data exceeds limit"
     );
     let data: WorkloadCommand = serde_json::from_slice(&bytes)?;
-    std::fs::remove_file(path).context("consume workload launch data")?;
     let mut command = std::process::Command::new(system_dir::system_directory().join("cmd.exe"));
     command.arg("/C").raw_arg(data.script);
     if !data.directory.is_empty() {
@@ -102,25 +94,20 @@ impl Child {
         );
         let application_path = std::path::Path::new(guest_paths::PAYLOAD).join(guest_paths::BINARY);
         let application = wide(&application_path.to_string_lossy())?;
-        let launch_data = LaunchData(
-            std::path::Path::new(guest_paths::WORK)
-                .join(format!(".mxc-{}.json", uuid::Uuid::new_v4())),
-        );
+        let path = std::path::Path::new(guest_paths::CONTROLLER)
+            .join(format!(".mxc-{}.json", uuid::Uuid::new_v4()));
+        let mut file = identity.create_launch_file(&path, false)?;
         let data = serde_json::to_vec(&WorkloadCommand {
             script: script.to_owned(),
             directory: directory.to_owned(),
         })?;
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&launch_data.0)?
-            .write_all(&data)
+        file.write_all(&data)
             .context("stage standard-user workload command")?;
+        let launch_data = LaunchData { path, _file: file };
         let mut command = wide(&format!(
             "\"{}\" --workload \"{}\"",
             application_path.display(),
-            launch_data.0.display()
+            launch_data.path.display()
         ))?;
         let directory = wide(guest_paths::WORK)?;
         let job = Job::new()?;
