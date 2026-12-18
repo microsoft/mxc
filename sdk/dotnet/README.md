@@ -335,9 +335,6 @@ sandbox on the current host. `MxcPlatform.GetAvailableBackends()` reports
 host backend capabilities; availability is advisory and launch-time
 validation still applies.
 
-On Linux, `Reason` explains which backends failed and why, even when
-`IsSupported` is true.
-
 On Windows, ProcessContainer is reported only when native PSEC is available;
 other backends are detected independently. Available MicroVM support is
 reported for the development JSON APIs; typed V1 requests cannot select it.
