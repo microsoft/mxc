@@ -670,8 +670,8 @@ Use [`captureDenials`](#learning-mode-capturedenials) in `"allow"` mode to learn
 ## Process cleanup
 
 A run ends when its main process (the `/bin/sh` that runs your command) exits,
-times out, or is killed. MXC then kills every process the run started that is
-still running, so nothing the run started outlives it. This includes:
+times out, or is killed. MXC then tries to kill any remaining processes
+it can identify as belonging to the run. This includes:
 
 - background jobs (`command &`)
 - processes that left the run's session or process group, such as a Node
@@ -704,9 +704,10 @@ rejects a `profileOverride`, `extraMachLookups`, or `customMachLookups` entry
 that uses the `com.microsoft.mxc.run.` prefix, because the rules MXC adds would
 override it.
 
-MXC freezes every matching process before killing any, so a process cannot
-restart one that was just killed. It scans again until two scans in a row find
-nothing new.
+MXC sends stop signals to matching processes before it sends kill signals,
+to limit new processes during cleanup. Blocking wait checks that identified
+processes have exited, including those signalled by an earlier `kill()` or
+timeout. It continues scanning for additional members while it checks.
 
 ### Limits
 
@@ -716,9 +717,12 @@ running without special privileges.
 
 - A scan cannot prove that nothing is left. A run that keeps starting very
   short-lived processes can occasionally slip one past a scan.
-- If new processes are still appearing after 5 seconds, MXC stops. After a
-  normal exit, wait still returns the exit code and the failure is listed in
-  the process warnings. After a timeout or kill, the call reports an error.
+- Each cleanup pass is limited to 5 seconds. If a blocking wait cannot verify
+  the exit of identified processes after the main process has exited, the
+  failure is listed in the process warnings. An ordinary exit code or timeout
+  is still returned. A requested denial capture can fail if MXC cannot finish
+  the report. Errors requesting termination on a timeout or explicit kill
+  still surface as errors.
 - Programs that macOS starts on the workload's behalf, such as an app opened
   with `open`, run outside the sandbox and are not part of the run.
 

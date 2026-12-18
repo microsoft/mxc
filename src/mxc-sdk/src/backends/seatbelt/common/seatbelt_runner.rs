@@ -62,7 +62,7 @@ use crate::seatbelt_common::profile_preparation::{
 };
 use crate::seatbelt_common::run_marker::RunMarker;
 
-/// How long cleanup may keep finding new processes in a run before it gives up.
+/// How long a Seatbelt process cleanup pass may run.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn exit_cleanup_timeout() -> Duration {
@@ -268,7 +268,7 @@ fn spawn_exec(
     // terminal so the child sees a TTY exactly when the binary does.
     let new_session = stdio == StdioMode::Pipes;
     let capture_plan = plan_denial_capture(request).map_err(profile_error_response)?;
-    let marker = RunMarker::new().map_err(|error| launch_failed_response(error.to_string()))?;
+    let mut marker = RunMarker::new().map_err(|error| launch_failed_response(error.to_string()))?;
     let (mut command, pty) = build_sandbox_command(
         request,
         proxy_address,
@@ -391,7 +391,7 @@ fn spawn_exec(
         timed_out: false,
         termination_error: None,
         marker,
-        members_cleaned: false,
+        exit_cleanup_attempted: false,
         cleanup_failures: Vec::new(),
         capture,
         capture_error: None,
@@ -577,8 +577,7 @@ struct SeatbeltSandboxProcess {
     /// Identifies every process in this run, including ones that left its
     /// session or process group.
     marker: RunMarker,
-    /// The run's remaining processes were killed after the child exited.
-    members_cleaned: bool,
+    exit_cleanup_attempted: bool,
     /// Reported through `warnings()`, so the exit code is kept.
     cleanup_failures: Vec<String>,
     /// Live `captureDenials` log stream; consumed by `wait()`.
@@ -905,10 +904,7 @@ impl SandboxProcess for SeatbeltSandboxProcess {
             ))
         } else {
             match wait_with_timeout(&mut self.child, remaining_timeout) {
-                Ok(status) => {
-                    self.clean_up_after_exit();
-                    Ok(status.code().unwrap_or(-1))
-                }
+                Ok(status) => Ok(status.code().unwrap_or(-1)),
                 Err(WaitError::Timeout) => {
                     if let Err(error) = self.kill_for_timeout() {
                         let error =
@@ -933,6 +929,14 @@ impl SandboxProcess for SeatbeltSandboxProcess {
             }
         };
 
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+        {
+            self.clean_up_after_exit();
+        }
+
         cancel_and_join_discard(stdout_thread, &self.stdout_canceller);
         cancel_and_join_discard(stderr_thread, &self.stderr_canceller);
         if let Some(pty) = self.pty.as_ref() {
@@ -945,17 +949,20 @@ impl SandboxProcess for SeatbeltSandboxProcess {
 }
 
 impl SeatbeltSandboxProcess {
-    /// Kills what the run left running once its child has exited. A failure
-    /// becomes a warning so the caller still gets the exit code.
+    /// Observes the exit of identified members after the main child is reaped.
+    /// An inconclusive cleanup does not replace a known command outcome.
     fn clean_up_after_exit(&mut self) {
-        if self.members_cleaned {
+        if self.exit_cleanup_attempted {
             return;
         }
-        self.members_cleaned = true;
-        if let Err(error) = self.marker.kill_members(exit_cleanup_timeout()) {
+        self.exit_cleanup_attempted = true;
+        if let Err(error) = self
+            .marker
+            .kill_and_wait_for_members(exit_cleanup_timeout())
+        {
             self.cleanup_failures.push(format!(
                 "Seatbelt: the process exited, but processes it started could not be \
-                 terminated: {error}"
+                 confirmed terminated: {error}"
             ));
         }
     }
@@ -1308,7 +1315,7 @@ mod tests {
     };
 
     thread_local! {
-        /// Shortens cleanup after a normal exit so a test can make it fail.
+        /// Shortens the exit verification window so tests can exhaust it.
         pub(super) static EXIT_CLEANUP_TIMEOUT: std::cell::Cell<Option<Duration>> =
             const { std::cell::Cell::new(None) };
     }
@@ -2110,7 +2117,7 @@ os.close(fd)
             timed_out: false,
             termination_error: None,
             marker: RunMarker::new().unwrap(),
-            members_cleaned: false,
+            exit_cleanup_attempted: false,
             cleanup_failures: Vec::new(),
             capture: Some(capture),
             capture_error: None,
@@ -2248,6 +2255,53 @@ os.close(fd)
     }
 
     #[test]
+    fn blocking_wait_preserves_outcome_when_member_exit_is_unconfirmed() {
+        use crate::v1::{MxcProcess, WaitResult};
+
+        for (expected, script_timeout, cancel) in [
+            (WaitResult::Exited(42), 0, false),
+            (WaitResult::TimedOut, 1, false),
+            (WaitResult::Exited(-1), 0, true),
+        ] {
+            let mut request = base_request();
+            request.script_code = if expected == WaitResult::Exited(42) {
+                "printf out; printf err >&2; exit 42".to_string()
+            } else {
+                "exec /bin/sleep 30".to_string()
+            };
+            request.script_timeout = script_timeout;
+            let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
+            let mut process = MxcProcess::new(
+                SeatbeltScriptRunner::new()
+                    .spawn(&request, &mut logger, StdioMode::Pipes)
+                    .expect("spawn"),
+            );
+            if cancel {
+                process.kill().expect("cancel");
+            }
+
+            EXIT_CLEANUP_TIMEOUT.set(Some(Duration::ZERO));
+            let output = process.wait_with_output();
+            EXIT_CLEANUP_TIMEOUT.set(None);
+
+            let output = output.expect("exit verification must not replace the command result");
+            assert_eq!(output.outcome, expected);
+            assert!(
+                output
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("could not be confirmed terminated")),
+                "{expected:?}: {:?}",
+                output.warnings
+            );
+            if expected == WaitResult::Exited(42) {
+                assert_eq!(output.stdout, b"out");
+                assert_eq!(output.stderr, b"err");
+            }
+        }
+    }
+
+    #[test]
     fn capture_after_exit_cleanup_failure_skips_report_and_keeps_trace() {
         use crate::mxc_common::models::CaptureDenialsConfig;
 
@@ -2270,7 +2324,10 @@ os.close(fd)
         let error = process.wait().unwrap_err().to_string();
 
         assert!(error.contains("did not write a report"), "{error}");
-        assert!(error.contains("could not be terminated"), "{error}");
+        assert!(
+            error.contains("could not be confirmed terminated"),
+            "{error}"
+        );
         let failure = process
             .output_metadata()
             .and_then(|metadata| metadata.capture_denials_error.as_ref())
@@ -2286,7 +2343,7 @@ os.close(fd)
         assert!(process
             .warnings()
             .iter()
-            .any(|warning| warning.contains("could not be terminated")));
+            .any(|warning| warning.contains("could not be confirmed terminated")));
     }
 
     #[test]

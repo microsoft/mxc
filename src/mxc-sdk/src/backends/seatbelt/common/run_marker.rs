@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Finds and kills every process in one Seatbelt run.
+//! Finds and kills processes belonging to one Seatbelt run.
 //!
 //! Each run's profile denies every Mach service name under the reserved
 //! prefix except a few random ones (the markers). Every process in the run
@@ -54,12 +54,6 @@ struct AuditToken {
     val: [u32; 8],
 }
 
-impl AuditToken {
-    fn identity(&self) -> (u32, u32) {
-        (self.val[5], self.val[7])
-    }
-}
-
 #[repr(C)]
 #[derive(Default)]
 struct ProcUniqueIdentifierInfo {
@@ -84,6 +78,8 @@ pub(super) struct RunMarker {
     controls: Vec<CString>,
     // Every process with this ID or lower existed before the run.
     newest_before_run: u64,
+    // Keep identities from kill() for the later blocking wait.
+    pending_exits: HashSet<(libc::pid_t, u64)>,
 }
 
 impl RunMarker {
@@ -120,6 +116,7 @@ impl RunMarker {
             markers: names(markers)?,
             controls: names(controls)?,
             newest_before_run: newest_unique_id()?,
+            pending_exits: HashSet::new(),
         })
     }
 
@@ -148,25 +145,50 @@ impl RunMarker {
         sandboxed && self.markers.iter().all(allows) && !self.controls.iter().any(allows)
     }
 
-    /// Stops, then kills, the run's processes until two scans in a row find
-    /// none that were not already killed. Fails if processes are still being
-    /// found when `timeout` runs out.
-    pub(super) fn kill_members(&self, timeout: Duration) -> std::io::Result<()> {
+    /// Sends termination signals without waiting for them to take effect.
+    pub(super) fn kill_members(&mut self, timeout: Duration) -> std::io::Result<()> {
+        self.clean_up_members(timeout, false, process_identity)
+    }
+
+    /// Stops and kills remaining members, then observes exit for every member
+    /// signalled. A successful scan still cannot rule out unidentified members.
+    pub(super) fn kill_and_wait_for_members(&mut self, timeout: Duration) -> std::io::Result<()> {
+        self.clean_up_members(timeout, true, process_identity)
+    }
+
+    fn clean_up_members(
+        &mut self,
+        timeout: Duration,
+        observe_exits: bool,
+        mut read_identity: impl FnMut(libc::pid_t) -> std::io::Result<Option<(AuditToken, u64)>>,
+    ) -> std::io::Result<()> {
         const CLEAN_SCANS: usize = 2;
+        const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
         let deadline = Instant::now() + timeout;
         // SAFETY: `getpid` has no preconditions.
         let current_pid = unsafe { libc::getpid() };
-        let mut killed = HashSet::new();
+        let mut failed_signals = HashSet::new();
         let mut clean_scans = 0;
         let mut first_error = None;
-        while clean_scans < CLEAN_SCANS {
+        let last_probe_error = loop {
+            let mut probe_error = None;
+            if observe_exits {
+                self.pending_exits
+                    .retain(|&(pid, unique_id)| match read_identity(pid) {
+                        Ok(current) => current.is_some_and(|(_, id)| id == unique_id),
+                        Err(error) => {
+                            probe_error.get_or_insert(error);
+                            true
+                        }
+                    });
+            }
             let mut found = Vec::new();
             for pid in list_all_pids()? {
                 if pid <= 0 || pid == current_pid {
                     continue;
                 }
-                let (token, unique_id) = match process_identity(pid) {
+                let (token, unique_id) = match read_identity(pid) {
                     Ok(Some(identity)) => identity,
                     Ok(None) => continue,
                     Err(error) => {
@@ -174,34 +196,59 @@ impl RunMarker {
                         continue;
                     }
                 };
+                let identity = (pid, unique_id);
                 if unique_id <= self.newest_before_run
-                    || killed.contains(&token.identity())
+                    || self.pending_exits.contains(&identity)
+                    || failed_signals.contains(&identity)
                     || !self.is_member(token)
                 {
                     continue;
                 }
                 // Stop all before killing any, so none can react to another's death.
                 signal(token, libc::SIGSTOP, &mut first_error);
-                found.push(token);
+                found.push((token, identity));
             }
-            if found.is_empty() {
+
+            let found_new_member = !found.is_empty();
+            for (token, identity) in found {
+                if signal(token, libc::SIGKILL, &mut first_error) {
+                    self.pending_exits.insert(identity);
+                } else {
+                    failed_signals.insert(identity);
+                }
+            }
+
+            let pending = observe_exits && !self.pending_exits.is_empty();
+            if !found_new_member && !pending {
                 clean_scans += 1;
+            } else {
+                clean_scans = 0;
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() && (observe_exits || found_new_member) {
+                break probe_error;
+            }
+            if clean_scans == CLEAN_SCANS {
+                return first_error.map_or(Ok(()), Err);
+            }
+            if pending {
+                std::thread::sleep(EXIT_POLL_INTERVAL.min(remaining));
+            } else {
                 std::thread::yield_now();
-                continue;
             }
-            clean_scans = 0;
-            for token in found {
-                signal(token, libc::SIGKILL, &mut first_error);
-                killed.insert(token.identity());
+            if observe_exits && Instant::now() >= deadline {
+                break probe_error;
             }
-            if Instant::now() >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Seatbelt: the run kept starting processes after cleanup began",
-                ));
-            }
-        }
-        first_error.map_or(Ok(()), Err)
+        };
+        Err(first_error.or(last_probe_error).unwrap_or_else(|| {
+            let message = if observe_exits {
+                "Seatbelt: could not verify member exits before the cleanup deadline"
+            } else {
+                "Seatbelt: the run kept starting processes after cleanup began"
+            };
+            std::io::Error::new(std::io::ErrorKind::TimedOut, message)
+        }))
     }
 }
 
@@ -224,12 +271,19 @@ fn newest_unique_id() -> std::io::Result<u64> {
         .unwrap_or(0))
 }
 
-fn signal(mut token: AuditToken, signal: libc::c_int, first_error: &mut Option<std::io::Error>) {
+fn signal(
+    mut token: AuditToken,
+    signal: libc::c_int,
+    first_error: &mut Option<std::io::Error>,
+) -> bool {
     // SAFETY: libproc checks the token's pid version when it looks up the
     // process, so a reused pid is never signalled.
     let error = unsafe { proc_signal_with_audittoken(&mut token, signal) };
     if error != 0 && error != libc::ESRCH {
         first_error.get_or_insert(std::io::Error::from_raw_os_error(error));
+        false
+    } else {
+        true
     }
 }
 
@@ -346,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn kill_members_kills_only_this_runs_processes() {
+    fn cleanup_observes_member_exit_without_killing_other_runs() {
         // Markers end in 0 and controls in f, so a profile that denies names
         // ending in 8-f allows every marker and denies every control.
         let markers: Vec<String> = (0..MARKER_COUNT).map(|i| format!("{i:07x}0")).collect();
@@ -357,7 +411,7 @@ mod tests {
         let older = sandboxed_sleep(&rules);
         wait_until_sandboxed(&older);
 
-        let run = RunMarker::with_nonces(&markers, &controls).unwrap();
+        let mut run = RunMarker::with_nonces(&markers, &controls).unwrap();
         let member = sandboxed_sleep(&rules);
         let split_regex_run = sandboxed_sleep(&format!(
             "(deny mach-lookup (global-name-regex #\"[89a-f]$\"))\n{}",
@@ -377,7 +431,9 @@ mod tests {
             wait_until_sandboxed(child);
         }
 
-        let result = run.kill_members(Duration::from_secs(5));
+        let result = run.kill_and_wait_for_members(Duration::from_secs(5));
+        let mut member = member;
+        let member_status = member.try_wait().unwrap();
         let survivors: Vec<bool> = others
             .iter_mut()
             .map(|(child, _)| child.try_wait().unwrap().is_none())
@@ -386,16 +442,56 @@ mod tests {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let mut member = member;
+        let _ = member.kill();
+        let _ = member.wait();
 
         result.unwrap();
         assert!(
-            !member.wait().unwrap().success(),
-            "this run's process was not killed"
+            member_status.is_some_and(|status| !status.success()),
+            "cleanup returned before the member was killed"
         );
         for ((_, what), running) in others.iter().zip(survivors) {
             assert!(running, "{what} was killed as part of this run");
         }
+    }
+
+    #[test]
+    fn pending_member_exit_is_not_inferred_from_a_signal() {
+        let mut run = RunMarker::new().unwrap();
+        // Use our own identity to simulate a known member that has not exited.
+        // The cleanup scan never signals the caller.
+        let pid = unsafe { libc::getpid() };
+        let (token, unique_id) = process_identity(pid).unwrap().unwrap();
+        run.pending_exits.insert((pid, unique_id));
+
+        let error = run.kill_and_wait_for_members(Duration::ZERO).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(run.pending_exits.contains(&(pid, unique_id)));
+
+        let error = run
+            .clean_up_members(Duration::ZERO, true, |candidate| {
+                if candidate == pid {
+                    Err(std::io::Error::from_raw_os_error(libc::EPERM))
+                } else {
+                    process_identity(candidate)
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(run.pending_exits.contains(&(pid, unique_id)));
+
+        let mut first_probe = true;
+        run.clean_up_members(Duration::from_secs(5), true, |candidate| {
+            if candidate != pid {
+                process_identity(candidate)
+            } else if std::mem::replace(&mut first_probe, false) {
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            } else {
+                Ok(Some((token, unique_id + 1)))
+            }
+        })
+        .expect("a later successful probe can prove exit despite an earlier error");
+        assert!(run.pending_exits.is_empty());
     }
 
     #[test]
