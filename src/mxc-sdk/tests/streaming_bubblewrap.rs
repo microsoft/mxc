@@ -814,7 +814,9 @@ fn streaming_bubblewrap_kill_reaps_the_child() {
 
 #[test]
 fn streaming_bubblewrap_wait_retires_namespace_after_kill_or_launcher_crash() {
-    lifecycle::assert_namespace_retired_after_kill_or_launcher_crash();
+    lifecycle::assert_namespace_retired_after_kill_or_launcher_crash(
+        "streaming_bubblewrap_wait_retires_namespace_after_kill_or_launcher_crash",
+    );
 }
 
 #[test]

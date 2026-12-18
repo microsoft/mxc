@@ -197,9 +197,11 @@ namespace to finish exiting, including when the Bubblewrap launcher is killed
 or crashes. Nonblocking exit polling still reports the launcher status.
 
 Exit confirmation uses `/proc`, which startup already requires to check the
-sandbox's capabilities; no additional helper executable or library is needed.
-If namespace exit cannot be confirmed within five seconds after launcher
-exit, terminal wait reports a cleanup error, even if the workload timed out.
+sandbox's capabilities. Each unprivileged sandbox retains one status descriptor
+above standard I/O and one SDK-owned thread, prepared before the workload starts
+and joined during cleanup. No additional helper executable or library is needed.
+Terminal cleanup allows up to five seconds to confirm namespace exit; failure
+is a cleanup error, even if the workload timed out.
 If the calling process itself dies, Bubblewrap's parent-death cleanup still
 applies, but no terminal wait result can be returned.
 

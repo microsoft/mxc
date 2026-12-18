@@ -865,11 +865,12 @@ impl BubblewrapScriptRunner {
             .and_then(|child_pid| {
                 let status = capability_check::wait_for_capability_drop(child_pid, &child)?;
                 retirement = Some(if let Some(identity) = root_identity {
+                    drop(status);
                     // Bubblewrap's parent-death signal cannot reach a sandbox running as
                     // another host UID.
                     NamespaceRetirement::Watchdog(identity.watch_sandbox(child_pid, child.id())?)
                 } else {
-                    NamespaceRetirement::ProcessStatus(status)
+                    NamespaceRetirement::for_process(status)?
                 });
                 match proxy_network.as_mut() {
                     Some(network) => {

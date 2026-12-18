@@ -176,14 +176,14 @@ entrypoints under `backend_modules::bubblewrap::common::identity::tests` are:
 | Entrypoint | Required behavior |
 |------------|-------------------|
 | `unprivileged_sdk_wait_retires_the_namespace` | Public kill, launcher crash and timeout wait for namespace exit through pipes and PTY. |
-| `unprivileged_sdk_host_policy_preserves_spawn` | Fatal caller-only `fchmod` and `pidfd_open` policies preserve execution; terminal wait needs no new descriptors or socketpair. |
+| `unprivileged_sdk_host_policy_preserves_spawn` | Fatal caller-only `fchmod` and `pidfd_open` policies preserve execution; terminal wait needs no new descriptors or socketpair. Inherited launches preserve closed and restored stdin. |
 | `unprivileged_sdk_confirmation_failure_remains_an_error` | Failed exit observation remains a cleanup error, including after timeout and on repeated waits, through pipes and PTY. |
 
 These scenarios need an unprivileged caller, working Bubblewrap, `/proc`,
 and permission to trace the fixture's own descendants and install seccomp
 filters. No runtime compiler, observer library or additional executable is
-required. Missing prerequisites fail strict validation; ordinary local runs
-may skip unavailable Bubblewrap or ptrace support.
+required. Missing prerequisites, including a root caller, fail strict validation;
+ordinary local runs may skip root callers or unavailable Bubblewrap/ptrace support.
 
 The retirement test holds a descendant at its ptrace exit event, while it
 still owns a FIFO writer. Terminal wait must not return until the test
@@ -192,6 +192,13 @@ The backend retains the process-status file opened for startup's capability
 check rather than reopening a numeric PID path. Linux finishes namespace
 descendant cleanup before publishing init's zombie state; the retained proc
 inode also reports `ESRCH` after that particular process is reaped.
+Additional cases cache launcher exit before denying caller-thread `read` or
+`lseek`, using both fatal actions and forged `ESRCH`. None may kill the SDK host
+or certify namespace exit early. Observation runs on an SDK-owned thread prepared
+before workload admission, with no terminal-time thread or descriptor allocation.
+Confirmation-error cases synchronize an errno filter across threads to exercise
+real observation failure. Startup cancellation closes the request and joins the
+prepared thread.
 
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 
@@ -240,11 +247,13 @@ ranges, and the SDK command runs in a delegated user scope.  The original
 configuration and home permissions are restored when the command exits,
 including on failure.
 System-LXC networking fixtures remain in the privileged LXC E2E jobs.
-The package fixture elevates itself to run scenarios that install and remove
-backend packages and proxy tools.  Test builds remain separate from published
-binary outputs.
-The .NET Linux SDK test job also enables those package scenarios through its
-existing test command.
+The discovery fixture elevates itself and installs missing runtime tools if
+needed. Each scenario hides tools in a private mount namespace using overlay
+whiteouts, without uninstalling host packages. Rust and .NET assert genuine
+missing-tool diagnostics separately from the `failed-lxc-probe` scenario, which
+binds a non-executable file over `lxc-ls`. Test builds remain separate from
+published binary outputs. The .NET Linux SDK test job enables the same scenarios
+through its existing test command.
 
 Do not enable these tests on a development host.
 
@@ -574,6 +583,8 @@ require these cases; missing prerequisites do not count as passing coverage.
 An isolated timeout case denies watchdog reaping only after the launcher has
 been reaped. The first and repeated public waits, and subsequent exit polling,
 must preserve the root caller's existing timeout result and error kind.
+The root fixture also requires each strict unprivileged lifecycle entrypoint
+to fail for a root caller, rather than silently skipping its assertions.
 The same payload runs `root_backend_hostname_pin_uses_mapped_identity` against
 private mount fixtures. It checks hostname pins from private supervisor storage
 through the backend's programmatic request path; request JSON still restricts

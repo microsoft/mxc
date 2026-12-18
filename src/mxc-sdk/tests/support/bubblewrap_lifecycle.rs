@@ -6,7 +6,7 @@ use mxc_sdk::v1::{
     WaitResult,
 };
 use std::io::{self, ErrorKind, Read};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -24,6 +24,15 @@ pub fn bwrap_available() -> bool {
 
 fn strict() -> bool {
     std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0")
+}
+
+fn unprivileged_bwrap_available() -> bool {
+    if nix::unistd::geteuid().is_root() {
+        assert!(!strict(), "strict mode: an unprivileged caller is required");
+        println!("SKIPPED: an unprivileged caller is required");
+        return false;
+    }
+    bwrap_available()
 }
 
 pub fn bwrap_request(command: &str, timeout_ms: u32) -> ContainerRequest {
@@ -80,6 +89,13 @@ impl Process {
         match self {
             Self::Pipes(process) => process.wait(),
             Self::Pty(process) => process.wait(),
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<i32>> {
+        match self {
+            Self::Pipes(process) => process.try_wait(),
+            Self::Pty(process) => process.try_wait(),
         }
     }
 }
@@ -139,8 +155,16 @@ impl TracedExit {
                 unsafe { libc::waitpid(self.pid, &mut status, libc::__WALL | libc::WNOHANG) };
             if waited == self.pid {
                 assert!(libc::WIFSTOPPED(status), "tracee status: {status:#x}");
-                assert_eq!(status >> 16, libc::PTRACE_EVENT_EXIT);
-                return;
+                if status >> 16 == libc::PTRACE_EVENT_EXIT {
+                    return;
+                }
+                // SAFETY: this thread owns the tracee; resume incidental stops before its exit event.
+                assert_eq!(
+                    unsafe { libc::ptrace(libc::PTRACE_CONT, self.pid, 0, 0) },
+                    0,
+                    "{}",
+                    io::Error::last_os_error()
+                );
             }
             assert!(waited >= 0, "{}", io::Error::last_os_error());
             assert!(
@@ -188,7 +212,7 @@ impl Drop for TracedExit {
     }
 }
 
-pub fn assert_namespace_retired_after_kill_or_launcher_crash() {
+pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
     use nix::sys::signal::{kill, Signal};
     use nix::sys::stat::Mode;
     use nix::unistd::{mkfifo, Pid};
@@ -196,11 +220,27 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash() {
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::mpsc;
 
-    if nix::unistd::geteuid().is_root() || !bwrap_available() {
+    if !unprivileged_bwrap_available() {
         return;
     }
+    let Some(policy) = isolated_cases(
+        test_name,
+        "MXC_BWRAP_NAMESPACE_WAIT_FIXTURE",
+        &[
+            "normal",
+            "read-kill",
+            "lseek-kill",
+            "read-esrch",
+            "lseek-esrch",
+        ],
+    ) else {
+        return;
+    };
     for pty in [false, true] {
         for action in ["kill", "crash", "timeout"] {
+            if policy != "normal" && (pty || action != "kill") {
+                continue;
+            }
             let directory = tempfile::tempdir_in("/tmp").expect("fixture directory");
             let fifo = directory.path().join("descendant.fifo");
             mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("FIFO");
@@ -219,6 +259,9 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash() {
             );
             let mut ready = [0];
             process.reader().read_exact(&mut ready).expect("readiness");
+            if let Process::Pipes(process) = &mut process {
+                drop(process.take_stderr());
+            }
             assert_eq!(&ready, b"R");
             let descendant = descendant_with_fifo(process.id(), &fifo);
             assert_ne!(descendant, 0, "find the descendant holding the FIFO");
@@ -237,8 +280,32 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash() {
                 "timeout" => {}
                 _ => unreachable!(),
             }
+            if policy != "normal" {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while process.try_wait().expect("cache launcher exit").is_none() {
+                    assert!(Instant::now() < deadline, "launcher did not exit");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
             let (finished, result) = mpsc::channel();
+            let wait_policy = policy.clone();
             let waiter = std::thread::spawn(move || {
+                let restriction = match wait_policy.as_str() {
+                    "normal" => None,
+                    "read-kill" => Some((libc::SYS_read, libc::SECCOMP_RET_KILL_PROCESS)),
+                    "lseek-kill" => Some((libc::SYS_lseek, libc::SECCOMP_RET_KILL_PROCESS)),
+                    "read-esrch" => {
+                        Some((libc::SYS_read, libc::SECCOMP_RET_ERRNO | libc::ESRCH as u32))
+                    }
+                    "lseek-esrch" => Some((
+                        libc::SYS_lseek,
+                        libc::SECCOMP_RET_ERRNO | libc::ESRCH as u32,
+                    )),
+                    _ => panic!("unknown wait policy: {wait_policy}"),
+                };
+                if let Some((syscall, action)) = restriction {
+                    filter_syscall(syscall, None, action, 0);
+                }
                 finished.send(process.wait()).expect("report wait result");
             });
             trace.await_exit_stop();
@@ -274,6 +341,13 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash() {
 
 fn isolated_cases(test_name: &str, variable: &str, cases: &[&str]) -> Option<String> {
     if let Ok(case) = std::env::var(variable) {
+        // A nonzero limit of one also suppresses piped core collection.
+        let no_core = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: only this re-executed fixture and its children are affected.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) }, 0);
         return Some(case);
     }
     for case in cases {
@@ -293,7 +367,7 @@ fn isolated_cases(test_name: &str, variable: &str, cases: &[&str]) -> Option<Str
     None
 }
 
-fn filter_syscall(syscall: libc::c_long, fd: Option<RawFd>, action: u32) {
+fn filter_syscall(syscall: libc::c_long, fd: Option<RawFd>, action: u32, flags: libc::c_ulong) {
     let instruction = |code: u32, jf: u8, k: u32| libc::sock_filter {
         code: code as u16,
         jt: 0,
@@ -322,14 +396,14 @@ fn filter_syscall(syscall: libc::c_long, fd: Option<RawFd>, action: u32) {
         len: program.len().try_into().expect("filter length"),
         filter: program.as_mut_ptr(),
     };
-    // SAFETY: this isolated fixture installs a caller-thread-only, initialized filter.
+    // SAFETY: only this isolated fixture installs the initialized filter.
     unsafe {
         assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
         assert_eq!(
             libc::syscall(
                 libc::SYS_seccomp,
                 libc::SECCOMP_SET_MODE_FILTER,
-                0,
+                flags,
                 &filter as *const libc::sock_fprog,
             ),
             0,
@@ -340,25 +414,55 @@ fn filter_syscall(syscall: libc::c_long, fd: Option<RawFd>, action: u32) {
 }
 
 pub fn assert_host_policy_preserves_spawn(test_name: &str) {
-    if nix::unistd::geteuid().is_root() || !bwrap_available() {
+    if !unprivileged_bwrap_available() {
         return;
     }
     let Some(policy) = isolated_cases(
         test_name,
         "MXC_BWRAP_HOST_POLICY_FIXTURE",
-        &["fchmod", "pidfd", "late-resources"],
+        &["fchmod", "pidfd", "late-resources", "closed-stdin"],
     ) else {
         return;
     };
-    // A nonzero limit of one also suppresses piped core collection.
-    let no_core = libc::rlimit {
-        rlim_cur: 1,
-        rlim_max: 1,
-    };
-    // SAFETY: only this re-executed fixture and its children are affected.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) }, 0);
     let mut warm = spawn(bwrap_request("true", 10_000), Default::default()).expect("warmup");
     assert_eq!(warm.wait().expect("warmup wait"), WaitResult::Exited(0));
+    // This fixture also consumes the non-exhaustive options from outside the SDK.
+    #[allow(clippy::field_reassign_with_default)]
+    if policy == "closed-stdin" {
+        use mxc_sdk::v1::{spawn_with_extended_options, SpawnExtendedOptions, SpawnStdio};
+
+        // SAFETY: the isolated caller deliberately starts with closed stdin.
+        assert_eq!(unsafe { libc::close(libc::STDIN_FILENO) }, 0);
+        let mut options = SpawnExtendedOptions::default();
+        options.stdio = SpawnStdio::Inherit;
+        let mut first = spawn_with_extended_options(bwrap_request("sleep 30", 10_000), options)
+            .expect("first inherited launch");
+        let mut second = spawn_with_extended_options(
+            bwrap_request("test ! -e /proc/self/fd/0", 10_000),
+            options,
+        )
+        .expect("second inherited launch");
+        let second_outcome = second.wait();
+        let replacement = std::fs::File::open("/dev/null").expect("replacement stdin");
+        // SAFETY: this caller restores only its own stdin while the first sandbox is alive.
+        assert_eq!(
+            unsafe { libc::dup2(replacement.as_raw_fd(), libc::STDIN_FILENO) },
+            libc::STDIN_FILENO
+        );
+        first.kill().expect("kill first inherited launch");
+        let first_outcome = first.wait();
+        assert_eq!(
+            second_outcome.expect("inherited closed stdin"),
+            WaitResult::Exited(0)
+        );
+        first_outcome.expect("wait must not read replacement stdin");
+        // SAFETY: query this fixture's restored stdin without transferring ownership.
+        assert_ne!(
+            unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFD) },
+            -1
+        );
+        return;
+    }
     if policy != "late-resources" {
         filter_syscall(
             if policy == "fchmod" {
@@ -368,6 +472,7 @@ pub fn assert_host_policy_preserves_spawn(test_name: &str) {
             },
             None,
             libc::SECCOMP_RET_KILL_PROCESS,
+            0,
         );
     }
     let mut process = spawn(bwrap_request("exit 42", 10_000), Default::default())
@@ -385,7 +490,12 @@ pub fn assert_host_policy_preserves_spawn(test_name: &str) {
         rlim_max: 0,
     };
     if policy == "late-resources" {
-        filter_syscall(libc::SYS_socketpair, None, libc::SECCOMP_RET_KILL_PROCESS);
+        filter_syscall(
+            libc::SYS_socketpair,
+            None,
+            libc::SECCOMP_RET_KILL_PROCESS,
+            0,
+        );
         // SAFETY: save and temporarily lower only this fixture's descriptor limit.
         unsafe {
             assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits), 0);
@@ -409,7 +519,7 @@ pub fn assert_host_policy_preserves_spawn(test_name: &str) {
 }
 
 pub fn assert_confirmation_failure_remains_an_error(test_name: &str) {
-    if nix::unistd::geteuid().is_root() || !bwrap_available() {
+    if !unprivileged_bwrap_available() {
         return;
     }
     let Some(case) = isolated_cases(
@@ -454,6 +564,7 @@ pub fn assert_confirmation_failure_remains_an_error(test_name: &str) {
         libc::SYS_read,
         Some(descriptors[0]),
         libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        libc::SECCOMP_FILTER_FLAG_TSYNC,
     );
     let error = process.wait().expect_err("confirmation must fail");
     assert_eq!(error.kind(), ErrorKind::Other);

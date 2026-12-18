@@ -13,6 +13,8 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, pthread_sigmask, SigSet, SigmaskHow, Signal};
@@ -739,15 +741,69 @@ impl Drop for SandboxWatchdog {
 
 pub(crate) enum NamespaceRetirement {
     Watchdog(SandboxWatchdog),
-    ProcessStatus(File),
+    ProcessStatus(NamespaceStatus),
 }
 
 impl NamespaceRetirement {
+    pub(crate) fn for_process(file: File) -> Result<Self, String> {
+        NamespaceStatus::new(file).map(Self::ProcessStatus)
+    }
+
     pub(crate) fn confirm(self) -> Result<(), String> {
-        let mut file = match self {
-            Self::Watchdog(watchdog) => return watchdog.stop(),
-            Self::ProcessStatus(file) => file,
+        match self {
+            Self::Watchdog(watchdog) => watchdog.stop(),
+            Self::ProcessStatus(status) => status.confirm(),
+        }
+    }
+}
+
+pub(crate) struct NamespaceStatus {
+    request: Option<SyncSender<()>>,
+    worker: Option<JoinHandle<Result<(), String>>>,
+}
+
+impl NamespaceStatus {
+    fn new(file: File) -> Result<Self, String> {
+        let file = if file.as_raw_fd() <= libc::STDERR_FILENO {
+            above_stdio(file).map_err(|error| {
+                format!("Bubblewrap: could not retain namespace status above stdio: {error}")
+            })?
+        } else {
+            file
         };
+        let (request, received) = mpsc::sync_channel(1);
+        // Prepare before authorization: later caller-thread syscall policies must not affect observation.
+        let worker = thread::Builder::new()
+            .name("mxc-bwrap-exit".to_string())
+            .spawn(move || {
+                received.recv().map_err(|_| {
+                    "Bubblewrap: namespace exit observation was cancelled".to_string()
+                })?;
+                Self::wait_for_exit(file)
+            })
+            .map_err(|error| {
+                format!("Bubblewrap: could not prepare namespace exit observation: {error}")
+            })?;
+        Ok(Self {
+            request: Some(request),
+            worker: Some(worker),
+        })
+    }
+
+    fn confirm(mut self) -> Result<(), String> {
+        self.request
+            .take()
+            .ok_or("Bubblewrap: namespace exit observation was already requested")?
+            .send(())
+            .map_err(|_| "Bubblewrap: namespace exit observer stopped before confirmation")?;
+        self.worker
+            .take()
+            .ok_or("Bubblewrap: namespace exit observation was already collected")?
+            .join()
+            .map_err(|_| "Bubblewrap: namespace exit observer panicked".to_string())?
+    }
+
+    fn wait_for_exit(mut file: File) -> Result<(), String> {
         let deadline = Instant::now() + PROBE_TIMEOUT;
         loop {
             let status = match capability_check::read_status(&mut file) {
@@ -778,6 +834,15 @@ impl NamespaceRetirement {
                 ));
             }
             std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    }
+}
+
+impl Drop for NamespaceStatus {
+    fn drop(&mut self) {
+        self.request.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -1105,7 +1170,10 @@ mod tests {
     #[test]
     #[ignore = "requires unprivileged Bubblewrap; scheduled validation runs in strict mode"]
     fn unprivileged_sdk_wait_retires_the_namespace() {
-        lifecycle::assert_namespace_retired_after_kill_or_launcher_crash();
+        lifecycle::assert_namespace_retired_after_kill_or_launcher_crash(concat!(
+            "backend_modules::bubblewrap::common::identity::tests::",
+            "unprivileged_sdk_wait_retires_the_namespace"
+        ));
     }
 
     #[test]
@@ -1393,6 +1461,28 @@ mod tests {
         assert_eq!(nix::unistd::getgroups().unwrap(), groups);
         assert_eq!(std::fs::read_link("/proc/self/ns/user").unwrap(), namespace);
         if std::env::var_os(GID_FIXTURE).is_none() {
+            for case in [
+                "unprivileged_sdk_wait_retires_the_namespace",
+                "unprivileged_sdk_host_policy_preserves_spawn",
+                "unprivileged_sdk_confirmation_failure_remains_an_error",
+            ] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        &format!("backend_modules::bubblewrap::common::identity::tests::{case}"),
+                        "--nocapture",
+                    ])
+                    .env("MXC_BWRAP_TESTS_REQUIRE_EXECUTION", "1")
+                    .output()
+                    .unwrap();
+                assert!(!output.status.success(), "root must not pass {case}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("unprivileged caller"),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
             assert_one_test_passed(
                 Command::new(std::env::current_exe().unwrap())
                     .args([
