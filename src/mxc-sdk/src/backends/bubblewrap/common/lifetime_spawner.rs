@@ -4,13 +4,19 @@
 //! Launches `bwrap` from a process-lifetime thread so `--die-with-parent`
 //! does not tie the sandbox to a temporary caller thread.
 
+use crate::mxc_common::container_probe::{self, ProbeDeadline};
 use std::io;
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
-type SpawnRequest = (Command, Sender<io::Result<Child>>);
+type SpawnRequest = (
+    Command,
+    Option<Arc<ProbeDeadline>>,
+    Sender<io::Result<Child>>,
+);
 
 static SPAWNER: Mutex<Option<Sender<SpawnRequest>>> = Mutex::new(None);
 
@@ -19,9 +25,14 @@ static SPAWNER: Mutex<Option<Sender<SpawnRequest>>> = Mutex::new(None);
 /// Blocks until the spawn completes and returns its result unchanged.
 /// Descriptors referenced by `pre_exec` must remain open until this call returns.
 pub(crate) fn spawn(command: Command) -> io::Result<Child> {
+    container_probe::check_deadline()
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
     let sender = spawner()?;
     let (reply, response) = mpsc::channel();
-    if sender.send((command, reply)).is_err() {
+    if sender
+        .send((command, container_probe::current(), reply))
+        .is_err()
+    {
         forget_spawner();
         return Err(io::Error::other(
             "Bubblewrap: the spawner thread has exited",
@@ -46,8 +57,11 @@ fn spawner() -> io::Result<Sender<SpawnRequest>> {
         .spawn(move || {
             // The static keeps a sender alive, so this loop runs until the
             // process exits.
-            for (mut command, reply) in requests {
-                let result = command.spawn();
+            for (mut command, deadline, reply) in requests {
+                let _scope = container_probe::enter(deadline);
+                let result = container_probe::check_deadline()
+                    .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))
+                    .and_then(|()| command.spawn());
                 // Release the parent's copies of the child's stdio before the
                 // caller resumes, as an inline spawn's scope would.
                 drop(command);

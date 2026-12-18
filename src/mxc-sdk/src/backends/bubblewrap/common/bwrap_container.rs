@@ -3,6 +3,7 @@ use crate::bwrap_common::bwrap_runner::BubblewrapScriptRunner;
 use crate::bwrap_common::bwrap_version;
 use crate::bwrap_common::proxy_network;
 use crate::mxc_common::config_parser::{load_one_shot_request_from_contract, ExactOneShotContract};
+use crate::mxc_common::container_probe;
 use crate::mxc_common::logger::{Logger, Mode};
 use crate::mxc_common::sandbox_process::{SandboxBackend, StdioMode};
 use crate::sandbox::{MxcProcess, WaitResult};
@@ -28,7 +29,7 @@ impl BackendContainer for BwrapContainer {
             "containment": "bubblewrap",
             "process": {
                 "commandLine": "true",
-                "timeout": 10000,
+                "timeout": 0,
                 "cwd": "/"
             }
         }))
@@ -39,11 +40,13 @@ impl BackendContainer for BwrapContainer {
         )
         .map_err(|error| error.to_string())?;
 
-        let mut runner = BubblewrapScriptRunner::new();
-        let result = runner.spawn(&request, &mut logger, StdioMode::Pipes);
-        let outcome = MxcProcess::new(result.map_err(|response| response.error_message)?)
-            .wait()
-            .map_err(|error| error.to_string())?;
+        let outcome = container_probe::with_timeout(|| {
+            let mut runner = BubblewrapScriptRunner::new();
+            let result = runner.spawn(&request, &mut logger, StdioMode::Pipes);
+            MxcProcess::new(result.map_err(|response| response.error_message)?)
+                .wait()
+                .map_err(|error| error.to_string())
+        })?;
 
         match outcome {
             WaitResult::Exited(0) => Ok(()),

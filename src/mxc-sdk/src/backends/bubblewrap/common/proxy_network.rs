@@ -654,7 +654,8 @@ impl BwrapStartup {
     /// Wait for Bubblewrap to report the host-visible PID of its sandbox child.
     pub(crate) fn child_pid(&mut self, child: &Child) -> Result<u32, String> {
         set_nonblocking(self.info_reader.as_raw_fd())?;
-        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        let deadline =
+            crate::mxc_common::container_probe::limit_deadline(Instant::now() + STARTUP_TIMEOUT);
         let mut json = Vec::new();
         let mut chunk = [0_u8; 512];
 
@@ -687,6 +688,7 @@ impl BwrapStartup {
                 return Err("Bubblewrap: bwrap exited before publishing child information".into());
             }
             if Instant::now() >= deadline {
+                crate::mxc_common::container_probe::record_timeout();
                 return Err("Bubblewrap: timed out waiting for bwrap child information".into());
             }
             thread::sleep(Duration::from_millis(10));

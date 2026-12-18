@@ -153,3 +153,11 @@ required-features = ["isolation_session"]
 name = "module_lifetime_fixture"
 path = "tests/fixtures/module_lifetime.rs"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "bwrap_timeout"
+path = "tests/fixtures/bwrap_timeout.rs"
+
+[[example]]
+name = "lxc_create_timeout"
+path = "tests/fixtures/lxc_create_timeout.rs"

@@ -34,8 +34,7 @@ pub(crate) mod missing_denials;
 /// Consumed only by the Linux-gated runner and proxy modules.
 #[cfg(target_os = "linux")]
 pub(crate) mod network_rules;
-/// Shared by the `bwrap` version probe and the proxy dependency walk.
-pub(crate) mod probe_exec;
+pub(crate) use crate::mxc_common::probe_exec;
 /// Watches the private-namespace network provider for the run's lifetime.
 #[cfg(target_os = "linux")]
 pub(crate) mod provider_monitor;

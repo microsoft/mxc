@@ -1,23 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Deadline-bounded subprocess capture shared by the host probes.
-//!
-//! Both probe sites — the `bwrap --version` gate and the private-network
-//! dependency walk — must run a short-lived command and be *certain* to return
-//! by a deadline. Two obvious approaches don't hold:
-//!
-//! * A pipe reports EOF only once *every* write end closes, so a backgrounded
-//!   descendant that inherited it blocks the read past the deadline, and killing
-//!   the direct child does not help.
-//! * A file fixes that but bounds only how much output is *read* — a wedged
-//!   descendant keeps writing to the unlinked inode.
-//!
-//! So the child gets its own process group, its pipes are drained by readers
-//! that `poll()` against the deadline, and the group is `SIGKILL`ed on timeout
-//! *and* once the leader exits — bounding what the child can write, not just
-//! what we agree to read. The leader stays unreaped until both readers finish so
-//! its PID cannot be recycled out from under the group sweep.
+//! Deadline-bounded subprocess capture for host probes.
 
 use std::io::{self, Read};
 #[cfg(target_os = "linux")]
@@ -134,7 +118,19 @@ pub(crate) fn run_bounded(
     command: &mut Command,
     deadline: Instant,
 ) -> Result<CapturedProcess, ProbeFailure> {
+    run_bounded_with_exit_cleanup(command, deadline, true)
+}
+
+pub(crate) fn run_bounded_with_exit_cleanup(
+    command: &mut Command,
+    deadline: Instant,
+    cleanup_group_on_exit: bool,
+) -> Result<CapturedProcess, ProbeFailure> {
+    let deadline = super::container_probe::limit_deadline(deadline);
+    #[cfg(not(target_os = "linux"))]
+    let _ = cleanup_group_on_exit;
     if Instant::now() >= deadline {
+        super::container_probe::record_timeout();
         return Err(ProbeFailure::TimedOut {
             cleanup_error: None,
         });
@@ -192,6 +188,9 @@ pub(crate) fn run_bounded(
         if let Err(err) = receive_reader(&stdout_rx, &mut stdout)
             .and_then(|_| receive_reader(&stderr_rx, &mut stderr))
         {
+            if matches!(err, ProbeFailure::TimedOut { .. }) {
+                super::container_probe::record_timeout();
+            }
             let cleanup_error = terminate_and_reap(&mut child, process_group);
             let _ = stdout_reader.join();
             let _ = stderr_reader.join();
@@ -207,7 +206,9 @@ pub(crate) fn run_bounded(
                     // Keep the exited leader unreaped until both readers have
                     // closed. Its reserved PID keeps the process-group ID from
                     // being recycled while descendant cleanup is still possible.
-                    group_cleanup_error = terminate_probe_group(process_group).err();
+                    if cleanup_group_on_exit {
+                        group_cleanup_error = terminate_probe_group(process_group).err();
+                    }
                     leader_exited = true;
                 }
                 Ok(false) => {}
@@ -281,6 +282,7 @@ pub(crate) fn run_bounded(
             continue;
         }
 
+        super::container_probe::record_timeout();
         let kill_error = terminate_and_reap(&mut child, process_group);
         let _ = stdout_reader.join();
         let _ = stderr_reader.join();

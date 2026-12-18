@@ -295,7 +295,7 @@ where
 pub(crate) fn probe_bwrap_uncached() -> Result<ProbedBwrap, BwrapUnavailable> {
     ensure_filter_architecture()?;
     probe_bwrap_uncached_until(
-        Instant::now() + BWRAP_VERSION_TIMEOUT,
+        crate::mxc_common::container_probe::limit_deadline(Instant::now() + BWRAP_VERSION_TIMEOUT),
         BWRAP_VERSION_TIMEOUT,
     )
 }
@@ -352,15 +352,18 @@ fn run_bwrap_version_until(
 ) -> Result<(PathBuf, ProbeOutput, bool), BwrapUnavailable> {
     let gate = probe_gate();
     let Some(gate_permit) = gate.acquire_permit_until(deadline) else {
+        crate::mxc_common::container_probe::record_timeout();
         return Err(probe_timeout(timeout));
     };
 
     crate::mxc_common::module_lifetime::pin_current_module()
         .map_err(|detail| probe_internal_error(&detail))?;
     let (sender, receiver) = mpsc::sync_channel(1);
+    let probe_deadline = crate::mxc_common::container_probe::current();
     let worker = thread::Builder::new()
         .name("bwrap-probe".to_string())
         .spawn(move || {
+            let _scope = crate::mxc_common::container_probe::enter(probe_deadline);
             let _gate_permit = gate_permit;
 
             // The lookup runs on this worker too, so a stalled filesystem
@@ -383,7 +386,10 @@ fn run_bwrap_version_until(
 
     match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(probe_timeout(timeout)),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            crate::mxc_common::container_probe::record_timeout();
+            Err(probe_timeout(timeout))
+        }
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(probe_internal_error(
             "`bwrap --version` probe worker disconnected",
         )),

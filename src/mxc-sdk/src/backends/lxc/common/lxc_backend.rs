@@ -2,6 +2,7 @@ use crate::backend_modules::ibackend::BackendContainer;
 use crate::lxc_common::availability;
 use crate::lxc_common::lxc_runner::LxcScriptRunner;
 use crate::mxc_common::config_parser::{load_one_shot_request_from_contract, ExactOneShotContract};
+use crate::mxc_common::container_probe;
 use crate::mxc_common::logger::{Logger, Mode};
 use crate::mxc_common::sandbox_process::{SandboxBackend, StdioMode};
 use std::io::Write;
@@ -31,7 +32,7 @@ impl BackendContainer for LxcBackend {
             },
             "process": {
                 "commandLine": "true",
-                "timeout": 10000,
+                "timeout": 0,
                 "cwd": "/"
             },
             "lxc": {
@@ -55,24 +56,30 @@ impl BackendContainer for LxcBackend {
         )
         .map_err(|error| error.to_string())?;
 
-        let mut runner = LxcScriptRunner::new(
-            &request.lxc_config,
-            &request.container_id,
-            &request.lifecycle,
-        );
+        let mut warnings = Vec::new();
+        let outcome = container_probe::with_timeout(|| {
+            let mut runner = LxcScriptRunner::new(
+                &request.lxc_config,
+                &request.container_id,
+                &request.lifecycle,
+            );
 
-        let mut process = runner
-            .spawn(&request, &mut logger, StdioMode::Pipes)
-            .map_err(|response| {
-                log_cleanup_warnings(response.warnings());
-                response.error_message
-            })?;
-        let mut failures = match process.wait() {
+            let mut process = runner
+                .spawn(&request, &mut logger, StdioMode::Pipes)
+                .map_err(|response| {
+                    log_cleanup_warnings(response.warnings());
+                    response.error_message
+                })?;
+            let outcome = process.wait().map_err(|error| error.to_string());
+            warnings = process.warnings();
+            outcome
+        });
+
+        let mut failures = match outcome {
             Ok(0) => Vec::new(),
             Ok(exit_code) => vec![format!("test container exited with code {exit_code}")],
-            Err(error) => vec![error.to_string()],
+            Err(error) => vec![error],
         };
-        let warnings = process.warnings();
         log_cleanup_warnings(&warnings);
         failures.extend(warnings);
         if failures.is_empty() {

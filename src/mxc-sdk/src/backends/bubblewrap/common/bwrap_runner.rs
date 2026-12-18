@@ -877,7 +877,10 @@ impl BubblewrapScriptRunner {
                     None => Ok(()),
                 }
             })
-            .and_then(|()| startup.release());
+            .and_then(|()| {
+                crate::mxc_common::container_probe::check_deadline()?;
+                startup.release()
+            });
 
         // Closing --block-fd releases the child before --die-with-parent is armed.
         if let Err(mut error) = startup_result {
@@ -941,6 +944,7 @@ impl BubblewrapScriptRunner {
             Some(Duration::from_millis(u64::from(request.script_timeout)))
         };
         let started = Instant::now();
+        let timeout = crate::mxc_common::container_probe::limit_timeout(timeout, started);
 
         let child = Arc::new(Mutex::new(child));
         // Armed only now: until the gate was released a dead provider surfaced
@@ -1036,6 +1040,7 @@ impl BubblewrapSandboxProcess {
     }
 
     fn run_teardown(&mut self) -> Result<(), String> {
+        let _scope = crate::mxc_common::container_probe::suspend();
         if self.teardown_done {
             return Ok(());
         }
@@ -1334,6 +1339,7 @@ impl SandboxProcess for BubblewrapSandboxProcess {
                     Err(std::io::Error::other(self.lost_provider_message()))
                 }
                 BwrapOutcome::Timeout => {
+                    crate::mxc_common::container_probe::record_timeout();
                     // Tree-kill so descendants die too and release any stdout/stderr
                     // pipe write-ends (else the drain threads below could block).
                     if let Err(error) = self.kill_for_timeout() {
