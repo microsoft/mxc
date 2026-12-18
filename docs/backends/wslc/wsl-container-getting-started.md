@@ -499,14 +499,15 @@ expose it.
 {
     "version": "1.1.0-alpha",
     "containment": "wslc",
-    "process": { "commandLine": "sh -c 'npm ci'" },
+    "process": { "commandLine": "sh -c 'echo run >> /state/log; cat /state/log'" },
+    "network": { "egress": { "default": "allow" } },
     "wslc": {
-        "image": "node:22-alpine",
+        "image": "alpine:latest",
         "storagePath": "D:\\mxc\\wslc-store",
         "namedVolumes": [
             {
-                "name": "node_modules",
-                "containerPath": "/work/node_modules",
+                "name": "state",
+                "containerPath": "/state",
                 "owner": { "uid": 1000, "gid": 1000 }
             },
             { "name": "seed", "containerPath": "/seed", "readOnly": true }
@@ -515,10 +516,15 @@ expose it.
 }
 ```
 
+Each run appends a line to `/state/log` and prints the whole file, so the
+output grows by one line per run. The `egress` policy lets a fresh store pull
+`alpine:latest`; omit it only if the image is already cached in the store or
+supplied with `imageTarPath`.
+
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `name` | string | — | At least two characters: a lowercase ASCII letter or digit, then lowercase letters, digits, `_`, `.`, or `-`. Windows device names such as `con` and `nul` are rejected. Identifies the volume within the store |
-| `containerPath` | string | — | Absolute mount path other than `/`. Two volumes cannot share a path |
+| `containerPath` | string | — | Canonical absolute mount path other than `/`: no empty, `.` or `..` segments and no trailing `/`. Two volumes cannot share a path |
 | `readOnly` | boolean | `false` | Mount the volume read-only |
 | `owner` | object | root | `uid` and `gid` of the volume's root directory, applied only when the volume is created |
 
@@ -534,6 +540,11 @@ Behavior and limits:
   created when the run starts; later runs reuse it. A new volume starts with
   whatever the image has at `containerPath`. Changing `owner` later does not
   change an existing volume.
+
+- **One live session per store.** Runs that share a `storagePath` must not
+  overlap. A second live session fails with `the image store at ... is already
+  held by another live session`. Serialize such runs, or give parallel runs
+  separate stores. See [Troubleshooting](#troubleshooting).
 
 - **Size.** Each volume is a dynamically expanding disk that can grow up to
   128 GiB. It uses host disk space only for the data written to it.

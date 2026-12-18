@@ -634,6 +634,13 @@ fn validate_named_volumes(config: &WslcConfig) -> Result<(), String> {
                 .to_string(),
         );
     }
+    if config
+        .storage_path
+        .as_deref()
+        .is_some_and(|p| p.contains('\0'))
+    {
+        return Err("WSLc: wslc.storagePath contains an embedded NUL character.".to_string());
+    }
     let mut paths = std::collections::HashSet::new();
     for volume in volumes {
         if !is_valid_named_volume_name(&volume.name) {
@@ -645,19 +652,28 @@ fn validate_named_volumes(config: &WslcConfig) -> Result<(), String> {
             ));
         }
         let path = &volume.container_path;
-        if !path.starts_with('/') || path.trim_end_matches('/').is_empty() || path.contains('\0') {
+        if !is_canonical_container_path(path) {
             return Err(format!(
-                "WSLc: named volume {:?} needs an absolute container path other than /, not {path:?}.",
+                "WSLc: named volume {:?} needs a canonical absolute container path other than /: \
+                 no empty, '.' or '..' segments and no trailing '/', not {path:?}.",
                 volume.name
             ));
         }
-        if !paths.insert(path.trim_end_matches('/')) {
+        if !paths.insert(path.as_str()) {
             return Err(format!(
                 "WSLc: more than one named volume is mounted at {path:?}."
             ));
         }
     }
     Ok(())
+}
+
+fn is_canonical_container_path(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(|rest| {
+        !rest.is_empty()
+            && !path.contains('\0')
+            && rest.split('/').all(|s| !matches!(s, "" | "." | ".."))
+    })
 }
 
 /// Docker requires at least two characters. WSLc stores each volume as
@@ -1094,6 +1110,17 @@ impl WSLContainerRunner {
             return Err(e.into_response());
         }
 
+        // Resolve mount policy first so a rejected request creates no volume.
+        let mut mounts = match policy_mapping::build_volume_mounts(
+            &request.policy.readwrite_paths,
+            &request.policy.readonly_paths,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = writeln!(logger, "[WSLC] {}", e);
+                return Err(WslcError::Rejected(e).into_response());
+            }
+        };
         create_named_volumes(
             sdk,
             session_guard.as_raw(),
@@ -1238,16 +1265,6 @@ impl WSLContainerRunner {
         }
 
         // -- Container settings --
-        let mut mounts = match policy_mapping::build_volume_mounts(
-            &request.policy.readwrite_paths,
-            &request.policy.readonly_paths,
-        ) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = writeln!(logger, "[WSLC] {}", e);
-                return Err(WslcError::Rejected(e).into_response());
-            }
-        };
         // Behind the built-in proxy, the gateway owns the port mappings.
         let (networking, port_mappings) = match (&gateway, &network_mode) {
             (Some(gateway), _) => {
@@ -1270,53 +1287,12 @@ impl WSLContainerRunner {
             sdk,
             &self.config.image,
             &mounts,
+            &self.config.named_volumes,
             port_mappings,
             networking,
             flags,
             logger,
         )?;
-
-        // These structs point into `named_volume_strings`; both must outlive
-        // `WslcCreateContainer` below.
-        let named_volume_strings: Vec<(Vec<u8>, Vec<u8>)> = self
-            .config
-            .named_volumes
-            .iter()
-            .map(|v| {
-                (
-                    format!("{}\0", v.name).into_bytes(),
-                    format!("{}\0", v.container_path).into_bytes(),
-                )
-            })
-            .collect();
-        let named_volumes: Vec<WslcContainerNamedVolume> = named_volume_strings
-            .iter()
-            .zip(&self.config.named_volumes)
-            .map(|((name, path), v)| WslcContainerNamedVolume {
-                name: name.as_ptr() as PCSTR,
-                containerPath: path.as_ptr() as PCSTR,
-                readOnly: if v.read_only { 1 } else { 0 },
-            })
-            .collect();
-        if !named_volumes.is_empty() {
-            let hr = sdk.WslcSetContainerSettingsNamedVolumes(
-                container_settings.raw_mut(),
-                named_volumes.as_ptr(),
-                named_volumes.len() as u32,
-            );
-            if hr != S_OK {
-                return Err(sdk_error(
-                    "WslcSetContainerSettingsNamedVolumes failed",
-                    hr,
-                    "",
-                ));
-            }
-            let _ = writeln!(
-                logger,
-                "[WSLC] {} named volume(s) configured",
-                named_volumes.len()
-            );
-        }
 
         let hr = sdk.WslcSetContainerSettingsInitProcess(
             container_settings.raw_mut(),
@@ -3632,6 +3608,38 @@ mod tests {
             assert!(error.contains("wslc.storagePath"), "{error}");
         }
         assert!(validate_named_volumes(&volume_config(Vec::new(), None)).is_ok());
+    }
+
+    #[test]
+    fn named_volume_paths_must_be_canonical_and_unique() {
+        let at = |paths: &[&str], store: &str| {
+            let volumes = paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| NamedVolume {
+                    name: format!("vol{i}"),
+                    container_path: p.to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            validate_named_volumes(&volume_config(volumes, Some(store)))
+        };
+        let store = r"C:\mxc-store";
+        assert!(at(&["/work/cache", "/work/other"], store).is_ok());
+        for bad in [
+            "/.",
+            "/",
+            "//",
+            "/work/./cache",
+            "/work/../cache",
+            "/work/cache/",
+            "/work//cache",
+            "work",
+        ] {
+            assert!(at(&[bad], store).is_err(), "{bad:?} must be rejected");
+        }
+        assert!(at(&["/a", "/a"], store).is_err());
+        assert!(at(&["/a"], "C:\\mxc\0suffix").unwrap_err().contains("NUL"));
     }
 
     #[test]

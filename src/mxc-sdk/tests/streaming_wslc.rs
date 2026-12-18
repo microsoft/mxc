@@ -79,13 +79,49 @@ fn wslc_named_volume_persists_across_runs() {
         "unexpected rejection: {error}"
     );
 
+    let nul_store = r#"{"version":"1.1.0-alpha","containment":"wslc","process":{"commandLine":"true"},"wslc":{"image":"alpine:latest","storagePath":"C:\\mxc\u0000suffix","namedVolumes":[{"name":"data","containerPath":"/data"}]}}"#;
+    let error = run_json(nul_store, JsonOptions::default())
+        .expect_err("a storagePath with an embedded NUL must be rejected");
+    assert!(error.to_string().contains("NUL"), "unexpected: {error}");
+
+    // A request rejected for an unmappable (UNC) mount must not leave its
+    // volume behind: the corrected retry then gets its own owner.
+    let retry_store = TestStore::new();
+    let mut rejected: serde_json::Value =
+        serde_json::from_str(&named_volume_request(Some(&retry_store.0), "true")).unwrap();
+    rejected["filesystem"] = serde_json::json!({"readonlyPaths": [r"\\localhost\C$\Windows"]});
+    assert!(run_json(&rejected.to_string(), JsonOptions::default()).is_err());
+    let mut retry: serde_json::Value = serde_json::from_str(&named_volume_request(
+        Some(&retry_store.0),
+        "stat -c %u:%g /etc/apk",
+    ))
+    .unwrap();
+    retry["wslc"]["namedVolumes"][0]["owner"] = serde_json::json!({"uid": 3000, "gid": 3000});
+    let output = run_json(&retry.to_string(), JsonOptions::default()).expect("retry");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        "3000:3000"
+    );
+
     let store = TestStore::new();
+    let other_store = TestStore::new();
+    // /etc/apk holds image files, which a new volume must start with.
     let first = run_named_volume_command(
         &store,
-        "sh -c 'echo persisted > /data/value; stat -c %u:%g /data; \
+        "sh -c 'test -f /etc/apk/repositories || echo NO_IMAGE_SEED; \
+         echo persisted > /etc/apk/value; stat -c %u:%g /etc/apk /seed; \
+         grep \" /etc/apk \" /proc/self/mountinfo | grep -q \" rw[ ,]\" || echo DATA_NOT_RW; \
+         grep \" /seed \" /proc/self/mountinfo | grep -q \" ro[ ,]\" || echo SEED_NOT_RO; \
          if touch /seed/denied 2>/dev/null; then echo SEED_WRITABLE; else echo SEED_READ_ONLY; fi'",
     );
-    assert_eq!(first, "1000:1000\nSEED_READ_ONLY");
+    assert_eq!(first, "1000:1000\n0:0\nSEED_READ_ONLY");
+
+    // The same name in another store is a separate volume.
+    run_named_volume_command(&other_store, "sh -c 'echo other > /etc/apk/value'");
+    assert_eq!(
+        run_named_volume_command(&other_store, "cat /etc/apk/value"),
+        "other"
+    );
 
     // With `data` now in the store, `Data` would name the same host disk on the
     // case-insensitive file system; Docker refuses one-character names.
@@ -101,9 +137,23 @@ fn wslc_named_volume_persists_across_runs() {
         );
     }
 
-    // A new create-and-run session over the same store sees the earlier write.
-    let second = run_named_volume_command(&store, "sh -c 'cat /data/value; stat -c %u:%g /data'");
-    assert_eq!(second, "persisted\n1000:1000");
+    // Reuse keeps the original owner and ignores a different requested one.
+    let mut request: serde_json::Value =
+        serde_json::from_str(&named_volume_request(Some(&store.0), "true")).unwrap();
+    request["wslc"]["namedVolumes"][0]["owner"] = serde_json::json!({"uid": 2000, "gid": 2000});
+    request["process"]["commandLine"] =
+        "sh -c 'cat /etc/apk/value; test -f /etc/apk/repositories && echo SEED_KEPT; stat -c %u:%g /etc/apk'"
+            .into();
+    let output = run_json(&request.to_string(), JsonOptions::default()).expect("reuse volume");
+    assert_eq!(output.outcome, WaitResult::Exited(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim_end(),
+        "persisted\nSEED_KEPT\n1000:1000"
+    );
+    assert_eq!(
+        run_named_volume_command(&store, "cat /etc/apk/value"),
+        "persisted"
+    );
 }
 
 fn run_named_volume_command(store: &TestStore, command: &str) -> String {
@@ -124,7 +174,7 @@ fn named_volume_request(storage_path: Option<&Path>, command: &str) -> String {
     let mut wslc = serde_json::json!({
         "image": "alpine:latest",
         "namedVolumes": [
-            {"name": "data", "containerPath": "/data", "owner": {"uid": 1000, "gid": 1000}},
+            {"name": "data", "containerPath": "/etc/apk", "owner": {"uid": 1000, "gid": 1000}},
             {"name": "seed", "containerPath": "/seed", "readOnly": true}
         ]
     });
