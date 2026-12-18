@@ -17,10 +17,24 @@ if (( EUID != 0 )); then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
+lxc_permissions=
+
+save_lxc_storage_permissions()
+{
+    if [[ -z "${lxc_permissions:-}" && -d /var/lib/lxc ]]; then
+        local permissions
+        permissions="$(getfacl --absolute-names --numeric /var/lib/lxc)" || return
+        lxc_permissions="$(mktemp)" || return
+        printf '%s\n' "$permissions" > "$lxc_permissions"
+    fi
+}
 
 start_lxc()
 {
-    apparmor_parser -rT /etc/apparmor.d/lxc-containers &&
+    # Mapped root needs search access to reach the container rootfs.
+    save_lxc_storage_permissions &&
+        chmod o+x /var/lib/lxc &&
+        apparmor_parser -rT /etc/apparmor.d/lxc-containers &&
         systemctl daemon-reload &&
         systemctl restart lxc-net &&
         systemctl is-active --quiet lxc-net
@@ -44,11 +58,27 @@ cleanup()
             status=1
         fi
     fi
+    if [[ -n "${lxc_permissions:-}" ]]; then
+        if ! setfacl --restore="$lxc_permissions"; then
+            echo "Failed to restore LXC storage permissions; backup: $lxc_permissions" >&2
+            if (( status == 0 )); then
+                status=1
+            fi
+        elif ! rm -- "$lxc_permissions"; then
+            echo "Failed to remove the LXC storage permissions backup: $lxc_permissions" >&2
+            if (( status == 0 )); then
+                status=1
+            fi
+        fi
+    fi
     exit "$status"
 }
 
 trap cleanup EXIT
 apt-get update
+
+apt-get install -y --no-install-recommends acl
+save_lxc_storage_permissions
 
 # Register cached package files with apt before testing their removal.
 install_all_backends
@@ -74,7 +104,6 @@ for scenario in neither bubblewrap lxc both missing-proxy-tools; do
     esac
 
     if [[ "$scenario" == lxc || "$scenario" == both ]]; then
-
         start_lxc
     fi
 

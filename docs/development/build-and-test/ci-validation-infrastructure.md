@@ -222,6 +222,12 @@ binary outputs.
 The .NET Linux SDK test job also enables those package scenarios through its
 existing test command.
 
+The package fixture temporarily adds search permission to `/var/lib/lxc` so
+container root, mapped to a nonzero host UID, can reach its rootfs. It reapplies
+that permission after LXC package installs and restores the original mode and
+ACL after restoring the packages, including when a scenario fails. The fixture
+installs the `acl` tools to save and restore those permissions.
+
 Do not enable these tests on a development host.
 
 ## The catalog
