@@ -338,7 +338,6 @@ struct StreamingPipes {
 struct StreamExecutionOptions {
     timeout: Option<u64>,
     started: Instant,
-    capture_limit: Option<usize>,
     sensitive_proxy: bool,
 }
 
@@ -371,7 +370,6 @@ impl StreamingPipes {
         execution: super::runtime::StreamingExecution,
         timeout: Option<u64>,
         execution_started: Instant,
-        capture_limit: Option<usize>,
         sensitive_proxy: bool,
         finish: impl FnOnce(Result<MxcExecOutcome, MxcError>) -> Result<MxcExecOutcome, MxcError>
             + Send
@@ -401,7 +399,6 @@ impl StreamingPipes {
                 StreamExecutionOptions {
                     timeout,
                     started: execution_started,
-                    capture_limit,
                     sensitive_proxy,
                 },
             ))
@@ -504,7 +501,6 @@ fn spawn_streaming_validated(
         execution,
         timeout,
         execution_started,
-        None,
         sensitive_proxy,
         move |primary| {
             let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
@@ -537,7 +533,6 @@ pub(super) fn exec_existing(
     sandbox_id: super::runtime::SandboxId,
     request: &NativeExecRequest,
     stdio: crate::mxc_common::state_aware_backend::ExecStdio,
-    capture_limit: Option<usize>,
     sensitive_proxy: bool,
 ) -> Result<ExecHandle, MxcError> {
     let prepared = (|| {
@@ -572,7 +567,6 @@ pub(super) fn exec_existing(
         execution,
         timeout,
         execution_started,
-        capture_limit,
         sensitive_proxy,
         move |primary| {
             let primary = match (stdio, primary) {
@@ -612,7 +606,6 @@ fn stream_execution(
     let StreamExecutionOptions {
         timeout,
         started,
-        capture_limit,
         sensitive_proxy,
     } = options;
     let (stdout_cancel, stderr_cancel) = output_cancellers;
@@ -668,7 +661,6 @@ fn stream_execution(
         None
     };
     let host_deadline = deadline.and_then(|deadline| deadline.checked_add(Duration::from_secs(30)));
-    let mut captured_bytes = 0usize;
     let (primary, cancel_needed) = loop {
         let remaining = host_deadline.map(|deadline| {
             u64::try_from(
@@ -679,14 +671,8 @@ fn stream_execution(
             .unwrap_or(u64::MAX)
         });
         let event = execution.next(remaining, |event| match event {
-            Event::Stdout(bytes) => {
-                write_captured_stream(&mut stdout, &bytes, &mut captured_bytes, capture_limit)
-                    .map(|()| None)
-            }
-            Event::Stderr(bytes) => {
-                write_captured_stream(&mut stderr, &bytes, &mut captured_bytes, capture_limit)
-                    .map(|()| None)
-            }
+            Event::Stdout(bytes) => write_stream(&mut stdout, &bytes).map(|()| None),
+            Event::Stderr(bytes) => write_stream(&mut stderr, &bytes).map(|()| None),
             Event::Exit(result) => result.map(Some),
         });
         match event {
@@ -746,24 +732,6 @@ fn stream_execution(
         cleanup,
         &mut Logger::new(crate::mxc_common::logger::Mode::Buffer),
     )
-}
-
-fn write_captured_stream(
-    stream: &mut impl Write,
-    bytes: &[u8],
-    captured_bytes: &mut usize,
-    capture_limit: Option<usize>,
-) -> Result<(), MxcError> {
-    if let Some(limit) = capture_limit {
-        let next = captured_bytes
-            .checked_add(bytes.len())
-            .ok_or_else(|| super::runtime::capture_limit_error(limit))?;
-        if next > limit {
-            return Err(super::runtime::capture_limit_error(limit));
-        }
-        *captured_bytes = next;
-    }
-    write_stream(stream, bytes)
 }
 
 fn write_stream(writer: &mut impl Write, bytes: &[u8]) -> Result<(), MxcError> {
@@ -840,10 +808,8 @@ pub(super) fn protect_native_error(
             Some((primary, _)) => (primary, true),
             None => (error.message.as_str(), false),
         };
-        let capture_limit =
-            super::runtime::capture_limit_error(super::runtime::CAPTURE_LIMIT_BYTES);
         if primary == "execution cancelled"
-            || primary == capture_limit.message
+            || primary.starts_with("cannot buffer NVX captured output:")
             || primary == super::runtime::UNKNOWN_OUTCOME
             || primary == super::runtime::CANCEL_UNFINISHED
         {
@@ -1612,7 +1578,7 @@ mod tests {
     fn credential_proxy_preserves_local_execution_failures() {
         for message in [
             "execution cancelled",
-            "NVX signed bundled agent: combined stdout/stderr capture limit of 67108864 bytes exceeded",
+            "cannot buffer NVX captured output: allocation failed",
             super::super::runtime::UNKNOWN_OUTCOME,
             super::super::runtime::CANCEL_UNFINISHED,
         ] {
@@ -2147,7 +2113,7 @@ mod tests {
 
     #[test]
     fn capture_failure_runs_full_teardown_and_preserves_primary_and_cleanup_errors() {
-        let primary = "NVX signed bundled agent: combined stdout/stderr capture limit of 67108864 bytes exceeded";
+        let primary = "cannot buffer NVX captured output: allocation failed";
         for cleanup_fails in [false, true] {
             let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
             let state_root = tempfile::tempdir().unwrap();

@@ -151,7 +151,7 @@ does not define the limits of this integration.
 | Working directory | Optional absolute POSIX guest path; see the limits below. |
 | Environment | Guest default, optionally extended with additive entries; see below. |
 | Process timeout | `0` means no workload timeout; nonzero values may not exceed 3,600,000 ms. |
-| Captured output | Create-and-run capture and lifecycle `run_in_container_json` accept at most 64 MiB (67,108,864 bytes) combined stdout and stderr, except .NET lifecycle capture. Live streams are caller-controlled and do not have this MXC capture limit. |
+| Captured output | Create-and-run and lifecycle capture buffer stdout and stderr in host memory without a fixed MXC output limit. Use live streams for potentially large output. |
 | Filesystem policy | Read-only, read-write, and denied paths are mapped to the agent and require the corresponding runtime capabilities. |
 | Network policy | Egress defaults and CIDR/protocol/port rules, ingress defaults, and host-loopback postures require the corresponding runtime capabilities and native validation. Host-loopback allow makes guest listeners reachable on the same host loopback port. |
 | Runtime proxy | `runtimeConfig.networkProxy` requires the runtime's proxy capability and a port other than 0 or 53. Proxy environment variables remain rejected. |
@@ -189,11 +189,12 @@ host or provisioning a container.
 
 ### Output, timeout, and cleanup
 
-For create-and-run capture, output up to the limit is returned unchanged,
-including non-UTF-8 bytes. Exceeding the combined limit requests cancellation,
-tears down the container, and returns `BackendError` rather than truncated output. The
-limit also applies when the workload timeout is zero. Stop and deprovision
-failures are reported alongside the original failure.
+MicroVM capture buffers stdout and stderr in the host process without a fixed
+MXC output limit. Large or untrusted output can exhaust host memory. Use live
+streams and consume both streams concurrently when output may be large.
+Rust capture preserves non-UTF-8 bytes; the Node and .NET APIs decode output
+as UTF-8. Stop and deprovision failures are reported alongside the original
+failure.
 Explicit host-close failures are reported. An execution-release failure replaces
 an otherwise successful execution outcome. A release failure accompanying an
 execution error, or occurring after an unknown cancellation outcome has been
@@ -212,12 +213,8 @@ until process exit. This protects background execution workers that can outlive
 an error return, including when cancellation and teardown fail. It does not
 mean that the workload has stopped.
 
-For lifecycle `run_in_container_json`, overflow cancels only that execution;
-the caller-owned container remains provisioned and usable. The limit also
-applies when the workload timeout is zero. Cleanup failures are reported
-alongside the original failure. The .NET `RunInContainerJson` and
-`RunInContainerJsonAsync` methods do not enforce this limit; large output can
-consume significant memory.
+For lifecycle execution, the caller owns the provisioned container and remains
+responsible for stopping and deprovisioning it.
 
 Lifecycle envelope calls, including validation, explicitly close the native
 host. A close failure after successful work returns `BackendError`; a primary
@@ -247,8 +244,8 @@ it.
 A workload timeout preserves captured partial output and tears down the
 create-and-run container. Live execution starts its workload deadline only
 after the VM has started and the native exec operation begins. If a caller
-takes a live output stream, MXC does not impose the capture limit; the caller
-must read or close that stream. Timeout and cancellation interrupt a blocked
+takes a live output stream, the caller must read or close that stream.
+Timeout and cancellation interrupt a blocked
 relay so cleanup can proceed.
 
 On create-and-run startup failure, the returned error includes bounded tails of
@@ -385,7 +382,7 @@ The SDK suite covers both the executor and captured JSON execution, caller
 image selection, filesystem enforcement, egress and proxy enforcement against
 controlled reachable host endpoints, host-loopback TCP and UDP allow and deny,
 binary stdout/stderr, exit codes, environment and working-directory settings,
-timeouts, capture limits, cleanup, and the seven MicroVM config fixtures.
+timeouts, large captured output, cleanup, and the seven MicroVM config fixtures.
 The SDK JSON scenario also covers live output larger than pipe capacity,
 container provision/start, live and captured exec, reuse, stop and deprovision.
 An isolated-console scenario interrupts a first request's template capture,
