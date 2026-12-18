@@ -748,6 +748,7 @@ impl BubblewrapScriptRunner {
 
         // 3. Spawn `bwrap`.
         let mut command = Command::new(&bwrap);
+        die_with_parent_before_exec(&mut command);
         // The confined command can read bwrap's exec-time environment through
         // /proc, so bwrap must not inherit the host's. The command's own
         // environment is passed as --clearenv/--setenv arguments.
@@ -968,6 +969,34 @@ impl BubblewrapScriptRunner {
             termination_error: None,
             _deny_mountpoints: deny_mountpoints,
         })
+    }
+}
+
+/// Arm the parent-death signal in the forked child, before `bwrap` execs.
+///
+/// `--die-with-parent` is armed by bwrap itself, some milliseconds after exec. A
+/// parent that dies in between never delivers the signal, and bwrap goes on to
+/// build the sandbox and run the workload with no one left to stop it. The
+/// signal survives `execve` unless bwrap is set-user-ID, which clears it and
+/// leaves bwrap's own arming as the only protection.
+///
+/// The signal follows the forking thread, so this relies on being forked from
+/// [`lifetime_spawner`]'s thread.
+fn die_with_parent_before_exec(command: &mut Command) {
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: `prctl` and `getppid` are async-signal-safe and the closure
+    // allocates nothing, so it may run between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent may have died before the signal was armed.
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
     }
 }
 
