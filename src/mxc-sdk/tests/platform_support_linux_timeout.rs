@@ -63,6 +63,15 @@ fn platform_support_reports_stalled_linux_container_timeouts() {
             String::from_utf8_lossy(&output.stderr)
         );
 
+        if backend == "bubblewrap" {
+            assert_eq!(
+                std::fs::read_to_string(tools.path().join("bwrap.started"))
+                    .expect("the Bubblewrap fixture must record workload startup"),
+                "started",
+                "Bubblewrap timed out before the fixture reached workload execution"
+            );
+        }
+
         let pid = std::fs::read_to_string(tools.path().join(format!("{tool}.pid")))
             .expect("the stalled container fixture must have been started")
             .parse::<i32>()
@@ -74,7 +83,7 @@ fn platform_support_reports_stalled_linux_container_timeouts() {
         );
         assert!(
             !tools.path().join(format!("{tool}.completed")).exists(),
-            "{backend} discovery waited for the full 22-second sleep instead of timing out"
+            "{backend} discovery waited for the full 62-second sleep instead of timing out"
         );
     }
 }
@@ -85,8 +94,10 @@ fn platform_support_reports_a_stalled_backend_timeout() {
     let backend = std::env::var("MXC_PLATFORM_SUPPORT_TIMEOUT_BACKEND")
         .expect("the timeout test driver must select a backend");
     let expected_diagnostic = match backend.as_str() {
-        "bubblewrap" => "Bubblewrap: timed out",
-        "lxc" => "test container timed out after 20 seconds",
+        "bubblewrap" => {
+            "Bubblewrap is unavalible because: test container timed out after 60 seconds"
+        }
+        "lxc" => "Lxc is unavalible because: test container timed out after 60 seconds",
         _ => panic!("unknown platform-support timeout backend: {backend}"),
     };
 

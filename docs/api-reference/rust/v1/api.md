@@ -211,7 +211,7 @@ Detect MXC support on the current host.  The returned
 
 On Linux, MXC checks backend availability by starting and running a test container
 with a command that does no work.  Creating and running each test container share
-a 20-second limit.  Cleanup runs after completion or timeout and may take additional time.
+a 60-second limit.  Cleanup runs after completion or timeout and may take additional time.
 
 On Windows, ProcessContainer requires native PSEC support. Other supported
 backends are detected independently; the host is unsupported when none are available.
