@@ -2302,6 +2302,42 @@ os.close(fd)
     }
 
     #[test]
+    fn blocking_wait_reports_unavailable_exit_for_a_member_signalled_by_kill() {
+        use crate::seatbelt_common::run_marker::with_unobservable_member_exit;
+        use crate::v1::{MxcProcess, WaitResult};
+        use std::io::{BufRead, BufReader};
+
+        let mut request = base_request();
+        request.script_code = "/bin/sleep 30 & printf '%s\\n' \"$!\"; wait".to_string();
+        let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
+        let mut process = MxcProcess::new(
+            SeatbeltScriptRunner::new()
+                .spawn(&request, &mut logger, StdioMode::Pipes)
+                .expect("spawn"),
+        );
+        let mut pid = String::new();
+        BufReader::new(process.take_stdout().unwrap())
+            .read_line(&mut pid)
+            .unwrap();
+        let pid = pid.trim().parse().expect("background member pid");
+        process.kill().expect("kill run");
+
+        EXIT_CLEANUP_TIMEOUT.set(Some(Duration::from_millis(100)));
+        let outcome = with_unobservable_member_exit(pid, || process.wait());
+        EXIT_CLEANUP_TIMEOUT.set(None);
+
+        assert_eq!(outcome.unwrap(), WaitResult::Exited(-1));
+        let warnings = process.warnings();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("could not be confirmed terminated")
+                    && warning.contains("member exit probe unavailable")
+            }),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn capture_after_exit_cleanup_failure_skips_report_and_keeps_trace() {
         use crate::mxc_common::models::CaptureDenialsConfig;
 
