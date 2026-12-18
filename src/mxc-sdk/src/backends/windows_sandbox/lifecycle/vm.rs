@@ -9,11 +9,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use tokio::process::Command;
 
-const SANDBOX_GUEST_DIR: &str = r"C:\Sandbox-Guest";
-
-const SANDBOX_RENDEZVOUS_DIR: &str = r"C:\Sandbox-Rendezvous";
-
-const GUEST_BINARY: &str = "wxc-windows-sandbox-guest.exe";
+use crate::windows_sandbox_common::guest_paths::{
+    BINARY as GUEST_BINARY, PAYLOAD as SANDBOX_GUEST_DIR, RENDEZVOUS as SANDBOX_RENDEZVOUS_DIR,
+};
 
 /// A host folder mapped into the sandbox, derived from the request's
 /// filesystem policy (`readwrite_paths` / `readonly_paths`).
@@ -37,38 +35,28 @@ const LAUNCH_PROOF_TIMEOUT_SECS: u64 = 30;
 
 const LAUNCH_PROOF_POLL_INTERVAL_MS: u64 = 500;
 
-/// Generate a .wsb file plus bootstrap script.
+/// Directory containing the host executable and its guest payload.
+pub(crate) fn current_exe_dir() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map_err(|e| format!("current_exe: {e}"))?
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| "current_exe has no parent directory".to_string())
+}
+
+/// Generate a .wsb file that starts the read-only guest payload directly.
 pub fn generate_wsb(
     guest_dir: &Path,
     rendezvous_dir: &Path,
     output_dir: &Path,
     extra_mapped: &[MappedFolder],
 ) -> Result<PathBuf> {
-    let bootstrap_content = format!(
-        r#"@echo off
-set "LOG={rendezvous}\bootstrap.log"
-:: Truncate any prior bootstrap.log content on this boot so its
-:: contents cannot accumulate across runs on the host.
-type nul > "%LOG%"
-
-echo [bootstrap] Starting at %date% %time% >> "%LOG%" 2>&1
-
-echo [bootstrap] PATH=%PATH% >> "%LOG%" 2>&1
-
-echo [bootstrap] Starting sandbox guest... >> "%LOG%" 2>&1
-{guest}\{binary} >> "%LOG%" 2>&1
-echo [bootstrap] Guest exited with code %ERRORLEVEL% >> "%LOG%" 2>&1
-"#,
-        rendezvous = SANDBOX_RENDEZVOUS_DIR,
-        guest = SANDBOX_GUEST_DIR,
-        binary = GUEST_BINARY,
-    );
-    let bootstrap_path = rendezvous_dir.join("bootstrap.cmd");
-    write_fresh(&bootstrap_path, &bootstrap_content)
-        .with_context(|| format!("write bootstrap script {:?}", bootstrap_path))?;
-
+    // Recheck persisted mappings against this install, not only provision-time policy.
+    super::policy::validate_payload_mappings(guest_dir, extra_mapped)
+        .map_err(anyhow::Error::msg)?;
     let mut mapped_xml = String::new();
     for folder in extra_mapped {
+        super::policy::validate_guest_mapping(&folder.sandbox).map_err(anyhow::Error::msg)?;
         let _ = write!(
             mapped_xml,
             "\n    <MappedFolder>\n      <HostFolder>{host}</HostFolder>\n      \
@@ -95,7 +83,7 @@ echo [bootstrap] Guest exited with code %ERRORLEVEL% >> "%LOG%" 2>&1
     </MappedFolder>{mapped_xml}
   </MappedFolders>
   <LogonCommand>
-    <Command>{sandbox_rendezvous}\bootstrap.cmd</Command>
+    <Command>{sandbox_guest}\{guest_binary}</Command>
   </LogonCommand>
   <vGPU>Disable</vGPU>
   <Networking>Enable</Networking>
@@ -104,6 +92,7 @@ echo [bootstrap] Guest exited with code %ERRORLEVEL% >> "%LOG%" 2>&1
         host_rendezvous = xml_escape(&rendezvous_dir.display().to_string()),
         sandbox_guest = SANDBOX_GUEST_DIR,
         sandbox_rendezvous = SANDBOX_RENDEZVOUS_DIR,
+        guest_binary = GUEST_BINARY,
         mapped_xml = mapped_xml,
     );
 
@@ -185,6 +174,12 @@ pub async fn teardown_via_plan(
         "[wsb-vm] tearing down sandbox ({} target process(es))",
         kill_set.len()
     );
+    let graceful_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while is_sandbox_vm_running().await == Some(true)
+        && tokio::time::Instant::now() < graceful_deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
     crate::windows_sandbox_lifecycle::control_plane::terminate_processes(kill_set);
 
     let deadline =
@@ -281,6 +276,13 @@ pub async fn launch_managed_vm(
     crate::windows_sandbox_lifecycle::bridge::GuestConnection,
     std::net::SocketAddr,
 )> {
+    let startup_error =
+        rendezvous_dir.join(crate::windows_sandbox_common::guest_paths::STARTUP_ERROR);
+    match tokio::fs::remove_file(startup_error).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("clear guest startup diagnostics"),
+    }
     crate::windows_sandbox_common::auth::write_nonce_file(rendezvous_dir, nonce)
         .context("write guest nonce file")?;
 
@@ -314,10 +316,21 @@ pub async fn launch_managed_vm(
     .await
     .context("rendezvous failed")?;
 
-    let conn =
-        crate::windows_sandbox_lifecycle::bridge::connect_to_guest(addr, connect_timeout, nonce)
-            .await
-            .context("connect to guest agent")?;
+    let conn = match crate::windows_sandbox_lifecycle::bridge::connect_to_guest(
+        addr,
+        connect_timeout,
+        nonce,
+    )
+    .await
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            if let Some(diagnostic) = super::rendezvous::startup_error(rendezvous_dir).await? {
+                return Err(error).context(format!("guest initialization failed: {diagnostic}"));
+            }
+            return Err(error).context("connect to guest agent");
+        }
+    };
 
     Ok((conn, addr))
 }
@@ -339,16 +352,15 @@ mod tests {
 
         let content = std::fs::read_to_string(&wsb_path).unwrap();
         assert!(content.contains("<Configuration>"));
-        assert!(content.contains("bootstrap.cmd"));
+        assert!(content.contains(&format!(
+            r"<Command>{SANDBOX_GUEST_DIR}\{GUEST_BINARY}</Command>"
+        )));
+        assert!(!content.contains("bootstrap.cmd"));
         assert!(content.contains(&guest_dir.display().to_string()));
         assert!(content.contains(&rendezvous_dir.display().to_string()));
 
         let bootstrap = rendezvous_dir.join("bootstrap.cmd");
-        assert!(bootstrap.exists());
-        let bootstrap_content = std::fs::read_to_string(&bootstrap).unwrap();
-        assert!(bootstrap_content.contains(GUEST_BINARY));
-        assert!(!bootstrap_content.contains("netsh advfirewall"));
-        assert!(!bootstrap_content.contains("python"));
+        assert!(!bootstrap.exists());
     }
 
     #[test]
@@ -356,17 +368,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let guest_dir = dir.path().join("guest");
         let rendezvous_dir = dir.path().join("rendezvous");
+        let writable = dir.path().join("work");
+        let readonly = dir.path().join("reference");
         std::fs::create_dir_all(&guest_dir).unwrap();
         std::fs::create_dir_all(&rendezvous_dir).unwrap();
+        std::fs::create_dir(&writable).unwrap();
+        std::fs::create_dir(&readonly).unwrap();
 
         let mapped = vec![
             MappedFolder {
-                host: r"C:\work\proj".to_string(),
+                host: writable.to_string_lossy().into_owned(),
                 sandbox: r"C:\work\proj".to_string(),
                 read_only: false,
             },
             MappedFolder {
-                host: r"C:\data\ref".to_string(),
+                host: readonly.to_string_lossy().into_owned(),
                 sandbox: r"C:\data\ref".to_string(),
                 read_only: true,
             },
@@ -378,6 +394,98 @@ mod tests {
         // The read-only flag is rendered per folder.
         assert!(content.contains("<ReadOnly>true</ReadOnly>"));
         assert!(content.contains("<ReadOnly>false</ReadOnly>"));
+    }
+
+    #[test]
+    fn generate_wsb_rejects_writable_payload_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let guest_dir = dir.path().join("payload");
+        let nested = guest_dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        for host in [guest_dir.as_path(), dir.path(), nested.as_path()] {
+            let mapped = [MappedFolder {
+                host: host.to_string_lossy().into_owned(),
+                sandbox: r"C:\workspace".to_string(),
+                read_only: false,
+            }];
+            let error = generate_wsb(&guest_dir, dir.path(), dir.path(), &mapped).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("overlaps Windows Sandbox payload directory"),
+                "{error:#}"
+            );
+            assert!(!dir.path().join("wxc-windows-sandbox.wsb").exists());
+        }
+    }
+
+    #[test]
+    fn generate_wsb_rejects_writable_payload_junctions() {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = dir.path().join("trusted");
+        let guest_dir = trusted.join("bin");
+        let nested = guest_dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let alias = dir.path().join("alias");
+        let output = std::process::Command::new(
+            crate::mxc_common::system_dir::system_directory().join("cmd.exe"),
+        )
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&alias)
+        .arg(&trusted)
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "create payload junction: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for (payload, host) in [
+            (guest_dir.clone(), alias.clone()),
+            (guest_dir.clone(), alias.join("bin")),
+            (guest_dir.clone(), alias.join("bin").join("nested")),
+            (alias.join("bin"), trusted),
+        ] {
+            let mapped = [MappedFolder {
+                host: host.to_string_lossy().into_owned(),
+                sandbox: r"C:\workspace".to_string(),
+                read_only: false,
+            }];
+            let error = generate_wsb(&payload, dir.path(), dir.path(), &mapped).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("overlaps Windows Sandbox payload directory"),
+                "{error:#}"
+            );
+            assert!(!dir.path().join("wxc-windows-sandbox.wsb").exists());
+        }
+        std::fs::remove_dir(alias).unwrap();
+    }
+
+    #[test]
+    fn generate_wsb_allows_readonly_payload_and_unrelated_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let guest_dir = dir.path().join("payload");
+        let writable = dir.path().join("payload-data");
+        std::fs::create_dir(&guest_dir).unwrap();
+        std::fs::create_dir(&writable).unwrap();
+        let mapped = [
+            MappedFolder {
+                host: guest_dir.to_string_lossy().into_owned(),
+                sandbox: r"C:\payload-copy".to_string(),
+                read_only: true,
+            },
+            MappedFolder {
+                host: writable.to_string_lossy().into_owned(),
+                sandbox: r"C:\workspace".to_string(),
+                read_only: false,
+            },
+        ];
+        let path = generate_wsb(&guest_dir, dir.path(), dir.path(), &mapped).unwrap();
+        let content = std::fs::read_to_string(path).unwrap();
+        assert!(content.contains(r"<SandboxFolder>C:\payload-copy</SandboxFolder>"));
+        assert!(content.contains(r"<SandboxFolder>C:\workspace</SandboxFolder>"));
     }
 
     #[test]
