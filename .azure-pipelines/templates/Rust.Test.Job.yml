@@ -34,7 +34,7 @@ jobs:
       ${{ if eq(item.os, 'macos') }}:
         testArgs: -p ${{ join(' -p ', item.packages) }} -- --skip 'core_modules::mxc_pty::tests::'
       ${{ elseif eq(parameters.isOfficialBuild, true) }}:
-        testArgs: --offline --no-fail-fast --features "${{ item.features }}"
+        testArgs: --no-fail-fast --features "${{ item.features }}"
       ${{ else }}:
         testArgs: --no-default-features --features "${{ item.features }}"
 
