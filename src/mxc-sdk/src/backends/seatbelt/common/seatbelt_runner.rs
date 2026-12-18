@@ -347,7 +347,11 @@ fn spawn_exec(
             launch_failed_response("Seatbelt: interrupted before the workload started".into()),
         ));
     };
-    let mut child = match termination_signals::spawn_with_signals_blocked(&mut command) {
+    let spawned = termination_signals::spawn_with_signals_blocked(&mut command);
+    // Before the error path below reaps the log collector: a stop signal that
+    // found the launch stuck holds this up until the executor exits.
+    drop(launch);
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             return Err(discard_capture(
@@ -356,7 +360,6 @@ fn spawn_exec(
             ))
         }
     };
-    drop(launch);
 
     let (stdin, stdout, stderr) = match stdio {
         StdioMode::Pipes => (child.stdin.take(), child.stdout.take(), child.stderr.take()),

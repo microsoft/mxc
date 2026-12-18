@@ -20,7 +20,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
@@ -36,7 +36,8 @@ const FINISH_TIMEOUT: Duration = Duration::from_secs(15);
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static LAUNCHING: AtomicBool = AtomicBool::new(false);
-static SPAWNING: AtomicBool = AtomicBool::new(false);
+/// Whether the workload is being started. The launch must lock this to end.
+static SPAWNING: Mutex<bool> = Mutex::new(false);
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
 static KILLED: AtomicBool = AtomicBool::new(false);
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
@@ -116,12 +117,18 @@ fn stop_run(mut wake: UnixStream) -> ! {
     // Lets a workload being started appear before the scan. Bounded, so a
     // launch that never returns cannot keep the executor alive.
     let deadline = Instant::now() + CLEANUP_TIMEOUT;
-    while SPAWNING.load(Ordering::SeqCst) && Instant::now() < deadline {
+    while *spawning() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     // A launch still blocked means nothing started and the executor cannot
-    // finish, so there is nothing to wait for.
-    let stuck = SPAWNING.load(Ordering::SeqCst);
+    // finish, so there is nothing to wait for. Holding the lock until exit
+    // keeps the launch from ending, so the main thread cannot reap a child
+    // and free its PID while `kill_children` signals it.
+    let spawning = spawning();
+    let stuck = *spawning;
+    if !stuck {
+        drop(spawning);
+    }
     let marker = RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -158,8 +165,8 @@ fn stop_run(mut wake: UnixStream) -> ! {
 /// killed with its group, which holds the processes it started.
 fn kill_children() {
     let mut pids = [0 as libc::pid_t; 256];
-    // SAFETY: `pids` is writable for exactly the size passed. The children
-    // are not reaped, so their PIDs cannot be reused.
+    // SAFETY: `pids` is writable for exactly the size passed. The caller
+    // holds `SPAWNING`, so the main thread cannot reap the children.
     let count = unsafe {
         libc::proc_listchildpids(
             libc::getpid(),
@@ -228,9 +235,15 @@ pub(super) struct Launch {
 impl Drop for Launch {
     fn drop(&mut self) {
         if self.active {
-            SPAWNING.store(false, Ordering::SeqCst);
+            *spawning() = false;
         }
     }
+}
+
+fn spawning() -> MutexGuard<'static, bool> {
+    SPAWNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Lets a stop signal kill the run's processes instead of just exiting. Hold
@@ -243,7 +256,7 @@ pub(super) fn begin_launch(marker: &Arc<RunMarker>) -> Option<Launch> {
     *RUN.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(marker));
     let launch = Launch { active: true };
-    SPAWNING.store(true, Ordering::SeqCst);
+    *spawning() = true;
     LAUNCHING.store(true, Ordering::SeqCst);
     if RECEIVED.load(Ordering::SeqCst) != 0 {
         return None;
