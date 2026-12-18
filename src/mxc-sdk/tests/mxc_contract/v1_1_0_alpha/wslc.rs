@@ -256,3 +256,79 @@ fn rejects_duplicate_wslc_port_mapping_fields() {
         "duplicate development field",
     );
 }
+
+fn wslc_named_volumes_request(volumes: &str) -> String {
+    wslc_request(&format!(
+        r#""storagePath": "C:\\mxc", "namedVolumes": {volumes}"#
+    ))
+}
+
+#[test]
+fn accepts_wslc_named_volumes() {
+    for volumes in [
+        "[]",
+        r#"[{"name": "cache", "containerPath": "/cache"}]"#,
+        r#"[{"name": "cache", "containerPath": "/cache", "readOnly": true}]"#,
+        r#"[{"name": "cache", "containerPath": "/cache", "owner": {"uid": 0, "gid": 4294967295}}]"#,
+        r#"[{"name": "a", "containerPath": "/a"}, {"name": "b", "containerPath": "/b", "readOnly": false}]"#,
+    ] {
+        assert_valid(&wslc_named_volumes_request(volumes));
+    }
+}
+
+#[test]
+fn rejects_invalid_wslc_named_volumes() {
+    for volumes in [
+        "{}",
+        r#""cache""#,
+        "[123]",
+        r#"[{"containerPath": "/cache"}]"#,
+        r#"[{"name": "cache"}]"#,
+        r#"[{"name": null, "containerPath": "/cache"}]"#,
+        r#"[{"name": 1, "containerPath": "/cache"}]"#,
+        r#"[{"name": "cache", "containerPath": "/cache", "readOnly": "true"}]"#,
+        r#"[{"name": "cache", "containerPath": "/cache", "owner": {"uid": 1000}}]"#,
+        r#"[{"name": "cache", "containerPath": "/cache", "owner": {"uid": -1, "gid": 0}}]"#,
+        r#"[{"name": "cache", "containerPath": "/cache", "owner": {"uid": 4294967296, "gid": 0}}]"#,
+        r#"[{"name": "cache", "containerPath": "/cache", "owner": {"uid": 0, "gid": 0, "mode": 1}}]"#,
+        r#"[{"name": "cache", "containerPath": "/cache", "unknownField": "value"}]"#,
+    ] {
+        assert_invalid(&wslc_named_volumes_request(volumes));
+    }
+}
+
+#[test]
+fn rejects_duplicate_wslc_named_volume_fields() {
+    let version_and_process = r#""version": "1.1.0-alpha", "process": {"commandLine": "echo"}"#;
+
+    assert_invalid_cases(
+        [
+            (
+                "wslc.namedVolumes",
+                version_and_process,
+                r#""wslc": {"namedVolumes": [], "namedVolumes": []}"#,
+            ),
+            (
+                "wslc.namedVolumes[].name",
+                version_and_process,
+                r#""wslc": {"namedVolumes": [{"name": "a", "name": "b", "containerPath": "/a"}]}"#,
+            ),
+            (
+                "wslc.namedVolumes[].containerPath",
+                version_and_process,
+                r#""wslc": {"namedVolumes": [{"name": "a", "containerPath": "/a", "containerPath": "/b"}]}"#,
+            ),
+            (
+                "wslc.namedVolumes[].readOnly",
+                version_and_process,
+                r#""wslc": {"namedVolumes": [{"name": "a", "containerPath": "/a", "readOnly": true, "readOnly": false}]}"#,
+            ),
+            (
+                "wslc.namedVolumes[].owner.uid",
+                version_and_process,
+                r#""wslc": {"namedVolumes": [{"name": "a", "containerPath": "/a", "owner": {"uid": 1, "uid": 2, "gid": 1}}]}"#,
+            ),
+        ],
+        "duplicate development field",
+    );
+}

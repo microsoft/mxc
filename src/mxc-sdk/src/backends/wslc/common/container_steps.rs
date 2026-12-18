@@ -42,7 +42,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::mxc_common::logger::Logger;
-use crate::mxc_common::models::{PortMapping, ScriptResponse};
+use crate::mxc_common::models::{NamedVolume, PortMapping, ScriptResponse};
 use crate::mxc_common::mxc_error::ApiFailure;
 use crate::mxc_common::string_util::{to_wide, CoTaskMemPWSTR};
 
@@ -758,6 +758,8 @@ pub struct ContainerSettings {
     _image_cstr: Vec<u8>,
     _wide_paths: Vec<(Vec<u16>, Vec<u8>)>,
     _volumes: Vec<WslcContainerVolume>,
+    _named_volume_strings: Vec<(Vec<u8>, Vec<u8>)>,
+    _named_volumes: Vec<WslcContainerNamedVolume>,
     _port_mappings: Vec<WslcContainerPortMapping>,
     _names: Vec<CString>,
     _address: Option<Box<IN_ADDR>>,
@@ -776,6 +778,7 @@ impl ContainerSettings {
         sdk: &WslcSdk,
         image: &str,
         mounts: &[VolumeMount],
+        named_volumes: &[NamedVolume],
         port_mappings: &[PortMapping],
         networking: ContainerNetworking,
         flags: WslcContainerFlags,
@@ -847,6 +850,45 @@ impl ContainerSettings {
                 logger,
                 "[WSLC] {} volume mount(s) configured",
                 volumes.len()
+            );
+        }
+
+        // Named volumes. The strings and descriptors are owned by the result.
+        let named_volume_strings: Vec<(Vec<u8>, Vec<u8>)> = named_volumes
+            .iter()
+            .map(|v| {
+                Ok((
+                    cstr_bytes("named volume name", &v.name)?,
+                    cstr_bytes("named volume containerPath", &v.container_path)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, ScriptResponse>>()?;
+        let named_volume_vec: Vec<WslcContainerNamedVolume> = named_volume_strings
+            .iter()
+            .zip(named_volumes)
+            .map(|((name, path), v)| WslcContainerNamedVolume {
+                name: name.as_ptr() as PCSTR,
+                containerPath: path.as_ptr() as PCSTR,
+                readOnly: if v.read_only { 1 } else { 0 },
+            })
+            .collect();
+        if !named_volume_vec.is_empty() {
+            let hr = sdk.WslcSetContainerSettingsNamedVolumes(
+                &mut raw,
+                named_volume_vec.as_ptr(),
+                named_volume_vec.len() as u32,
+            );
+            if hr != S_OK {
+                return Err(sdk_step_error(
+                    "WslcSetContainerSettingsNamedVolumes",
+                    hr,
+                    "",
+                ));
+            }
+            let _ = writeln!(
+                logger,
+                "[WSLC] {} named volume(s) configured",
+                named_volume_vec.len()
             );
         }
 
@@ -929,6 +971,8 @@ impl ContainerSettings {
             _image_cstr: image_cstr,
             _wide_paths: wide_paths,
             _volumes: volumes,
+            _named_volume_strings: named_volume_strings,
+            _named_volumes: named_volume_vec,
             _port_mappings: port_vec,
             _names: names,
             _address: address,
@@ -1374,6 +1418,7 @@ pub unsafe fn create_daemon_container(
         sdk,
         image,
         mounts,
+        &[],
         port_mappings,
         networking,
         container_flags(gpu),
