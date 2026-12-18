@@ -649,55 +649,125 @@ fn native_execution_backpressure_fixture() {
     let env = Environment::new();
     let fixture = ExecFixture::new(&env);
     const SIZE: usize = 12 * 1024 * 1024 + 17;
-    for native_transfer in [false, true] {
-        for discarded_kind in [0x12, 0x13] {
-            let kept_kind = if discarded_kind == 0x12 { 0x13 } else { 0x12 };
-            fixture.script(move |stream| {
-                started(stream);
-                assert!(eof(stream).is_empty());
-                send(stream, kept_kind, b"kept\0");
-                for _ in 0..(SIZE / 65536 + 1) {
-                    send(stream, discarded_kind, &[0x42; 65536]);
+    for (native_transfer, discarded_kind, absorb_first_probe) in [
+        (false, 0x12, false),
+        (false, 0x13, false),
+        (true, 0x12, false),
+        (true, 0x13, false),
+        (false, 0x12, true),
+    ] {
+        let discarded_name = if discarded_kind == 0x12 {
+            "stdout"
+        } else {
+            "stderr"
+        };
+        let context = format!(
+            "dropped {discarded_name}, {}, absorb first probe={absorb_first_probe}",
+            if native_transfer {
+                "native handles"
+            } else {
+                "wrapped readers"
+            }
+        );
+        let acknowledgements = output_acknowledgements(&env);
+        let acknowledgement_path = acknowledgements.path().join(discarded_name);
+        let (release, gate) = mpsc::channel();
+        let (finished, service_result) = mpsc::channel();
+        let kept_kind = if discarded_kind == 0x12 { 0x13 } else { 0x12 };
+        fixture.script(move |stream| {
+            started(stream);
+            assert!(eof(stream).is_empty());
+            let probes = match probe_until_released(stream, discarded_kind, gate) {
+                Ok(probes) => probes,
+                Err(error) => {
+                    finished.send(Err(error)).unwrap();
+                    return;
                 }
-                send(stream, kept_kind, b"final\xff");
-                exit(stream, -1);
-            });
-            let mut process = spawn(&exec_request()).unwrap();
-            let (input, stdout, stderr): (
-                Box<dyn Write + Send>,
-                Box<dyn Read + Send>,
-                Box<dyn Read + Send>,
-            ) = if native_transfer {
-                let mut pipes = process.take_native_stdio().unwrap().unwrap();
-                (
-                    Box::new(std::fs::File::from(pipes.stdin.take().unwrap())),
-                    Box::new(std::fs::File::from(pipes.stdout.take().unwrap())),
-                    Box::new(std::fs::File::from(pipes.stderr.take().unwrap())),
-                )
-            } else {
-                (
-                    process.take_stdin().unwrap(),
-                    process.take_stdout().unwrap(),
-                    process.take_stderr().unwrap(),
-                )
             };
-            let (discarded, kept) = if discarded_kind == 0x12 {
-                (stdout, stderr)
-            } else {
-                (stderr, stdout)
-            };
+            send(stream, kept_kind, b"kept\0");
+            for _ in 0..(SIZE / 65536 + 1) {
+                send(stream, discarded_kind, &[0x42; 65536]);
+            }
+            send(stream, kept_kind, b"final\xff");
+            exit(stream, -1);
+            finished.send(Ok(probes)).unwrap();
+        });
+        let mut process = spawn(&exec_request()).unwrap();
+        let (input, stdout, stderr): (
+            Box<dyn Write + Send>,
+            Box<dyn Read + Send>,
+            Box<dyn Read + Send>,
+        ) = if native_transfer {
+            let mut pipes = process.take_native_stdio().unwrap().unwrap();
+            (
+                Box::new(std::fs::File::from(pipes.stdin.take().unwrap())),
+                Box::new(std::fs::File::from(pipes.stdout.take().unwrap())),
+                Box::new(std::fs::File::from(pipes.stderr.take().unwrap())),
+            )
+        } else {
+            (
+                process.take_stdin().unwrap(),
+                process.take_stdout().unwrap(),
+                process.take_stderr().unwrap(),
+            )
+        };
+        let (discarded, kept) = if discarded_kind == 0x12 {
+            (stdout, stderr)
+        } else {
+            (stderr, stdout)
+        };
+        let discarded = if absorb_first_probe {
+            Some(discarded)
+        } else {
             drop(discarded);
-            let kept = drain(kept);
-            // Guest output begins only after the caller drops its output reader.
-            drop(input);
-            let began = Instant::now();
-            let outcome = process.wait();
-            assert_eq!(kept.join().unwrap(), b"kept\0final\xff");
-            assert_eq!(outcome.unwrap(), WaitResult::Exited(-1));
-            assert_eq!(process.wait().unwrap(), WaitResult::Exited(-1));
-            assert!(began.elapsed() < Duration::from_secs(10));
+            None
+        };
+        let kept = drain(kept);
+        let began = Instant::now();
+        drop(input);
+        let acknowledgement = (|| {
+            if let Some(mut reader) = discarded {
+                let mut probe = [0; 5];
+                reader.read_exact(&mut probe)?;
+                assert_eq!(&probe, b"probe", "{context}");
+            }
+            wait_for_output_ack(&acknowledgement_path, began + Duration::from_secs(5))?;
+            release.send(()).map_err(std::io::Error::other)
+        })();
+        // Disconnecting the gate also releases the service on every failure path.
+        drop(release);
+        if let Err(error) = acknowledgement {
+            drop(process);
+            let kept = kept.join();
+            let service = service_result.recv_timeout(Duration::from_secs(1));
+            panic!(
+                "{context}: closure acknowledgement failed: {error}; \
+                 cleanup: kept={kept:?}, service={service:?}"
+            );
         }
+        let outcome = process.wait();
+        let kept = kept.join().unwrap();
+        let service = service_result.recv_timeout(Duration::from_secs(1));
+        assert_eq!(kept, b"kept\0final\xff", "{context}");
+        assert_eq!(
+            outcome.unwrap_or_else(|error| panic!("{context}: wait failed: {error}")),
+            WaitResult::Exited(-1),
+            "{context}"
+        );
+        assert_eq!(
+            process.wait().unwrap(),
+            WaitResult::Exited(-1),
+            "{context}: repeated wait"
+        );
+        let probes = service
+            .unwrap_or_else(|error| panic!("{context}: fixture service completion: {error}"))
+            .unwrap_or_else(|error| panic!("{context}: closure gate failed: {error}"));
+        if absorb_first_probe {
+            assert!(probes >= 2, "{context}: no replacement probe was sent");
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "{context}");
     }
+    std::env::remove_var("MXC_W365_TEST_OUTPUT_ACK_DIR");
     fixture.script(|stream| {
         started(stream);
         eof(stream);
@@ -833,6 +903,95 @@ fn native_execution_backpressure_fixture() {
         assert!(prefix.iter().all(|byte| *byte == 0x42));
         assert!(draining.join().unwrap().is_empty());
     }
+    missing_output_acknowledgement(&env, &fixture);
+}
+
+fn output_acknowledgements(env: &Environment) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    env.set(
+        "MXC_W365_TEST_OUTPUT_ACK_DIR",
+        directory.path().to_str().unwrap(),
+    );
+    directory
+}
+
+fn wait_for_output_ack(path: &std::path::Path, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        if path.try_exists()? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "W365 output abandonment acknowledgement missing: {}",
+                    path.display()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn probe_until_released(
+    stream: &mut Stream,
+    kind: u8,
+    gate: mpsc::Receiver<()>,
+) -> Result<usize, mpsc::RecvTimeoutError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // At most 2,560 probe bytes can queue, even if the output worker is delayed.
+    for probes in 1..=512 {
+        if Instant::now() >= deadline {
+            break;
+        }
+        send(stream, kind, b"probe");
+        match gate.recv_timeout(Duration::from_millis(10)) {
+            Ok(()) => return Ok(probes),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(mpsc::RecvTimeoutError::Timeout)
+}
+
+fn missing_output_acknowledgement(env: &Environment, fixture: &ExecFixture) {
+    let acknowledgements = output_acknowledgements(env);
+    let (release, gate) = mpsc::channel::<()>();
+    let (finished, service_result) = mpsc::channel();
+    fixture.script(move |stream| {
+        started(stream);
+        assert!(eof(stream).is_empty());
+        send(stream, 0x12, b"probe");
+        finished
+            .send(gate.recv_timeout(Duration::from_secs(5)))
+            .unwrap();
+    });
+    let mut process = spawn(&exec_request()).unwrap();
+    let mut stdout = process.take_stdout().unwrap();
+    let mut stderr = process.take_stderr().unwrap();
+    drop(process.take_stdin());
+    let began = Instant::now();
+    let deadline = began + Duration::from_secs(5);
+    let mut probe = [0; 5];
+    stdout.read_exact(&mut probe).unwrap();
+    assert_eq!(&probe, b"probe");
+    let error = wait_for_output_ack(
+        &acknowledgements.path().join("stdout"),
+        Instant::now() + Duration::from_millis(100),
+    )
+    .expect_err("an open reader must not acknowledge closure");
+    drop(release);
+    drop(process);
+    let service = service_result.recv_timeout(Duration::from_secs(1));
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(service, Ok(Err(mpsc::RecvTimeoutError::Disconnected)));
+    assert_eq!(stdout.read(&mut probe).unwrap(), 0);
+    assert_eq!(stderr.read(&mut probe).unwrap(), 0);
+    for stream in ["stdout", "stderr"] {
+        assert!(!acknowledgements.path().join(stream).try_exists().unwrap());
+    }
+    assert!(Instant::now() < deadline, "acknowledgement timeout cleanup");
+    std::env::remove_var("MXC_W365_TEST_OUTPUT_ACK_DIR");
 }
 
 #[test]

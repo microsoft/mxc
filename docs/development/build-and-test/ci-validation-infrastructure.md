@@ -57,6 +57,20 @@ by `MXC_W365_TEST_OPENSSL`. Libraries, executors and examples use isolated Cargo
 output directories; they never replace shipping artifacts. Native debug jobs
 cache `src/target/w365-fixture` separately from production output.
 
+The native W365 backpressure fixture waits for queue abandonment before flooding
+a discarded output stream. After stdin EOF, the service retries small probes
+under a deadline and byte limit. In `test-support` builds,
+`MXC_W365_TEST_OUTPUT_ACK_DIR` selects a fresh per-execution directory where the
+output worker publishes a stdout or stderr marker after `BrokenPipe` and queue
+abandonment. Only the matching marker releases the flood. Notification failures
+produce a test diagnostic and fail the bounded fixture wait; they never replace
+the execution result. A missing acknowledgement releases the service and local
+workers. Both wrapped readers and native handles exercise stdout and stderr
+closure, including a regression that consumes the first probe before dropping
+the reader. Successful waits still reject any prior overflow; deliberately
+unread outputs must retain their queued prefixes and sticky `output_truncated`
+errors. Shipping builds do not include the acknowledgement hook.
+
 For Windows Node integration, `W365.Node.Fixture.Build.Job.yml` builds one
 same-run Debug `test-support` DLL on `windows-latest`. Both Node versions use
 `run-w365-node-fixture.ps1 -NativeDirectory` with that DLL; an unsuccessful

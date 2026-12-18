@@ -420,6 +420,7 @@ impl Environment {
                 "MXC_W365_TEST_READY_BUDGET_MS",
                 "MXC_W365_TEST_DNS_DELAY_MS",
                 "MXC_W365_TEST_EXEC_ELAPSED_MS",
+                "MXC_W365_TEST_OUTPUT_ACK_DIR",
             ]
             .into_iter()
             .map(|key| (key, std::env::var_os(key)))
@@ -447,6 +448,7 @@ impl Environment {
         std::env::remove_var("MXC_W365_TEST_READY_BUDGET_MS");
         std::env::remove_var("MXC_W365_TEST_DNS_DELAY_MS");
         std::env::remove_var("MXC_W365_TEST_EXEC_ELAPSED_MS");
+        std::env::remove_var("MXC_W365_TEST_OUTPUT_ACK_DIR");
         std::env::remove_var("MXC_W365_TEST_STATE_WRITE_FAIL");
         std::env::remove_var("MXC_W365_TEST_STATE_DELETE_FAIL");
         std::env::remove_var("MXC_W365_TEST_STATE_SYNC_FAIL");
