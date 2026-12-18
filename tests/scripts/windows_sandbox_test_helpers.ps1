@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+. (Join-Path $PSScriptRoot 'windows_sandbox_network_fixture.ps1')
+
 function Assert-WindowsSandboxTestHostIdle {
     $sessionId = (Get-Process -Id $PID).SessionId
     $live = @(Get-Process -Name 'WindowsSandbox*', 'wxc-windows-sandbox-daemon' -ErrorAction SilentlyContinue |

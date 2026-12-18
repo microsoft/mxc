@@ -15,9 +15,29 @@ use mxc_sdk::windows_sandbox_common::auth::{self, ChannelRole, Nonce};
 
 /// Bind a TCP listener and publish its address for the host.
 pub async fn bind_and_advertise(rendezvous_dir: &str) -> Result<(TcpListener, SocketAddr)> {
-    let listener = TcpListener::bind("0.0.0.0:0")
-        .await
-        .context("bind TCP listener")?;
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        setsockopt, WSAGetLastError, SOCKET, SOCKET_ERROR, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+    };
+    let socket = tokio::net::TcpSocket::new_v4().context("create management socket")?;
+    // SAFETY: the live socket has not been bound; the option is a Win32 BOOL.
+    let result = unsafe {
+        setsockopt(
+            SOCKET(socket.as_raw_socket() as usize),
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            Some(&1i32.to_ne_bytes()),
+        )
+    };
+    anyhow::ensure!(
+        result != SOCKET_ERROR,
+        "set exclusive management listener: {}",
+        std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() }.0)
+    );
+    socket
+        .bind("0.0.0.0:0".parse()?)
+        .context("bind exclusive management listener")?;
+    let listener = socket.listen(128).context("listen on management socket")?;
     let local_addr = listener.local_addr()?;
 
     let guest_ip = find_guest_ip().context("could not determine guest IP")?;
