@@ -38,9 +38,8 @@ impl LxcContainer {
 
     fn run_tool(mut cmd: std::process::Command) -> Result<(), String> {
         let tool = cmd.get_program().to_string_lossy().into_owned();
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Failed to run {}: {}", tool, e))?;
+        let output =
+            Self::command_output(&mut cmd).map_err(|e| format!("Failed to run {}: {}", tool, e))?;
         if !output.status.success() {
             return Err(format!(
                 "{} failed: {}",
@@ -51,12 +50,55 @@ impl LxcContainer {
         Ok(())
     }
 
+    fn command_output(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+        #[cfg(target_os = "linux")]
+        if let Some(probe) = crate::mxc_common::container_probe::current() {
+            use crate::mxc_common::probe_exec::{run_bounded_with_exit_cleanup, ProbeFailure};
+            use std::io::{Error, ErrorKind};
+            let cleanup_group_on_exit = cmd.get_program() != "lxc-start";
+            let captured = run_bounded_with_exit_cleanup(
+                cmd,
+                probe.deadline,
+                cleanup_group_on_exit,
+            )
+            .map_err(|error| match error {
+                ProbeFailure::Spawn(error) => error,
+                ProbeFailure::TimedOut { cleanup_error } => {
+                    let cleanup = cleanup_error
+                        .map(|error| format!("; failed to terminate the command: {error}"))
+                        .unwrap_or_default();
+                    Error::new(
+                        ErrorKind::TimedOut,
+                        format!("LXC command exceeded the container probe deadline{cleanup}"),
+                    )
+                }
+                ProbeFailure::Wait { stage, error } => Error::new(
+                    error.kind(),
+                    format!("Failed {} the LXC command: {error}", stage.as_str()),
+                ),
+                ProbeFailure::Internal(error) => Error::other(error),
+            })?;
+            if let Some(error) = captured.cleanup_error {
+                return Err(Error::other(format!(
+                    "Failed to clean up the LXC command's process group: {error}"
+                )));
+            }
+            return Ok(std::process::Output {
+                status: captured.status,
+                stdout: captured.stdout.bytes,
+                stderr: captured.stderr.bytes,
+            });
+        }
+        cmd.output()
+    }
+
     /// Run a tool that releases the container, under a deadline.
     ///
     /// `lxc-stop` and `lxc-destroy` do not return until the container is fully
     /// gone, which a task wedged in uninterruptible sleep can hold open.
     #[cfg(target_os = "linux")]
     fn run_release_tool(mut cmd: std::process::Command) -> Result<(), String> {
+        let _scope = crate::mxc_common::container_probe::suspend();
         use crate::mxc_common::interruptible_reader::wrap_pipe;
         use crate::mxc_common::sandbox_process::{wait_with_timeout, StreamCloser, WaitError};
         use std::process::Stdio;
@@ -125,12 +167,12 @@ impl LxcContainer {
     }
 
     pub fn is_defined(&self) -> bool {
-        let output = self.lxc_command("lxc-info").output();
+        let output = Self::command_output(&mut self.lxc_command("lxc-info"));
         matches!(output, Ok(o) if o.status.success())
     }
 
     pub fn is_running(&self) -> bool {
-        let output = self.lxc_command("lxc-info").arg("-s").output();
+        let output = Self::command_output(self.lxc_command("lxc-info").arg("-s"));
         match output {
             Ok(o) => String::from_utf8_lossy(&o.stdout).contains("RUNNING"),
             Err(_) => false,
@@ -149,7 +191,7 @@ impl LxcContainer {
             .ok()?
         } else {
             crate::lxc_common::signal_cleanup::check_startup_cancellation().ok()?;
-            command.output().ok()?
+            Self::command_output(&mut command).ok()?
         };
         #[cfg(not(target_os = "linux"))]
         let output = command.output().ok()?;
@@ -191,7 +233,7 @@ impl LxcContainer {
             )
         } else {
             crate::lxc_common::signal_cleanup::check_startup_cancellation()
-                .and_then(|()| cmd.output().map_err(|error| error.to_string()))
+                .and_then(|()| Self::command_output(&mut cmd).map_err(|error| error.to_string()))
         };
         #[cfg(not(target_os = "linux"))]
         let output = cmd.output().map_err(|error| error.to_string());
@@ -695,6 +737,9 @@ impl LxcContainer {
         force_clear_env: bool,
         timeout: Option<std::time::Duration>,
     ) -> Result<(i32, String, String), String> {
+        crate::mxc_common::container_probe::check_deadline()?;
+        let timeout =
+            crate::mxc_common::container_probe::limit_timeout(timeout, std::time::Instant::now());
         use crate::mxc_common::interruptible_reader::wrap_pipe;
         use crate::mxc_common::sandbox_process::{wait_with_timeout, StreamCloser, WaitError};
         use std::process::Stdio;
@@ -751,6 +796,7 @@ impl LxcContainer {
         let status = match outcome {
             Ok(status) => status,
             Err(WaitError::Timeout) => {
+                crate::mxc_common::container_probe::record_timeout();
                 let ms = timeout.map(|d| d.as_millis()).unwrap_or(0);
                 return Err(format!("lxc-attach timed out after {}ms", ms));
             }
@@ -911,6 +957,8 @@ impl LxcContainer {
         &self,
         report_warning: impl FnOnce(&str),
     ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        let _scope = crate::mxc_common::container_probe::suspend();
         let mut cmd = self.lxc_command("lxc-destroy");
 
         cmd.arg("-f");

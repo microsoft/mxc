@@ -41,11 +41,12 @@ impl FilesystemProbe {
         path: &str,
         probe: impl FnOnce(&str) -> T + Send + 'static,
     ) -> Result<T, String> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = super::container_probe::limit_deadline(Instant::now() + self.timeout);
         let result = self
             .submit(path, probe, deadline)
             .and_then(|receiver| wait_for_probe(receiver, deadline, self.timeout));
         if result.is_err() {
+            super::container_probe::record_timeout();
             self.worker = None;
         }
         result.map_err(|error| probe_failure(path, &error))
@@ -66,7 +67,7 @@ impl FilesystemProbe {
             let last = is_last(&item);
             sender.try_send(item).is_ok() && !last
         };
-        let mut deadline = Instant::now() + self.timeout;
+        let mut deadline = super::container_probe::limit_deadline(Instant::now() + self.timeout);
         let mut results = Vec::with_capacity(paths.len());
         let mut failure = self
             .submit(first, move |_| probe(&report), deadline)
@@ -94,11 +95,12 @@ impl FilesystemProbe {
                     ));
                 }
             }
-            deadline = Instant::now() + self.timeout;
+            deadline = super::container_probe::limit_deadline(Instant::now() + self.timeout);
         }
         match failure {
             None => Ok(results),
             Some((path, error)) => {
+                super::container_probe::record_timeout();
                 self.worker = None;
                 Err(probe_failure(path, &error))
             }
@@ -139,7 +141,9 @@ impl FilesystemProbe {
         let (sender, receiver) = mpsc::sync_channel(1);
         let path = path.to_string();
         let timeout = self.timeout;
+        let probe_deadline = super::container_probe::current();
         let job = Box::new(move || {
+            let _scope = super::container_probe::enter(probe_deadline);
             let result = (|| {
                 if Instant::now() >= deadline {
                     return Err(timeout_message(timeout));

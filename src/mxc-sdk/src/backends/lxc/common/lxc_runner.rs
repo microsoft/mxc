@@ -298,6 +298,8 @@ impl LxcScriptRunner {
     /// reporting whatever it could not release.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn abandon_prepared(&self, prepared: &mut PreparedSandbox, logger: &mut Logger) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        let _scope = crate::mxc_common::container_probe::suspend();
         prepared.relay = None;
 
         // Namespace-scoped chains come out before the container does.
@@ -482,9 +484,27 @@ impl LxcScriptRunner {
         if !container.is_defined() {
             let _ = writeln!(logger, "Creating LXC container...");
             if let Err(e) = container.create(&self.config.distribution, &self.config.release) {
-                return Err(ScriptResponse::failed(
+                let cleanup = if crate::mxc_common::container_probe::current().is_some()
+                    && self.destroy_on_exit
+                    && std::path::Path::new(&format!(
+                        "{}/{}",
+                        container.lxc_path(),
+                        container.name()
+                    ))
+                    .exists()
+                {
+                    Self::report_release_failure(
+                        ContainerRelease::Destroy,
+                        container.destroy(),
+                        logger,
+                    )
+                } else {
+                    None
+                };
+                return Err(launch_failure(
                     FailurePhase::LaunchFailed,
                     &format!("Failed to create container: {}", e),
+                    cleanup,
                 ));
             }
             let _ = writeln!(logger, "Container created successfully.");
@@ -1172,35 +1192,36 @@ impl LxcScriptRunner {
         // The `true` forces `--clear-env`, without which an empty env list lets
         // `lxc-attach` inherit the host environment and its proxy credentials.
         let started = Instant::now();
-        let launched = match stdio {
-            StdioMode::Pipes => prepared
-                .container
-                .attach_spawn(
-                    &prepared.script_code,
-                    &prepared.start_directory,
-                    &prepared.exec_env,
-                    true,
-                )
-                .map(|child| (child, None)),
-            StdioMode::Pty(size) => prepared
-                .container
-                .attach_spawn_pty(
-                    &prepared.script_code,
-                    &prepared.start_directory,
-                    &prepared.exec_env,
-                    true,
-                    UnixPtySize {
-                        rows: size.rows,
-                        cols: size.cols,
-                        pixel_width: size.pixel_width,
-                        pixel_height: size.pixel_height,
-                    },
-                )
-                .map(|(child, pty)| (child, Some(pty))),
-            StdioMode::Inherit | StdioMode::MergedPipes => {
-                unreachable!("inherited and merged stdio are rejected before launch")
-            }
-        };
+        let launched =
+            crate::mxc_common::container_probe::check_deadline().and_then(|()| match stdio {
+                StdioMode::Pipes => prepared
+                    .container
+                    .attach_spawn(
+                        &prepared.script_code,
+                        &prepared.start_directory,
+                        &prepared.exec_env,
+                        true,
+                    )
+                    .map(|child| (child, None)),
+                StdioMode::Pty(size) => prepared
+                    .container
+                    .attach_spawn_pty(
+                        &prepared.script_code,
+                        &prepared.start_directory,
+                        &prepared.exec_env,
+                        true,
+                        UnixPtySize {
+                            rows: size.rows,
+                            cols: size.cols,
+                            pixel_width: size.pixel_width,
+                            pixel_height: size.pixel_height,
+                        },
+                    )
+                    .map(|(child, pty)| (child, Some(pty))),
+                StdioMode::Inherit | StdioMode::MergedPipes => {
+                    unreachable!("inherited and merged stdio are rejected before launch")
+                }
+            });
 
         let (mut child, pty) = match launched {
             Ok(launched) => launched,
@@ -1258,7 +1279,7 @@ impl LxcScriptRunner {
             stdout_canceller,
             stderr_canceller,
             pty,
-            timeout: prepared.timeout,
+            timeout: crate::mxc_common::container_probe::limit_timeout(prepared.timeout, started),
             started,
             timed_out: false,
             termination_error: None,
@@ -1340,6 +1361,7 @@ impl LxcSandboxProcess {
     }
 
     fn run_teardown(&mut self) {
+        let _scope = crate::mxc_common::container_probe::suspend();
         if self.teardown_done {
             return;
         }
@@ -1583,6 +1605,7 @@ impl SandboxProcess for LxcSandboxProcess {
             match wait_with_timeout(&mut self.inner.child, remaining_timeout) {
                 Ok(status) => Ok(status.code().unwrap_or(-1)),
                 Err(WaitError::Timeout) => {
+                    crate::mxc_common::container_probe::record_timeout();
                     // Stopping the container releases the pipe write ends a
                     // backgrounded descendant would otherwise hold past the
                     // deadline, so the drains below can finish.

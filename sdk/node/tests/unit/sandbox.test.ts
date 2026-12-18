@@ -4,11 +4,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { createConfigFromRequest } from '../../src/v1/container.js';
-import {
-  _resetPlatformSupportCache,
-  _setBwrapVersionRunner,
-  _setLxcAvailabilityProbe,
-} from '../../src/v1/platform.js';
 import { ContainerConfig, ContainerRequest, SandboxingMethod } from '../../src/v1/types.js';
 import { MxcError } from '../../src/v1/errors.js';
 

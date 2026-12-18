@@ -1,0 +1,42 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+import assert from 'node:assert/strict';
+import { getAvailableBackends, getPlatformSupport } from '@microsoft/mxc-sdk/v1';
+
+const scenario = process.argv[2];
+const nativeBinding = new URL('../bindings/probe.js', import.meta.resolve('@microsoft/mxc-sdk/v1'));
+const { callPlatformSupportInMXC } = await import(nativeBinding.href) as
+  typeof import('../node_modules/@microsoft/mxc-sdk/dist/bindings/probe.js');
+const { isSupported, reason, availableMethods } = JSON.parse(callPlatformSupportInMXC());
+const support = getPlatformSupport();
+assert.deepStrictEqual(support, { isSupported, reason: reason ?? '', availableMethods },
+  `The SDK must return the native Linux report for ${scenario}`);
+
+const supportedBackends: Record<string, string[]> = {
+  neither: [],
+  bubblewrap: ['bubblewrap'],
+  lxc: ['lxc'],
+  both: ['bubblewrap', 'lxc'],
+  'missing-proxy-tools': [],
+};
+assert.deepStrictEqual([...support.availableMethods].sort(), supportedBackends[scenario],
+  `Unexpected supported backends for ${scenario}`);
+assert.strictEqual(support.isSupported, supportedBackends[scenario].length > 0,
+  `Unexpected support flag for ${scenario}`);
+
+if (scenario === 'neither')
+{
+  assert.ok(support.reason?.trim(),
+    `Missing unsupported-host reason for ${scenario}: ${JSON.stringify(support)}`);
+}
+
+if (scenario === 'missing-proxy-tools')
+{
+  const bubblewrap = getAvailableBackends().find(backend => backend.backend === 'bubblewrap');
+  assert.ok(bubblewrap, 'Bubblewrap must remain available when proxy tools are missing');
+  assert.strictEqual(bubblewrap.capabilities.includes('proxyEnforcement'), false,
+    'Bubblewrap must not advertise proxy enforcement without its proxy tools');
+  assert.ok(bubblewrap.warnings.some(warning => warning.includes('slirp4netns')),
+    `Bubblewrap must explain the missing proxy tooling: ${JSON.stringify(bubblewrap)}`);
+}

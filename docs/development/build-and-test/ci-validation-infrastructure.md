@@ -205,7 +205,7 @@ uploaded either way — see [Log collection](#log-collection).
 ## CI-only Linux platform-support tests
 
 Linux Rust test jobs run the SDK and FFI suites without elevation, with
-`MXC_PLATFORM_SUPPORT_HOST_TESTS=1` on the normal test command.
+`ENABLE_HOST_CHANGING_TESTS=1` on the normal test command.
 GitHub Actions selects `lxc`, `mxc-sdk`, and `mxc_ffi`. Azure Pipelines selects
 those packages plus `unix_test_proxy`, `mxc-wslc-gateway`, and `mxc_schema_gen`.
 Both exclude workspace tools that are unsupported on Linux. Selecting
@@ -216,9 +216,12 @@ ranges, and the SDK command runs in a delegated user scope.  The original
 configuration and home permissions are restored when the command exits,
 including on failure.
 System-LXC networking fixtures remain in the privileged LXC E2E jobs.
-The package fixture elevates itself to run scenarios that install and remove
-backend packages and proxy tools.  Test builds remain separate from published
-binary outputs.
+Each SDK test selects the package scenarios and calls
+`sdk/linux-platform-support-host.sh` with three booleans for LXC, Bubblewrap,
+and proxy tools.  The script only installs or removes dependencies through
+passwordless sudo.  The SDK test runs each scenario's
+assertions in a fresh process and restores the dependencies when it exits,
+including on failure.  Test builds remain separate from published binary outputs.
 The .NET Linux SDK test job also enables those package scenarios through its
 existing test command.
 
@@ -518,6 +521,8 @@ touches other workloads that share that UID. Each case is repeated without
 The root lanes use `bwrap-root-ids.py` only on their disposable CI hosts. The
 Linux SDK integration jobs in GitHub Actions and Azure Pipelines also use it,
 because they run the Node SDK suite, including its Bubblewrap tests, as root.
+The Node integration command sets `ENABLE_HOST_CHANGING_TESTS=1` on these
+disposable hosts to check the packaged SDK with different backend packages installed.
 Those jobs also configure LXC, mapping its containers to the range the helper
 reserved for root, which is the range MXC selects, so no second root range can
 overlap it. They reserve the range before configuring LXC and restore it after

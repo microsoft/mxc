@@ -54,7 +54,8 @@ impl RootIdentity {
                 );
             }
         }
-        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let deadline =
+            crate::mxc_common::container_probe::limit_deadline(Instant::now() + PROBE_TIMEOUT);
         FilesystemProbe::default().run("/etc/subuid and /etc/subgid", move |_| {
             for path in ["/proc/self/uid_map", "/proc/self/gid_map"] {
                 let contents = std::fs::read_to_string(path)
@@ -562,8 +563,12 @@ struct IdentityChild {
 
 impl IdentityChild {
     fn start(operation: ChildOperation) -> io::Result<Self> {
+        crate::mxc_common::container_probe::check_deadline()
+            .map_err(|error| io::Error::new(ErrorKind::TimedOut, error))?;
         let (parent, child) = UnixStream::pair()?;
-        parent.set_read_timeout(Some(PROBE_TIMEOUT))?;
+        let deadline =
+            crate::mxc_common::container_probe::limit_deadline(Instant::now() + PROBE_TIMEOUT);
+        parent.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
         let parent_pid = nix::unistd::getpid().as_raw();
         let fd = child.as_raw_fd();
         let mut previous_signals = SigSet::empty();
@@ -623,13 +628,14 @@ impl IdentityChild {
             ) {
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(nix::errno::Errno::EAGAIN) => {
+                    crate::mxc_common::container_probe::record_timeout();
                     return Err(io::Error::new(
                         ErrorKind::TimedOut,
                         format!(
                             "identity helper did not answer within {}s",
                             PROBE_TIMEOUT.as_secs()
                         ),
-                    ))
+                    ));
                 }
                 reply => reply?,
             };
