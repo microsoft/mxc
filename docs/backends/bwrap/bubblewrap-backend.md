@@ -192,16 +192,22 @@ workload exits. On kernels before 5.3, which lack `pidfd_open`, root launches
 fail before the workload starts.
 
 Unprivileged callers keep their existing UID/GID behavior and do not require
-subordinate allocations. Terminal wait also waits for the sandbox's PID
-namespace to finish exiting, including when the Bubblewrap launcher is killed
-or crashes. Nonblocking exit polling still reports the launcher status.
+subordinate allocations. Wait and exit polling report an exit or timeout only
+after the sandbox's PID namespace has finished exiting, including when the
+Bubblewrap launcher is killed or crashes. Until then, exit polling reports that
+the sandbox is still running; after a timeout kill, it waits for the namespace
+instead. Later calls return the reported result without checking the sandbox
+again.
 
 Exit confirmation uses `/proc`, which startup already requires to check the
-sandbox's capabilities. Each unprivileged sandbox retains one status descriptor
-above standard I/O and one SDK-owned thread, prepared before the workload starts
-and joined during cleanup. No additional helper executable or library is needed.
-Terminal cleanup allows up to five seconds to confirm namespace exit; failure
-is a cleanup error, even if the workload timed out.
+sandbox's capabilities. It needs no helper process, thread or library. Each
+unprivileged sandbox keeps one status descriptor above standard I/O until its
+exit is confirmed. The namespace must finish exiting within five seconds after
+the launcher; otherwise wait and exit polling report a cleanup error, even if
+the workload timed out.
+Confirmation reads that descriptor on the calling thread. A seccomp policy that
+kills, suspends or alters `read` or `lseek` there before the result is reported
+affects confirmation; install such a policy only after the result is reported.
 If the calling process itself dies, Bubblewrap's parent-death cleanup still
 applies, but no terminal wait result can be returned.
 

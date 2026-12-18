@@ -870,7 +870,7 @@ impl BubblewrapScriptRunner {
                     // another host UID.
                     NamespaceRetirement::Watchdog(identity.watch_sandbox(child_pid, child.id())?)
                 } else {
-                    NamespaceRetirement::for_process(status)?
+                    NamespaceRetirement::for_process(status)
                 });
                 match proxy_network.as_mut() {
                     Some(network) => {
@@ -1095,6 +1095,38 @@ impl BubblewrapSandboxProcess {
         }
     }
 
+    /// Holds back an unprivileged sandbox's terminal result until its PID
+    /// namespace has exited, so a reported result never needs a later check.
+    fn after_namespace_exit(
+        &mut self,
+        outcome: std::io::Result<i32>,
+    ) -> std::io::Result<Option<i32>> {
+        let Some(NamespaceRetirement::ProcessStatus(status)) = self.inner.retirement.as_mut()
+        else {
+            return outcome.map(Some);
+        };
+        // A timeout has already blocked to kill and reap the launcher, so finish
+        // it; an exit found by polling stays pending instead.
+        let exited = if self.inner.timed_out {
+            status.wait().map(|()| true)
+        } else {
+            status.exited()
+        };
+        match exited {
+            Ok(false) => Ok(None),
+            Ok(true) => {
+                self.inner.retirement = None;
+                outcome.map(Some)
+            }
+            Err(error) => {
+                self.inner.retirement = None;
+                let error = cleanup_failure(outcome, error, false);
+                self.inner.termination_error = Some((error.kind(), error.to_string()));
+                Err(error)
+            }
+        }
+    }
+
     fn lost_provider_message(&mut self) -> String {
         match self.inner.proxy_network.as_mut() {
             Some(network) => network.lost_provider_detail(),
@@ -1223,13 +1255,14 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             return Err(std::io::Error::new(*kind, error.clone()));
         }
         if self.inner.timed_out {
-            return Err(std::io::Error::new(
+            return self.after_namespace_exit(Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "Bubblewrap: script timed out",
-            ));
+            )));
         }
-        if let Some(status) = self.inner.lock_child().try_wait()? {
-            return Ok(Some(status.code().unwrap_or(-1)));
+        let exited = self.inner.lock_child().try_wait()?;
+        if let Some(status) = exited {
+            return self.after_namespace_exit(Ok(status.code().unwrap_or(-1)));
         }
         if self
             .inner
@@ -1245,10 +1278,10 @@ impl SandboxProcess for BubblewrapSandboxProcess {
                 return Err(std::io::Error::other(error));
             }
             self.inner.timed_out = true;
-            return Err(std::io::Error::new(
+            return self.after_namespace_exit(Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "Bubblewrap: script timed out",
-            ));
+            )));
         }
         Ok(None)
     }
@@ -1374,26 +1407,32 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             pty.finish_native_bridge();
         }
         cancel_and_join_discard(pty_thread, &pty_canceller);
-        let unprivileged = matches!(
+        let root = matches!(
             self.inner.retirement,
-            Some(NamespaceRetirement::ProcessStatus(_))
+            Some(NamespaceRetirement::Watchdog(_))
         );
         if let Err(error) = self.run_teardown() {
-            let error = match result {
-                Ok(_) => std::io::Error::other(error),
-                Err(previous) => std::io::Error::new(
-                    if unprivileged {
-                        std::io::ErrorKind::Other
-                    } else {
-                        previous.kind()
-                    },
-                    format!("{previous}; {error}"),
-                ),
-            };
+            let error = cleanup_failure(result, error, root);
             self.inner.termination_error = Some((error.kind(), error.to_string()));
             return Err(error);
         }
         result
+    }
+}
+
+/// Adds a cleanup failure to a terminal result. Root keeps the result's V1 error
+/// kind; unconfirmed unprivileged namespace exit is always a backend error.
+fn cleanup_failure(result: std::io::Result<i32>, error: String, keep_kind: bool) -> std::io::Error {
+    match result {
+        Ok(_) => std::io::Error::other(error),
+        Err(previous) => std::io::Error::new(
+            if keep_kind {
+                previous.kind()
+            } else {
+                std::io::ErrorKind::Other
+            },
+            format!("{previous}; {error}"),
+        ),
     }
 }
 

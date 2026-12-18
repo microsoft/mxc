@@ -175,9 +175,9 @@ entrypoints under `backend_modules::bubblewrap::common::identity::tests` are:
 
 | Entrypoint | Required behavior |
 |------------|-------------------|
-| `unprivileged_sdk_wait_retires_the_namespace` | Public kill, launcher crash and timeout wait for namespace exit through pipes and PTY. |
-| `unprivileged_sdk_host_policy_preserves_spawn` | Fatal caller-only `fchmod` and `pidfd_open` policies preserve execution; terminal wait needs no new descriptors or socketpair. Inherited launches preserve closed and restored stdin. |
-| `unprivileged_sdk_confirmation_failure_remains_an_error` | Failed exit observation remains a cleanup error, including after timeout and on repeated waits, through pipes and PTY. |
+| `unprivileged_sdk_wait_retires_the_namespace` | Public wait and exit polling report kill, launcher crash and timeout only after namespace exit, through pipes and PTY. |
+| `unprivileged_sdk_host_policy_preserves_spawn` | Fatal caller-only `fchmod` and `pidfd_open` policies preserve execution. After exit polling reports an exit, wait needs no new descriptors or socketpair and makes no `read` or `lseek` call on any thread. Inherited launches preserve closed and restored stdin. |
+| `unprivileged_sdk_confirmation_failure_remains_an_error` | Failed exit observation remains a cleanup error, including after timeout and on repeated wait and exit polling, through pipes and PTY. |
 
 These scenarios need an unprivileged caller, working Bubblewrap, `/proc`,
 and permission to trace the fixture's own descendants and install seccomp
@@ -186,19 +186,18 @@ required. Missing prerequisites, including a root caller, fail strict validation
 ordinary local runs may skip root callers or unavailable Bubblewrap/ptrace support.
 
 The retirement test holds a descendant at its ptrace exit event, while it
-still owns a FIFO writer. Terminal wait must not return until the test
-releases that exit, and the FIFO must report EOF immediately at return.
+still owns a FIFO writer. Neither terminal wait nor exit polling may report a
+result until the test releases that exit, and the FIFO must report EOF
+immediately afterward. A repeated wait must return the same result.
 The backend retains the process-status file opened for startup's capability
 check rather than reopening a numeric PID path. Linux finishes namespace
 descendant cleanup before publishing init's zombie state; the retained proc
 inode also reports `ESRCH` after that particular process is reaped.
-Additional cases cache launcher exit before denying caller-thread `read` or
-`lseek`, using both fatal actions and forged `ESRCH`. None may kill the SDK host
-or certify namespace exit early. Observation runs on an SDK-owned thread prepared
-before workload admission, with no terminal-time thread or descriptor allocation.
-Confirmation-error cases synchronize an errno filter across threads to exercise
-real observation failure. Startup cancellation closes the request and joins the
-prepared thread.
+Confirmation runs on the calling thread before a result is reported, so later
+calls never repeat it. The host-policy test installs fatal `read` and `lseek`
+filters on every thread after exit polling reports the exit; wait must still
+return it. Confirmation-error cases synchronize an errno filter across threads
+to exercise real observation failure.
 
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 

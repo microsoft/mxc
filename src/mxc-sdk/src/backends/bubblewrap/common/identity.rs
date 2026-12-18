@@ -13,8 +13,6 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::mpsc::{self, SyncSender};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, pthread_sigmask, SigSet, SigmaskHow, Signal};
@@ -745,105 +743,66 @@ pub(crate) enum NamespaceRetirement {
 }
 
 impl NamespaceRetirement {
-    pub(crate) fn for_process(file: File) -> Result<Self, String> {
-        NamespaceStatus::new(file).map(Self::ProcessStatus)
+    pub(crate) fn for_process(file: File) -> Self {
+        Self::ProcessStatus(NamespaceStatus {
+            file,
+            deadline: None,
+        })
     }
 
     pub(crate) fn confirm(self) -> Result<(), String> {
         match self {
             Self::Watchdog(watchdog) => watchdog.stop(),
-            Self::ProcessStatus(status) => status.confirm(),
+            Self::ProcessStatus(mut status) => status.wait(),
         }
     }
 }
 
+/// The status file that startup's capability check opened for namespace init.
 pub(crate) struct NamespaceStatus {
-    request: Option<SyncSender<()>>,
-    worker: Option<JoinHandle<Result<(), String>>>,
+    file: File,
+    deadline: Option<Instant>,
 }
 
 impl NamespaceStatus {
-    fn new(file: File) -> Result<Self, String> {
-        let file = if file.as_raw_fd() <= libc::STDERR_FILENO {
-            above_stdio(file).map_err(|error| {
-                format!("Bubblewrap: could not retain namespace status above stdio: {error}")
-            })?
-        } else {
-            file
-        };
-        let (request, received) = mpsc::sync_channel(1);
-        // Prepare before authorization: later caller-thread syscall policies must not affect observation.
-        let worker = thread::Builder::new()
-            .name("mxc-bwrap-exit".to_string())
-            .spawn(move || {
-                received.recv().map_err(|_| {
-                    "Bubblewrap: namespace exit observation was cancelled".to_string()
-                })?;
-                Self::wait_for_exit(file)
-            })
-            .map_err(|error| {
-                format!("Bubblewrap: could not prepare namespace exit observation: {error}")
-            })?;
-        Ok(Self {
-            request: Some(request),
-            worker: Some(worker),
-        })
-    }
-
-    fn confirm(mut self) -> Result<(), String> {
-        self.request
-            .take()
-            .ok_or("Bubblewrap: namespace exit observation was already requested")?
-            .send(())
-            .map_err(|_| "Bubblewrap: namespace exit observer stopped before confirmation")?;
-        self.worker
-            .take()
-            .ok_or("Bubblewrap: namespace exit observation was already collected")?
-            .join()
-            .map_err(|_| "Bubblewrap: namespace exit observer panicked".to_string())?
-    }
-
-    fn wait_for_exit(mut file: File) -> Result<(), String> {
-        let deadline = Instant::now() + PROBE_TIMEOUT;
-        loop {
-            let status = match capability_check::read_status(&mut file) {
-                Ok(status) => status,
-                // The open proc inode identifies this process even after PID reuse.
-                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
-                Err(error) => {
-                    return Err(format!(
-                        "Bubblewrap: could not confirm namespace init exit: {error}"
-                    ));
-                }
-            };
-            let state = status
-                .lines()
-                .find_map(|line| line.strip_prefix("State:"))
-                .and_then(|state| state.split_whitespace().next())
-                .ok_or_else(|| {
-                    "Bubblewrap: namespace init process status has no state".to_string()
-                })?;
-            // Namespace init finishes killing and reaping its children before becoming a zombie.
-            if matches!(state, "Z" | "X") {
-                return Ok(());
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+    /// Whether namespace init has exited. Call only after its launcher has
+    /// exited; the first call starts the exit deadline.
+    pub(crate) fn exited(&mut self) -> Result<bool, String> {
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + PROBE_TIMEOUT);
+        let status = match capability_check::read_status(&mut self.file) {
+            Ok(status) => status,
+            // The open proc inode identifies this process even after PID reuse.
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(true),
+            Err(error) => {
                 return Err(format!(
-                    "Bubblewrap: namespace init did not exit within {PROBE_TIMEOUT:?} after its launcher"
+                    "Bubblewrap: could not confirm namespace init exit: {error}"
                 ));
             }
-            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        };
+        let state = status
+            .lines()
+            .find_map(|line| line.strip_prefix("State:"))
+            .and_then(|state| state.split_whitespace().next())
+            .ok_or_else(|| "Bubblewrap: namespace init process status has no state".to_string())?;
+        // Namespace init finishes killing and reaping its children before becoming a zombie.
+        if matches!(state, "Z" | "X") {
+            return Ok(true);
         }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Bubblewrap: namespace init did not exit within {PROBE_TIMEOUT:?} after its launcher"
+            ));
+        }
+        Ok(false)
     }
-}
 
-impl Drop for NamespaceStatus {
-    fn drop(&mut self) {
-        self.request.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+    pub(crate) fn wait(&mut self) -> Result<(), String> {
+        while !self.exited()? {
+            std::thread::sleep(Duration::from_millis(5));
         }
+        Ok(())
     }
 }
 

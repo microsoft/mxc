@@ -223,24 +223,15 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
     if !unprivileged_bwrap_available() {
         return;
     }
-    let Some(policy) = isolated_cases(
+    let Some(mode) = isolated_cases(
         test_name,
         "MXC_BWRAP_NAMESPACE_WAIT_FIXTURE",
-        &[
-            "normal",
-            "read-kill",
-            "lseek-kill",
-            "read-esrch",
-            "lseek-esrch",
-        ],
+        &["wait", "poll"],
     ) else {
         return;
     };
     for pty in [false, true] {
         for action in ["kill", "crash", "timeout"] {
-            if policy != "normal" && (pty || action != "kill") {
-                continue;
-            }
             let directory = tempfile::tempdir_in("/tmp").expect("fixture directory");
             let fifo = directory.path().join("descendant.fifo");
             mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("FIFO");
@@ -280,33 +271,25 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 "timeout" => {}
                 _ => unreachable!(),
             }
-            if policy != "normal" {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while process.try_wait().expect("cache launcher exit").is_none() {
-                    assert!(Instant::now() < deadline, "launcher did not exit");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
             let (finished, result) = mpsc::channel();
-            let wait_policy = policy.clone();
-            let waiter = std::thread::spawn(move || {
-                let restriction = match wait_policy.as_str() {
-                    "normal" => None,
-                    "read-kill" => Some((libc::SYS_read, libc::SECCOMP_RET_KILL_PROCESS)),
-                    "lseek-kill" => Some((libc::SYS_lseek, libc::SECCOMP_RET_KILL_PROCESS)),
-                    "read-esrch" => {
-                        Some((libc::SYS_read, libc::SECCOMP_RET_ERRNO | libc::ESRCH as u32))
+            let poll = mode == "poll";
+            let worker = std::thread::spawn(move || {
+                let outcome = if poll {
+                    loop {
+                        match process.try_wait() {
+                            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                            Ok(Some(code)) => break Ok(WaitResult::Exited(code)),
+                            Err(error) if error.kind() == ErrorKind::TimedOut => {
+                                break Ok(WaitResult::TimedOut)
+                            }
+                            Err(error) => break Err(error),
+                        }
                     }
-                    "lseek-esrch" => Some((
-                        libc::SYS_lseek,
-                        libc::SECCOMP_RET_ERRNO | libc::ESRCH as u32,
-                    )),
-                    _ => panic!("unknown wait policy: {wait_policy}"),
+                } else {
+                    process.wait()
                 };
-                if let Some((syscall, action)) = restriction {
-                    filter_syscall(syscall, None, action, 0);
-                }
-                finished.send(process.wait()).expect("report wait result");
+                finished.send(outcome).expect("report terminal result");
+                process
             });
             trace.await_exit_stop();
             assert_eq!(
@@ -321,13 +304,13 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 .unwrap_or_else(|_| {
                     result
                         .recv_timeout(Duration::from_secs(5))
-                        .expect("wait bound")
+                        .expect("terminal result bound")
                 })
-                .expect("terminal wait");
-            waiter.join().expect("waiter");
+                .expect("terminal result");
+            let mut process = worker.join().expect("worker");
             assert!(
                 !returned_early,
-                "terminal wait returned before namespace exit (PTY: {pty}, action: {action})"
+                "{mode} reported a result before namespace exit (PTY: {pty}, action: {action})"
             );
             if action == "timeout" {
                 assert_eq!(outcome, WaitResult::TimedOut);
@@ -335,6 +318,7 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 assert!(matches!(outcome, WaitResult::Exited(code) if code != 0));
             }
             assert_eq!(fifo_reader.read(&mut ready).expect("FIFO after wait"), 0);
+            assert_eq!(process.wait().expect("repeated wait"), outcome);
         }
     }
 }
@@ -420,7 +404,13 @@ pub fn assert_host_policy_preserves_spawn(test_name: &str) {
     let Some(policy) = isolated_cases(
         test_name,
         "MXC_BWRAP_HOST_POLICY_FIXTURE",
-        &["fchmod", "pidfd", "late-resources", "closed-stdin"],
+        &[
+            "fchmod",
+            "pidfd",
+            "late-resources",
+            "late-synchronized-read",
+            "closed-stdin",
+        ],
     ) else {
         return;
     };
@@ -463,17 +453,13 @@ pub fn assert_host_policy_preserves_spawn(test_name: &str) {
         );
         return;
     }
-    if policy != "late-resources" {
-        filter_syscall(
-            if policy == "fchmod" {
-                libc::SYS_fchmod
-            } else {
-                libc::SYS_pidfd_open
-            },
-            None,
-            libc::SECCOMP_RET_KILL_PROCESS,
-            0,
-        );
+    let caller_policy = match policy.as_str() {
+        "fchmod" => Some(libc::SYS_fchmod),
+        "pidfd" => Some(libc::SYS_pidfd_open),
+        _ => None,
+    };
+    if let Some(syscall) = caller_policy {
+        filter_syscall(syscall, None, libc::SECCOMP_RET_KILL_PROCESS, 0);
     }
     let mut process = spawn(bwrap_request("exit 42", 10_000), Default::default())
         .expect("public spawn under caller policy");
@@ -504,6 +490,17 @@ pub fn assert_host_policy_preserves_spawn(test_name: &str) {
                 rlim_max: limits.rlim_max,
             };
             assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &exhausted), 0);
+        }
+    }
+    if policy == "late-synchronized-read" {
+        // A reported exit must not depend on reading the sandbox's status again on any thread.
+        for syscall in [libc::SYS_read, libc::SYS_lseek] {
+            filter_syscall(
+                syscall,
+                None,
+                libc::SECCOMP_RET_KILL_PROCESS,
+                libc::SECCOMP_FILTER_FLAG_TSYNC,
+            );
         }
     }
     let outcome = process.wait();
@@ -576,4 +573,9 @@ pub fn assert_confirmation_failure_remains_an_error(test_name: &str) {
         .expect_err("confirmation failure must persist");
     assert_eq!(repeated.kind(), error.kind());
     assert_eq!(repeated.to_string(), error.to_string());
+    let polled = process
+        .try_wait()
+        .expect_err("exit polling must report the same failure");
+    assert_eq!(polled.kind(), error.kind());
+    assert_eq!(polled.to_string(), error.to_string());
 }
