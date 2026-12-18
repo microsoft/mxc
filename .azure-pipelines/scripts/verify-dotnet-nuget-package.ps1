@@ -60,12 +60,8 @@ try {
         'runtimes/win-x64/native/mxc_ffi.dll',
         'runtimes/win-arm64/native/mxc_ffi.dll',
         'runtimes/linux-x64/native/libmxc_ffi.so',
-        'runtimes/linux-x64/native/mxc-process-probe',
         'runtimes/linux-arm64/native/libmxc_ffi.so',
-        'runtimes/linux-arm64/native/mxc-process-probe',
         'runtimes/osx-arm64/native/libmxc_ffi.dylib',
-        'build/Microsoft.Mxc.Sdk.targets',
-        'buildTransitive/Microsoft.Mxc.Sdk.targets',
         'README.md',
         'LICENSE.md'
     )

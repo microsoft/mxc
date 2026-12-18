@@ -79,9 +79,7 @@ jobs:
           'runtimes\win-arm64\native\wslcsdk.dll',
           'runtimes\win-arm64\native\mxc-wslc-gateway.tar',
           'runtimes\linux-x64\native\libmxc_ffi.so',
-          'runtimes\linux-x64\native\mxc-process-probe',
           'runtimes\linux-arm64\native\libmxc_ffi.so',
-          'runtimes\linux-arm64\native\mxc-process-probe',
           'runtimes\osx-arm64\native\libmxc_ffi.dylib'
         )
         . "$(Build.SourcesDirectory)\.azure-pipelines\scripts\get-nvx-bundle-inventory.ps1"

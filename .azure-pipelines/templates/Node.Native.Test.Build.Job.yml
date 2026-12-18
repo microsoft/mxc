@@ -86,13 +86,6 @@ jobs:
         $output = '$(fixtureOutputDirectory)'
         New-Item -ItemType Directory -Force -Path $output | Out-Null
         Copy-Item -LiteralPath $nativeLibrary -Destination $output
-        if ($IsLinux) {
-          $probe = Join-Path $nativeOutput 'mxc-process-probe'
-          if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) {
-            throw "Node fixture native process probe is missing: $probe"
-          }
-          Copy-Item -LiteralPath $probe -Destination $output
-        }
         foreach ($name in @('wslcsdk.dll', 'mxc-wslc-gateway.tar')) {
           $runtime = Join-Path $nativeOutput $name
           if (Test-Path -LiteralPath $runtime -PathType Leaf) {

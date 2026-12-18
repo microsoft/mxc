@@ -28,12 +28,8 @@ require the runtime for their application target; self-contained applications
 include their runtime.
 Backend-specific operating-system requirements still apply.
 
-On Linux, deploy the emitted native files together, including `mxc-process-probe`.
-For Bubblewrap process-tree exit confirmation in single-file applications, leave
-`IncludeNativeLibrariesForSelfExtract` disabled (the default). .NET extracts
-bundled native files without executable permissions; enabling this option leaves
-unprivileged execution available with a warning, but without exit confirmation.
-See the [Bubblewrap cleanup guarantees](../../docs/backends/bwrap/bubblewrap-backend.md).
+See the [Bubblewrap cleanup guarantees](https://github.com/microsoft/mxc/blob/main/docs/backends/bwrap/bubblewrap-backend.md)
+for Linux startup and process-tree cleanup behavior.
 
 ## MicroVM JSON requests
 

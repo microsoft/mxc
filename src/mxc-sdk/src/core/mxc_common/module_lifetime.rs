@@ -96,25 +96,6 @@ fn platform_module_info() -> Result<libc::Dl_info, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn current_module_path() -> Result<std::path::PathBuf, String> {
-    use std::ffi::{CStr, OsStr};
-    use std::os::unix::ffi::OsStrExt;
-
-    if address_in_main_executable(pin_platform_module as *const () as *const libc::c_void) {
-        return std::env::current_exe()
-            .map_err(|error| format!("could not locate the SDK executable: {error}"));
-    }
-    let image = platform_module_info()?;
-    // SAFETY: dladdr returned a non-null, loader-owned filename.
-    let name = unsafe { CStr::from_ptr(image.dli_fname) };
-    let path = std::path::PathBuf::from(OsStr::from_bytes(name.to_bytes()));
-    if !path.is_absolute() {
-        return Err("the native SDK must be loaded by absolute path to locate its assets".into());
-    }
-    Ok(path)
-}
-
-#[cfg(target_os = "linux")]
 fn address_in_main_executable(address: *const libc::c_void) -> bool {
     struct Search {
         address: usize,

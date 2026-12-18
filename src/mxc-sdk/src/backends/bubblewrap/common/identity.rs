@@ -3,7 +3,7 @@
 
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, IoSliceMut, Read};
+use std::io::{self, ErrorKind, IoSliceMut, Read, Seek, Write};
 use std::mem::offset_of;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -12,23 +12,22 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, pthread_sigmask, SigSet, SigmaskHow, Signal};
 use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags};
 use nix::unistd::{geteuid, getuid, Pid};
 
+use super::probe_status::{anonymous_file, ProbeStage, ProbeStatus};
+use super::proxy_network::above_stdio;
+use super::{host_tools, lifetime_spawner, probe_exec, proxy_network};
 use crate::mxc_common::filesystem_object::FilesystemPolicyError;
 use crate::mxc_common::filesystem_probe::FilesystemProbe;
 use crate::mxc_common::models::ContainerPolicy;
-use crate::mxc_common::module_lifetime::current_module_path;
-use crate::mxc_common::worker_gate::WorkerPermit;
-
-use super::proxy_network::above_stdio;
-use super::{host_tools, lifetime_spawner, probe_exec, proxy_network};
 
 const MAPPING_SIZE: u32 = 65_536;
 const WORKLOAD_ID: u32 = 1_000;
@@ -562,8 +561,35 @@ enum ChildOperation {
 
 pub(crate) struct ProcessProbe {
     pid: u32,
-    _control: OwnedFd,
+    _control: ProbeControl,
     result: Receiver<io::Result<()>>,
+}
+
+struct ProbeState {
+    permit: Arc<lifetime_spawner::StartupPermit>,
+    finished: AtomicBool,
+    status: ProbeStatus,
+    startup_error: Mutex<Option<ProbeStartError>>,
+}
+
+struct ProbeControl {
+    writer: OwnedFd,
+    _input: OwnedFd,
+    state: Arc<ProbeState>,
+}
+
+impl Drop for ProbeControl {
+    fn drop(&mut self) {
+        if !self.state.finished.load(Ordering::Acquire) {
+            self.state.permit.defer();
+            if let Err(error) = nix::unistd::write(&self.writer, &[1]) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "Bubblewrap: could not cancel the namespace init exit helper: {error}"
+                );
+            }
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -574,66 +600,90 @@ enum ProbeStartError {
     Preparation(#[from] io::Error),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProbeStage {
-    Executing,
-    Preparing,
-    Opening,
-    Confirming,
-}
-
 impl ProcessProbe {
-    fn start(pid: libc::pid_t, permit: Arc<WorkerPermit>) -> Result<Self, ProbeStartError> {
+    fn start(
+        pid: libc::pid_t,
+        bwrap: &Path,
+        permit: Arc<lifetime_spawner::StartupPermit>,
+    ) -> Result<Self, ProbeStartError> {
         let deadline = Instant::now() + PROBE_TIMEOUT + PROBE_REPLY_GRACE;
         let (input, control) = proxy_network::pipe_above_stdio().map_err(io::Error::other)?;
-        let (reader, output) = proxy_network::pipe_above_stdio().map_err(io::Error::other)?;
-        set_probe_nonblocking(&reader, true)?;
-        let (ready, started) = mpsc::channel();
+        let input_pin = input.try_clone()?;
         let (completed, result) = mpsc::channel();
-        // The owner retains even an unfinished spawn. All native I/O and reaping
-        // stay here; terminal wait only receives an already-prepared result.
+        let state = Arc::new(ProbeState {
+            permit,
+            finished: AtomicBool::new(false),
+            status: ProbeStatus::new().map_err(|error| {
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::EISDIR | libc::ENOENT)
+                ) {
+                    ProbeStartError::Unavailable(error)
+                } else {
+                    ProbeStartError::Preparation(error)
+                }
+            })?,
+            startup_error: Mutex::new(None),
+        });
+        let owner_state = Arc::clone(&state);
+        let bwrap = bwrap.to_owned();
         std::thread::Builder::new()
             .name("mxc-pidfd-owner".into())
             .spawn(move || {
-                own_process_probe(
-                    pid,
-                    (input, output),
-                    File::from(reader),
-                    ready,
-                    completed,
-                    deadline,
-                    permit,
-                );
+                own_process_probe(pid, &bwrap, input, completed, owner_state);
             })?;
-        let pid = started
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|error| match error {
-                RecvTimeoutError::Timeout => io::Error::new(
+        let mut probe = Self {
+            pid: 0,
+            _control: ProbeControl {
+                writer: control,
+                _input: input_pin,
+                state,
+            },
+            result,
+        };
+        loop {
+            let state = &probe._control.state;
+            let sequence = state.status.sequence();
+            if state.status.stage()? == ProbeStage::Confirming {
+                probe.pid = state.status.pid()?;
+                state.permit.prepared();
+                return Ok(probe);
+            }
+            if state.finished.load(Ordering::Acquire) {
+                return Err(state
+                    .startup_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .unwrap_or_else(|| {
+                        io::Error::other("process probe exited before reporting startup").into()
+                    }));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
                     ErrorKind::TimedOut,
                     "process probe startup timed out; its owner will finish cleanup",
-                ),
-                RecvTimeoutError::Disconnected => {
-                    io::Error::other("process probe owner exited before reporting startup")
-                }
-            })??;
-        Ok(Self {
-            pid,
-            _control: control,
-            result,
-        })
+                )
+                .into());
+            }
+            state.status.wait(sequence, remaining)?;
+        }
     }
 
-    fn confirm(self) -> Result<(), String> {
-        match self.result.recv_timeout(PROBE_TIMEOUT + PROBE_REPLY_GRACE) {
+    fn confirm(self, deadline: Instant) -> Result<(), String> {
+        match self
+            .result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(format!(
                 "Bubblewrap: could not wait for namespace init: {error} (native helper {})",
                 self.pid,
             )),
             Err(RecvTimeoutError::Timeout) => Err(format!(
-                "Bubblewrap: namespace init confirmation timed out after {:?}; \
+                "Bubblewrap: namespace init confirmation timed out; \
                  native helper {} remains owned until cleanup completes",
-                PROBE_TIMEOUT + PROBE_REPLY_GRACE,
                 self.pid,
             )),
             Err(RecvTimeoutError::Disconnected) => {
@@ -645,173 +695,90 @@ impl ProcessProbe {
 
 fn own_process_probe(
     pid: libc::pid_t,
-    (input, output): (OwnedFd, OwnedFd),
-    mut replies: File,
-    ready: Sender<Result<u32, ProbeStartError>>,
+    bwrap: &Path,
+    input: OwnedFd,
     completed: Sender<io::Result<()>>,
-    deadline: Instant,
-    permit: Arc<WorkerPermit>,
+    state: Arc<ProbeState>,
 ) {
-    let prepared = prepare_process_probe(input, output, pid);
-    let mut command = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
-    };
-    let child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            let error = if matches!(
+    let outcome = (|| {
+        let output = state.status.output()?;
+        let mut command = prepare_process_probe(bwrap, input, output, pid)?;
+        let mut child = command.spawn().map_err(|error| {
+            if matches!(
                 error.raw_os_error(),
                 Some(libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOEXEC)
             ) {
                 ProbeStartError::Unavailable(error)
             } else {
                 ProbeStartError::Preparation(error)
-            };
-            let _ = ready.send(Err(error));
-            return;
-        }
-    };
-    drop(command);
-    let pid = child.id();
-    let mut stage = ProbeStage::Executing;
-    let mut permit = Some(permit);
-    let protocol = (|| {
-        read_probe_reply(&mut replies, Some(deadline))?;
-        stage = ProbeStage::Preparing;
-        read_probe_reply(&mut replies, Some(deadline))?;
-        stage = ProbeStage::Opening;
-        read_probe_reply(&mut replies, Some(deadline))?;
-        stage = ProbeStage::Preparing;
-        read_probe_reply(&mut replies, Some(deadline))?;
-        set_probe_nonblocking(&replies, false)?;
-        stage = ProbeStage::Confirming;
-        ready
-            .send(Ok(pid))
-            .map_err(|_| io::Error::from_raw_os_error(libc::ECANCELED))?;
-        drop(permit.take());
-        read_probe_reply(&mut replies, None)
-    })();
-    let reap_deadline = if stage == ProbeStage::Confirming {
-        Instant::now() + PROBE_REPLY_GRACE
-    } else {
-        deadline
-    };
-    let status = match wait_probe_child(child, reap_deadline, permit) {
-        Ok(status) => status,
-        Err(error) => {
-            let detail = match protocol {
-                Err(protocol) => io::Error::other(format!("{protocol}; {error}")),
-                Ok(()) => error,
-            };
-            if stage == ProbeStage::Confirming {
-                let _ = completed.send(Err(detail));
-            } else {
-                let _ = ready.send(Err(detail.into()));
             }
-            return;
-        }
-    };
-    let error = match protocol {
-        Ok(()) if status.success() => {
-            let _ = completed.send(Ok(()));
-            return;
-        }
-        Ok(()) => io::Error::other("namespace init observer did not exit successfully"),
-        Err(error) => error,
-    };
-    let unavailable = match stage {
-        ProbeStage::Executing => {
-            matches!(
-                error.raw_os_error(),
-                Some(libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOEXEC)
-            ) || (error.kind() == ErrorKind::UnexpectedEof && probe_signaled(&status, libc::SIGSYS))
-        }
-        ProbeStage::Opening => {
-            matches!(
-                error.raw_os_error(),
-                Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
-            ) || (error.kind() == ErrorKind::UnexpectedEof && probe_signaled(&status, libc::SIGSYS))
-        }
-        ProbeStage::Preparing | ProbeStage::Confirming => false,
-    };
-    let label = match stage {
-        ProbeStage::Opening => "pidfd_open",
-        _ => "namespace init exit helper",
-    };
-    let signal = if probe_signaled(&status, libc::SIGSYS) {
-        ", SIGSYS"
-    } else {
-        ""
-    };
-    let error = io::Error::new(error.kind(), format!("{label}: {error} ({status}{signal})"));
-    if stage == ProbeStage::Confirming {
-        let _ = completed.send(Err(error));
-    } else {
-        let _ = ready.send(Err(if unavailable {
+        })?;
+        drop(command);
+        // Child exit, not inherited reply descriptors, determines reaping.
+        let status = match child.wait() {
+            Ok(status) => status,
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Err(error.into()),
+            Err(error) => {
+                state.permit.defer();
+                lifetime_spawner::defer_reap(
+                    child,
+                    Arc::clone(&state.permit),
+                    lifetime_spawner::ReapScope::Child,
+                )
+                .map_err(|cleanup| io::Error::other(format!("{error}; {cleanup}")))?;
+                return Err(error.into());
+            }
+        };
+        let stage = state.status.stage()?;
+        let error = match state.status.result() {
+            Ok(()) if status.success() && stage == ProbeStage::Confirming => return Ok(()),
+            Ok(()) => io::Error::other("namespace init observer did not exit successfully"),
+            Err(error) => error,
+        };
+        let unavailable = match stage {
+            ProbeStage::Executing => true,
+            ProbeStage::Opening => {
+                matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+                ) || (error.kind() == ErrorKind::UnexpectedEof
+                    && probe_signaled(&status, libc::SIGSYS))
+            }
+            ProbeStage::Preparing | ProbeStage::Confirming => false,
+        };
+        let label = if stage == ProbeStage::Opening {
+            "pidfd_open"
+        } else {
+            "namespace init exit helper"
+        };
+        let signal = if probe_signaled(&status, libc::SIGSYS) {
+            ", SIGSYS"
+        } else {
+            ""
+        };
+        let error = io::Error::new(error.kind(), format!("{label}: {error} ({status}{signal})"));
+        Err(if unavailable {
             ProbeStartError::Unavailable(error)
         } else {
             ProbeStartError::Preparation(error)
+        })
+    })();
+    if matches!(state.status.stage(), Ok(ProbeStage::Confirming)) {
+        state.finished.store(true, Ordering::Release);
+        let _ = completed.send(outcome.map_err(|error| match error {
+            ProbeStartError::Unavailable(error) | ProbeStartError::Preparation(error) => error,
         }));
+    } else {
+        *state
+            .startup_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(outcome.err().unwrap_or_else(|| {
+                io::Error::other("process probe exited before preparation").into()
+            }));
+        state.finished.store(true, Ordering::Release);
     }
-}
-
-fn wait_probe_child(
-    mut child: Child,
-    deadline: Instant,
-    permit: Option<Arc<WorkerPermit>>,
-) -> io::Result<ExitStatus> {
-    loop {
-        let error = match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Ok(None) => io::Error::new(ErrorKind::TimedOut, "process probe cleanup timed out"),
-            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Err(error),
-            Err(error) => error,
-        };
-        lifetime_spawner::defer_reap(child, permit, lifetime_spawner::ReapScope::Child).map_err(
-            |cleanup| io::Error::other(format!("could not reap process probe: {error}; {cleanup}")),
-        )?;
-        return Err(error);
-    }
-}
-
-fn set_probe_nonblocking(fd: &impl AsRawFd, enabled: bool) -> io::Result<()> {
-    use nix::fcntl::{fcntl, FcntlArg, OFlag};
-
-    let mut flags = OFlag::from_bits_truncate(fcntl(fd.as_raw_fd(), FcntlArg::F_GETFL)?);
-    flags.set(OFlag::O_NONBLOCK, enabled);
-    fcntl(fd.as_raw_fd(), FcntlArg::F_SETFL(flags))?;
-    Ok(())
-}
-
-fn read_probe_reply(reader: &mut File, deadline: Option<Instant>) -> io::Result<()> {
-    let mut code = [0; 8];
-    let mut received = 0;
-    while received < code.len() {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "process probe preparation timed out",
-            ));
-        }
-        match reader.read(&mut code[received..]) {
-            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
-            Ok(count) => received += count,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    check_reply_status(code)
+    state.status.notify();
 }
 
 struct IdentityChild {
@@ -960,26 +927,52 @@ fn check_reply_status(code: [u8; 8]) -> io::Result<()> {
 }
 
 fn prepare_process_probe(
+    bwrap: &Path,
     input: OwnedFd,
-    output: OwnedFd,
+    output: File,
     pid: libc::pid_t,
 ) -> Result<Command, ProbeStartError> {
-    let module = current_module_path()
-        .map_err(|error| ProbeStartError::Unavailable(io::Error::other(error)))?;
-    let directory = module.parent().ok_or_else(|| {
-        ProbeStartError::Unavailable(io::Error::other("the native SDK has no asset directory"))
-    })?;
-    let stderr = proxy_network::above_stdio(OpenOptions::new().write(true).open("/dev/null")?)
-        .map_err(io::Error::from)?;
-    let mut command = Command::new(directory.join("mxc-process-probe"));
+    // This is an SDK-owned thread. Keep pending file-limit signals blocked
+    // until it exits; never change an application's signal disposition.
+    let mut blocked = SigSet::empty();
+    for signal in [
+        Signal::SIGXFSZ,
+        Signal::SIGHUP,
+        Signal::SIGINT,
+        Signal::SIGQUIT,
+        Signal::SIGTERM,
+    ] {
+        blocked.add(signal);
+    }
+    pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&blocked), None).map_err(io::Error::from)?;
+    let mut image = anonymous_file().map_err(ProbeStartError::Unavailable)?;
+    image
+        .write_all(include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE")))
+        .map_err(ProbeStartError::Unavailable)?;
+    image.rewind().map_err(ProbeStartError::Unavailable)?;
+    image
+        .set_permissions(std::fs::Permissions::from_mode(0o400))
+        .map_err(ProbeStartError::Unavailable)?;
+    let reader = File::open(format!("/proc/self/fd/{}", image.as_raw_fd()))
+        .map_err(ProbeStartError::Unavailable)?;
+    drop(image);
+    let image = above_stdio(reader).map_err(io::Error::from)?;
+    let output = above_stdio(output).map_err(io::Error::from)?;
+    // The loader enters the observer before Bubblewrap's main. No additional
+    // namespace, executable temporary file, or package pathname is needed.
+    let mut command = Command::new(bwrap);
     command
         .arg0("mxc-process-probe")
-        .arg(pid.to_string())
-        .arg(PROBE_TIMEOUT.as_millis().to_string())
         .env_clear()
-        .stdin(Stdio::from(input))
+        .env("LD_PRELOAD", "/proc/self/fd/0")
+        .env("MXC_OBSERVER_PID", pid.to_string())
+        .env(
+            "MXC_OBSERVER_TIMEOUT_MS",
+            PROBE_TIMEOUT.as_millis().to_string(),
+        )
+        .stdin(Stdio::from(image))
         .stdout(Stdio::from(output))
-        .stderr(Stdio::from(stderr));
+        .stderr(Stdio::from(input));
     Ok(command)
 }
 
@@ -1041,11 +1034,12 @@ pub(crate) enum RetirementAvailability {
 impl NamespaceRetirement {
     pub(crate) fn for_unprivileged_init(
         pid: u32,
-        permit: Arc<WorkerPermit>,
+        bwrap: &Path,
+        permit: Arc<lifetime_spawner::StartupPermit>,
     ) -> Result<RetirementAvailability, String> {
         let pid = libc::pid_t::try_from(pid)
             .map_err(|_| format!("Bubblewrap: namespace init PID {pid} is out of range"))?;
-        let probe = match ProcessProbe::start(pid, permit) {
+        let probe = match ProcessProbe::start(pid, bwrap, permit) {
             Ok(started) => started,
             Err(ProbeStartError::Unavailable(error)) => {
                 return Ok(RetirementAvailability::Unavailable(format!(
@@ -1058,9 +1052,13 @@ impl NamespaceRetirement {
     }
 
     pub(crate) fn confirm(self) -> Result<(), String> {
+        self.confirm_until(Instant::now() + PROBE_TIMEOUT + PROBE_REPLY_GRACE)
+    }
+
+    pub(crate) fn confirm_until(self, deadline: Instant) -> Result<(), String> {
         match self {
             Self::Watchdog(watchdog) => watchdog.stop(),
-            Self::PidFd { probe } => probe.confirm(),
+            Self::PidFd { probe } => probe.confirm(deadline),
         }
     }
 }
@@ -1592,6 +1590,7 @@ mod tests {
                 "seal-kill",
                 "image-enospc",
             ] {
+                eprintln!("running helper preparation fixture: {policy}");
                 let output = Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", TEST, "--nocapture"])
                     .env(FIXTURE, policy)
@@ -1645,8 +1644,21 @@ mod tests {
         lifecycle::forbid_caller_positive_pid_kill();
         let result = NamespaceRetirement::for_unprivileged_init(
             std::process::id(),
+            Path::new("bwrap"),
             lifetime_spawner::startup_permit(Instant::now() + PROBE_TIMEOUT).unwrap(),
         );
+        if policy == "image-enospc" {
+            match result {
+                Ok(RetirementAvailability::Unavailable(reason)) => {
+                    assert!(
+                        reason.contains(&format!("os error {}", libc::ENOSPC)),
+                        "{reason}"
+                    );
+                }
+                _ => panic!("unavailable image storage must be reported explicitly"),
+            }
+            return;
+        }
         if independent {
             let probe = match result {
                 Ok(RetirementAvailability::Available(NamespaceRetirement::PidFd { probe })) => {
@@ -1688,26 +1700,24 @@ mod tests {
              #undef SYS_close_range\n#undef SYS_pidfd_open\n",
         )
         .expect("legacy syscall header");
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/backends/bubblewrap/common/process_probe.c");
-        let output = Command::new("cc")
-            .args([
-                "-std=c11",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fsyntax-only",
-                "-include",
-            ])
-            .arg(header)
-            .arg(source)
-            .output()
-            .expect("C compiler used by the SDK build");
-        assert!(
-            output.status.success(),
-            "legacy syscall headers: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for relative in [
+            "src/backends/bubblewrap/common/process_probe.c",
+            "tests/support/bubblewrap_preload.c",
+        ] {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+            let mut compiler = Command::new("cc");
+            compiler.args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"]);
+            if relative.ends_with("process_probe.c") {
+                compiler.arg("-include").arg(&header);
+            }
+            let output = compiler.arg(&source).output().expect("SDK C compiler");
+            assert!(
+                output.status.success(),
+                "{}: {}",
+                source.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         let image = include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE"));
         assert!(
             !image
@@ -1726,6 +1736,7 @@ mod tests {
         if let RetirementAvailability::Unavailable(reason) =
             NamespaceRetirement::for_unprivileged_init(
                 pid,
+                Path::new("bwrap"),
                 lifetime_spawner::startup_permit(Instant::now() + PROBE_TIMEOUT).unwrap(),
             )
             .expect("probe availability")
@@ -1744,6 +1755,7 @@ mod tests {
                         for _ in 0..32 {
                             match NamespaceRetirement::for_unprivileged_init(
                                 pid,
+                                Path::new("bwrap"),
                                 lifetime_spawner::startup_permit(Instant::now() + PROBE_TIMEOUT)
                                     .unwrap(),
                             )
@@ -1795,6 +1807,7 @@ mod tests {
         }
         let open_probe = || match NamespaceRetirement::for_unprivileged_init(
             std::process::id(),
+            Path::new("bwrap"),
             lifetime_spawner::startup_permit(Instant::now() + PROBE_TIMEOUT).unwrap(),
         )
         .expect("open this fixture's exit handle")
@@ -1832,14 +1845,22 @@ mod tests {
             "timer expiry must return a timeout reply instead of racing EOF"
         );
         let probe = open_probe().expect("second native probe");
-        let image = File::open(format!("/proc/{}/exe", probe.pid)).expect("pin private image");
+        let mut image = File::open(format!("/proc/{}/fd/0", probe.pid)).expect("pin private image");
         assert_eq!(
-            OpenOptions::new()
-                .write(true)
-                .open(format!("/proc/self/fd/{}", image.as_raw_fd()))
-                .expect_err("running image must reject writable aliases")
-                .raw_os_error(),
-            Some(libc::ETXTBSY),
+            image.metadata().unwrap().nlink(),
+            0,
+            "the observer image must have no workspace pathname",
+        );
+        assert_eq!(
+            image.metadata().unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        let mut bytes = Vec::new();
+        image.read_to_end(&mut bytes).unwrap();
+        assert_eq!(
+            bytes,
+            include_bytes!(env!("MXC_BWRAP_PROCESS_PROBE")),
+            "the running observer must use the exact build-produced image",
         );
         let executable = std::env::current_exe().unwrap();
         let mappings = std::fs::read_to_string(format!("/proc/{}/maps", probe.pid)).unwrap();
@@ -1851,7 +1872,10 @@ mod tests {
             std::fs::read(format!("/proc/{}/environ", probe.pid))
                 .unwrap()
                 .split(|byte| *byte == 0)
-                .all(|entry| entry.is_empty() || entry == b"PWD=/"),
+                .all(|entry| entry.is_empty()
+                    || entry == b"LD_PRELOAD=/proc/self/fd/0"
+                    || entry.starts_with(b"MXC_OBSERVER_PID=")
+                    || entry == b"MXC_OBSERVER_TIMEOUT_MS=5000"),
             "probe must not inherit the SDK host's environment"
         );
         lifecycle::forbid_caller_positive_pid_kill();
@@ -2033,10 +2057,13 @@ mod tests {
                 libc::SYS_wait4,
                 libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
             );
-            assert_eq!(
-                process.wait().expect("legacy root timeout"),
-                WaitResult::TimedOut
-            );
+            for _ in 0..2 {
+                assert_eq!(
+                    process.wait().expect("persistent legacy root timeout"),
+                    WaitResult::TimedOut
+                );
+            }
+            assert_eq!(process.try_wait().unwrap_err().kind(), ErrorKind::TimedOut);
             assert!(!process.process_tree_exit_confirmed());
             return;
         }

@@ -21,7 +21,6 @@ use crate::mxc_common::logger::Logger;
 use crate::mxc_common::models::{ContainerPolicy, ProxyAddress, ProxyHostPin};
 use crate::mxc_common::sandbox_process::group_kill;
 use crate::mxc_common::termination_signals;
-use crate::mxc_common::worker_gate::WorkerPermit;
 use nix::errno::Errno;
 use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
 use nix::sys::socket::{socket, AddressFamily, SockFlag, SockType};
@@ -611,8 +610,8 @@ pub(crate) struct BwrapStartup {
     info_writer: Option<OwnedFd>,
     _gate_reader: OwnedFd,
     gate_writer: Option<File>,
-    _seccomp: File,
-    permit: Arc<WorkerPermit>,
+    seccomp: File,
+    permit: Arc<lifetime_spawner::StartupPermit>,
     /// Descriptors bwrap must inherit, cleared of `FD_CLOEXEC` in the child
     /// only. See [`inherit_descriptors`].
     inheritable: Vec<RawFd>,
@@ -648,7 +647,7 @@ impl BwrapStartup {
             info_writer: Some(info_writer),
             _gate_reader: gate_reader,
             gate_writer: Some(File::from(gate_writer)),
-            _seccomp: seccomp,
+            seccomp,
             permit,
             _pins: Vec::new(),
         })
@@ -665,8 +664,16 @@ impl BwrapStartup {
         self.info_writer.take();
     }
 
-    pub(crate) fn permit(&self) -> Arc<WorkerPermit> {
+    pub(crate) fn permit(&self) -> Arc<lifetime_spawner::StartupPermit> {
         Arc::clone(&self.permit)
+    }
+
+    pub(crate) fn prepared(&self) {
+        self.permit.prepared();
+    }
+
+    pub(crate) fn defer(&self) {
+        self.permit.defer();
     }
 
     /// Wait for Bubblewrap to report the host-visible PID of its sandbox child.
@@ -716,11 +723,20 @@ impl BwrapStartup {
             .gate_writer
             .as_mut()
             .ok_or_else(|| "Bubblewrap: workload startup gate is already closed".to_string())?;
-        writer
-            .write_all(&[1])
-            .map_err(|error| format!("Bubblewrap: failed to release workload startup: {error}"))?;
-        // EOF also releases --block-fd. A failed write must retain this writer
-        // until the blocked launcher has exited, including deferred cleanup.
+        self.seccomp
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| format!("Bubblewrap: failed to commit workload startup: {error}"))?;
+        if let Err(error) = writer.write_all(&[1]) {
+            self.seccomp.seek(SeekFrom::End(-1)).map_err(|rollback| {
+                format!(
+                    "Bubblewrap: failed to release workload startup: {error}; \
+                     failed to revoke committed startup: {rollback}"
+                )
+            })?;
+            return Err(format!(
+                "Bubblewrap: failed to release workload startup: {error}"
+            ));
+        }
         self.gate_writer.take();
         Ok(())
     }
@@ -2747,8 +2763,22 @@ mod tests {
                 );
             }
             let mut program = Vec::new();
-            startup._seccomp.read_to_end(&mut program).unwrap();
-            assert_eq!(program, seccomp_filter::program_bytes().unwrap());
+            let expected = seccomp_filter::program_bytes().unwrap();
+            assert_eq!(
+                startup.seccomp.metadata().unwrap().len(),
+                expected.len() as u64
+            );
+            startup.seccomp.read_to_end(&mut program).unwrap();
+            if authorize {
+                assert_eq!(program, expected);
+            } else {
+                assert_eq!(program, &expected[expected.len() - 1..]);
+                assert_ne!(
+                    program.len() % 8,
+                    0,
+                    "EOF must reject an uncommitted filter"
+                );
+            }
         }
     }
 

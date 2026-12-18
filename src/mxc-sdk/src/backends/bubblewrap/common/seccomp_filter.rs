@@ -154,7 +154,9 @@ pub(crate) fn create_file() -> Result<File, String> {
     let prepare = || -> std::io::Result<File> {
         let mut file = tempfile::tempfile()?;
         file.write_all(&program_bytes().map_err(std::io::Error::other)?)?;
-        file.seek(SeekFrom::Start(0))?;
+        // Only the final byte is readable until authorization. SDK-exit EOF
+        // therefore rejects the filter without changing its bytes or size.
+        file.seek(SeekFrom::End(-1))?;
         above_stdio(file).map_err(std::io::Error::from)
     };
     prepare().map_err(|error| format!("Bubblewrap: could not prepare the seccomp filter: {error}"))

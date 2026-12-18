@@ -184,10 +184,11 @@ Bubblewrap, enabled unprivileged user namespaces, `/proc`, a shell and coreutils
 plus working seccomp notifications, pidfds, anonymous temporary files and sealed
 memfds for resolver and fault-injection fixtures. Missing binaries, undiscovered tests
 and unavailable prerequisites fail strict validation rather than skip coverage.
-The Linux build stages `mxc-process-probe` beside executors, the FFI library and
-SDK test binaries, and embeds the preload-constructor fixture. Restore the
-observer's executable permission after downloading artifacts. Staged execution
-requires neither a compiler nor development headers.
+The observer and preload-constructor fixture are embedded in the SDK test
+binaries. There is no observer sidecar to stage or chmod. Confirmation requires
+a dynamically linked Bubblewrap whose loader permits the anonymous observer
+library and a temporary filesystem that permits its executable mappings.
+Staged execution requires neither a compiler nor development headers.
 
 **Required assertions:**
 
@@ -199,21 +200,30 @@ requires neither a compiler nor development headers.
 - **Admission:** failed preparation or authorization must reject startup without
   workload or preload-constructor writes, even when group termination is denied
   and caller positive-PID `kill` is fatal. Bubblewrap reads a complete filter
-  from an unlinked file, so an unrelated fork retaining descriptors cannot
-  delay filter EOF. The final authorization is one readiness byte; a retained
+  from an unlinked file. Before authorization its shared position leaves only
+  one byte readable, which Bubblewrap rejects as an incomplete instruction.
+  Authorization rewinds the unchanged program without increasing its file size.
+  An unrelated fork retaining descriptors cannot delay filter EOF.
+  The final authorization is one readiness byte; a retained
   reader prevents SIGPIPE even after the child exits. A failed write must retain
   the gate writer through deferred launcher cleanup, because Bubblewrap also
-  accepts gate EOF. No shell guard is required,
+  accepts gate EOF. A stopped namespace must reject that EOF even after the SDK
+  process exits, without starting the workload or its preload constructor.
+  No shell guard is required,
   and a separately granted PATH shell must work with `/bin/sh` denied.
   Startup must neither query pending signals nor restore a signal mask after
   publishing authorization, including when a concurrent waiter consumes a
   process-pending SIGPIPE. Caller-only fatal `socketpair` and `sendto` policies
   must preserve ordinary execution and confirmation.
 
-- **Fallback versus failure:** a missing or nonexecutable native asset, denied observer
-  execution (`EACCES`, `EPERM`, `ENOENT`, `ENOEXEC`, `SIGSYS`), and unavailable
+- **Fallback versus failure:** denied observer execution
+  (`EACCES`, `EPERM`, `ENOENT`, `ENOEXEC`, `SIGSYS`) and unavailable
   pidfd acquisition must preserve exit code 42, warn and leave confirmation
-  false. Relocating the SDK and its asset together must retain confirmation.
+  false. A filesystem without anonymous temporary files must likewise preserve
+  ordinary V1 execution without creating a named observer image or status file.
+  A relocated SDK with a missing or nonexecutable sibling must retain
+  confirmation. A previous sandbox must actually overwrite a writable sibling;
+  that file must never execute or affect confirmation.
   Mandatory descriptor cleanup,
   timer and parent-death preparation failures must reject startup. Pidfd opening
   and subsequent timer disarm are acknowledged separately, so a fatal disarm
@@ -221,7 +231,8 @@ requires neither a compiler nor development headers.
   creation or image-sealing operations must preserve confirmation.
 
 - **Host isolation:** fatal observer policies must not kill the SDK host or
-  expose its copied memory. The observer executes with an empty environment and
+  expose its copied memory. The observer clears the inherited environment,
+  passes only its loader and control settings, and
   must not change descriptor flags before replacing SDK memory. Mapping and
   environment checks verify the fresh image. Dumpable-parent cases preserve
   the parent's dumpability with core limit 1, which also suppresses piped core
@@ -231,23 +242,42 @@ requires neither a compiler nor development headers.
 - **Ownership and deadlines:** the owner retains process creation, channels and
   eventual reaping across suspended native calls. Startup must return within its
   deadline before held exec or timer operations are released; the released direct
-  child must then be reaped. Pending startup and cleanup share a 16-slot worker
-  gate; suspended preparations retain capacity, and saturation fails with an
+  child must then be reaped. Pending preparation and deferred cleanup share an
+  admission counter; suspended preparations retain capacity, and saturation fails with an
   explicit timeout. A batch of 32 suspended public spawns must return without
   creating more than 16 observers, reap them after release, and recover capacity.
-  Successfully admitted workloads do not retain startup permits. Dropping a probe blocked on its living caller must
+  Prepared observers release capacity before network attachment or workload
+  authorization: a seventeenth public spawn must succeed while sixteen healthy
+  preparations are held at their authorization writes. Conversely, sixteen
+  admitted observers suspended in native polling must retain deferred capacity
+  after public wait times out, reject a seventeenth startup, and restore capacity
+  only after release and actual reaping. Already-admitted work can enter deferred
+  cleanup later; the threshold of sixteen prevents further admissions, not
+  retention of those existing resources. Readiness is notification-driven, not
+  fixed-interval polling. Killing an observer must report and reap its actual
+  exit within two seconds while an unrelated fork still holds inherited
+  descriptors. Dropping a probe blocked on its living caller must
   return within two seconds. Failed startup must also retain a launcher stopped
   beyond its two-second reap deadline, keep it unauthorized after resumption,
   and reap it after termination. If group termination fails, an already-exited
   launcher must not release a stopped namespace init. Retain the authorization
   writer until that namespace exits; if its PID is unknown, retain resources
   and capacity rather than authorize an unobserved namespace.
+  An unprivileged failed startup shares one two-second deadline between
+  launcher reaping and observer confirmation; the held-launcher and held-observer
+  scenario must return within three seconds including startup overhead.
+  Completion reporting must not panic when both futex wake and diagnostic
+  writes are denied.
 
-- **Image and terminal resources:** the SDK executes its shipped native asset;
-  it does not create or write an executable in the SDK host. A fatal
+- **Image and terminal resources:** the SDK embeds its observer, writes an
+  anonymous data file, closes its writable descriptor, and passes read-only
+  library data to the approved Bubblewrap loader. It never executes a sibling
+  path or gives a temporary file executable permissions. A fatal
   executable-temporary-file policy, default SIGXFSZ with `RLIMIT_FSIZE=4096`,
-  and umask `0777` must preserve public V1 spawn, exit code 42 and confirmation.
-  The running executable rejects writable aliases. Concurrent launches must
+  and umask `0777` must preserve public V1 spawn and exit code 42. The file-size
+  limit and an injected image-write `ENOSPC` must warn and leave confirmation
+  false; the other two cases retain confirmation.
+  The running image must have no writable alias. Concurrent launches must
   retain confirmation despite unrelated forks that do not exec.
   Replacing shared TMPDIR contents or TMPDIR itself must not replace the observer.
   Terminal wait must use preallocated resources when image creation, socketpair,
@@ -256,13 +286,17 @@ requires neither a compiler nor development headers.
 - **Confirmation errors:** injected `EPERM` or `SIGSYS` during observation after
   normal launcher exit or workload timeout must produce a persistent cleanup
   error through pipes and PTY, never an exit code, timeout result or confirmed
-  tree. The support probe must report unsupported fatal policy safely rather than
+  tree. Root/watchdog timeouts must retain their V1 timeout result and error
+  kind across repeated waits and exit polling when watchdog reaping fails.
+  The support probe must report unsupported fatal policy safely rather than
   kill the test runner.
 
 Build-time checks also compile the production C source without newer syscall
 definitions and reject a dependency on glibc 2.38's C23 `strtol` symbol. The
 embedded preload fixture has a successful control run before denied-startup
-assertions.
+assertions. Linux source builds require a C11 compiler. Strict fixture compilation
+uses `-Werror`; ordinary consumer builds report compiler warnings without making
+them fatal.
 
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 

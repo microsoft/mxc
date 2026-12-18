@@ -401,7 +401,6 @@ jobs:
             src/target/${{ matrix.target }}/release/lxc-exec
             src/target/${{ matrix.target }}/release/unix-test-proxy
             src/target/${{ matrix.target }}/release/libmxc_ffi.so
-            src/target/${{ matrix.target }}/release/mxc-process-probe
             src/target/${{ matrix.target }}/release/mxc-filesystem-probe-tests
             src/target/${{ matrix.target }}/release/wxc_e2e_tests_e2e_lxc_network_capability
             src/target/${{ matrix.target }}/release/wxc_e2e_tests_e2e_lxc_static_network

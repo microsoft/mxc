@@ -869,7 +869,11 @@ impl BubblewrapScriptRunner {
                         identity.watch_sandbox(child_pid, child.id())?,
                     ))
                 } else {
-                    match NamespaceRetirement::for_unprivileged_init(child_pid, startup.permit())? {
+                    match NamespaceRetirement::for_unprivileged_init(
+                        child_pid,
+                        Path::new(&bwrap),
+                        startup.permit(),
+                    )? {
                         RetirementAvailability::Available(handle) => Some(handle),
                         RetirementAvailability::Unavailable(reason) => {
                             logger.warning_line(&format!(
@@ -880,6 +884,7 @@ impl BubblewrapScriptRunner {
                         }
                     }
                 };
+                startup.prepared();
                 match proxy_network.as_mut() {
                     Some(network) => {
                         network.attach(child_pid, logger)?;
@@ -1011,7 +1016,7 @@ struct BwrapChild {
     timeout: Option<Duration>,
     started: Instant,
     timed_out: bool,
-    termination_error: Option<String>,
+    termination_error: Option<(std::io::ErrorKind, String)>,
 }
 
 impl BwrapChild {
@@ -1240,8 +1245,8 @@ impl SandboxProcess for BubblewrapSandboxProcess {
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
-        if let Some(error) = self.inner.termination_error.as_ref() {
-            return Err(std::io::Error::other(error.clone()));
+        if let Some((kind, error)) = self.inner.termination_error.as_ref() {
+            return Err(std::io::Error::new(*kind, error.clone()));
         }
         if self.inner.timed_out {
             return Err(std::io::Error::new(
@@ -1262,7 +1267,7 @@ impl SandboxProcess for BubblewrapSandboxProcess {
                     "Bubblewrap: script timed out, and the process group could not be terminated: \
                      {error}"
                 );
-                self.inner.termination_error = Some(error.clone());
+                self.inner.termination_error = Some((std::io::ErrorKind::Other, error.clone()));
                 return Err(std::io::Error::other(error));
             }
             self.inner.timed_out = true;
@@ -1344,8 +1349,8 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             Err(std::io::Error::other(format!(
                 "Bubblewrap: failed to prepare PTY output draining: {error}"
             )))
-        } else if let Some(error) = self.inner.termination_error.as_ref() {
-            Err(std::io::Error::other(error.clone()))
+        } else if let Some((kind, error)) = self.inner.termination_error.as_ref() {
+            Err(std::io::Error::new(*kind, error.clone()))
         } else if self.inner.timed_out {
             Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -1365,7 +1370,8 @@ impl SandboxProcess for BubblewrapSandboxProcess {
                     if let Err(error) = self.kill_for_timeout() {
                         let error =
                             format!("Bubblewrap: script timed out, and teardown failed: {error}");
-                        self.inner.termination_error = Some(error.clone());
+                        self.inner.termination_error =
+                            Some((std::io::ErrorKind::Other, error.clone()));
                         Err(std::io::Error::other(error))
                     } else {
                         self.inner.timed_out = true;
@@ -1412,7 +1418,7 @@ impl SandboxProcess for BubblewrapSandboxProcess {
                     format!("{previous}; {error}"),
                 ),
             };
-            self.inner.termination_error = Some(error.to_string());
+            self.inner.termination_error = Some((error.kind(), error.to_string()));
             return Err(error);
         }
         result
@@ -1446,6 +1452,7 @@ fn stop_failed_startup(
     termination: StartupTermination,
     reason: &mut String,
 ) -> Option<lifetime_spawner::ReapScope> {
+    let deadline = Instant::now() + Duration::from_secs(2);
     let stopped = match termination {
         StartupTermination::BlockedGroup => {
             // The held gate prevents a workload from resuming between group members'
@@ -1468,7 +1475,10 @@ fn stop_failed_startup(
     if let Err(error) = stopped {
         let _ = write!(reason, "; failed to terminate Bubblewrap startup: {error}");
     }
-    let pending = match wait_with_timeout(child, Some(Duration::from_secs(2))) {
+    let pending = match wait_with_timeout(
+        child,
+        Some(deadline.saturating_duration_since(Instant::now())),
+    ) {
         Ok(_) => false,
         Err(WaitError::Timeout) => {
             let _ = write!(reason, "; Bubblewrap startup did not exit within 2 seconds");
@@ -1479,7 +1489,10 @@ fn stop_failed_startup(
             true
         }
     };
-    let confirmed = match retirement.map(NamespaceRetirement::confirm).transpose() {
+    let confirmed = match retirement
+        .map(|retirement| retirement.confirm_until(deadline))
+        .transpose()
+    {
         Ok(result) => result.is_some(),
         Err(error) => {
             let _ = write!(reason, "; {error}");
@@ -1501,6 +1514,7 @@ fn retain_failed_startup(
     reason: &mut String,
 ) {
     if let Some(scope) = pending {
+        startup.defer();
         if let Err(error) = lifetime_spawner::defer_reap(child, startup, scope) {
             let _ = write!(reason, "; deferred Bubblewrap cleanup: {error}");
         }

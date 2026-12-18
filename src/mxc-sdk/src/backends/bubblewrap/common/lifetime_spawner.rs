@@ -4,14 +4,12 @@
 //! Launches `bwrap` from a process-lifetime thread so `--die-with-parent`
 //! does not tie the sandbox to a temporary caller thread.
 
-use std::io;
+use std::io::{self, Write};
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use crate::mxc_common::worker_gate::{WorkerGate, WorkerPermit};
 
 enum SpawnRequest {
     Spawn(Box<Command>, Sender<io::Result<Child>>),
@@ -32,19 +30,83 @@ pub(crate) enum ReapScope {
 
 static SPAWNER: Mutex<Option<Sender<SpawnRequest>>> = Mutex::new(None);
 static DEFERRED: Mutex<Vec<DeferredChild>> = Mutex::new(Vec::new());
+static OCCUPIED_STARTUPS: Mutex<usize> = Mutex::new(0);
+static STARTUP_CHANGED: Condvar = Condvar::new();
+const STARTUP_LIMIT: usize = 16;
 
-pub(crate) fn startup_permit(deadline: Instant) -> io::Result<Arc<WorkerPermit>> {
-    static GATE: OnceLock<Arc<WorkerGate>> = OnceLock::new();
+pub(crate) struct StartupPermit {
+    state: Mutex<StartupState>,
+}
+
+enum StartupState {
+    Preparing,
+    Prepared,
+    Deferred,
+}
+
+impl Drop for StartupPermit {
+    fn drop(&mut self) {
+        if !matches!(
+            self.state.get_mut().unwrap_or_else(PoisonError::into_inner),
+            StartupState::Prepared
+        ) {
+            release_startup();
+        }
+    }
+}
+
+impl StartupPermit {
+    pub(crate) fn prepared(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, StartupState::Preparing) {
+            *state = StartupState::Prepared;
+            release_startup();
+        }
+    }
+
+    pub(crate) fn defer(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, StartupState::Prepared) {
+            *OCCUPIED_STARTUPS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) += 1;
+        }
+        *state = StartupState::Deferred;
+    }
+}
+
+fn release_startup() {
+    *OCCUPIED_STARTUPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) -= 1;
+    STARTUP_CHANGED.notify_all();
+}
+
+pub(crate) fn startup_permit(deadline: Instant) -> io::Result<Arc<StartupPermit>> {
     crate::mxc_common::module_lifetime::pin_current_module().map_err(io::Error::other)?;
-    GATE.get_or_init(|| WorkerGate::new(16))
-        .acquire(deadline)
-        .map(Arc::new)
-        .map_err(|limit| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("Bubblewrap: all {limit} startup cleanup slots are still occupied"),
-            )
-        })
+    let occupied = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("Bubblewrap: all {STARTUP_LIMIT} startup cleanup slots are still occupied"),
+        )
+    };
+    let mut occupied_startups = OCCUPIED_STARTUPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    while *occupied_startups >= STARTUP_LIMIT {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(occupied());
+        }
+        occupied_startups = STARTUP_CHANGED
+            .wait_timeout(occupied_startups, remaining)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+    *occupied_startups += 1;
+    Ok(Arc::new(StartupPermit {
+        state: Mutex::new(StartupState::Preparing),
+    }))
 }
 
 /// Spawn `command` from the process-lifetime spawner thread.
@@ -128,7 +190,8 @@ fn reap_deferred() -> bool {
             Ok(false) => index += 1,
             Err(error) => {
                 if !pending.reported_error {
-                    eprintln!(
+                    let _ = writeln!(
+                        io::stderr(),
                         "Bubblewrap: deferred cleanup retains child {} after a wait error: {error}",
                         pending.child.id(),
                     );

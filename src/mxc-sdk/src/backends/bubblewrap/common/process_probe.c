@@ -5,10 +5,13 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -23,17 +26,36 @@
 #endif
 #endif
 
-static int reply(int setup_error, int operation_error) {
-    int32_t status[2] = {setup_error, operation_error};
-    ssize_t written;
-    do {
-        written = write(STDOUT_FILENO, status, sizeof(status));
-    } while (written < 0 && errno == EINTR);
-    return written == (ssize_t)sizeof(status);
+struct probe_status {
+    _Atomic uint32_t sequence;
+    _Atomic uint32_t stage;
+    _Atomic int32_t error;
+    _Atomic uint32_t complete;
+    _Atomic uint32_t pid;
+};
+
+_Static_assert(sizeof(struct probe_status) == 20, "Rust/native probe status layout");
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "Probe status requires lock-free atomics");
+static struct probe_status *status;
+
+static void notify(void) {
+    atomic_fetch_add_explicit(&status->sequence, 1, memory_order_release);
+    syscall(SYS_futex, &status->sequence, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+}
+
+static void stage(uint32_t value) {
+    atomic_store_explicit(&status->stage, value, memory_order_release);
+    notify();
+}
+
+static void complete(int error) {
+    atomic_store_explicit(&status->error, error, memory_order_relaxed);
+    atomic_store_explicit(&status->complete, 1, memory_order_release);
+    notify();
 }
 
 static int close_descriptors(void) {
-    if (syscall(SYS_close_range, 2U, UINT_MAX, 0U) == 0) {
+    if (syscall(SYS_close_range, 3U, UINT_MAX, 0U) == 0) {
         return 0;
     }
     if (errno != ENOSYS && errno != EPERM && errno != EACCES) {
@@ -54,7 +76,7 @@ static int close_descriptors(void) {
         }
         char *end;
         long file = strtol(entry->d_name, &end, 10);
-        if (*end == '\0' && file >= 2 && file <= INT_MAX && file != kept) {
+        if (*end == '\0' && file >= 3 && file <= INT_MAX && file != kept) {
             close((int)file);
         }
     }
@@ -64,7 +86,7 @@ static int close_descriptors(void) {
 
 static void timed_out(int signal_number) {
     (void)signal_number;
-    reply(0, ETIMEDOUT);
+    complete(ETIMEDOUT);
     _exit(0);
 }
 
@@ -120,43 +142,45 @@ static int parse_number(const char *text, int minimum) {
     return (int)value;
 }
 
-int main(int argc, char **argv) {
-    if (argc != 3) {
+__attribute__((constructor)) static void observe(void) {
+    const char *target_text = getenv("MXC_OBSERVER_PID");
+    if (target_text == NULL) {
+        return;
+    }
+    const char *timeout_text = getenv("MXC_OBSERVER_TIMEOUT_MS");
+    if (timeout_text == NULL) {
         _exit(2);
     }
-    int target = parse_number(argv[1], 1);
-    int timeout_ms = parse_number(argv[2], 1);
-    // Distinguish an unavailable executable from failure inside its fresh image.
-    if (!reply(0, 0)) {
-        _exit(0);
+    int target = parse_number(target_text, 1);
+    int timeout_ms = parse_number(timeout_text, 1);
+    status = mmap(NULL, sizeof(*status), PROT_READ | PROT_WRITE, MAP_SHARED,
+                  STDOUT_FILENO, 0);
+    if (status == MAP_FAILED) {
+        _exit(2);
     }
+    atomic_store_explicit(&status->pid, (uint32_t)getpid(), memory_order_release);
+    stage(1);
     int error = prepare(timeout_ms);
     if (error != 0) {
-        reply(error, 0);
+        complete(error);
         _exit(0);
     }
-    if (!reply(0, 0)) {
-        _exit(0);
-    }
+    stage(2);
     int file = (int)syscall(SYS_pidfd_open, target, 0U);
     if (file < 0) {
-        reply(0, errno);
+        complete(errno);
         _exit(0);
     }
-    if (!reply(0, 0)) {
-        _exit(0);
-    }
+    stage(1);
     error = set_deadline(0);
     if (error != 0) {
-        reply(error, 0);
+        complete(error);
         _exit(0);
     }
-    if (!reply(0, 0)) {
-        _exit(0);
-    }
+    stage(3);
     struct pollfd process[2] = {
         {.fd = file, .events = POLLIN | POLLHUP},
-        {.fd = STDIN_FILENO, .events = POLLIN | POLLHUP},
+        {.fd = STDERR_FILENO, .events = POLLIN | POLLHUP},
     };
     int ready;
     do {
@@ -168,11 +192,11 @@ int main(int argc, char **argv) {
         error = EIO;
     } else if ((process[0].revents & (POLLIN | POLLHUP)) != 0) {
         error = 0;
-    } else if ((process[1].revents & POLLHUP) != 0) {
+    } else if ((process[1].revents & (POLLIN | POLLHUP)) != 0) {
         error = ECANCELED;
     } else {
         error = EIO;
     }
-    reply(0, error);
+    complete(error);
     _exit(0);
 }

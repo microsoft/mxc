@@ -67,8 +67,8 @@ jobs:
 
     - script: |
         set -euo pipefail
-        find $(sdkDirectory)/bin \( -name unix-test-proxy -o -name mxc-process-probe \) -exec chmod +x {} +
-      displayName: Restore execute permission on Linux helpers
+        find $(sdkDirectory)/bin -name unix-test-proxy -exec chmod +x {} +
+      displayName: Restore execute permission on unix-test-proxy
 
     # NVX runtime assets and symbols ship separately from the base SDK.
     - script: |

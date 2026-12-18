@@ -55,11 +55,7 @@ case "$backend" in
             echo "Missing Bubblewrap SDK lifecycle test binary: $executable" >&2
             exit 1
         fi
-        if [[ ! -f "$binary_directory/mxc-process-probe" ]]; then
-            echo "Missing Bubblewrap namespace observer: $binary_directory/mxc-process-probe" >&2
-            exit 1
-        fi
-        chmod +x "$executable" "$binary_directory/mxc-process-probe"
+        chmod +x "$executable"
         for case in unprivileged_sdk_wait_retires_the_namespace \
             unprivileged_sdk_pidfd_policy_preserves_spawn \
             unprivileged_sdk_pidfd_confirmation_failure_remains_an_error; do

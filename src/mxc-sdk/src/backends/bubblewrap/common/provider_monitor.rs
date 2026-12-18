@@ -203,6 +203,32 @@ mod tests {
 
     #[test]
     fn a_monitor_over_an_already_reaped_sandbox_still_settles() {
+        const FIXTURE: &str = "MXC_BWRAP_REAPED_PROVIDER_FIXTURE";
+        if std::env::var_os(FIXTURE).is_none() {
+            // Concurrent fork fixtures can retain this test's writer before exec.
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        "backend_modules::bubblewrap::common::provider_monitor::tests::",
+                        "a_monitor_over_an_already_reaped_sandbox_still_settles"
+                    ),
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .output()
+                .expect("isolated provider fixture");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed"),
+                "{}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
         let (watch, writer) = watch_pipe();
         let child = Arc::new(Mutex::new(Command::new("true").spawn().expect("spawn")));
         reap(&child);

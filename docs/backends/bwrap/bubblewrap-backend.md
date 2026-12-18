@@ -193,9 +193,12 @@ fail before the workload starts.
 
 Unprivileged callers keep their existing UID/GID behavior and do not require
 subordinate allocations. On Linux 5.3 or later, MXC uses the bundled
-`mxc-process-probe` to obtain an exit handle before releasing the workload.
-Keep this executable beside the Rust executor or native SDK library when
-deploying Linux SDK files manually; the SDK packages include it.
+observer to obtain an exit handle before releasing the workload.
+The observer is embedded in the executor or native SDK library; no extra
+executable needs deployment. Exit confirmation requires a dynamically linked
+Bubblewrap that permits loading the observer, and a temporary filesystem
+supporting anonymous files and shared-library mappings. Static or secure-execution Bubblewrap
+installations can still run workloads without this optional confirmation.
 Terminal wait confirms the namespace init has exited even if Bubblewrap was
 killed or exited unexpectedly.
 If exit cannot be confirmed, wait reports an error, not a workload timeout.
@@ -203,20 +206,22 @@ Nonblocking exit polling still reports the launcher status. If the calling
 process itself dies, parent-death cleanup still applies, but no terminal wait
 result can be returned.
 
-If the kernel lacks `pidfd_open`, host policy denies acquisition, or the bundled
-executable is missing or cannot run, MXC warns and preserves ordinary execution
+If the kernel lacks `pidfd_open`, host policy denies acquisition, anonymous
+temporary files are unsupported, or the observer cannot be loaded, MXC warns and preserves ordinary execution
 with parent-death cleanup. A successful wait in this case does not certify
 process-tree exit; `process_tree_exit_confirmed()` remains false.
 
-Other acquisition or initialization failures, including resource exhaustion,
-prevent the workload from starting. A supervisor-suspended observer startup
+Other handle-acquisition or observer-initialization failures, including resource
+exhaustion after the observer loads, prevent the workload from starting.
+A supervisor-suspended observer startup
 returns a bounded failure; MXC retains pending cleanup rather than admitting
 the workload. If confirmation fails after execution starts, terminal wait
 reports a cleanup error without terminating the SDK host or claiming that the
 process tree exited.
 
 Initialization failure cancels execution before the requested shell or its
-dynamic loader runs. The command keeps its normal environment and `sh` lookup
+dynamic loader runs, including if MXC exits before a blocked, rejected startup
+resumes. The command keeps its normal environment and `sh` lookup
 through its requested PATH, including when `/bin/sh` is denied.
 
 ### Host tool lookup
