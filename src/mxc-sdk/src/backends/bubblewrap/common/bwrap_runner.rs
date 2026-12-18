@@ -275,6 +275,19 @@ impl BubblewrapScriptRunner {
             ));
         }
 
+        // bwrap cannot set a variable with no name, and it fails after the
+        // sandbox is half built. The value is not echoed: it may be a secret.
+        if request
+            .env_entries()
+            .iter()
+            .any(|entry| entry.starts_with('='))
+        {
+            return Err(ScriptResponse::error(
+                "Bubblewrap: a process.env entry has an empty variable name; \
+                 entries must look like NAME=value.",
+            ));
+        }
+
         // Refuse a credential-bearing proxy URL here as well as at parse time.
         // The parser guard only covers requests it built; `ExecutionRequest`
         // and `ProxyAddress::from_url` are public, so a caller can hand this
@@ -2745,7 +2758,11 @@ mod tests {
                 "{}",
                 err.error_message
             );
-            assert!(!err.error_message.contains("secret"), "{}", err.error_message);
+            assert!(
+                !err.error_message.contains("secret"),
+                "{}",
+                err.error_message
+            );
         }
     }
 
