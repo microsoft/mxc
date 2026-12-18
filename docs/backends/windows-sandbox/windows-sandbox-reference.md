@@ -194,6 +194,13 @@ for their publication.
 
 ## Container Lifecycle Operations
 
+Per-execution command and status data is staged below the protected guest-local
+`C:\MxcController` directory, not in the workload's working directory. The
+workload can only read its command file and write its status file; it cannot
+rename or delete either file. The controller retains delete-on-close handles
+and reads status through its original handle, so cleanup and status reads
+never resolve workload-controlled paths.
+
 ### Provision
 
 Provision generates a strict `wsb:<8-lowercase-hex>` ID and writes a

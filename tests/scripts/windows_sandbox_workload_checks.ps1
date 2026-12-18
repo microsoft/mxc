@@ -14,6 +14,50 @@ try {
     if (@($identity.Groups.Value) -contains 'S-1-5-32-544') { throw 'Administrators SID present' }
     if ($env:USERPROFILE -match 'WDAGUtilityAccount') { throw 'Controller profile inherited' }
     if ((Get-Location).Path -ne 'C:\MxcWorkload') { throw 'Unexpected default work directory' }
+    if (@([IO.Directory]::GetFileSystemEntries('C:\MxcWorkload', '.mxc-*')).Count) {
+        throw 'Controller launch files leaked into the workload directory'
+    }
+    $launchFiles = @(Get-CimInstance Win32_Process -Filter "Name='wxc-windows-sandbox-guest.exe'" |
+        ForEach-Object {
+            if ($_.CommandLine -match '--workload "([^"]+)"') { $Matches[1] }
+        })
+    if ($launchFiles.Count -ne 1 -or
+        [IO.Path]::GetDirectoryName($launchFiles[0]) -ne 'C:\MxcController') {
+        throw 'Expected one workload launcher using protected controller staging'
+    }
+    $commandPath = $launchFiles[0]
+    $commandFile = [IO.File]::Open($commandPath, [IO.FileMode]::Open,
+        [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    $reader = [IO.StreamReader]::new($commandFile)
+    try { $statusPath = ($reader.ReadToEnd() | ConvertFrom-Json).status }
+    finally { $reader.Dispose() }
+    if ([IO.Path]::GetDirectoryName($statusPath) -ne 'C:\MxcController') {
+        throw 'Status file is outside protected controller staging'
+    }
+    $statusFile = [IO.File]::Open($statusPath, [IO.FileMode]::Open,
+        [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    $statusFile.Dispose()
+    foreach ($probe in @(
+        @{ Path = $commandPath; DeniedAccess = 'Write' },
+        @{ Path = $statusPath; DeniedAccess = 'Read' }
+    )) {
+        foreach ($operation in 'open', 'delete', 'rename') {
+            $denied = $false
+            try {
+                switch ($operation) {
+                    'open' {
+                        $file = [IO.File]::Open($probe.Path, [IO.FileMode]::Open,
+                            [IO.FileAccess]$probe.DeniedAccess,
+                            [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                        $file.Dispose()
+                    }
+                    'delete' { [IO.File]::Delete($probe.Path) }
+                    'rename' { [IO.File]::Move($probe.Path, $probe.Path + '.moved') }
+                }
+            } catch [UnauthorizedAccessException] { $denied = $true }
+            if (-not $denied) { throw "Workload launch-file $operation was not denied" }
+        }
+    }
     $temporary = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
     try { [IO.File]::WriteAllText($temporary, 'writable-user-temp') }
     finally { if (Test-Path $temporary) { Remove-Item -LiteralPath $temporary } }

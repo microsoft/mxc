@@ -39,20 +39,8 @@ enum LaunchStatus {
 
 struct LaunchData {
     command: PathBuf,
-    status: PathBuf,
+    _command_file: std::fs::File,
     status_file: std::fs::File,
-}
-
-impl Drop for LaunchData {
-    fn drop(&mut self) {
-        for path in [&self.command, &self.status] {
-            if let Err(error) = std::fs::remove_file(path) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("[guest] remove workload launch data: {error}");
-                }
-            }
-        }
-    }
 }
 
 /// This mode never initializes controller authority and refuses elevated callers.
@@ -68,7 +56,6 @@ pub(crate) fn run_workload(path: &std::path::Path) -> Result<i32> {
     );
     let data: WorkloadCommand = serde_json::from_slice(&bytes)?;
     let result = (|| {
-        std::fs::remove_file(path).context("consume workload launch data")?;
         let mut command =
             std::process::Command::new(system_dir::system_directory().join("cmd.exe"));
         command.arg("/C").raw_arg(data.script);
@@ -76,19 +63,30 @@ pub(crate) fn run_workload(path: &std::path::Path) -> Result<i32> {
             command.current_dir(data.directory);
         }
         let mut child = command.spawn().context("start standard-user command")?;
-        std::fs::write(&data.status, serde_json::to_vec(&LaunchStatus::Started)?)
+        write_launch_status(&data.status, &LaunchStatus::Started)
             .context("report standard-user command launch")?;
         let status = child.wait().context("wait for standard-user command")?;
         Ok(status.code().unwrap_or(-1))
     })();
     if let Err(error) = &result {
-        std::fs::write(
+        write_launch_status(
             &data.status,
-            serde_json::to_vec(&LaunchStatus::Failed(format!("{error:#}")))?,
+            &LaunchStatus::Failed(format!("{error:#}")),
         )
         .with_context(|| format!("report workload launcher failure: {error:#}"))?;
     }
     result
+}
+
+fn write_launch_status(path: &std::path::Path, status: &LaunchStatus) -> Result<()> {
+    let bytes = serde_json::to_vec(status)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .context("open existing workload launch status")?;
+    file.write_all(&bytes)
+        .context("write existing workload launch status")
 }
 
 fn check_launch_status(mut file: &std::fs::File) -> Result<()> {
@@ -168,35 +166,27 @@ impl Child {
         );
         let application_path = std::path::Path::new(guest_paths::PAYLOAD).join(guest_paths::BINARY);
         let application = wide(&application_path.to_string_lossy())?;
-        let path = std::path::Path::new(guest_paths::WORK)
+        let path = std::path::Path::new(guest_paths::CONTROLLER)
             .join(format!(".mxc-{}.json", uuid::Uuid::new_v4()));
         let status = path.with_extension("status");
-        // Never reopen a workload-writable path with controller authority.
-        let status_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&status)
-            .context("create owned workload launch status")?;
-        let launch_data = LaunchData {
-            status,
-            command: path,
-            status_file,
-        };
-        (&launch_data.status_file)
+        let mut command_file = identity.create_launch_file(&path, false)?;
+        let mut status_file = identity.create_launch_file(&status, true)?;
+        status_file
             .write_all(&serde_json::to_vec(&LaunchStatus::Pending)?)
             .context("stage workload launch status")?;
         let data = serde_json::to_vec(&WorkloadCommand {
             script: script.to_owned(),
             directory: directory.to_owned(),
-            status: launch_data.status.clone(),
+            status,
         })?;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&launch_data.command)?
+        command_file
             .write_all(&data)
             .context("stage standard-user workload command")?;
+        let launch_data = LaunchData {
+            command: path,
+            _command_file: command_file,
+            status_file,
+        };
         let mut command = wide(&format!(
             "\"{}\" --workload \"{}\"",
             application_path.display(),
@@ -360,6 +350,14 @@ mod tests {
             serde_json::to_writer(&file, &status).unwrap();
             assert!(check_launch_status(&file).is_err());
         }
+    }
+
+    #[test]
+    fn launch_status_updates_never_create_a_missing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.status");
+        assert!(write_launch_status(&path, &LaunchStatus::Started).is_err());
+        assert!(!path.exists());
     }
 
     #[test]
