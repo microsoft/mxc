@@ -495,8 +495,9 @@ adds a warning; the report and verbose file are not affected.
 
 - A denials report isn't guaranteed to be complete. macOS can drop a few
   reports without any sign, usually at the start of a workload. If the saved
-  log misses reports that `log stream` saw, MXC adds them, marks the report
-  truncated, and prints a warning.
+  log misses denials that `log stream` saw, MXC adds them, marks the report
+  truncated, and prints a warning. `.seatbelt.log` holds only the saved log's
+  lines.
 
 - MXC reads the reports with `log show` after the workload exits. This adds
   about a second to each run. A `log stream` runs alongside the workload to

@@ -11,7 +11,6 @@
 //! [`kernel_log_quarantine`]), the report comes from the stream instead, which
 //! can silently drop reports under heavy load.
 
-use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
@@ -23,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::learning_mode_core::capture_diagnostics::CaptureAnalysis;
 use crate::seatbelt_common::capture_analysis::{
-    parse_stream_line, CaptureAnalyzer, CaptureMarker, LogEntryId, StreamLine,
+    parse_stream_line, CaptureAnalyzer, CaptureMarker, StreamLine,
 };
 use crate::seatbelt_common::seatbelt_runner::apply_profile_before_exec;
 
@@ -68,11 +67,9 @@ pub(crate) struct CollectedEvents {
     /// When macOS stopped saving kernel log messages (Unix seconds). The
     /// reports then come from `log stream` and may be incomplete.
     pub(crate) kernel_log_quarantined: Option<u64>,
-    /// How many reports `log stream` received that the log store lacked.
-    /// They are added to the results, which may still be incomplete.
+    /// How many different denials `log stream` received that the log store
+    /// lacked. They are added to the results, which may still be incomplete.
     pub(crate) missed_by_log_store: usize,
-    /// The entries of the reports read, up to the done marker.
-    entries: HashSet<LogEntryId>,
     /// Why the trace file stopped being written, if it did.
     pub(crate) trace_error: Option<String>,
     /// The trace reached `MAX_TRACE_BYTES` and later lines were not written.
@@ -109,8 +106,9 @@ pub(crate) struct DenialCollector {
     streamed: Option<CollectedEvents>,
     /// Markers seen by `stream`.
     markers: Receiver<CaptureMarker>,
-    /// The stream's raw output.
-    stream_output: File,
+    /// The stream's raw output, kept only for `trace` in case the report
+    /// comes from the stream.
+    stream_output: Option<File>,
     /// Kernel log saving had already stopped when the run started.
     quarantined_at_start: Option<u64>,
 }
@@ -134,13 +132,18 @@ impl DenialCollector {
     ) -> Result<Self, String> {
         let started = Instant::now();
         let quarantined_at_start = kernel_log_quarantine();
-        let stream_output = tempfile::tempfile()
+        let stream_output = trace
+            .is_some()
+            .then(tempfile::tempfile)
+            .transpose()
             .map_err(|e| format!("captureDenials could not create a temporary file: {e}"))?;
-        let (sender, markers) = mpsc::channel();
         let stream_copy = stream_output
-            .try_clone()
+            .as_ref()
+            .map(File::try_clone)
+            .transpose()
             .map_err(|e| format!("could not open temporary file: {e}"))?;
-        let stream = LogProcess::stream(tag, Some(stream_copy), sender)?;
+        let (sender, markers) = mpsc::channel();
+        let stream = LogProcess::stream(tag, stream_copy, sender)?;
         if let Err(error) = confirm_logging(tag, &markers) {
             return Err(with_log_stderr(error, &stream.stop().1));
         }
@@ -239,16 +242,18 @@ impl DenialCollector {
     fn collect_from_stream(mut self, quarantined: u64, notes: &mut WaitNotes) -> CollectedEvents {
         let mut collected = self.wait_for_stream(notes.deadline, notes);
         collected.kernel_log_quarantined = Some(quarantined);
-        if let (Some(trace), None) = (&self.trace, &collected.trace_error) {
-            if let Err(error) = copy_trace(&self.stream_output, trace) {
+        if let (Some(trace), Some(output), None) =
+            (&self.trace, &self.stream_output, &collected.trace_error)
+        {
+            if let Err(error) = copy_trace(output, trace) {
                 collected.trace_error = Some(error.to_string());
             }
         }
         collected
     }
 
-    /// Adds to `stored` the reports the stream received but the log store
-    /// lacks, and appends their raw lines to the trace.
+    /// Adds to `stored` the denials the stream received but the log store
+    /// lacks. The trace keeps only the log store's lines.
     fn add_streamed_reports(
         mut self,
         mut stored: CollectedEvents,
@@ -257,41 +262,7 @@ impl DenialCollector {
         // The log store's closing marker ends the wait, so the stream gets no
         // extra time.
         let streamed = self.wait_for_stream(Instant::now(), notes);
-        let missed: HashSet<LogEntryId> = streamed
-            .entries
-            .difference(&stored.entries)
-            .copied()
-            .collect();
-        if missed.is_empty() {
-            return stored;
-        }
-        stored.missed_by_log_store = missed.len();
-        let trace = match (&self.trace, stored.trace_truncated, &stored.trace_error) {
-            (Some(trace), false, None) => match append_to(trace) {
-                Ok(appender) => Some(appender),
-                Err(error) => {
-                    stored.trace_error = Some(error.to_string());
-                    None
-                }
-            },
-            _ => None,
-        };
-        let trace_limit = trace
-            .as_ref()
-            .map_or(0, |(_, written)| MAX_TRACE_BYTES.saturating_sub(*written));
-        let mut source = self.stream_output;
-        // Unreadable reports stay counted in `missed_by_log_store`.
-        if source.rewind().is_ok() {
-            read_log(
-                &mut stored,
-                BufReader::new(source),
-                &self.tag,
-                trace.map(|(file, _)| BufWriter::new(file)),
-                trace_limit,
-                None,
-                Some(&missed),
-            );
-        }
+        stored.missed_by_log_store = stored.analyzer.add_missing(&streamed.analyzer);
         stored
     }
 }
@@ -329,13 +300,6 @@ impl DenialCollector {
             self.streamed = Some(stream.stop().0);
         }
     }
-}
-
-/// Opens `trace` for appending and returns it with its current length.
-fn append_to(trace: &File) -> std::io::Result<(File, u64)> {
-    let mut file = trace.try_clone()?;
-    let written = file.seek(std::io::SeekFrom::End(0))?;
-    Ok((file, written))
 }
 
 /// Tells a terminal user what `finish` is waiting for.
@@ -552,7 +516,6 @@ impl LogProcess {
                 trace.map(BufWriter::new),
                 MAX_TRACE_BYTES,
                 markers,
-                None,
             );
             collected
         });
@@ -641,8 +604,7 @@ fn copy_trace(source: &File, trace: &File) -> std::io::Result<()> {
     trace.flush()
 }
 
-/// Reads `log` output into `collected`. With `only`, reads just the reports
-/// with those entries and ignores every other line.
+/// Reads `log` output into `collected`.
 fn read_log(
     collected: &mut CollectedEvents,
     mut reader: impl BufRead,
@@ -650,7 +612,6 @@ fn read_log(
     mut trace: Option<impl Write>,
     trace_limit: u64,
     markers: Option<Sender<CaptureMarker>>,
-    only: Option<&HashSet<LogEntryId>>,
 ) {
     let mut line = Vec::new();
     let mut trace_bytes = 0u64;
@@ -665,17 +626,10 @@ fn read_log(
             if !line.ends_with(b"\n") && skip_line(&mut reader).is_err() {
                 break;
             }
-            collected.lines_skipped |= only.is_none();
+            collected.lines_skipped = true;
             continue;
         }
         let parsed = parse_stream_line(&String::from_utf8_lossy(&line), tag);
-        if let Some(only) = only {
-            let wanted = matches!(&parsed, StreamLine::Event(event)
-                if event.entry.is_some_and(|entry| only.contains(&entry)));
-            if !wanted {
-                continue;
-            }
-        }
         if let Some(writer) = trace.as_mut() {
             let line_bytes = line.len() as u64 + u64::from(!line.ends_with(b"\n"));
             let written = if trace_bytes + line_bytes > trace_limit {
@@ -702,13 +656,10 @@ fn read_log(
                     let _ = markers.send(marker);
                 }
             }
-            StreamLine::Event(event) => {
-                // Reports after the done marker may postdate the log store read.
-                if let (Some(entry), false) = (event.entry, collected.done) {
-                    collected.entries.insert(entry);
-                }
-                collected.analyzer.add(&event);
-            }
+            // Live reports after the done marker postdate the run, and the
+            // log store read may not include them.
+            StreamLine::Event(_) if collected.done && markers.is_some() => {}
+            StreamLine::Event(event) => collected.analyzer.add(&event),
             StreamLine::Ignored => {}
         }
     }
@@ -876,14 +827,6 @@ mod tests {
         .to_string()
     }
 
-    fn logged_report(tag: &str, path: &str, mach_timestamp: u64) -> String {
-        serde_json::json!({
-            "eventMessage": format!("Sandbox: cat(7) deny(1) file-read-data {path}\n{tag}"),
-            "machTimestamp": mach_timestamp,
-        })
-        .to_string()
-    }
-
     fn marker(tag: &str, marker: CaptureMarker) -> String {
         serde_json::json!({
             "eventMessage": format!(
@@ -897,7 +840,7 @@ mod tests {
     fn read(input: String, tag: &str, trace: Option<&mut Vec<u8>>, limit: u64) -> CollectedEvents {
         let mut collected = CollectedEvents::default();
         let input = std::io::Cursor::new(input);
-        read_log(&mut collected, input, tag, trace, limit, None, None);
+        read_log(&mut collected, input, tag, trace, limit, None);
         collected
     }
 
@@ -1001,9 +944,9 @@ mod tests {
         for (name, line) in [
             ("ready", marker(tag, CaptureMarker::Ready)),
             ("done", marker(tag, CaptureMarker::Done)),
-            ("report", logged_report(tag, "/secret", 1)),
-            ("streamed", logged_report(tag, "/streamed", 2)),
-            ("late", logged_report(tag, "/late", 3)),
+            ("report", report(tag, "/secret")),
+            ("streamed", report(tag, "/streamed")),
+            ("late", report(tag, "/late")),
         ] {
             std::fs::write(directory.path().join(format!("{name}.ndjson")), line + "\n").unwrap();
         }
@@ -1065,12 +1008,12 @@ mod tests {
     }
 
     #[test]
-    fn reports_missing_from_the_log_store_are_added_from_the_stream() {
+    fn denials_missing_from_the_log_store_are_added_from_the_stream() {
         let tag = "mxc-capture-showmissed";
         let _directory = fake_log(
             tag,
-            "cat ready.ndjson report.ndjson streamed.ndjson done.ndjson late.ndjson; \
-             exec /bin/sleep 60",
+            "cat ready.ndjson report.ndjson streamed.ndjson streamed.ndjson done.ndjson \
+             late.ndjson; exec /bin/sleep 60",
             "cat ready.ndjson report.ndjson done.ndjson",
         );
         let trace = tempfile::tempfile().unwrap();
@@ -1085,15 +1028,35 @@ mod tests {
         let mut traced = String::new();
         (&trace).rewind().unwrap();
         (&trace).read_to_string(&mut traced).unwrap();
+        assert!(traced.contains("/secret"), "{traced}");
         assert!(
-            traced.contains("/secret") && traced.contains("/streamed"),
-            "{traced}"
+            !traced.contains("/streamed"),
+            "only the log store is traced"
         );
-        assert!(!traced.contains("/late"), "{traced}");
         let analysis = collected.into_analysis();
         assert!(analysis.denied_resources_truncated, "may be incomplete");
         let resources: Vec<_> = analysis.denials.into_iter().map(|d| d.resource).collect();
         assert_eq!(resources, ["/secret", "/streamed"]);
+    }
+
+    #[test]
+    fn a_report_listed_after_the_stored_done_marker_is_not_counted_twice() {
+        let tag = "mxc-capture-showorder";
+        let _directory = fake_log(
+            tag,
+            STORED_STREAM,
+            "cat ready.ndjson done.ndjson report.ndjson",
+        );
+
+        let collected = DenialCollector::start(tag, None, false)
+            .unwrap()
+            .finish()
+            .unwrap();
+
+        assert_eq!(collected.missed_by_log_store, 0);
+        let analysis = collected.into_analysis();
+        assert!(!analysis.denied_resources_truncated);
+        assert_eq!(analysis.network_verbose_logging.total_occurrences, 1);
     }
 
     #[test]
