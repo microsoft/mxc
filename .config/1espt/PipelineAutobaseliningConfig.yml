@@ -36,3 +36,17 @@ pipelines:
       binary:
         binskim:
           lastModifiedDate: 2026-05-28
+  198954:
+    retail:
+      source:
+        eslint:
+          lastModifiedDate: 2026-12-19
+        psscriptanalyzer:
+          lastModifiedDate: 2026-12-19
+        armory:
+          lastModifiedDate: 2026-12-19
+      binary:
+        binskim:
+          lastModifiedDate: 2026-12-19
+        spotbugs:
+          lastModifiedDate: 2026-12-19
