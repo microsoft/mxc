@@ -115,12 +115,20 @@ assert_no_survivors "a timed-out run leaves no descendant or orphaned bwrap" \
 # deterministic. The workload's unique sleep is the survivor probe.
 assert_launch_cancel_leaves_no_survivors() {
     local label="a launch cancelled before bwrap starts leaves no sandbox behind"
-    local marker="sleep 984"
+    # $$ makes the probe's own command line unique: "sleep 9840" or another
+    # instance of this script running at the same time must not match it (and
+    # vice versa), and the pgrep/pkill calls below anchor the pattern so a
+    # longer command sharing this prefix is not mistaken for it either.
+    local marker="sleep 984.$$"
     echo "Running Bubblewrap teardown test: $label..."
 
     local real_bwrap shim_dir
     real_bwrap=$(command -v bwrap) || fail "$label (bwrap is not installed)"
     shim_dir=$(mktemp -d)
+    local workload_config="$shim_dir/launch_cancel.json"
+    sed "s/sleep 984/$marker/" \
+        "$REPO_DIR/tests/configs/bubblewrap_teardown_launch_cancel.json" \
+        >"$workload_config"
     cat >"$shim_dir/bwrap" <<SHIM
 #!/bin/bash
 # Only the real launch (the one given --block-fd) is held; probes pass through.
@@ -137,7 +145,7 @@ SHIM
 
     local exec_pid="" held=""
     PATH="$shim_dir:$PATH" "$LXC_EXEC" --experimental \
-        "$REPO_DIR/tests/configs/bubblewrap_teardown_launch_cancel.json" >"$shim_dir/out" 2>&1 &
+        "$workload_config" >"$shim_dir/out" 2>&1 &
     exec_pid=$!
 
     # Wait until the launch is held, so the kill below lands mid-launch.
@@ -161,12 +169,28 @@ SHIM
     kill -CONT "$held" 2>/dev/null || true
 
     # Let a bwrap that was told to die finish dying, and one that was not
-    # finish setting up and start its workload.
-    sleep 2
+    # finish setting up and start its workload. A fixed sleep here can be
+    # shorter than that setup takes under load, which would check the probe
+    # below too early and PASS on a sandbox that has not started its workload
+    # yet: poll $held, the launcher's own pid, to a bounded deadline instead,
+    # stopping once it has exited or become a zombie. `exec` inside the shim
+    # keeps $held the same pid as it moves from shim to real bwrap, so its
+    # start time (field 22) tells that apart from the pid being reused by an
+    # unrelated process in the meantime.
+    local held_start
+    held_start=$(awk '{print $22}' "/proc/$held/stat" 2>/dev/null || true)
+    local deadline=$(($(date +%s) + 10))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        local held_stat
+        held_stat=$(cat "/proc/$held/stat" 2>/dev/null) || break
+        [ "$(awk '{print $22}' <<<"$held_stat")" = "$held_start" ] || break
+        [ "$(awk '{print $3}' <<<"$held_stat")" = Z ] && break
+        sleep 0.1
+    done
 
-    if pgrep -f "$marker" >/dev/null 2>&1; then
-        pgrep -af "$marker" || true
-        pkill -9 -f "$marker" || true
+    if pgrep -f "^${marker}\$" >/dev/null 2>&1; then
+        pgrep -af "^${marker}\$" || true
+        pkill -9 -f "^${marker}\$" || true
         rm -rf "$shim_dir"
         fail "$label (the sandbox outlived the executor that launched it)"
     fi
