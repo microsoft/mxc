@@ -508,6 +508,150 @@ Add-Type @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+public static class MxcKernelObjects {
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    public static extern IntPtr OpenSemaphoreA(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")]
+    public static extern void SetLastError(uint error);
+}
+public static class MxcPipeDevice {
+    const int SeFileObject = 1;
+    const uint OwnerSecurityInformation = 0x1;
+    const uint GroupSecurityInformation = 0x2;
+    const uint DaclSecurityInformation = 0x4;
+    const uint ProcessQueryLimitedInformation = 0x1000;
+    const uint TokenDuplicate = 0x0002;
+    const uint PipeCreateMask = 0x12018D;
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetNamedSecurityInfo(
+        string objectName, int objectType, uint securityInfo,
+        out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl,
+        out IntPtr securityDescriptor);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool ConvertSecurityDescriptorToStringSecurityDescriptor(
+        IntPtr securityDescriptor, uint revision, uint securityInfo,
+        out IntPtr sddl, out uint length);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr memory);
+    public static string DaclSddl() {
+        IntPtr owner, group, dacl, sacl, descriptor;
+        uint error = GetNamedSecurityInfo(@"\\.\pipe", SeFileObject, DaclSecurityInformation,
+            out owner, out group, out dacl, out sacl, out descriptor);
+        if (error != 0) throw new Win32Exception((int)error);
+        try {
+            IntPtr sddl;
+            uint length;
+            if (!ConvertSecurityDescriptorToStringSecurityDescriptor(
+                descriptor, 1, DaclSecurityInformation, out sddl, out length)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            try { return Marshal.PtrToStringUni(sddl); }
+            finally { LocalFree(sddl); }
+        } finally { LocalFree(descriptor); }
+    }
+    const uint TokenQuery = 0x0008;
+    const int TokenAppContainerSid = 31;
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetTokenInformation(
+        IntPtr token, int informationClass, IntPtr buffer, int length, out int needed);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool ConvertSidToStringSid(IntPtr sid, out IntPtr text);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool DuplicateToken(IntPtr token, int level, out IntPtr duplicate);
+    [StructLayout(LayoutKind.Sequential)]
+    struct GenericMapping {
+        public uint GenericRead;
+        public uint GenericWrite;
+        public uint GenericExecute;
+        public uint GenericAll;
+    }
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool AccessCheck(
+        IntPtr securityDescriptor, IntPtr clientToken, uint desiredAccess,
+        ref GenericMapping mapping, IntPtr privilegeSet, ref uint privilegeSetLength,
+        out uint grantedAccess, out bool accessStatus);
+    public static IntPtr OpenProbe(uint processId) {
+        IntPtr handle = OpenProcess(ProcessQueryLimitedInformation, false, processId);
+        if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return handle;
+    }
+    public static bool PipeCreateAllowed(IntPtr process) {
+        IntPtr token;
+        if (!OpenProcessToken(process, TokenQuery | TokenDuplicate, out token)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        try {
+            IntPtr impersonation;
+            if (!DuplicateToken(token, 2, out impersonation)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            try {
+                IntPtr owner, group, dacl, sacl, descriptor;
+                uint error = GetNamedSecurityInfo(@"\\.\pipe", SeFileObject,
+                    OwnerSecurityInformation | GroupSecurityInformation | DaclSecurityInformation,
+                    out owner, out group, out dacl, out sacl, out descriptor);
+                if (error != 0) throw new Win32Exception((int)error);
+                try {
+                    GenericMapping mapping = new GenericMapping {
+                        GenericRead = 0x120089,
+                        GenericWrite = 0x120116,
+                        GenericExecute = 0x1200A0,
+                        GenericAll = 0x1F01FF
+                    };
+                    IntPtr privileges = Marshal.AllocHGlobal(1024);
+                    try {
+                        uint length = 1024;
+                        uint granted;
+                        bool allowed;
+                        if (!AccessCheck(descriptor, impersonation, PipeCreateMask, ref mapping,
+                            privileges, ref length, out granted, out allowed)) {
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                        }
+                        return allowed && (granted & PipeCreateMask) == PipeCreateMask;
+                    } finally { Marshal.FreeHGlobal(privileges); }
+                } finally { LocalFree(descriptor); }
+            } finally { CloseHandle(impersonation); }
+        } finally { CloseHandle(token); }
+    }
+    public static string PackageSid(IntPtr process) {
+        IntPtr token;
+        if (!OpenProcessToken(process, TokenQuery, out token)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        try {
+            int needed;
+            GetTokenInformation(token, TokenAppContainerSid, IntPtr.Zero, 0, out needed);
+            if (needed <= 0) return null;
+            IntPtr buffer = Marshal.AllocHGlobal(needed);
+            try {
+                if (!GetTokenInformation(token, TokenAppContainerSid, buffer, needed, out needed)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                IntPtr sid = Marshal.ReadIntPtr(buffer);
+                if (sid == IntPtr.Zero) return null;
+                IntPtr text;
+                if (!ConvertSidToStringSid(sid, out text)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                try { return Marshal.PtrToStringUni(text); }
+                finally { LocalFree(text); }
+            } finally { Marshal.FreeHGlobal(buffer); }
+        } finally { CloseHandle(token); }
+    }
+}
+'@
+Add-Type @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 public static class MxcPolicyAtoms {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern ushort GlobalAddAtomW(string value);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern ushort GlobalFindAtomW(string value);
@@ -603,6 +747,95 @@ function Invoke-HostUiControl {
     $code = $LASTEXITCODE
     Set-Content -LiteralPath (Join-Path $ScratchRoot "$Name.stdout.txt") -Value $output
     return @{ ExitCode = $code; Stdout = $output }
+}
+$hostKernel = Invoke-HostUiControl -Name 'kernel-objects-host' -Arguments @('KERNELOBJECTS')
+if ($hostKernel.ExitCode -ne 0 -or
+    $hostKernel.Stdout -notmatch '(?m)^CREATEPIPE=OK\r?$' -or
+    $hostKernel.Stdout -notmatch '(?m)^CREATESEMAPHORE=OK\r?$' -or
+    $hostKernel.Stdout -notmatch '(?m)^CREATEEVENT=OK\r?$') {
+    throw "Host kernel-object control failed: exit=$($hostKernel.ExitCode); output=$($hostKernel.Stdout)"
+}
+$script:Passed++
+Write-Host 'PASSED: kernel-objects-host'
+$kernelReady = Join-Path $ScratchRoot 'rw\kernel-objects.ready'
+$kernelRelease = Join-Path $ScratchRoot 'rw\kernel-objects.release'
+$kernelRequest = New-UiPolicyRequest -Arguments @(
+    'KERNELOBJECTS',
+    "--object-ready-file=$kernelReady",
+    "--object-release-file=$kernelRelease"
+)
+$observeKernelObjects = {
+    param($Process)
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    while (-not (Test-Path -LiteralPath $kernelReady)) {
+        if ($Process.HasExited) { return }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw 'Kernel-object probe did not publish its semaphore name.'
+        }
+        Start-Sleep -Milliseconds 20
+    }
+    $readyLines = @(
+        ((Get-Content -LiteralPath $kernelReady -Raw) -split '\r?\n') |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ }
+    )
+    if ($readyLines.Count -lt 2) {
+        throw 'Kernel-object probe did not publish its process id.'
+    }
+    $semaphoreName = $readyLines[0]
+    $probePidText = $readyLines[1]
+    if ($semaphoreName -notmatch '^[A-Za-z0-9]+$' -or $probePidText -notmatch '^[0-9]+$') {
+        throw 'Kernel-object probe published an unexpected handshake.'
+    }
+    [MxcKernelObjects]::SetLastError(0)
+    $opened = [MxcKernelObjects]::OpenSemaphoreA(0x100000, $false, $semaphoreName)
+    $openError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($opened -ne [IntPtr]::Zero) {
+        [void][MxcKernelObjects]::CloseHandle($opened)
+        throw "Host opened the container semaphore."
+    }
+    if ($openError -ne 2) {
+        throw "Host semaphore open returned Win32 $openError; expected not found."
+    }
+    $probe = [MxcPipeDevice]::OpenProbe([uint32]$probePidText)
+    try {
+        $packageSid = [MxcPipeDevice]::PackageSid($probe)
+        if (-not $packageSid) {
+            throw 'Kernel-object probe process has no package SID.'
+        }
+        $liveDacl = Get-NamedPipeDeviceDacl
+        $script:PipePackageSid = $packageSid
+        $allow = [regex]::Escape($packageSid)
+        $sawNewAce = $liveDacl -match "\(A;[^;]*;[^;]*;[^;]*;[^;]*;$allow\)" -and
+            $pipeDaclBefore -notmatch "\(A;[^;]*;[^;]*;[^;]*;[^;]*;$allow\)"
+        $script:SawNewPipeAce = $sawNewAce
+        if (-not $sawNewAce -and -not ([MxcPipeDevice]::PipeCreateAllowed($probe))) {
+            throw "native-kernel-objects reached CreatePipe without a new package-SID ACE and without pipe access for the probe token. Before: $pipeDaclBefore Live: $liveDacl"
+        }
+    } finally {
+        [void][MxcPipeDevice]::CloseHandle($probe)
+    }
+    Set-Content -LiteralPath $kernelRelease -Value 'release' -NoNewline
+}
+function Get-NamedPipeDeviceDacl {
+    try { return [MxcPipeDevice]::DaclSddl() }
+    catch {
+        throw "Named-pipe device DACL could not be read. The policy host needs READ_CONTROL on \\.\pipe. $($_.Exception.Message)"
+    }
+}
+$pipeDaclBefore = Get-NamedPipeDeviceDacl
+Invoke-PolicyCase -Name 'native-kernel-objects' -Request $kernelRequest -Observe $observeKernelObjects `
+    -ExpectedOutputPattern '(?s)CREATEPIPE=OK.*CREATESEMAPHORE=OK.*CREATEEVENT=OK.*CHILDPIPE=OK'
+$pipeDaclAfter = Get-NamedPipeDeviceDacl
+if ($script:SawNewPipeAce -and $pipeDaclAfter -match [regex]::Escape($script:PipePackageSid)) {
+    throw "package-SID pipe ACE remained after the sandbox exited: $pipeDaclAfter"
+}
+# Writing a DACL can set the auto-inherit bit without changing access.
+$pipeBeforeComparable = $pipeDaclBefore -creplace '(?<=D:P?(?:AR)?)AI', ''
+$pipeAfterComparable = $pipeDaclAfter -creplace '(?<=D:P?(?:AR)?)AI', ''
+if ($pipeBeforeComparable -cne $pipeAfterComparable) {
+    $script:Passed--
+    throw "native-kernel-objects left the named-pipe device DACL changed.`nBefore: $pipeDaclBefore`nAfter: $pipeDaclAfter"
 }
 $script:UiGrantable = @{}
 function Invoke-UiPolicyMatrixCase {

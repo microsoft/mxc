@@ -32,6 +32,11 @@ pub mod process_container {
     pub mod common;
 }
 
+/// Object-namespace prefix and package-SID checks. Kept outside the Windows
+/// cfg so the checks run on every CI lane.
+#[path = "process_container/common/object_namespace.rs"]
+pub mod process_container_object_namespace;
+
 pub mod seatbelt {
     pub mod common;
 }
