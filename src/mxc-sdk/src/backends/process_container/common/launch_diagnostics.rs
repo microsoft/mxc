@@ -151,7 +151,7 @@ pub fn diagnose_create_process_failure(win32_error: u32, command_line: &str) -> 
     let bare_exe = Path::new(extract_exe_from_command_line(command_line));
     let resolved_exe = resolve_exe_on_path(bare_exe);
 
-    if let Some(diag) = check_exe_heuristics(&resolved_exe, None) {
+    if let Some(diag) = check_exe_heuristics(command_line, &resolved_exe, None, true) {
         return diag;
     }
 
@@ -192,10 +192,17 @@ pub(crate) fn security_environment_failure_message(
 
 /// Diagnose a process that launched successfully but exited with a non-zero
 /// code. Returns `None` when no recognized condition matches.
-pub fn diagnose_process_exit(command_line: &str, exit_code: u32) -> Option<LaunchDiagnostic> {
+///
+/// `ui_disabled` is the request's `ui.disable` value. When it is already
+/// false, a DLL initialization failure is not the Win32k mitigation.
+pub fn diagnose_process_exit(
+    command_line: &str,
+    exit_code: u32,
+    ui_disabled: bool,
+) -> Option<LaunchDiagnostic> {
     let bare_exe = Path::new(extract_exe_from_command_line(command_line));
     let resolved_exe = resolve_exe_on_path(bare_exe);
-    check_exe_heuristics(&resolved_exe, Some(exit_code))
+    check_exe_heuristics(command_line, &resolved_exe, Some(exit_code), ui_disabled)
 }
 
 // -- Constants ---------------------------------------------------------------
@@ -218,7 +225,12 @@ use windows::Win32::Foundation::{
 // -- Internal heuristics -----------------------------------------------------
 
 /// Checks for packaged applications and DLL initialization failures.
-fn check_exe_heuristics(exe_path: &Path, exit_code: Option<u32>) -> Option<LaunchDiagnostic> {
+fn check_exe_heuristics(
+    command_line: &str,
+    exe_path: &Path,
+    exit_code: Option<u32>,
+    ui_disabled: bool,
+) -> Option<LaunchDiagnostic> {
     if is_packaged_app(exe_path) {
         return Some(LaunchDiagnostic {
             kind: "packaged_app",
@@ -232,19 +244,123 @@ fn check_exe_heuristics(exe_path: &Path, exit_code: Option<u32>) -> Option<Launc
     }
 
     if exit_code == Some(STATUS_DLL_INIT_FAILED.0 as u32) {
-        return Some(LaunchDiagnostic {
-            kind: "dll_init_failed_ui_required",
-            message: "The target executable exited with STATUS_DLL_INIT_FAILED (0xC0000142). \
-                      This often means the sandbox is blocking Win32k system calls \
-                      (UI subsystem access), which is often required to initialize. \
-                      Enable UI access in your sandbox policy: set `ui.disable: false` \
-                      in the JSON config, or `ui.allowWindows: true` if you are using \
-                      the SDK's SandboxPolicy."
-                .to_string(),
-        });
+        if command_looks_like_msys_or_cygwin(command_line, exe_path) {
+            return Some(msys_namespace_dll_init_diagnostic(ui_disabled));
+        }
+        if !ui_disabled {
+            return Some(ui_already_enabled_dll_init_diagnostic());
+        }
+        return Some(ui_required_dll_init_diagnostic());
     }
 
     None
+}
+
+/// Stock MSYS2 and Cygwin runtimes may create their session directory with an
+/// absolute NT path. A path match is not proof that this exit was that denial.
+fn command_looks_like_msys_or_cygwin(command_line: &str, exe_path: &Path) -> bool {
+    // Arguments can name an MSYS tree without the program itself being one.
+    // Classify the executable path only.
+    let exe_from_command = extract_exe_from_command_line(command_line).to_ascii_lowercase();
+    let resolved = exe_path.to_string_lossy().to_ascii_lowercase();
+    let combined = format!("{exe_from_command}\n{resolved}");
+    // Native toolchains live under MSYS and Git Bash trees. Their DLL init
+    // failure is not the runtime's object-namespace check.
+    const NATIVE_TOOLCHAIN: &[&str] = &[
+        "\\ucrt64\\",
+        "/ucrt64/",
+        "\\mingw32\\",
+        "\\mingw64\\",
+        "/mingw32/",
+        "/mingw64/",
+        "\\clang64\\",
+        "\\clangarm64\\",
+        "/clang64/",
+        "/clangarm64/",
+        "busybox",
+        "system32",
+        "syswow64",
+        "sysnative",
+    ];
+    if NATIVE_TOOLCHAIN
+        .iter()
+        .any(|marker| combined.contains(marker))
+    {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "msys",
+        "cygwin",
+        "git-bash",
+        "\\git\\bin\\",
+        "\\git\\usr\\",
+        "/git/bin/",
+        "/git/usr/",
+        "\\usr\\bin\\",
+        "/usr/bin/",
+    ];
+    if MARKERS.iter().any(|marker| combined.contains(marker)) {
+        return true;
+    }
+
+    let name = exe_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "bash" | "bash.exe" | "mintty" | "mintty.exe" | "dash" | "dash.exe"
+    )
+}
+
+fn msys_namespace_dll_init_diagnostic(ui_disabled: bool) -> LaunchDiagnostic {
+    let mut message = "The target executable exited with STATUS_DLL_INIT_FAILED (0xC0000142). \
+         This command looks like an MSYS2 or Cygwin program, such as Git Bash. \
+         If its output reports NtCreateDirectoryObject on \\BaseNamedObjects denied, \
+         the runtime could not create its session directory in the global object \
+         namespace, and enabling UI access does not fix that case."
+        .to_string();
+    if ui_disabled {
+        message.push_str(
+            " If there is no such message, the Win32k system-call mitigation is still \
+             a possible cause: set `ui.disable` to false in the JSON config, or set \
+             `UiPolicy.disable` to false (`UiPolicy.Disable` in .NET).",
+        );
+    } else {
+        message.push_str(
+            " UI access is already enabled (`ui.disable` is false), so this is not the \
+             Win32k system-call disable mitigation.",
+        );
+    }
+    LaunchDiagnostic {
+        kind: "dll_init_failed_msys_namespace",
+        message,
+    }
+}
+
+fn ui_already_enabled_dll_init_diagnostic() -> LaunchDiagnostic {
+    LaunchDiagnostic {
+        kind: "dll_init_failed",
+        message: "The target executable exited with STATUS_DLL_INIT_FAILED (0xC0000142). \
+                  UI access is already enabled (`ui.disable` is false), so this is not the \
+                  Win32k system-call disable mitigation. A DLL failed during its own \
+                  initialization."
+            .to_string(),
+    }
+}
+
+fn ui_required_dll_init_diagnostic() -> LaunchDiagnostic {
+    LaunchDiagnostic {
+        kind: "dll_init_failed_ui_required",
+        message: "The target executable exited with STATUS_DLL_INIT_FAILED (0xC0000142). \
+                  This often means the sandbox is blocking Win32k system calls \
+                  (UI subsystem access), which is often required to initialize. \
+                  Enable UI access in your sandbox policy: set `ui.disable` to false \
+                  in the JSON config, or set `UiPolicy.disable` to false \
+                  (`UiPolicy.Disable` in .NET)."
+            .to_string(),
+    }
 }
 
 /// Produces a diagnostic when the API returns E_NOTIMPL/ERROR_CALL_NOT_IMPLEMENTED,
@@ -313,19 +429,40 @@ fn check_velocity_keys() -> Vec<(u32, bool)> {
 /// Attempt to resolve a potentially bare executable name (e.g. `pwsh.exe`)
 /// to its full path by searching the system PATH. Returns the original path
 /// if resolution fails or the input is already absolute.
+///
+/// On Windows, a name with no extension is the `name.exe` CreateProcess
+/// searches for. The literal name is only a fallback.
 pub fn resolve_exe_on_path(exe: &Path) -> std::path::PathBuf {
     if exe.is_absolute() {
         return exe.to_path_buf();
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe);
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return exe.to_path_buf();
+    };
+    resolve_exe_in_directories(exe, std::env::split_paths(&path_var))
+        .unwrap_or_else(|| exe.to_path_buf())
+}
+
+fn resolve_exe_in_directories(
+    exe: &Path,
+    dirs: impl Iterator<Item = std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let mut names = Vec::with_capacity(2);
+    if exe.extension().is_none() {
+        let mut with_exe = exe.as_os_str().to_owned();
+        with_exe.push(".exe");
+        names.push(std::path::PathBuf::from(with_exe));
+    }
+    names.push(exe.to_path_buf());
+    for dir in dirs {
+        for name in &names {
+            let candidate = dir.join(name);
             if candidate.exists() {
-                return candidate;
+                return Some(candidate);
             }
         }
     }
-    exe.to_path_buf()
+    None
 }
 
 /// Extract the executable path from a command line string.
@@ -620,6 +757,7 @@ mod tests {
         let diag = diagnose_process_exit(
             r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile"#,
             STATUS_DLL_INIT_FAILED.0 as u32,
+            true,
         );
         assert!(diag.is_some());
         let d = diag.unwrap();
@@ -629,25 +767,148 @@ mod tests {
     }
 
     #[test]
+    fn dll_init_failed_with_ui_already_enabled_does_not_ask_to_enable_it() {
+        let diag = diagnose_process_exit(
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile"#,
+            STATUS_DLL_INIT_FAILED.0 as u32,
+            false,
+        )
+        .expect("dll init failure is a known diagnostic");
+        assert_eq!(diag.kind, "dll_init_failed");
+        assert!(diag.message.contains("already enabled"));
+        assert!(
+            !diag.message.contains("set `ui.disable` to false"),
+            "UI is already enabled: {}",
+            diag.message
+        );
+    }
+
+    #[test]
     fn dll_init_failed_powershell_exe_triggers_ui_diagnostic() {
         let diag = diagnose_process_exit(
             r#""C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe""#,
             STATUS_DLL_INIT_FAILED.0 as u32,
+            true,
         );
         assert!(diag.is_some());
         assert_eq!(diag.unwrap().kind, "dll_init_failed_ui_required");
     }
 
     #[test]
+    fn dll_init_failed_git_bash_explains_object_namespace() {
+        let diag = diagnose_process_exit(
+            r#""C:\tools\git-bash\bin\bash.exe" --version"#,
+            STATUS_DLL_INIT_FAILED.0 as u32,
+            false,
+        )
+        .expect("dll init failure is a known diagnostic");
+        assert_eq!(diag.kind, "dll_init_failed_msys_namespace");
+        assert!(diag.message.contains("BaseNamedObjects"));
+        assert!(diag.message.contains("NtCreateDirectoryObject"));
+        assert!(diag.message.contains("already enabled"));
+        assert!(
+            !diag.message.contains("set `ui.disable` to false"),
+            "UI is already enabled: {}",
+            diag.message
+        );
+    }
+
+    #[test]
+    fn dll_init_failed_git_bash_with_ui_disabled_keeps_win32k_possibility() {
+        let diag = diagnose_process_exit(
+            r#""C:\tools\git-bash\bin\bash.exe" --version"#,
+            STATUS_DLL_INIT_FAILED.0 as u32,
+            true,
+        )
+        .expect("dll init failure is a known diagnostic");
+        assert_eq!(diag.kind, "dll_init_failed_msys_namespace");
+        assert!(diag.message.contains("If its output reports"));
+        assert!(diag.message.contains("NtCreateDirectoryObject"));
+        assert!(diag.message.contains("set `ui.disable` to false"));
+    }
+
+    #[test]
+    fn dll_init_failed_ucrt_python_under_msys64_keeps_ui_diagnostic() {
+        let diag = diagnose_process_exit(
+            r#""C:\msys64\ucrt64\bin\python.exe""#,
+            STATUS_DLL_INIT_FAILED.0 as u32,
+            true,
+        )
+        .expect("dll init failure is a known diagnostic");
+        assert_eq!(diag.kind, "dll_init_failed_ui_required");
+    }
+
+    #[test]
+    fn dll_init_failed_git_bash_ucrt_bash_keeps_ui_diagnostic() {
+        let diag = diagnose_process_exit(
+            r#""C:\tools\git-bash\ucrt64\bin\bash.exe""#,
+            STATUS_DLL_INIT_FAILED.0 as u32,
+            true,
+        )
+        .expect("dll init failure is a known diagnostic");
+        assert_eq!(diag.kind, "dll_init_failed_ui_required");
+    }
+
+    #[test]
+    fn dll_init_failed_git_usr_bin_sh_explains_object_namespace() {
+        let diag = diagnose_process_exit(
+            r#""C:\Program Files\Git\usr\bin\sh.exe" -c "echo hi""#,
+            STATUS_DLL_INIT_FAILED.0 as u32,
+            true,
+        )
+        .expect("dll init failure is a known diagnostic");
+        assert_eq!(diag.kind, "dll_init_failed_msys_namespace");
+    }
+
+    #[test]
+    fn dll_init_failed_argument_mentioning_msys_keeps_ui_diagnostic() {
+        let diag = diagnose_process_exit(
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -File C:\src\msys2-runtime\build.ps1"#,
+            STATUS_DLL_INIT_FAILED.0 as u32,
+            true,
+        )
+        .expect("dll init failure is a known diagnostic");
+        assert_eq!(diag.kind, "dll_init_failed_ui_required");
+    }
+
+    #[test]
+    fn dll_init_failed_system32_bash_keeps_ui_diagnostic() {
+        let diag = diagnose_process_exit(
+            r#""C:\Windows\System32\bash.exe" --version"#,
+            STATUS_DLL_INIT_FAILED.0 as u32,
+            true,
+        )
+        .expect("dll init failure is a known diagnostic");
+        assert_eq!(diag.kind, "dll_init_failed_ui_required");
+    }
+
+    #[test]
+    fn dll_init_failed_busybox_bash_keeps_ui_diagnostic() {
+        let diag = diagnose_process_exit(
+            r#""C:\MinGit\ucrt64\bin\bash.exe" -c "echo hi""#,
+            STATUS_DLL_INIT_FAILED.0 as u32,
+            true,
+        )
+        .expect("dll init failure is a known diagnostic");
+        assert_eq!(diag.kind, "dll_init_failed_ui_required");
+    }
+
+    #[test]
+    fn git_bash_ordinary_exit_has_no_dll_init_diagnostic() {
+        let diag = diagnose_process_exit(r#""C:\tools\git-bash\bin\bash.exe" --version"#, 1, true);
+        assert!(diag.is_none());
+    }
+
+    #[test]
     fn pwsh_nonzero_exit_has_no_filesystem_diagnostic() {
-        let diag = diagnose_process_exit(r#""C:\Program Files\PowerShell\7\pwsh.exe""#, 1);
+        let diag = diagnose_process_exit(r#""C:\Program Files\PowerShell\7\pwsh.exe""#, 1, true);
         assert!(diag.is_none());
     }
 
     #[test]
     fn packaged_app_exit_has_packaged_app_diagnostic() {
         let cmd = r#""C:\Program Files\WindowsApps\Microsoft.PowerShell_7.4.0\pwsh.exe""#;
-        let diag = diagnose_process_exit(cmd, 1);
+        let diag = diagnose_process_exit(cmd, 1, true);
         assert!(diag.is_some());
         assert_eq!(diag.unwrap().kind, "packaged_app");
     }
@@ -684,5 +945,41 @@ mod tests {
     #[test]
     fn extract_exe_empty() {
         assert_eq!(extract_exe_from_command_line(""), "");
+    }
+
+    #[test]
+    fn resolve_extensionless_name_prefers_exe() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bash_exe = dir.path().join("bash.exe");
+        std::fs::write(&bash_exe, b"").expect("bash.exe");
+        std::fs::write(dir.path().join("bash"), b"").expect("extensionless bash");
+
+        let resolved = resolve_exe_in_directories(
+            Path::new("bash"),
+            std::iter::once(dir.path().to_path_buf()),
+        )
+        .expect("bash.exe on the search path");
+        assert_eq!(resolved, bash_exe);
+    }
+
+    #[test]
+    fn resolve_extensionless_sh_keeps_git_usr_bin_diagnostic() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin = dir.path().join("Git").join("usr").join("bin");
+        std::fs::create_dir_all(&bin).expect("Git usr bin");
+        let sh_exe = bin.join("sh.exe");
+        std::fs::write(&sh_exe, b"").expect("sh.exe");
+
+        let resolved =
+            resolve_exe_in_directories(Path::new("sh"), std::iter::once(bin)).expect("sh.exe");
+        assert_eq!(resolved, sh_exe);
+
+        let diag = diagnose_process_exit(
+            &format!("\"{}\" -c echo", resolved.display()),
+            STATUS_DLL_INIT_FAILED.0 as u32,
+            true,
+        )
+        .expect("dll init failure is a known diagnostic");
+        assert_eq!(diag.kind, "dll_init_failed_msys_namespace");
     }
 }
