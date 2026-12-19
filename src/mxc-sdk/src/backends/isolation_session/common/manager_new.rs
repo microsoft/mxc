@@ -28,8 +28,8 @@ use super::error::{
     unreadable_code_failure, IsoApiFailure, IsolationSessionError, StalePromotion,
 };
 use super::manager::{
-    create_stdin_relay, feature_supported_from, stdin_closer_with_diagnostics, wait_for_relay,
-    IsolationSessionManager, MtaReference, ProvisionedUser, AGENT_IDENTITY_MARKER,
+    create_stdin_relay, feature_supported_from, stdin_closer_with_diagnostics, stdin_is_console,
+    wait_for_relay, IsolationSessionManager, MtaReference, ProvisionedUser, AGENT_IDENTITY_MARKER,
 };
 use super::owned_thread::{self, Impersonation};
 use super::pipe_relay::{
@@ -497,11 +497,12 @@ impl IsolationSessionManager for IsolationSessionManagerNew {
                 None
             };
 
-            // In interactive mode, Ctrl+C and console-close events signal the input
-            // relay to stop. Install the handler after launch: once set, the stop
-            // event stays set for the rest of the run.
-            // In non-interactive create-and-run calls, the executor handles Ctrl+C.
-            let _ctrl_guard = if options.interactive {
+            // With redirected input there is no keyboard relay to stop. Leave Ctrl+C
+            // to wxc-exec's cancellation handler even when output is a console.
+            let _ctrl_guard = if options.interactive
+                && (cancellation.is_none()
+                    || (stdin_handle_val != 0 && stdin_is_console(wxc_stdin)))
+            {
                 Some(CtrlHandlerGuard::install(stdin_stop_owned.get()))
             } else {
                 None

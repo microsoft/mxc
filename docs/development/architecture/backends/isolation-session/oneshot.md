@@ -171,6 +171,10 @@ for the writer to close.
 Errors reported by this close operation go to configured diagnostic logs.
 EOF delivery requires `IsoSessionOps::BehaviorVersion()` to return 2 or higher.
 
+If a timeout check is delayed and `wxc-exec` can't tell whether the workload
+exited before the deadline, it returns the workload's exit code rather than
+reporting a timeout.
+
 On timeout, MXC stops its input-copying thread and waits up to one second for
 it to release its pipe handle before calling `CloseStandardInput`. If the thread
 is still running, MXC skips that step and continues with console-close and
@@ -416,6 +420,13 @@ wxc-exec.exe hello.json
 
 Expected stdout: the freshly-provisioned agent account name (an opaque,
 OS-assigned account, distinct from whichever account ran `wxc-exec`).
+
+With input or output redirected, Ctrl+C asks `wxc-exec` to cancel the run.
+With both connected to the console, keyboard Ctrl+C goes to the workload while
+it is accepting input; use Ctrl+Break to cancel the run instead. If account
+creation or session startup is in progress, `wxc-exec` lets that call finish
+before cleanup. Once a workload exit or timeout is known, an interrupt during
+cleanup does not change the result.
 
 ## Supported Workloads
 

@@ -135,8 +135,8 @@ impl IsolationSessionRunner {
     }
 }
 
-// Runs start -> exec -> stop -> deprovision, checking for Ctrl-C 
-// cancellation between each step.
+// Runs start -> exec -> stop -> deprovision, checking for Ctrl-C
+// cancellation periodically before cleanup.
 fn run_session(
     manager: &dyn IsolationSessionManager,
     options: &ProcessOptions,
@@ -157,7 +157,7 @@ fn run_session(
     let result = pre_start_cancel_check.and_then(|()| {
         manager.start_session()?;
         check_cancellation()?;
-        
+
         manager.create_process(options, Some(logger), Some(cancellation))
     });
 
@@ -165,7 +165,7 @@ fn run_session(
     result
 }
 
-// Stops the session (if a start was attempted) and deprovisions the agent 
+// Stops the session (if a start was attempted) and deprovisions the agent
 // user.
 fn cleanup_agent_resources(
     manager: &dyn IsolationSessionManager,
@@ -184,7 +184,7 @@ fn cleanup_agent_resources(
     if let Err(e) = &agent_user_deprovisioned {
         let _ = writeln!(logger, "Warning: deprovision_agent_user failed: {}", e);
     }
-    
+
     log_sandbox_torn_down(
         logger,
         "one_shot",

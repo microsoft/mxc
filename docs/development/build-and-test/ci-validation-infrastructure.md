@@ -339,7 +339,9 @@ returns a distinct exit code only if the line matches.
 
 The nightly `one-shot: console interrupt cleanup` check runs separately from the PowerShell
 suite. It uses the packaged Rust test executable to interrupt `wxc-exec.exe` in
-a private console and verify cleanup for both the legacy and new implementations.
+a private console and verify cleanup.
+It checks that an interrupt can cancel a workload without a deadline and that
+an interrupt after a reported timeout does not replace the timeout result.
 
 The Rust suite's `relayed_pipe_and_file_stdin_reach_eof_with_redirected_stdout`
 test covers finite pipe/file stdin with stdout redirected to a file, through

@@ -40,7 +40,7 @@ fn input_is_processed(input: &File) -> bool {
     mode.0 & ENABLE_PROCESSED_INPUT.0 != 0
 }
 
-fn keyboard_reader_ready(console: &File) -> bool {
+fn console_contains(console: &File, marker: &str) -> bool {
     let mut buffer = [0; 4096];
     let mut n = 0;
     // SAFETY: console owns the screen buffer handle; both output buffers are live.
@@ -53,7 +53,7 @@ fn keyboard_reader_ready(console: &File) -> bool {
         )
     }
     .unwrap();
-    String::from_utf16_lossy(&buffer[..n as usize]).contains("ISO_READ_KEY")
+    String::from_utf16_lossy(&buffer[..n as usize]).contains(marker)
 }
 
 fn type_ctrl_c(input: &File) {
@@ -83,8 +83,10 @@ fn executor_cleans_up_after_interrupt() {
         for case in [
             "startup",
             "running",
+            "redirected-stdin",
             "exited",
             "exited-success",
+            "timed-out",
             "interactive-break",
             "keyboard",
         ] {
@@ -125,15 +127,21 @@ fn executor_cleans_up_after_interrupt() {
         // time to interrupt after the runner has collected the parent's result.
         "exited" => r#"cmd.exe /d /c start "" /b ping.exe -n 6 127.0.0.1 & exit /b 3"#,
         "exited-success" => r#"cmd.exe /d /c start "" /b ping.exe -n 6 127.0.0.1 & exit /b 0"#,
+        "timed-out" => "ping.exe -n 6 127.0.0.1 >nul",
         "keyboard" => {
             r#"powershell.exe -NoProfile -Command "[Console]::TreatControlCAsInput = $true; [Console]::WriteLine('ISO_READ_KEY'); if ([int][Console]::ReadKey($true).KeyChar -eq 3) { exit 17 } else { exit 18 }""#
         }
         _ => "cmd.exe /d /c echo ISO_WORKLOAD_READY & ping.exe -n 40 127.0.0.1",
     };
+    let timeout_ms = match case.as_str() {
+        "running" => 0,
+        "timed-out" => 200,
+        _ => 60_000,
+    };
     let request = serde_json::json!({
         "version": "1.0.0", "containment": "isolation_session",
         "network": {"egress":{"default":"allow"}, "ingress":{"default":"allow","hostLoopback":"allow"}},
-        "process": {"commandLine": workload, "timeout": 60000}
+        "process": {"commandLine": workload, "timeout": timeout_ms}
     });
     fs::write(&config, request.to_string()).unwrap();
 
@@ -158,6 +166,10 @@ fn executor_cleans_up_after_interrupt() {
         command
             .stdin(input.try_clone().unwrap())
             .stdout(console.try_clone().unwrap());
+    } else if case == "redirected-stdin" {
+        command
+            .stdin(Stdio::piped())
+            .stdout(console.try_clone().unwrap());
     } else {
         command
             .stdin(Stdio::null())
@@ -180,12 +192,16 @@ fn executor_cleans_up_after_interrupt() {
             "running" => fs::read_to_string(&stdout)
                 .unwrap_or_default()
                 .contains("ISO_WORKLOAD_READY"),
+            "redirected-stdin" => console_contains(&console, "ISO_WORKLOAD_READY"),
             "exited" | "exited-success" => {
                 trace.contains("mxc.ProcessExited") && !trace.contains("mxc.SandboxTornDown")
             }
+            "timed-out" => {
+                trace.contains("mxc.ProcessTimedOut") && !trace.contains("mxc.SandboxTornDown")
+            }
             // After launch, the executor disables console key processing to forward input.
             "interactive-break" => !input_is_processed(&input),
-            "keyboard" => !input_is_processed(&input) && keyboard_reader_ready(&console),
+            "keyboard" => !input_is_processed(&input) && console_contains(&console, "ISO_READ_KEY"),
             _ => panic!("unexpected case: {case}"),
         };
         if ready {
@@ -236,11 +252,17 @@ fn executor_cleans_up_after_interrupt() {
     let expected = match case.as_str() {
         "exited" => 3,
         "exited-success" => 0,
+        "timed-out" => -1,
         "keyboard" => 17,
         _ => 130,
     };
     assert_eq!(exit.code(), Some(expected), "{trace}\n{errors}");
     if expected == 130 {
         assert!(errors.contains("execution cancelled"), "{errors}");
+    } else if case == "timed-out" {
+        assert!(
+            errors.contains(&format!("script timed out after {timeout_ms}ms")),
+            "{errors}"
+        );
     }
 }

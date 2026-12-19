@@ -143,7 +143,7 @@ pub(super) fn termination_is_confirmed(waited: i32, exit_code: Option<i32>) -> b
 /// regression in it silently undetectable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WaitPlan {
-    /// The process exited within its deadline, or there was no deadline. This
+    /// The process exited and no wait established a missed deadline. This
     /// is its exit code. **The shutdown ladder must not run** — it cannot
     /// distinguish a 259 exit from a live process.
     Exited(i32),

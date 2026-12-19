@@ -45,21 +45,9 @@ pub(super) fn check_expected_manager(actual: &str) -> Result<(), IsolationSessio
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StdinHandleKind {
-    Console,
-    PipeOrFile,
-}
-
-fn classify_stdin_handle(handle: HANDLE) -> StdinHandleKind {
-    let file_type = unsafe { GetFileType(handle) };
-    if file_type == FILE_TYPE_CHAR {
-        let mut mode = CONSOLE_MODE(0);
-        if unsafe { GetConsoleMode(handle, &mut mode) }.is_ok() {
-            return StdinHandleKind::Console;
-        }
-    }
-    StdinHandleKind::PipeOrFile
+pub(super) fn stdin_is_console(handle: HANDLE) -> bool {
+    let mut mode = CONSOLE_MODE(0);
+    unsafe { GetFileType(handle) == FILE_TYPE_CHAR && GetConsoleMode(handle, &mut mode).is_ok() }
 }
 
 pub(super) fn stdin_closer_with_diagnostics(
@@ -87,7 +75,7 @@ pub(super) unsafe fn create_stdin_relay(
     resize_callback: impl Fn(u16, u16) + Send + 'static,
 ) -> Result<(OwnedHandle, Option<PipeReadCanceller>), IsolationSessionError> {
     // Choose the relay from stdin itself; `interactive` describes stdout.
-    if classify_stdin_handle(stdin) == StdinHandleKind::PipeOrFile {
+    if !stdin_is_console(stdin) {
         let stdin_closer = if !interactive { stdin_closer } else { None };
         let (thread, canceller) =
             unsafe { create_relay_thread_with_stdin_closer(stdin, destination, stdin_closer) }
@@ -519,10 +507,7 @@ mod tests {
             )
             .unwrap()
         });
-        assert_eq!(
-            classify_stdin_handle(console.get()),
-            StdinHandleKind::Console
-        );
+        assert!(stdin_is_console(console.get()));
         for interactive in [true, false] {
             let (_dest_read, dest_write) = create_local_pipe().unwrap();
             let stop = OwnedHandle::new(unsafe {

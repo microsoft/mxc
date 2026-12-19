@@ -143,8 +143,12 @@ impl StartedProcess for StartedProcessNew {
     ///
     /// # Telling a timeout from an exit
     ///
-    /// Reported as [`ExecOutcome::TimedOut`] when the deadline elapsed with the
-    /// process still running, and [`ExecOutcome::Exited`] otherwise.
+    /// When cancellation is enabled, [`wait_with_cancellation`] waits on the process
+    /// in short intervals, checking for cancellation between each, instead of waiting
+    /// once for the process to exit.
+    ///
+    /// For a wait that covers the timeout deadline, report [`ExecOutcome::TimedOut`]
+    /// when the deadline elapsed with the process still running, and [`ExecOutcome::Exited`] otherwise.
     ///
     /// **Neither available signal is sound alone**, because each is also a legal
     /// exit code: `WaitForExit` answers `-1` on timeout, and a timed-out
@@ -386,11 +390,18 @@ fn wait_for_process(
     }
 }
 
-/// Wait in short intervals so cancellation can be observed even without a workload deadline.
+/// Wait in periodic intervals to check for cancellation between waits, even without
+/// a deadline. When (INTERVAL_MS * 2) or less remain before the deadline, wait once for the
+/// remaining time.
+///
+/// Edge case: an interval can end before the deadline, but the waiting thread might
+/// not be scheduled again until after the deadline. If it then finds the workload has
+/// exited, return its exit code: we can't tell which came first, the exit or
+/// the deadline. If the final wait confirms a timeout, keep that result.
 fn wait_with_cancellation(
     timeout_ms: u32,
     cancellation_signal: &RunCancellation,
-    elapsed: impl Fn() -> Duration,
+    mut elapsed: impl FnMut() -> Duration,
     mut wait: impl FnMut(u32) -> Result<i32, IsolationSessionError>,
     mut exit_code: impl FnMut() -> Result<i32, IsolationSessionError>,
 ) -> Result<WaitPlan, IsolationSessionError> {
@@ -399,39 +410,35 @@ fn wait_with_cancellation(
         let remaining = (timeout_ms != 0)
             .then(|| timeout_ms.saturating_sub(elapsed().as_millis().min(u32::MAX as u128) as u32));
 
-        // Check if we have reached the overall timeout deadline.
-        if remaining == Some(0) {
-            return plan_wait(timeout_ms, WAIT_FOR_EXIT_TIMEOUT, exit_code);
+        match remaining {
+            // Time ran out between checks. Read the exit code below.
+            Some(0) => {}
+            // Two intervals or less remain; wait once for all the remaining time.
+            Some(ms) if ms <= 2 * INTERVAL_MS => {
+                return plan_wait(timeout_ms, wait(ms)?, exit_code)
+            }
+            // There's still time left; wait another interval.
+            _ => {
+                let waited = wait(INTERVAL_MS)?;
+                // Only WAIT_FOR_EXIT_TIMEOUT can mean the interval ended without the
+                // workload exiting.
+                if waited != WAIT_FOR_EXIT_TIMEOUT {
+                    return Ok(WaitPlan::Exited(waited));
+                }
+            }
         }
 
-        // Wait on the process for min(remaining ms, INTERVAL_MS)
-        let interval = remaining.unwrap_or(INTERVAL_MS).min(INTERVAL_MS);
-        let waited = wait(interval)?;
-
-        // This wait used the remaining time as its limit. Let plan_wait distinguish exit from timeout.
-        if remaining == Some(interval) {
-            return plan_wait(timeout_ms, waited, exit_code);
-        }
-
-        // Any wait result other than -1 is the workload's exit code, so we return.
-        if waited != WAIT_FOR_EXIT_TIMEOUT {
-            return Ok(WaitPlan::Exited(waited));
-        }
-
-        // A -1 wait result could mean the interval expired. Read the process exit code separately:
-        // anything other than STILL_ACTIVE confirms an exit, including a real exit code of -1.
+        // If the exit code confirms the workload has exited, return it.
         let code = exit_code()?;
         if code != STILL_ACTIVE {
             return Ok(WaitPlan::Exited(code));
         }
 
-        // No exit was confirmed. A short wait can resume past the workload deadline;
-        // if it did, handle the timeout rather than checking cancellation or waiting again.
+        // If time ran out without a confirmed exit, handle the timeout even if Ctrl+C was pressed.
         if timeout_ms != 0 && elapsed() >= Duration::from_millis(timeout_ms.into()) {
             return Ok(WaitPlan::KillThenReportTimeout);
         }
 
-        // If the workload hasn't exited or timed out, check for cancellation.
         cancellation_signal
             .check()
             .map_err(|_| IsolationSessionError::Cancelled)?;
@@ -549,43 +556,86 @@ mod wait_tests {
     }
 
     #[test]
-    fn intervals_do_not_restart_the_workload_deadline() {
-        let clock = std::cell::Cell::new(Duration::ZERO);
-        let mut waits = Vec::new();
-        let plan = wait_with_cancellation(
-            340,
-            &RunCancellation::default(),
-            || clock.get(),
-            |ms| {
-                waits.push(ms);
-                clock.set(clock.get() + Duration::from_millis(u64::from(ms) + 10));
-                Ok(-1)
-            },
-            || Ok(STILL_ACTIVE),
-        )
-        .unwrap();
-        assert_eq!(waits, [150, 150, 20]);
-        assert_eq!(plan, WaitPlan::KillThenReportTimeout);
+    fn final_wait_uses_the_remaining_deadline() {
+        for (timeout_ms, expected_waits) in [(300, vec![300]), (301, vec![150, 141])] {
+            let clock = std::cell::Cell::new(Duration::ZERO);
+            let mut waits = Vec::new();
+            let plan = wait_with_cancellation(
+                timeout_ms,
+                &RunCancellation::default(),
+                || clock.get(),
+                |ms| {
+                    waits.push(ms);
+                    clock.set(clock.get() + Duration::from_millis(u64::from(ms) + 10));
+                    Ok(WAIT_FOR_EXIT_TIMEOUT)
+                },
+                || Ok(STILL_ACTIVE),
+            )
+            .unwrap();
+            assert_eq!(waits, expected_waits);
+            assert_eq!(plan, WaitPlan::KillThenReportTimeout);
+        }
     }
 
     #[test]
-    fn elapsed_deadline_wins_over_pending_cancel_after_a_delayed_interval() {
-        let clock = std::cell::Cell::new(Duration::ZERO);
-        let signal = RunCancellation::default();
+    fn delayed_short_wait_preserves_a_confirmed_exit_before_checking_cancellation() {
+        for (sample, expected) in [
+            (3, WaitPlan::Exited(3)),
+            (STILL_ACTIVE, WaitPlan::KillThenReportTimeout),
+        ] {
+            let clock = std::cell::Cell::new(Duration::ZERO);
+            let signal = RunCancellation::default();
+            let plan = wait_with_cancellation(
+                400,
+                &signal,
+                || clock.get(),
+                |ms| {
+                    assert_eq!(ms, 150);
+                    clock.set(Duration::from_millis(410));
+                    signal.request();
+                    Ok(WAIT_FOR_EXIT_TIMEOUT)
+                },
+                || Ok(sample),
+            )
+            .unwrap();
+            assert_eq!(plan, expected);
+            assert!(!signal.was_cancelled());
+        }
+    }
+
+    #[test]
+    fn deadline_crossed_between_polls_uses_a_fresh_exit_code() {
+        let mut elapsed_ms = [0, 150, 410].into_iter();
+        let mut samples = [STILL_ACTIVE, 0].into_iter();
+        let mut waits = Vec::new();
         let plan = wait_with_cancellation(
-            200,
-            &signal,
-            || clock.get(),
+            400,
+            &RunCancellation::default(),
+            || Duration::from_millis(elapsed_ms.next().unwrap()),
             |ms| {
-                assert_eq!(ms, 150);
-                clock.set(Duration::from_millis(210));
-                signal.request();
+                waits.push(ms);
                 Ok(WAIT_FOR_EXIT_TIMEOUT)
             },
-            || Ok(STILL_ACTIVE),
+            || Ok(samples.next().unwrap()),
         )
         .unwrap();
-        assert_eq!(plan, WaitPlan::KillThenReportTimeout);
-        assert!(!signal.was_cancelled());
+        assert_eq!(plan, WaitPlan::Exited(0));
+        assert_eq!(waits, [150]);
+    }
+
+    #[test]
+    fn final_wait_timeout_wins_over_a_later_exit() {
+        let plan = wait_with_cancellation(
+            200,
+            &RunCancellation::default(),
+            || Duration::ZERO,
+            |ms| {
+                assert_eq!(ms, 200);
+                Ok(WAIT_FOR_EXIT_TIMEOUT)
+            },
+            || Ok(3),
+        )
+        .unwrap();
+        assert_eq!(plan, WaitPlan::TimedOutAfterDeadline);
     }
 }
