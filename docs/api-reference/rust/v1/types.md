@@ -363,6 +363,10 @@ A live container process attached to a caller-controlled pseudo-terminal.
 [`MxcProcess`](#mxc_sdkv1mxcprocess): in an existing IsolationSession the
 requested command and its children may continue running.
 
+While `wait()` finishes the process's cleanup after observing its exit or
+timeout, `try_wait()` reports that result, and `kill()` and `kill_for_timeout()`
+return at once; the wait completes the teardown.
+
 ```rust
 pub struct MxcPtyProcess {
 

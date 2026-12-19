@@ -9,6 +9,7 @@ use std::io::{self, ErrorKind, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub fn bwrap_available() -> bool {
@@ -50,7 +51,7 @@ pub fn bwrap_request(command: &str, timeout_ms: u32) -> ContainerRequest {
 
 enum Process {
     Pipes(MxcProcess),
-    Pty(MxcPtyProcess),
+    Pty(Arc<MxcPtyProcess>),
 }
 
 impl Process {
@@ -58,7 +59,7 @@ impl Process {
         if pty {
             let process = spawn_with_pty(request, Default::default()).expect("PTY spawn");
             drop(process.take_writer().expect("PTY input"));
-            Self::Pty(process)
+            Self::Pty(Arc::new(process))
         } else {
             Self::Pipes(spawn(request, Default::default()).expect("pipe spawn"))
         }
@@ -307,6 +308,10 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
             let (polled, reported) = mpsc::channel();
             let (finished, result) = mpsc::channel();
             let poll = mode == "poll";
+            let terminal = match &process {
+                Process::Pty(terminal) => Some(Arc::clone(terminal)),
+                Process::Pipes(_) => None,
+            };
             let worker = std::thread::spawn(move || {
                 if poll {
                     // Exit polling reports the launcher's status without waiting for cleanup.
@@ -345,6 +350,18 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
             });
             let early = result.recv_timeout(Duration::from_millis(100));
             let returned_early = early.is_ok();
+            // Polling and killing the PTY from another thread must not wait for its cleanup.
+            let concurrent = terminal.map(|terminal| {
+                let started = Instant::now();
+                let status = terminal.try_wait();
+                let killed = terminal.kill();
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "PTY polling waited for namespace cleanup (action: {action})"
+                );
+                killed.expect("PTY kill while wait finishes");
+                status
+            });
             trace.release();
             let outcome = early
                 .unwrap_or_else(|_| {
@@ -364,6 +381,14 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 assert!(matches!(outcome, WaitResult::Exited(code) if code != 0));
             }
             assert!(polled.is_none_or(|polled| polled == outcome));
+            match concurrent {
+                None => {}
+                Some(Ok(Some(code))) => assert_eq!(WaitResult::Exited(code), outcome),
+                Some(Err(error)) if error.kind() == ErrorKind::TimedOut => {
+                    assert_eq!(WaitResult::TimedOut, outcome)
+                }
+                Some(status) => panic!("PTY polling while wait finishes: {status:?}"),
+            }
             assert_eq!(fifo_reader.read(&mut ready).expect("FIFO after wait"), 0);
             assert_eq!(process.wait().expect("repeated wait"), outcome);
         }
