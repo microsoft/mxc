@@ -76,6 +76,11 @@ normal Exit and repeated successful waits. The failure subprocesses must report
 normal test failures rather than abort the test binary. Shipping builds do not
 include the acknowledgement hook.
 
+The marker-failure success check waits for a failure-completion marker published
+after worker error classification. It then reads a kept-stream barrier before
+allowing Exit, so terminal handling cannot bypass a wrongly classified output
+error.
+
 For Windows Node integration, `W365.Node.Fixture.Build.Job.yml` builds one
 same-run Debug `test-support` DLL on `windows-latest`. Both Node versions use
 `run-w365-node-fixture.ps1 -NativeDirectory` with that DLL; an unsuccessful
