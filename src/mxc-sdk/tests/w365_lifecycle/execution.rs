@@ -1232,6 +1232,7 @@ fn fixture_failure_case(case: FailureCase) {
     let path = acknowledgements.path().join("stdout");
     std::fs::create_dir(&path).unwrap();
     let (release, gate) = mpsc::channel();
+    let (release_exit, exit_gate) = mpsc::channel::<()>();
     let (connected, socket) = mpsc::channel();
     let (finished, service_result) = mpsc::channel();
     fixture.script(move |stream| {
@@ -1246,6 +1247,10 @@ fn fixture_failure_case(case: FailureCase) {
             empty_stdin_eof(stream)?;
             let probes = probe_until_released(stream, 0x12, gate)?;
             write_frame(stream, 0x13, b"kept")?;
+            // Exit must not share the relay read that carries this barrier.
+            exit_gate
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(std::io::Error::other)?;
             write_frame(stream, 0x14, br#"{"code":7}"#)?;
             Ok(probes)
         })();
@@ -1280,11 +1285,14 @@ fn fixture_failure_case(case: FailureCase) {
     }
     drop(stdin);
     let deadline = Instant::now() + Duration::from_secs(5);
-    wait_for_output_ack(&path.with_extension("pending"), deadline).unwrap();
+    wait_for_output_ack(&path.with_extension("failed"), deadline).unwrap();
     let error = wait_for_output_ack(&path, deadline).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     if matches!(case, FailureCase::Marker) {
         let released = release.send(());
+        let mut kept = [0; 4];
+        let barrier = stderr.read_exact(&mut kept);
+        let exit_released = release_exit.send(());
         let outcome = process.wait();
         let repeated = process.wait();
         assert_eq!(
@@ -1293,9 +1301,10 @@ fn fixture_failure_case(case: FailureCase) {
         );
         assert_eq!(repeated.unwrap(), WaitResult::Exited(7));
         released.unwrap();
-        let mut kept = Vec::new();
-        stderr.read_to_end(&mut kept).unwrap();
-        assert_eq!(kept, b"kept");
+        barrier.unwrap();
+        assert_eq!(&kept, b"kept");
+        exit_released.unwrap();
+        assert_eq!(stderr.read(&mut [0]).unwrap(), 0);
         service_result
             .recv_timeout(Duration::from_secs(5))
             .unwrap()

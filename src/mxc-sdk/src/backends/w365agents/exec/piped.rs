@@ -239,6 +239,16 @@ fn wait_for_output(pipe: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+fn publish_output_marker(path: &std::path::Path) -> io::Result<()> {
+    let mut pending = path.as_os_str().to_os_string();
+    pending.push(".pending");
+    let pending = std::path::PathBuf::from(pending);
+    // Publish a closed marker so the fixture can safely remove it.
+    std::fs::write(&pending, [])?;
+    std::fs::rename(pending, path)
+}
+
 fn output_worker(
     pipe: io::PipeWriter,
     mut source: StreamReader,
@@ -273,6 +283,8 @@ fn output_worker(
             Ok(())
         })();
         #[cfg(feature = "test-support")]
+        let mut failed_acknowledgement = None;
+        #[cfg(feature = "test-support")]
         if !stop.cancelled()
             && result
                 .as_ref()
@@ -280,15 +292,12 @@ fn output_worker(
         {
             drop(source);
             if let Some(path) = acknowledgement {
-                let pending = path.with_extension("pending");
-                // Publish a closed marker so the fixture can safely remove it.
-                if let Err(error) =
-                    std::fs::write(&pending, []).and_then(|()| std::fs::rename(&pending, &path))
-                {
+                if let Err(error) = publish_output_marker(&path) {
                     eprintln!(
                         "W365 fixture abandonment acknowledgement {} failed: {error}",
                         path.display()
                     );
+                    failed_acknowledgement = Some(path.with_extension("failed"));
                 }
             }
         }
@@ -296,6 +305,16 @@ fn output_worker(
             // Closing a caller-owned reader intentionally abandons its output.
             if !stop.cancelled() && error.kind() != io::ErrorKind::BrokenPipe {
                 *fault.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+            }
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(path) = failed_acknowledgement {
+            // The failure test must observe error classification before allowing Exit.
+            if let Err(error) = publish_output_marker(&path) {
+                eprintln!(
+                    "W365 fixture failure-completion marker {} failed: {error}",
+                    path.display()
+                );
             }
         }
     })
