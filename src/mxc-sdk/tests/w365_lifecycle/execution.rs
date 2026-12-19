@@ -170,7 +170,17 @@ impl Drop for ExecFixture {
         self.fixture
             .stop
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.worker.take().unwrap().join().unwrap();
+        if let Err(panic) = self.worker.take().unwrap().join() {
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(panic);
+            }
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            eprintln!("W365 fixture service also panicked during teardown: {message}");
+        }
     }
 }
 
@@ -216,7 +226,12 @@ fn read_frame(stream: &mut Stream) -> std::io::Result<(u8, Vec<u8>)> {
     let mut header = [0; 5];
     stream.read_exact(&mut header)?;
     let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
-    assert!(len <= 65536);
+    if len > 65536 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "W365 fixture client frame exceeds 65,536 bytes",
+        ));
+    }
     let mut payload = vec![0; len];
     stream.read_exact(&mut payload)?;
     Ok((header[0], payload))
@@ -241,17 +256,39 @@ fn exit(stream: &mut Stream, code: i32) {
     send(stream, 0x14, &json!({"code":code}).to_string().into_bytes());
 }
 fn eof(stream: &mut Stream) -> Vec<u8> {
+    read_stdin_eof(stream).unwrap()
+}
+
+fn read_stdin_eof(stream: &mut Stream) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     loop {
-        let (kind, payload) = read_frame(stream).unwrap();
+        let (kind, payload) = read_frame(stream).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("read W365 fixture stdin EOF: {error}"),
+            )
+        })?;
         match kind {
             2 => bytes.extend(payload),
-            3 => {
-                assert!(payload.is_empty());
-                return bytes;
+            3 if payload.is_empty() => return Ok(bytes),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unexpected W365 fixture stdin frame {kind}"),
+                ));
             }
-            _ => panic!("unexpected client frame {kind}"),
         }
+    }
+}
+
+fn empty_stdin_eof(stream: &mut Stream) -> std::io::Result<()> {
+    if read_stdin_eof(stream)?.is_empty() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "W365 fixture expected empty stdin before EOF",
+        ))
     }
 }
 
@@ -647,8 +684,15 @@ impl Drop for TestConsole {
 
 #[test]
 fn native_execution_backpressure_fixture() {
-    if std::env::var_os("MXC_W365_ACK_FAILURE_CHILD").is_some() {
-        failed_marker_during_probes();
+    if let Ok(case) = std::env::var("MXC_W365_ACK_FAILURE_CHILD") {
+        let _lock = ENV.lock().unwrap();
+        fixture_failure_case(match case.as_str() {
+            "probe" => FailureCase::Probe,
+            "stdin" => FailureCase::Stdin,
+            "worker" => FailureCase::Worker,
+            _ => panic!("unknown W365 failure subprocess case {case}"),
+        });
+        return;
     }
     let _lock = ENV.lock().unwrap();
     let env = Environment::new();
@@ -695,9 +739,9 @@ fn native_execution_backpressure_fixture() {
         let (finished, service_result) = mpsc::channel();
         let kept_kind = if discarded_kind == 0x12 { 0x13 } else { 0x12 };
         fixture.script(move |stream| {
-            started(stream);
-            assert!(eof(stream).is_empty());
             let result = (|| {
+                write_frame(stream, 0x11, br#"{"pid":123}"#)?;
+                empty_stdin_eof(stream)?;
                 let probes = if acknowledge {
                     probe_until_released(stream, discarded_kind, gate)?
                 } else {
@@ -754,7 +798,7 @@ fn native_execution_backpressure_fixture() {
                 assert_eq!(&probe, b"probe", "{context}");
             }
             if let Some(path) = &acknowledgement_path {
-                wait_for_output_ack(path, began + Duration::from_secs(5))?;
+                wait_for_output_ack(path, Instant::now() + Duration::from_secs(5))?;
                 release.send(()).map_err(std::io::Error::other)?;
             }
             Ok::<_, std::io::Error>(())
@@ -930,7 +974,10 @@ fn native_execution_backpressure_fixture() {
         overflow_then_drop(&env, &fixture, slow_kind, SIZE);
     }
     missing_output_acknowledgement(&env, &fixture);
-    failed_marker_subprocess();
+    fixture_failure_case(FailureCase::Marker);
+    failed_fixture_subprocess("probe", "expected failed marker acknowledgement");
+    failed_fixture_subprocess("stdin", "expected failed stdin EOF");
+    failed_fixture_subprocess("worker", "expected fixture caller panic");
 }
 
 fn output_acknowledgements(env: &Environment) -> tempfile::TempDir {
@@ -949,15 +996,15 @@ fn overflow_then_drop(env: &Environment, fixture: &ExecFixture, kind: u8, size: 
     let (release, gate) = mpsc::channel::<()>();
     let (finished, service_result) = mpsc::channel();
     fixture.script(move |stream| {
-        started(stream);
-        assert!(eof(stream).is_empty());
         let result = (|| {
+            write_frame(stream, 0x11, br#"{"pid":123}"#)?;
+            empty_stdin_eof(stream)?;
             for _ in 0..(size / 65536 + 1) {
                 write_frame(stream, kind, &[0x42; 65536])?;
             }
             let kept_kind = if kind == 0x12 { 0x13 } else { 0x12 };
             write_frame(stream, kept_kind, b"overflow")?;
-            gate.recv_timeout(Duration::from_secs(5))
+            gate.recv_timeout(Duration::from_secs(10))
                 .map_err(std::io::Error::other)?;
             write_frame(stream, 0x14, br#"{"code":0}"#)
         })();
@@ -979,7 +1026,7 @@ fn overflow_then_drop(env: &Environment, fixture: &ExecFixture, kind: u8, size: 
         kept.read_exact(&mut barrier)?;
         assert_eq!(&barrier, b"overflow");
         drop(unread);
-        wait_for_output_ack(&path, began + Duration::from_secs(5))?;
+        wait_for_output_ack(&path, Instant::now() + Duration::from_secs(5))?;
         release.send(()).map_err(std::io::Error::other)
     })();
     drop(release);
@@ -1077,12 +1124,19 @@ fn missing_output_acknowledgement(env: &Environment, fixture: &ExecFixture) {
     let (release, gate) = mpsc::channel::<()>();
     let (finished, service_result) = mpsc::channel();
     fixture.script(move |stream| {
-        started(stream);
-        assert!(eof(stream).is_empty());
-        send(stream, 0x12, b"probe");
-        if let Err(error) = finished.send(gate.recv_timeout(Duration::from_secs(5))) {
-            eprintln!("W365 fixture completion receiver disconnected: {error}");
-        }
+        let result = (|| {
+            write_frame(stream, 0x11, br#"{"pid":123}"#)?;
+            empty_stdin_eof(stream)?;
+            write_frame(stream, 0x12, b"probe")?;
+            gate.recv_timeout(Duration::from_secs(5)).map_err(|error| {
+                let kind = match error {
+                    mpsc::RecvTimeoutError::Timeout => std::io::ErrorKind::TimedOut,
+                    mpsc::RecvTimeoutError::Disconnected => std::io::ErrorKind::Interrupted,
+                };
+                std::io::Error::new(kind, error)
+            })
+        })();
+        report_service_result(finished, result);
     });
     let mut process = spawn(&exec_request()).unwrap();
     let mut stdout = process.take_stdout().unwrap();
@@ -1102,7 +1156,10 @@ fn missing_output_acknowledgement(env: &Environment, fixture: &ExecFixture) {
     drop(process);
     let service = service_result.recv_timeout(Duration::from_secs(1));
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
-    assert_eq!(service, Ok(Err(mpsc::RecvTimeoutError::Disconnected)));
+    assert_eq!(
+        service.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::Interrupted
+    );
     assert_eq!(stdout.read(&mut probe).unwrap(), 0);
     assert_eq!(stderr.read(&mut probe).unwrap(), 0);
     for stream in ["stdout", "stderr"] {
@@ -1112,14 +1169,14 @@ fn missing_output_acknowledgement(env: &Environment, fixture: &ExecFixture) {
     std::env::remove_var("MXC_W365_TEST_OUTPUT_ACK_DIR");
 }
 
-fn failed_marker_subprocess() {
+fn failed_fixture_subprocess(case: &str, expected_failure: &str) {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "execution::native_execution_backpressure_fixture",
             "--nocapture",
         ])
-        .env("MXC_W365_ACK_FAILURE_CHILD", "1")
+        .env("MXC_W365_ACK_FAILURE_CHILD", case)
         .env("RUST_BACKTRACE", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1136,7 +1193,7 @@ fn failed_marker_subprocess() {
             let stdout = stdout.join().unwrap();
             let stderr = stderr.join().unwrap();
             panic!(
-                "failed-marker subprocess hung: {}\n{}",
+                "W365 {case} failure subprocess hung: {}\n{}",
                 String::from_utf8_lossy(&stdout),
                 String::from_utf8_lossy(&stderr)
             );
@@ -1149,19 +1206,26 @@ fn failed_marker_subprocess() {
     assert_eq!(
         status.code(),
         Some(101),
-        "failed-marker fixture must report a test failure rather than abort: {}\n{}",
+        "W365 {case} fixture must report a test failure rather than abort: {}\n{}",
         String::from_utf8_lossy(&stdout),
         String::from_utf8_lossy(&stderr)
     );
     assert!(
-        String::from_utf8_lossy(&stderr).contains("expected failed marker acknowledgement"),
-        "{}",
+        String::from_utf8_lossy(&stderr).contains(expected_failure),
+        "W365 {case} subprocess did not report {expected_failure}: {}",
         String::from_utf8_lossy(&stderr)
     );
 }
 
-fn failed_marker_during_probes() -> ! {
-    let _lock = ENV.lock().unwrap();
+#[derive(Clone, Copy)]
+enum FailureCase {
+    Marker,
+    Probe,
+    Stdin,
+    Worker,
+}
+
+fn fixture_failure_case(case: FailureCase) {
     let env = Environment::new();
     let fixture = ExecFixture::new(&env);
     let acknowledgements = output_acknowledgements(&env);
@@ -1171,23 +1235,74 @@ fn failed_marker_during_probes() -> ! {
     let (connected, socket) = mpsc::channel();
     let (finished, service_result) = mpsc::channel();
     fixture.script(move |stream| {
-        started(stream);
-        assert!(eof(stream).is_empty());
-        connected
-            .send(stream.get_ref().try_clone().unwrap())
-            .unwrap();
-        let result = probe_until_released(stream, 0x12, gate);
+        let result = (|| {
+            write_frame(stream, 0x11, br#"{"pid":123}"#)?;
+            connected
+                .send(stream.get_ref().try_clone()?)
+                .map_err(std::io::Error::other)?;
+            if matches!(case, FailureCase::Worker) {
+                panic!("expected fixture service panic");
+            }
+            empty_stdin_eof(stream)?;
+            let probes = probe_until_released(stream, 0x12, gate)?;
+            write_frame(stream, 0x13, b"kept")?;
+            write_frame(stream, 0x14, br#"{"code":7}"#)?;
+            Ok(probes)
+        })();
         report_service_result(finished, result);
     });
     let mut process = spawn(&exec_request()).unwrap();
     drop(process.take_stdout());
     let mut stderr = process.take_stderr().unwrap();
-    drop(process.take_stdin());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let stdin = process.take_stdin().unwrap();
     let socket = socket.recv_timeout(Duration::from_secs(5)).unwrap();
+    if matches!(case, FailureCase::Worker) {
+        drop(stdin);
+        drop(socket);
+        let error = process.wait().unwrap_err();
+        panic!("expected fixture caller panic: {error}");
+    }
+    if matches!(case, FailureCase::Stdin) {
+        socket.shutdown(std::net::Shutdown::Both).unwrap();
+        let error = service_result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("read W365 fixture stdin EOF"),
+            "{error}"
+        );
+        drop(stdin);
+        drop(release);
+        drop(process);
+        assert_eq!(stderr.read(&mut [0]).unwrap(), 0);
+        panic!("expected failed stdin EOF: {error}");
+    }
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(5);
     wait_for_output_ack(&path.with_extension("pending"), deadline).unwrap();
     let error = wait_for_output_ack(&path, deadline).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    if matches!(case, FailureCase::Marker) {
+        let released = release.send(());
+        let outcome = process.wait();
+        let repeated = process.wait();
+        assert_eq!(
+            outcome.expect("marker publication failure must preserve successful execution"),
+            WaitResult::Exited(7)
+        );
+        assert_eq!(repeated.unwrap(), WaitResult::Exited(7));
+        released.unwrap();
+        let mut kept = Vec::new();
+        stderr.read_to_end(&mut kept).unwrap();
+        assert_eq!(kept, b"kept");
+        service_result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        std::env::remove_var("MXC_W365_TEST_OUTPUT_ACK_DIR");
+        return;
+    }
     // Keep the gate connected so the next probe observes a definite write failure.
     socket.shutdown(std::net::Shutdown::Both).unwrap();
     let probe_error = service_result

@@ -70,9 +70,11 @@ closure, including a regression that consumes the first probe before dropping
 the reader. Successful waits still reject any prior overflow; deliberately
 unread outputs must retain their queued prefixes and sticky `output_truncated`
 errors. Separate scenarios cover uninstrumented bounded bursts, overflow followed
-by reader closure before Exit, and failed-marker/probe-write cleanup in a
-subprocess. The failure subprocess must report a normal test failure rather than
-abort the test binary. Shipping builds do not include the acknowledgement hook.
+by reader closure before Exit, and failed-marker, stdin-EOF, and probe-write
+cleanup in subprocesses. Marker publication failure is also exercised with a
+normal Exit and repeated successful waits. The failure subprocesses must report
+normal test failures rather than abort the test binary. Shipping builds do not
+include the acknowledgement hook.
 
 For Windows Node integration, `W365.Node.Fixture.Build.Job.yml` builds one
 same-run Debug `test-support` DLL on `windows-latest`. Both Node versions use
