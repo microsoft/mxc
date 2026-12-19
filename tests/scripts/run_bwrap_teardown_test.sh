@@ -117,13 +117,15 @@ assert_launch_cancel_leaves_no_survivors() {
     local label="a launch cancelled before bwrap starts leaves no sandbox behind"
     # $$ makes the probe's own command line unique: "sleep 9840" or another
     # instance of this script running at the same time must not match it (and
-    # vice versa), and the pgrep/pkill calls below anchor the pattern so a
-    # longer command sharing this prefix is not mistaken for it either.
+    # vice versa). Pass/fail below no longer greps for it -- $launch_pgid
+    # covers the whole launch -- but it stays unique so pgrep/ps output in a
+    # failure still shows which process the workload's sleep actually is.
     local marker="sleep 984.$$"
     echo "Running Bubblewrap teardown test: $label..."
 
     local real_bwrap shim_dir
     real_bwrap=$(command -v bwrap) || fail "$label (bwrap is not installed)"
+    command -v setsid >/dev/null 2>&1 || fail "$label (setsid is not installed)"
     shim_dir=$(mktemp -d)
     local workload_config="$shim_dir/launch_cancel.json"
     sed "s/sleep 984/$marker/" \
@@ -143,10 +145,18 @@ exec "$real_bwrap" "\$@"
 SHIM
     chmod +x "$shim_dir/bwrap"
 
+    # `setsid` gives this launch its own session, so its pgid is its own pid
+    # ($exec_pid itself, confirmed separately: a process that is not already
+    # a process-group leader needs no extra fork for `setsid()` to succeed in
+    # place). Every descendant -- the shim, the real bwrap it execs into, its
+    # setup children, and the workload -- inherits that pgid from fork, and
+    # keeps it even if reparented after $exec_pid exits. That makes the pgid
+    # a single handle covering the whole launch, checked below.
     local exec_pid="" held=""
-    PATH="$shim_dir:$PATH" "$LXC_EXEC" --experimental \
+    PATH="$shim_dir:$PATH" setsid "$LXC_EXEC" --experimental \
         "$workload_config" >"$shim_dir/out" 2>&1 &
     exec_pid=$!
+    local launch_pgid="$exec_pid"
 
     # Wait until the launch is held, so the kill below lands mid-launch.
 
@@ -170,29 +180,24 @@ SHIM
 
     # Let a bwrap that was told to die finish dying, and one that was not
     # finish setting up and start its workload. A fixed sleep here can be
-    # shorter than that setup takes under load, which would check the probe
-    # below too early and PASS on a sandbox that has not started its workload
-    # yet: poll $held, the launcher's own pid, to a bounded deadline instead,
-    # stopping once it has exited or become a zombie. `exec` inside the shim
-    # keeps $held the same pid as it moves from shim to real bwrap, so its
-    # start time (field 22) tells that apart from the pid being reused by an
-    # unrelated process in the meantime.
-    local held_start
-    held_start=$(awk '{print $22}' "/proc/$held/stat" 2>/dev/null || true)
+    # shorter than that setup takes under load, which would check below too
+    # early and PASS on a sandbox that has not started its workload yet, so
+    # poll instead. Checking only $held (the launcher) can still PASS wrongly
+    # two ways: $held itself is still alive right at the deadline (the loop
+    # below must treat that as a failure, not silently move on), or a setup
+    # child outlives $held and is reparented away from it before this looks.
+    # $launch_pgid (every member's pgid, unaffected by that reparenting)
+    # covers both: poll it to empty, to the same bounded deadline.
     local deadline=$(($(date +%s) + 10))
-    while [ "$(date +%s)" -lt "$deadline" ]; do
-        local held_stat
-        held_stat=$(cat "/proc/$held/stat" 2>/dev/null) || break
-        [ "$(awk '{print $22}' <<<"$held_stat")" = "$held_start" ] || break
-        [ "$(awk '{print $3}' <<<"$held_stat")" = Z ] && break
+    while pgrep -g "$launch_pgid" >/dev/null 2>&1 && [ "$(date +%s)" -lt "$deadline" ]; do
         sleep 0.1
     done
 
-    if pgrep -f "^${marker}\$" >/dev/null 2>&1; then
-        pgrep -af "^${marker}\$" || true
-        pkill -9 -f "^${marker}\$" || true
+    if pgrep -g "$launch_pgid" >/dev/null 2>&1; then
+        pgrep -ag "$launch_pgid" || true
+        pkill -9 -g "$launch_pgid" || true
         rm -rf "$shim_dir"
-        fail "$label (the sandbox outlived the executor that launched it)"
+        fail "$label (the launch's process group still had members at the 10s deadline: a live launcher, a blocked setup child, or the workload)"
     fi
     rm -rf "$shim_dir"
     echo "PASS: $label"

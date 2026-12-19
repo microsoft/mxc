@@ -984,6 +984,16 @@ impl BubblewrapScriptRunner {
 /// [`lifetime_spawner`]'s thread.
 fn die_with_parent_before_exec(command: &mut Command) {
     let parent = std::process::id() as libc::pid_t;
+    die_with_parent_before_exec_for(command, parent);
+}
+
+/// As [`die_with_parent_before_exec`], but with the pid the child must still
+/// see as its parent once the signal is armed given explicitly, rather than
+/// always read from the live process. A test uses this to simulate the
+/// parent having already died in that window deterministically, by passing a
+/// pid that cannot be this process's real parent, instead of racing an actual
+/// exit against `prctl`.
+fn die_with_parent_before_exec_for(command: &mut Command, parent: libc::pid_t) {
     // SAFETY: `prctl` and `getppid` are async-signal-safe and the closure
     // allocates nothing, so it may run between fork and exec.
     unsafe {
@@ -3292,5 +3302,21 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_parent_that_already_died_before_arming_stops_the_child() {
+        // The real race is timing-dependent: the parent must die in the
+        // narrow window between fork and `prctl(PR_SET_PDEATHSIG)`. Passing a
+        // pid that cannot be this process's real parent makes the `getppid()`
+        // recheck fail the same way it would if that race had been lost,
+        // without needing to actually win it.
+        let mut command = Command::new("/bin/true");
+        die_with_parent_before_exec_for(&mut command, 0);
+        let error = command
+            .spawn()
+            .err()
+            .expect("the parent check in pre_exec must reject the child before exec");
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
     }
 }
