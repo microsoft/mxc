@@ -23,7 +23,7 @@ use crate::mxc_common::filesystem_object::FilesystemPolicyError;
 use crate::mxc_common::filesystem_probe::FilesystemProbe;
 use crate::mxc_common::models::ContainerPolicy;
 
-use super::{host_tools, probe_exec, proxy_network::above_stdio};
+use super::{capability_check, host_tools, probe_exec, proxy_network::above_stdio};
 
 const MAPPING_SIZE: u32 = 65_536;
 const WORKLOAD_ID: u32 = 1_000;
@@ -737,6 +737,54 @@ impl Drop for SandboxWatchdog {
     }
 }
 
+pub(crate) enum NamespaceRetirement {
+    Watchdog(SandboxWatchdog),
+    ProcessStatus(File),
+}
+
+impl NamespaceRetirement {
+    pub(crate) fn confirm(self) -> Result<(), String> {
+        match self {
+            Self::Watchdog(watchdog) => watchdog.stop(),
+            Self::ProcessStatus(file) => wait_for_namespace_exit(file),
+        }
+    }
+}
+
+/// Waits for namespace init, whose status file startup's capability check opened,
+/// to exit after its launcher.
+fn wait_for_namespace_exit(mut file: File) -> Result<(), String> {
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        let status = match capability_check::read_status(&mut file) {
+            Ok(status) => status,
+            // The open proc inode identifies this process even after PID reuse.
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+            Err(error) => {
+                return Err(format!(
+                    "Bubblewrap: could not confirm namespace init exit: {error}"
+                ));
+            }
+        };
+        let state = status
+            .lines()
+            .find_map(|line| line.strip_prefix("State:"))
+            .and_then(|state| state.split_whitespace().next())
+            .ok_or_else(|| "Bubblewrap: namespace init process status has no state".to_string())?;
+        // Namespace init finishes killing and reaping its children before becoming a zombie.
+        if matches!(state, "Z" | "X") {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Bubblewrap: namespace init did not exit within {PROBE_TIMEOUT:?} after its launcher"
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
 unsafe fn close_child_descriptors(keep: i32) -> Result<(), i32> {
     let mut supported = true;
     for (first, last) in [(0, keep as u32), (keep as u32 + 1, u32::MAX)] {
@@ -1040,6 +1088,15 @@ unsafe fn send_reply(socket: libc::c_int, status: [i32; 2], file: Option<libc::c
 mod tests {
     use super::*;
 
+    mod lifecycle {
+        use crate as mxc_sdk;
+
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/bubblewrap_lifecycle.rs"
+        ));
+    }
+
     use crate::bwrap_common::bwrap_runner::BubblewrapScriptRunner;
     use crate::mxc_common::logger::{Logger, Mode};
     use crate::mxc_common::models::ExecutionRequest;
@@ -1047,6 +1104,33 @@ mod tests {
 
     const PASSWD: &str = "root:x:0:0::/root:/bin/sh\nuser:x:1000:1000::/home/user:/bin/sh\n";
     const GROUP: &str = "root:x:0:\nuser:x:1000:\n";
+
+    #[test]
+    #[ignore = "requires unprivileged Bubblewrap; scheduled validation runs in strict mode"]
+    fn unprivileged_sdk_wait_retires_the_namespace() {
+        lifecycle::assert_namespace_retired_after_kill_or_launcher_crash(concat!(
+            "backend_modules::bubblewrap::common::identity::tests::",
+            "unprivileged_sdk_wait_retires_the_namespace"
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires unprivileged Bubblewrap; scheduled validation runs in strict mode"]
+    fn unprivileged_sdk_host_policy_preserves_spawn() {
+        lifecycle::assert_host_policy_preserves_spawn(concat!(
+            "backend_modules::bubblewrap::common::identity::tests::",
+            "unprivileged_sdk_host_policy_preserves_spawn"
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires unprivileged Bubblewrap; scheduled validation runs in strict mode"]
+    fn unprivileged_sdk_confirmation_failure_remains_an_error() {
+        lifecycle::assert_confirmation_failure_remains_an_error(concat!(
+            "backend_modules::bubblewrap::common::identity::tests::",
+            "unprivileged_sdk_confirmation_failure_remains_an_error"
+        ));
+    }
 
     #[test]
     fn credential_probe_errors_leave_the_callers_credentials_and_signal_mask_unchanged() {
@@ -1207,6 +1291,48 @@ mod tests {
         let gid = nix::unistd::getgid();
         let namespace = std::fs::read_link("/proc/self/ns/user").unwrap();
         RootIdentity::for_caller().unwrap().expect("root identity");
+        const TIMEOUT_FIXTURE: &str = "MXC_BWRAP_ROOT_TIMEOUT_FIXTURE";
+        if std::env::var_os(TIMEOUT_FIXTURE).is_some() {
+            let mut process = spawn(
+                ContainerRequest {
+                    timeout_ms: Some(100),
+                    ..ContainerRequest::new("sleep 30")
+                },
+                Default::default(),
+            )
+            .expect("mapped timeout launch");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match process.try_wait() {
+                    Err(error) if error.kind() == ErrorKind::TimedOut => break,
+                    Ok(None) => {}
+                    result => panic!("expected timeout, got {result:?}"),
+                }
+                assert!(Instant::now() < deadline, "workload did not time out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // SAFETY: only this re-executed fixture installs the reaping failure.
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+                0
+            );
+            deny_syscall(libc::SYS_wait4);
+            assert_eq!(
+                process.wait().expect("root timeout kind"),
+                WaitResult::TimedOut
+            );
+            // Later calls report the cleanup failure itself, as before this change.
+            let repeated = process
+                .wait()
+                .expect_err("repeated wait reports the watchdog failure");
+            assert_eq!(repeated.kind(), ErrorKind::Other);
+            assert!(
+                repeated.to_string().contains("sandbox watchdog"),
+                "{repeated}"
+            );
+            assert_eq!(process.try_wait().unwrap_err().kind(), ErrorKind::Other);
+            return;
+        }
         let command = "set -e; test \"$(id -u)\" = 1000; test \"$(id -g)\" = 1000; \
                        read -r value; printf 'MAPPED:%s\\n' \"$value\"";
         let request = |command: &str| ContainerRequest {
@@ -1278,6 +1404,39 @@ mod tests {
         assert_eq!(nix::unistd::getgroups().unwrap(), groups);
         assert_eq!(std::fs::read_link("/proc/self/ns/user").unwrap(), namespace);
         if std::env::var_os(GID_FIXTURE).is_none() {
+            for case in [
+                "unprivileged_sdk_wait_retires_the_namespace",
+                "unprivileged_sdk_host_policy_preserves_spawn",
+                "unprivileged_sdk_confirmation_failure_remains_an_error",
+            ] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        &format!("backend_modules::bubblewrap::common::identity::tests::{case}"),
+                        "--nocapture",
+                    ])
+                    .env("MXC_BWRAP_TESTS_REQUIRE_EXECUTION", "1")
+                    .output()
+                    .unwrap();
+                assert!(!output.status.success(), "root must not pass {case}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("unprivileged caller"),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            assert_one_test_passed(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "root_sdk_streaming_and_pty_use_mapped_identity",
+                        "--nocapture",
+                    ])
+                    .env(TIMEOUT_FIXTURE, "1")
+                    .output()
+                    .unwrap(),
+            );
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--ignored",

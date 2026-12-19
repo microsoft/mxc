@@ -530,6 +530,12 @@ pub struct MxcPtyProcess {
     reader_taken: AtomicBool,
     writer_taken: AtomicBool,
     reader_closers: Arc<Mutex<Vec<StreamCloser>>>,
+    /// The exit, or timeout message, that the active wait observed, kept while
+    /// that wait finishes the process's cleanup.
+    finishing: Mutex<Option<Result<i32, String>>>,
+    /// Runs waits one at a time, so only the active wait sets and clears
+    /// `finishing`.
+    waiting: Mutex<()>,
 }
 
 impl std::fmt::Debug for MxcPtyProcess {
@@ -569,6 +575,8 @@ impl MxcPtyProcess {
             reader_taken: AtomicBool::new(false),
             writer_taken: AtomicBool::new(false),
             reader_closers: Arc::new(Mutex::new(Vec::new())),
+            finishing: Mutex::new(None),
+            waiting: Mutex::new(()),
         })
     }
 
@@ -587,8 +595,16 @@ impl MxcPtyProcess {
         self.lock_process().output_metadata().cloned()
     }
 
-    /// Non-blocking exit check.
+    /// Non-blocking exit check. While a wait is finishing the process's cleanup,
+    /// this reports the exit or timeout that wait observed.
     pub fn try_wait(&self) -> std::io::Result<Option<i32>> {
+        let finishing = self.lock_finishing();
+        if let Some(observed) = finishing.as_ref() {
+            return observed
+                .clone()
+                .map(Some)
+                .map_err(|message| std::io::Error::new(std::io::ErrorKind::TimedOut, message));
+        }
         self.lock_process().try_wait()
     }
 
@@ -611,6 +627,10 @@ impl MxcPtyProcess {
     /// must use their own completion protocol. Output draining is cancelled after
     /// the foreground process exits so descendants cannot keep this call waiting.
     pub fn wait(&self) -> std::io::Result<WaitResult> {
+        let _waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !self.writer_taken.load(Ordering::Acquire) {
             drop(self.take_writer()?);
         }
@@ -626,24 +646,35 @@ impl MxcPtyProcess {
             ))
         };
 
-        loop {
-            let terminal = match self.lock_process().try_wait() {
-                Ok(Some(_)) => true,
-                Ok(None) => false,
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => true,
+        // As in the .NET SDK, polling reports the observed exit while the
+        // backend wait finishes the process's cleanup. The process lock is held
+        // from that observation into the backend wait, so no other call can
+        // change the result in between.
+        let mut process = loop {
+            let mut finishing = self.lock_finishing();
+            let mut process = self.lock_process();
+            *finishing = match process.try_wait() {
+                Ok(Some(code)) => Some(Ok(code)),
+                Ok(None) => None,
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    Some(Err(error.to_string()))
+                }
                 Err(error) => return Err(error),
             };
-            if terminal {
-                break;
+            if finishing.is_some() {
+                break process;
             }
+            drop(process);
+            drop(finishing);
             std::thread::sleep(Duration::from_millis(10));
-        }
-
-        let result = match self.lock_process().wait() {
+        };
+        let result = match process.wait() {
             Ok(code) => Ok(WaitResult::Exited(code)),
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(WaitResult::TimedOut),
             Err(error) => Err(error),
         };
+        drop(process);
+        *self.lock_finishing() = None;
         if let Some((drain, closer)) = output_drain {
             if let Some(closer) = closer {
                 closer.close();
@@ -715,6 +746,12 @@ impl MxcPtyProcess {
             }
         }
         Ok(stdio)
+    }
+
+    fn lock_finishing(&self) -> std::sync::MutexGuard<'_, Option<Result<i32, String>>> {
+        self.finishing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn lock_process(&self) -> std::sync::MutexGuard<'_, Box<dyn SandboxProcess>> {
@@ -1143,6 +1180,102 @@ mod tests {
                 .expect_err("the structured wait failure wins"),
             expected
         );
+    }
+
+    #[test]
+    fn pty_polling_reports_the_observed_exit_while_wait_finishes_cleanup() {
+        struct SlowCleanup {
+            started: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        impl SandboxProcess for SlowCleanup {
+            fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+                None
+            }
+
+            fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
+                None
+            }
+
+            fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
+                None
+            }
+
+            fn is_pty(&self) -> bool {
+                true
+            }
+
+            fn pty_take_writer(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Ok(Box::new(std::io::sink()))
+            }
+
+            fn pty_clone_reader_with_closer(
+                &self,
+            ) -> std::io::Result<crate::mxc_common::sandbox_process::PtyReaderWithCloser>
+            {
+                Ok((Box::new(std::io::empty()), None))
+            }
+
+            fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+                Ok(Some(7))
+            }
+
+            fn id(&self) -> u32 {
+                1
+            }
+
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn wait(&mut self) -> std::io::Result<i32> {
+                self.started.send(()).expect("report cleanup");
+                self.release.recv().expect("finish cleanup");
+                Ok(7)
+            }
+        }
+
+        let (started, cleanup) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let terminal = Arc::new(
+            MxcPtyProcess::new(Box::new(SlowCleanup {
+                started,
+                release: released,
+            }))
+            .expect("PTY fake"),
+        );
+        // The second wait finishes its own cleanup after the first returns.
+        let (finished, result) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let terminal = Arc::clone(&terminal);
+            let finished = finished.clone();
+            std::thread::spawn(move || finished.send(terminal.wait()));
+        }
+        for _ in 0..2 {
+            cleanup
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("cleanup started");
+            let (polled, poll) = std::sync::mpsc::channel();
+            let poller = {
+                let terminal = Arc::clone(&terminal);
+                std::thread::spawn(move || {
+                    let _ = polled.send(terminal.try_wait().ok());
+                })
+            };
+            let observed = poll.recv_timeout(std::time::Duration::from_secs(5));
+            release.send(()).expect("release cleanup");
+            assert_eq!(
+                observed.expect("polling must not wait for cleanup"),
+                Some(Some(7))
+            );
+            poller.join().expect("poller");
+            let waited = result.recv_timeout(std::time::Duration::from_secs(5));
+            assert_eq!(
+                waited.expect("wait returned").expect("wait"),
+                WaitResult::Exited(7)
+            );
+        }
     }
 
     #[test]

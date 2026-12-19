@@ -41,7 +41,7 @@ use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 use crate::bwrap_common::{
     bwrap_command::{self, ResolvedNetworkMode},
     bwrap_version, capability_check,
-    identity::{RootIdentity, SandboxWatchdog},
+    identity::{NamespaceRetirement, RootIdentity},
     lifetime_spawner, missing_denials, network_rules,
     provider_monitor::ProviderMonitor,
     proxy_network,
@@ -853,7 +853,7 @@ impl BubblewrapScriptRunner {
         if let Some(network) = proxy_network.as_mut() {
             network.userns_handed_off();
         }
-        let mut watchdog = None;
+        let mut retirement = None;
         let startup_result = startup
             .child_pid(&child)
             .map_err(|error| {
@@ -863,12 +863,15 @@ impl BubblewrapScriptRunner {
                 )
             })
             .and_then(|child_pid| {
-                capability_check::wait_for_capability_drop(child_pid, &child)?;
-                if let Some(identity) = root_identity {
+                let status = capability_check::wait_for_capability_drop(child_pid, &child)?;
+                retirement = Some(if let Some(identity) = root_identity {
+                    drop(status);
                     // Bubblewrap's parent-death signal cannot reach a sandbox running as
                     // another host UID.
-                    watchdog = Some(identity.watch_sandbox(child_pid, child.id())?);
-                }
+                    NamespaceRetirement::Watchdog(identity.watch_sandbox(child_pid, child.id())?)
+                } else {
+                    NamespaceRetirement::ProcessStatus(status)
+                });
                 match proxy_network.as_mut() {
                     Some(network) => {
                         network.attach(child_pid, logger)?;
@@ -891,7 +894,7 @@ impl BubblewrapScriptRunner {
                     "; failed to reap Bubblewrap startup: {cleanup_error}"
                 ));
             }
-            drop(watchdog);
+            drop(retirement);
             drop(startup);
             let error = match proxy_network::startup_output(&mut child, pty.as_ref()) {
                 Ok(detail) if !detail.is_empty() => format!("{error}: {detail}"),
@@ -923,7 +926,7 @@ impl BubblewrapScriptRunner {
                 (out_result, err_result) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    drop(watchdog);
+                    drop(retirement);
                     stop_proxy_network(&mut proxy_network, logger);
                     let error = out_result.err().or(err_result.err());
                     return Err(ScriptResponse::failed(
@@ -961,7 +964,7 @@ impl BubblewrapScriptRunner {
             group,
             proxy_network,
             monitor,
-            watchdog,
+            retirement,
             timeout,
             started,
             timed_out: false,
@@ -991,7 +994,7 @@ struct BwrapChild {
     group: bool,
     proxy_network: Option<proxy_network::ProxyNetworkNamespace>,
     monitor: Option<ProviderMonitor>,
-    watchdog: Option<SandboxWatchdog>,
+    retirement: Option<NamespaceRetirement>,
     timeout: Option<Duration>,
     started: Instant,
     timed_out: bool,
@@ -1009,9 +1012,13 @@ impl BwrapChild {
         // provider that died.
         self.monitor.take();
 
-        // Slirp is the sandbox's only route out, so stopping it still cuts off a sandbox the
-        // watchdog failed to stop.
-        let stopped = self.watchdog.take().map_or(Ok(()), SandboxWatchdog::stop);
+        // Launcher exit can precede namespace init finishing its descendant cleanup.
+        // Slirp is the sandbox's only route out, so stopping it still cuts off a
+        // sandbox whose exit could not be confirmed.
+        let stopped = self
+            .retirement
+            .take()
+            .map_or(Ok(()), NamespaceRetirement::confirm);
         if let Some(mut network) = self.proxy_network.take() {
             network.stop(logger);
         }
@@ -1368,10 +1375,18 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             pty.finish_native_bridge();
         }
         cancel_and_join_discard(pty_thread, &pty_canceller);
+        let unprivileged = matches!(
+            self.inner.retirement,
+            Some(NamespaceRetirement::ProcessStatus(_))
+        );
         if let Err(error) = self.run_teardown() {
             self.inner.termination_error = Some(error.clone());
             return Err(match result {
                 Ok(_) => std::io::Error::other(error),
+                // An unconfirmed namespace exit is a cleanup failure, not a timeout.
+                Err(previous) if unprivileged => {
+                    std::io::Error::other(format!("{previous}; {error}"))
+                }
                 Err(previous) => {
                     std::io::Error::new(previous.kind(), format!("{previous}; {error}"))
                 }
