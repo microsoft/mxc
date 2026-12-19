@@ -530,9 +530,12 @@ pub struct MxcPtyProcess {
     reader_taken: AtomicBool,
     writer_taken: AtomicBool,
     reader_closers: Arc<Mutex<Vec<StreamCloser>>>,
-    /// The exit a wait observed, kept while that wait finishes the process's
-    /// cleanup; a timeout keeps its message.
+    /// The exit, or timeout message, that the active wait observed, kept while
+    /// that wait finishes the process's cleanup.
     finishing: Mutex<Option<Result<i32, String>>>,
+    /// Runs waits one at a time, so only the active wait sets and clears
+    /// `finishing`.
+    waiting: Mutex<()>,
 }
 
 impl std::fmt::Debug for MxcPtyProcess {
@@ -573,6 +576,7 @@ impl MxcPtyProcess {
             writer_taken: AtomicBool::new(false),
             reader_closers: Arc::new(Mutex::new(Vec::new())),
             finishing: Mutex::new(None),
+            waiting: Mutex::new(()),
         })
     }
 
@@ -607,25 +611,13 @@ impl MxcPtyProcess {
     /// Kill the container process tree where supported. In an existing
     /// IsolationSession, the requested command and its children may continue
     /// running, as with [`MxcProcess::kill`].
-    ///
-    /// Returns at once if a wait has observed the exit and is finishing the
-    /// process's cleanup; that wait completes the teardown.
     pub fn kill(&self) -> std::io::Result<()> {
-        let finishing = self.lock_finishing();
-        if finishing.is_some() {
-            return Ok(());
-        }
         self.lock_process().kill()
     }
 
     /// Mark the process timed out and kill it using the backend's timeout path.
-    /// The same backend limits apply as for [`kill`](Self::kill), and it likewise
-    /// returns at once while a wait finishes the process's cleanup.
+    /// The same backend limits apply as for [`kill`](Self::kill).
     pub fn kill_for_timeout(&self) -> std::io::Result<()> {
-        let finishing = self.lock_finishing();
-        if finishing.is_some() {
-            return Ok(());
-        }
         self.lock_process().kill_for_timeout()
     }
 
@@ -635,6 +627,10 @@ impl MxcPtyProcess {
     /// must use their own completion protocol. Output draining is cancelled after
     /// the foreground process exits so descendants cannot keep this call waiting.
     pub fn wait(&self) -> std::io::Result<WaitResult> {
+        let _waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !self.writer_taken.load(Ordering::Acquire) {
             drop(self.take_writer()?);
         }
@@ -650,26 +646,34 @@ impl MxcPtyProcess {
             ))
         };
 
-        let observed = loop {
-            match self.lock_process().try_wait() {
-                Ok(Some(code)) => break Ok(code),
-                Ok(None) => {}
+        // As in the .NET SDK, polling reports the observed exit while the
+        // backend wait finishes the process's cleanup. The process lock is held
+        // from that observation into the backend wait, so no other call can
+        // change the result in between.
+        let mut process = loop {
+            let mut finishing = self.lock_finishing();
+            let mut process = self.lock_process();
+            *finishing = match process.try_wait() {
+                Ok(Some(code)) => Some(Ok(code)),
+                Ok(None) => None,
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                    break Err(error.to_string())
+                    Some(Err(error.to_string()))
                 }
                 Err(error) => return Err(error),
+            };
+            if finishing.is_some() {
+                break process;
             }
+            drop(process);
+            drop(finishing);
             std::thread::sleep(Duration::from_millis(10));
         };
-
-        // As in the .NET SDK, polling reports the observed exit while the
-        // backend wait below finishes the process's cleanup.
-        *self.lock_finishing() = Some(observed);
-        let result = match self.lock_process().wait() {
+        let result = match process.wait() {
             Ok(code) => Ok(WaitResult::Exited(code)),
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(WaitResult::TimedOut),
             Err(error) => Err(error),
         };
+        drop(process);
         *self.lock_finishing() = None;
         if let Some((drain, closer)) = output_drain {
             if let Some(closer) = closer {
@@ -1241,35 +1245,37 @@ mod tests {
             }))
             .expect("PTY fake"),
         );
-        let waiter = {
+        // The second wait finishes its own cleanup after the first returns.
+        let (finished, result) = std::sync::mpsc::channel();
+        for _ in 0..2 {
             let terminal = Arc::clone(&terminal);
-            std::thread::spawn(move || terminal.wait())
-        };
-        cleanup
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("cleanup started");
-        let (polled, poll) = std::sync::mpsc::channel();
-        let poller = {
-            let terminal = Arc::clone(&terminal);
-            std::thread::spawn(move || {
-                let _ = polled.send((
-                    terminal.try_wait().ok(),
-                    terminal.kill().is_ok(),
-                    terminal.kill_for_timeout().is_ok(),
-                ));
-            })
-        };
-        let observed = poll.recv_timeout(std::time::Duration::from_secs(5));
-        release.send(()).expect("release cleanup");
-        assert_eq!(
-            observed.expect("polling must not wait for cleanup"),
-            (Some(Some(7)), true, true)
-        );
-        assert_eq!(
-            waiter.join().expect("waiter").expect("wait"),
-            WaitResult::Exited(7)
-        );
-        poller.join().expect("poller");
+            let finished = finished.clone();
+            std::thread::spawn(move || finished.send(terminal.wait()));
+        }
+        for _ in 0..2 {
+            cleanup
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("cleanup started");
+            let (polled, poll) = std::sync::mpsc::channel();
+            let poller = {
+                let terminal = Arc::clone(&terminal);
+                std::thread::spawn(move || {
+                    let _ = polled.send(terminal.try_wait().ok());
+                })
+            };
+            let observed = poll.recv_timeout(std::time::Duration::from_secs(5));
+            release.send(()).expect("release cleanup");
+            assert_eq!(
+                observed.expect("polling must not wait for cleanup"),
+                Some(Some(7))
+            );
+            poller.join().expect("poller");
+            let waited = result.recv_timeout(std::time::Duration::from_secs(5));
+            assert_eq!(
+                waited.expect("wait returned").expect("wait"),
+                WaitResult::Exited(7)
+            );
+        }
     }
 
     #[test]

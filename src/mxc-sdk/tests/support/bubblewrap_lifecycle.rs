@@ -350,16 +350,14 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
             });
             let early = result.recv_timeout(Duration::from_millis(100));
             let returned_early = early.is_ok();
-            // Polling and killing the PTY from another thread must not wait for its cleanup.
+            // Polling the PTY from another thread must not wait for its cleanup.
             let concurrent = terminal.map(|terminal| {
                 let started = Instant::now();
                 let status = terminal.try_wait();
-                let killed = terminal.kill();
                 assert!(
                     started.elapsed() < Duration::from_secs(1),
                     "PTY polling waited for namespace cleanup (action: {action})"
                 );
-                killed.expect("PTY kill while wait finishes");
                 status
             });
             trace.release();
