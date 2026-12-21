@@ -1271,9 +1271,15 @@ These failures carry the `backend_error` code and exit `-1`.
 ## Limitations
 
 - **Linux only** — Bubblewrap requires Linux kernel namespaces
+
 - **Argument limit** — MXC rejects launches with more than 9,000
   Bubblewrap arguments, including option names and values.
+  Entries in `filesystem.readonlyPaths`, `filesystem.readwritePaths`,
+  `filesystem.deniedPaths`, and `process.env` can each expand into multiple
+  arguments.  The log reports `Added <count> <category> arguments`; use
+  those counts to identify which entries to reduce.
   `--dry-run` does not check this launch-time limit.
+
 - **Deny-by-default filesystem** — the sandbox sees a minimal allowlist
   of host paths (system binaries, libs, `/etc`, resolver configuration)
   and nothing else. `$HOME`, `/opt`, `/var`, `/sys`, `/run/user/<uid>`,

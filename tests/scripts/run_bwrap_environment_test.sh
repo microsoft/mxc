@@ -161,4 +161,54 @@ grep -qE 'Bubblewrap: argument count [0-9]+ exceeds maximum of 9000' <<<"$OUT" |
 expect_absent "an oversized request does not run the workload" "BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN"
 pass "an oversized request reports the argument limit"
 
+DENIED_PATHS_DIR="$(mktemp -d)" || fail "could not create the denied-path fixtures"
+trap 'rm -f -- "$ARGUMENT_LIMIT_CONFIG"; rm -rf -- "$DENIED_PATHS_DIR"' EXIT
+python3 - "$DENIED_PATHS_DIR" <<'PY' || fail "could not write the denied-path fixtures"
+import json
+import sys
+from pathlib import Path
+
+fixture_dir = Path(sys.argv[1])
+denied_dir = fixture_dir / "denied-files"
+denied_dir.mkdir()
+denied_paths = []
+for index in range(5000):
+    denied_file = denied_dir / f"file-{index}"
+    denied_file.touch()
+    denied_paths.append(str(denied_file))
+
+for filename, paths in (
+    ("below-limit.json", denied_paths[:1]),
+    ("above-limit.json", denied_paths),
+):
+    with (fixture_dir / filename).open("w", encoding="utf-8") as config:
+        json.dump(
+            {
+                "version": "1.0.0",
+                "containerId": "CLI-bubblewrap-Denied-argument-limit",
+                "containment": "bubblewrap",
+                "filesystem": {
+                    "readonlyPaths": [str(denied_dir)],
+                    "deniedPaths": paths,
+                },
+                "process": {
+                    "commandLine": "echo BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN",
+                    "timeout": 20000,
+                },
+            },
+            config,
+        )
+PY
+RC=0
+OUT=$("$LXC_EXEC" --experimental "$DENIED_PATHS_DIR/below-limit.json" 2>&1) || RC=$?
+expect_ok "a below-limit denied-path request runs" "BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN"
+
+RC=0
+OUT=$("$LXC_EXEC" --experimental "$DENIED_PATHS_DIR/above-limit.json" 2>&1) || RC=$?
+[ "$RC" != 0 ] || fail "an oversized denied-path request was accepted" "$OUT"
+grep -qE 'Bubblewrap: argument count [0-9]+ exceeds maximum of 9000' <<<"$OUT" ||
+    fail "an oversized denied-path request did not report the argument limit" "$OUT"
+expect_absent "an oversized denied-path request does not run the workload" "BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN"
+pass "an oversized denied-path request reports the argument limit"
+
 echo "All $PASS_COUNT Bubblewrap environment assertions passed."
