@@ -296,13 +296,16 @@ change is included.
 
 ## Review checklist
 
-- [ ] Tracking issue has maintainer-applied `feature-accepted`.
-- [x] Usage, non-goals, defaults, and failure behavior are described.
-- [x] Backend and execution/lifecycle scope are explicit.
-- [x] Ownership, recovery, security, and compatibility are addressed.
-- [x] No public SDK API change is proposed.
-- [x] Acceptance criteria and scheduled validation plan are specified.
+- [ ] The issue has maintainer-applied `feature-accepted`; scope and contributor are agreed.
+- [x] One or two meaningful usage examples, non-goals, defaults, and failure behavior are clear.
+- [ ] Every backend is considered, with explicit capability checks and probe/availability behavior.
+- [x] Execution modes and container lifecycle support are explicit; exclusions are explained.
+- [x] Resource ownership, partial failures, failed cleanup, and subsequent container creation are addressed.
+- [x] Security, contract/API compatibility, and any breaking changes are addressed.
+- [x] A separate API proposal is linked when public APIs change. Not applicable: no public API change is proposed.
+- [ ] Acceptance criteria and the CI plan cover observable behavior.
+- [ ] Delivery and documentation changes are scoped; material questions are resolved.
+- [ ] Answers are concise; diagrams explain the design without repeating the text.
+- [ ] Maintainers have approved the spec and its status is Accepted before merge.
 - [ ] Windows support contract and CI prerequisites are confirmed.
 - [x] Design folder uses tracking issue number 1464.
-- [ ] Material open questions are resolved.
-- [ ] Maintainers approve the design and change its status to Accepted.
