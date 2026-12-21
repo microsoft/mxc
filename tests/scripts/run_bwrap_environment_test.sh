@@ -132,8 +132,22 @@ if grep -q 'LEAK_[0-9]*=\[[1-9]' <<<"$OUT"; then
 fi
 pass "no sandbox pid exposes a host variable"
 
-ARGUMENT_LIMIT_CONFIG="$(mktemp)" || fail "could not create the argument-limit config"
-trap 'rm -f "$ARGUMENT_LIMIT_CONFIG"' EXIT
+ARGUMENT_LIMIT_DIR="$(mktemp -d)" || fail "could not create the argument-limit fixtures"
+trap 'rm -rf -- "$ARGUMENT_LIMIT_DIR"' EXIT
+ARGUMENT_LIMIT_CONFIG="$ARGUMENT_LIMIT_DIR/environment.json"
+ARGUMENT_LIMIT_LAUNCHES="$ARGUMENT_LIMIT_DIR/launches"
+REAL_BWRAP="$(command -v bwrap)" || fail "could not find Bubblewrap for the launch-recording wrapper"
+cat >"$ARGUMENT_LIMIT_DIR/bwrap" <<SHIM || fail "could not write the launch-recording wrapper"
+#!/bin/sh
+set -e
+if [ "\$1" != "--version" ]; then
+    printf '%s\n' "\$#" >> "$ARGUMENT_LIMIT_LAUNCHES"
+fi
+exec "$REAL_BWRAP" "\$@"
+SHIM
+chmod +x "$ARGUMENT_LIMIT_DIR/bwrap" || fail "could not make the launch-recording wrapper executable"
+export PATH="$ARGUMENT_LIMIT_DIR:$PATH"
+
 python3 - "$ARGUMENT_LIMIT_CONFIG" <<'PY' || fail "could not write the argument-limit config"
 import json
 import sys
@@ -153,24 +167,27 @@ with open(sys.argv[1], "w", encoding="utf-8") as config:
         config,
     )
 PY
+: > "$ARGUMENT_LIMIT_LAUNCHES"
 RC=0
 OUT=$("$LXC_EXEC" --experimental "$ARGUMENT_LIMIT_CONFIG" 2>&1) || RC=$?
 [ "$RC" != 0 ] || fail "an oversized request was accepted" "$OUT"
 grep -qE 'Bubblewrap: argument count [0-9]+ exceeds maximum of 9000' <<<"$OUT" ||
     fail "an oversized request did not report the argument limit" "$OUT"
+[ ! -s "$ARGUMENT_LIMIT_LAUNCHES" ] ||
+    fail "an oversized environment request launched Bubblewrap" "$(cat "$ARGUMENT_LIMIT_LAUNCHES")"
 expect_absent "an oversized request does not run the workload" "BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN"
-pass "an oversized request reports the argument limit"
+pass "an oversized environment request is refused before Bubblewrap launches"
 
-DENIED_PATHS_DIR="$(mktemp -d)" || fail "could not create the denied-path fixtures"
-trap 'rm -f -- "$ARGUMENT_LIMIT_CONFIG"; rm -rf -- "$DENIED_PATHS_DIR"' EXIT
-python3 - "$DENIED_PATHS_DIR" <<'PY' || fail "could not write the denied-path fixtures"
+python3 - "$ARGUMENT_LIMIT_DIR" <<'PY' || fail "could not write the denied-path fixtures"
 import json
 import sys
 from pathlib import Path
 
 fixture_dir = Path(sys.argv[1])
+fixture_dir.chmod(0o755)
 denied_dir = fixture_dir / "denied-files"
 denied_dir.mkdir()
+denied_dir.chmod(0o755)
 denied_paths = []
 for index in range(5000):
     denied_file = denied_dir / f"file-{index}"
@@ -194,21 +211,73 @@ for filename, paths in (
                 "process": {
                     "commandLine": "echo BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN",
                     "timeout": 20000,
+                    "env": [],
                 },
             },
             config,
         )
 PY
 RC=0
-OUT=$("$LXC_EXEC" --experimental "$DENIED_PATHS_DIR/below-limit.json" 2>&1) || RC=$?
+OUT=$("$LXC_EXEC" --experimental "$ARGUMENT_LIMIT_DIR/below-limit.json" 2>&1) || RC=$?
 expect_ok "a below-limit denied-path request runs" "BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN"
+[ -s "$ARGUMENT_LIMIT_LAUNCHES" ] ||
+    fail "the launch-recording wrapper did not observe the successful control" "$OUT"
+BASE_ARGUMENTS="$(cat "$ARGUMENT_LIMIT_LAUNCHES")"
+pass "the launch-recording wrapper observes the successful control"
 
+: > "$ARGUMENT_LIMIT_LAUNCHES"
 RC=0
-OUT=$("$LXC_EXEC" --experimental "$DENIED_PATHS_DIR/above-limit.json" 2>&1) || RC=$?
+OUT=$("$LXC_EXEC" --experimental "$ARGUMENT_LIMIT_DIR/above-limit.json" 2>&1) || RC=$?
 [ "$RC" != 0 ] || fail "an oversized denied-path request was accepted" "$OUT"
 grep -qE 'Bubblewrap: argument count [0-9]+ exceeds maximum of 9000' <<<"$OUT" ||
     fail "an oversized denied-path request did not report the argument limit" "$OUT"
+[ ! -s "$ARGUMENT_LIMIT_LAUNCHES" ] ||
+    fail "an oversized denied-path request launched Bubblewrap" "$(cat "$ARGUMENT_LIMIT_LAUNCHES")"
 expect_absent "an oversized denied-path request does not run the workload" "BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN"
-pass "an oversized denied-path request reports the argument limit"
+pass "an oversized denied-path request is refused before Bubblewrap launches"
+
+python3 - "$ARGUMENT_LIMIT_DIR" "$BASE_ARGUMENTS" <<'PY' || fail "could not write the boundary configs"
+import json
+import sys
+from pathlib import Path
+
+fixture_dir = Path(sys.argv[1])
+base_arguments = int(sys.argv[2])
+denied_directories = [fixture_dir / "denied-files" / f"directory-{index}" for index in range(2)]
+for directory in denied_directories:
+    directory.mkdir()
+    directory.chmod(0o755)
+
+for argument_count in (9000, 9001):
+    remaining_arguments = argument_count - base_arguments
+
+    # Each denied directory adds four arguments; each environment entry adds three.
+    denied_directory_count = remaining_arguments % 3
+    environment_count = (remaining_arguments - 4 * denied_directory_count) // 3
+    config = json.loads((fixture_dir / "below-limit.json").read_text(encoding="utf-8"))
+    config["filesystem"]["deniedPaths"].extend(str(path) for path in denied_directories[:denied_directory_count])
+    config["process"]["env"] = [f"MXC_ARGUMENT_{index}=value" for index in range(environment_count)]
+    with (fixture_dir / f"boundary-{argument_count}.json").open("w", encoding="utf-8") as output:
+        json.dump(config, output)
+PY
+
+: > "$ARGUMENT_LIMIT_LAUNCHES"
+RC=0
+OUT=$("$LXC_EXEC" --experimental "$ARGUMENT_LIMIT_DIR/boundary-9000.json" 2>&1) || RC=$?
+expect_ok "a request at the argument limit runs" "BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN"
+[ "$(cat "$ARGUMENT_LIMIT_LAUNCHES")" = 9000 ] ||
+    fail "the accepted boundary request did not launch with exactly 9000 arguments" "$(cat "$ARGUMENT_LIMIT_LAUNCHES")"
+pass "the accepted boundary includes exactly 9000 launch arguments"
+
+: > "$ARGUMENT_LIMIT_LAUNCHES"
+RC=0
+OUT=$("$LXC_EXEC" --experimental "$ARGUMENT_LIMIT_DIR/boundary-9001.json" 2>&1) || RC=$?
+[ "$RC" != 0 ] || fail "a request with 9001 arguments was accepted" "$OUT"
+grep -qF 'Bubblewrap: argument count 9001 exceeds maximum of 9000.' <<<"$OUT" ||
+    fail "the rejected boundary request did not report exactly 9001 arguments" "$OUT"
+[ ! -s "$ARGUMENT_LIMIT_LAUNCHES" ] ||
+    fail "a request with 9001 arguments launched Bubblewrap" "$(cat "$ARGUMENT_LIMIT_LAUNCHES")"
+expect_absent "a request with 9001 arguments does not run the workload" "BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN"
+pass "a request with 9001 arguments is refused before Bubblewrap launches"
 
 echo "All $PASS_COUNT Bubblewrap environment assertions passed."
