@@ -14,8 +14,8 @@ to its target through `QueryDosDeviceW`. Windows access checks can deny the
 query independently of access to files on that drive.
 
 Add `processContainer.driveMappings.allowQuery` as an explicit opt-in request
-for the `driveMappingsQuery` Windows capability. Windows owns the corresponding
-access grants; MXC assigns the capability through the existing PSEC mechanism.
+for drive-mapping queries through the dedicated PSEC `drive_mappings_query`
+field. Windows owns the corresponding capability assignment and access grants.
 
 This permission is limited to querying local drive-mapping metadata. It grants
 neither access to files on local drives nor network access. A local mapping may
@@ -55,13 +55,14 @@ query brokering; host ACL edits; or publishing new typed SDK inputs.
 | `driveMappings` omitted | Add no capability; preserve omission |
 | `driveMappings: {}` | Add no capability; preserve object presence |
 | `allowQuery: false` | Add no capability |
-| `allowQuery: true` | Add `driveMappingsQuery` to the PSEC capability list |
+| `allowQuery: true` | Require Windows drive-query support, then set PSEC `drive_mappings_query` to true |
 | Null, non-object settings, non-boolean value, or unknown member | Reject during contract parsing |
 
-Defaults belong in the ProcessContainer backend, not shared parsing. Reuse
-case-insensitive capability de-duplication. False is not an explicit denial:
-it does not revoke a capability supplied through `processContainer.capabilities`
-or access granted independently by Windows.
+Defaults belong in the ProcessContainer backend, not shared parsing. Omitted,
+empty, and false settings do not require drive-query support or change existing
+creation behavior. False is not an explicit denial of access granted
+independently by Windows. An explicit capability name is not a substitute for
+the dedicated PSEC field or the support check.
 
 The permission is assigned when creating the process security environment.
 It does not guarantee that every query succeeds: Windows still checks the
@@ -93,7 +94,7 @@ and exit-status behavior.
 
 | Backend | Planned support | Host checks and availability |
 | --- | --- | --- |
-| Native Windows ProcessContainer | Yes | Existing native PSEC availability and capability assignment; no current signal establishes the separate query ACL grants |
+| Native Windows ProcessContainer | Yes | Native PSEC availability; true additionally requires PSEC 1.4 and advertised drive-query support |
 | Bubblewrap | No | Reject the ProcessContainer section |
 | LXC | No | Reject the ProcessContainer section |
 | Seatbelt | No | Reject the ProcessContainer section |
@@ -106,17 +107,32 @@ and exit-status behavior.
 
 No backend or experimental backend status changes.
 
-The proposed implementation uses the existing PSEC capability-name list,
-not a new PSEC field or an invented version-support bit. A backend probe can
-report ProcessContainer availability but cannot establish drive-query access.
-Request-aware probing must not claim that Windows has installed these grants.
-Native unavailability, invalid requests, and PSEC creation refusal remain errors.
+For `allowQuery: true`, use the existing Windows support-query path to require
+both PSEC schema 1.4 support and
+`QueryProcessSecurityEnvironmentSupport` advertising
+`PSE_SUPPORT_DRIVE_MAPPINGS_QUERY` (`0x40`). Synchronize MXC's schema copy,
+generated bindings, and support enum with this OS contract; do not infer support
+from the Windows build number, MXC JSON version, or successful capability
+assignment.
 
-A host may accept capability assignment while still denying the query. This
-proposal defines the policy as a capability request, consistent with explicit
-named capabilities. Whether MXC should instead require a new Windows support
-signal and reject such hosts before creation is an approval question below.
-No query-success guarantee should be published without that decision.
+Use the same decision in `BaseContainerRunner::can_backend_service_request()`
+and request-aware probing. Missing support, a missing API, or a failed support
+query rejects the request before environment or workload creation. Follow the
+existing unsupported-feature pattern: an internal drive-query-specific decision
+maps to public `backend_unavailable`, with a message naming
+`processContainer.driveMappings.allowQuery` and the missing requirement. A failed
+support query must be identified as a query failure, not reported as confirmed
+lack of support. The probe must report the same rejection reason.
+
+Do not silently remove the opt-in, retry through the capability-name list,
+broaden ACLs, or launch outside containment. This pre-creation failure is not a
+Learning Mode access-denial event and does not automatically produce a prepared
+policy candidate.
+
+Feature support is distinct from authorization to a particular mapping. On a
+supported host, the query can still be denied by that object's ACL; return that
+denial to the workload normally. A generic backend-availability probe does not
+guarantee that a request or an individual mapping is supported.
 
 ## Contracts, APIs, and compatibility
 
@@ -144,30 +160,39 @@ sequenceDiagram
     Caller->>MXC: Submit development request
     MXC->>MXC: Validate request and preserve optional settings
     opt allowQuery is true
-        MXC->>MXC: Add driveMappingsQuery capability
+        MXC->>Windows: Query PSEC version and drive-query support
+        alt Support absent or cannot be established
+            MXC-->>Caller: backend_unavailable with specific reason
+            Note over MXC,Workload: No environment or workload is created
+        else Support established
+            MXC->>MXC: Set PSEC drive_mappings_query to true
+        end
     end
-    MXC->>Windows: Create environment with PSEC capability list
-    Windows-->>MXC: Environment created with sandbox token
-    MXC->>Workload: Start with sandbox token
-    Workload->>Windows: QueryDosDeviceW(drive)
-    Windows->>Windows: Check token and drive mapping ACL
-    Windows-->>Workload: Mapping target or access denied
+    opt Request passes all support and policy checks
+        MXC->>Windows: Create environment with PSEC specification
+        Windows-->>MXC: Environment created with sandbox token
+        MXC->>Workload: Start with sandbox token
+        Workload->>Windows: QueryDosDeviceW(drive)
+        Windows->>Windows: Check token and drive mapping ACL
+        Windows-->>Workload: Mapping target or access denied
+    end
 ```
 
 The contract owns shape validation, the adapter preserves presence, and the
-backend adds the capability only for true. Existing PSEC serialization and
-creation remain the single handoff. No new crate or execution path is needed.
+backend checks support and encodes the opt-in only for true. Windows adds
+`driveMappingsQuery` alongside the existing `AgenticAppContainer` marker.
+Existing PSEC serialization and creation remain the single handoff. No new
+crate or execution path is needed.
 
 Windows owns access checks on the per-logon DOS device directory and drive
 symbolic links. MXC must not broaden their ACLs or grant drive contents as a
 workaround. Mapping targets can reveal server, share, and local-device names;
 callers should opt in only when that information is needed.
 
-The alternative is requiring callers to know the capability string and place
-it in `processContainer.capabilities`. A named policy describes intent and
-allows MXC to evolve the Windows handoff without changing caller requests.
-A dedicated PSEC field is another option if Windows requires versioned feature
-detection; that would need a separate OS contract agreement.
+A named policy describes intent without requiring callers to know a Windows
+capability string. The dedicated, versioned PSEC field and OS-advertised support
+flag let MXC reject unsupported hosts instead of relying on capability
+assignment alone.
 
 ## Resource ownership and failure recovery
 
@@ -197,10 +222,10 @@ builds and feature configuration must be supplied before claiming OS coverage.
 | Scenario | Required assertion |
 | --- | --- |
 | Omitted, empty, false, and true settings | Preserve presence in parsing; only true derives the capability; inspect real child token |
-| Explicit capability plus true | No case-insensitive duplicate in serialized PSEC capabilities |
+| Explicit capability name without feature support | Does not bypass support checks or replace the dedicated PSEC field |
 | Invalid shapes and published contracts | Reject before creating a sandbox |
 | Other backends and lifecycle requests | Valid control succeeds; adding the incompatible section fails |
-| PSEC creation refusal | Exact capability reaches the native boundary; no workload sentinel is produced |
+| PSEC creation refusal | Dedicated opt-in reaches the native boundary; no workload sentinel is produced |
 | Preparation removes capability | Both sources are removed; accepted candidate reaches PSEC without the capability |
 | Fixed-drive query on supported Windows | Host control succeeds; sandbox returns matching target with true |
 | Private `subst` and mapped-network-drive fixtures | Resolve fixture targets with true; restore caller-owned fixtures in finally blocks |
@@ -208,7 +233,11 @@ builds and feature configuration must be supplied before claiming OS coverage.
 | Network isolation | With network policy set to deny, enabling drive-mapping queries does not enable network connections or access to share contents |
 | Buffered, streaming, executor-backed PTY | Same capability and refusal behavior; output/cancellation semantics unchanged |
 | Refusal followed by fresh creation | No leaked feature state; a subsequent valid request succeeds |
-| Host without capability query grants | Token assignment is distinct from query success; query remains denied, not brokered |
+| Supported host | PSEC 1.4 and drive-query support are confirmed; true reaches creation through the dedicated field |
+| Missing schema support, API, or drive-query support bit | True returns `backend_unavailable` with the specific requirement; no environment or workload sentinel is produced |
+| Support-query failure | True returns `backend_unavailable` identifying the failed query; probe agrees and no environment or workload is created |
+| Omitted, empty, or false on a host without drive-query support | No drive-query-specific rejection; existing policy validation still applies |
+| Supported host denies a particular mapping | Workload receives the normal query error; no brokering or privilege retry |
 
 Add contract fixtures and parser tests, PSEC-boundary tests, and preparation
 regressions. Regenerate schema and TypeScript artifacts using registered
@@ -220,10 +249,10 @@ Network fixtures must not depend on production shares or credentials.
 ## Delivery and documentation
 
 1. Coordinate scope in [#1464](https://github.com/microsoft/mxc/issues/1464),
-   obtain `feature-accepted`, and resolve the
-   host-support decision in this documentation-only PR.
+   obtain `feature-accepted`, and confirm the coordinated Windows support
+   contract and its availability on test images.
 2. Obtain maintainer design approval before merging implementation.
-3. Deliver the development contract, adapter, backend capability handoff,
+3. Deliver the development contract, adapter, backend support checks and PSEC handoff,
    preparation handling, generated artifacts, and functional tests separately.
 4. Update the development policy reference, schema examples, ProcessContainer
    filesystem guide, and validation runbook with the approved support contract.
@@ -233,13 +262,11 @@ change is included.
 
 ## Open questions
 
-- Maintainers: accept the capability-request semantics, or require query-support
-  detection and rejection before creation? The current PSEC API does not
-  advertise the separate Windows ACL grants.
-- Windows owners: confirm the capability name, supported images/builds, grant
-  lifecycle for existing and new mappings, and a supported negative-test image.
-- Maintainers and Windows owners: confirm named capabilities versus a dedicated
-  versioned PSEC field, and the CI image/fixtures for real query-success coverage.
+- Windows owners: confirm availability of the PSEC 1.4 field and drive-query
+  support flag on test images, the grant lifecycle for existing and new mappings,
+  and a supported negative-test image.
+- Maintainers and Windows owners: confirm the CI images and fixtures for real
+  query-success coverage.
 
 ## Review checklist
 
