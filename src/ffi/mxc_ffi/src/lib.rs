@@ -86,6 +86,9 @@ use mxc_sdk::v1::{available_backends, platform_support, Error, ErrorCode};
 use mxc_sdk::v1::{probe, ProbeOutput};
 use mxc_sdk::v1::{ExecutionResult, WaitResult};
 
+mod diagnostics;
+#[cfg(test)]
+mod diagnostics_tests;
 mod error_detail;
 #[cfg(test)]
 mod policy_preparation_tests;
@@ -94,6 +97,7 @@ mod state_aware;
 mod streaming;
 #[cfg(feature = "test-support")]
 mod test_fake_sandbox;
+pub use diagnostics::*;
 pub use error_detail::*;
 pub use pty::*;
 pub use state_aware::*;

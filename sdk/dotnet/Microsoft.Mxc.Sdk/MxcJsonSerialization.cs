@@ -100,6 +100,19 @@ internal sealed class CamelCaseJsonStringEnumConverter<TEnum>
 [JsonSerializable(typeof(ExecutionMetadata))]
 [JsonSerializable(typeof(CaptureDenialsResult))]
 [JsonSerializable(typeof(CaptureDenialsError))]
+[JsonSerializable(typeof(VerboseLoggingDocumentJson))]
+[JsonSerializable(typeof(VerboseLoggingAggregateJson))]
+[JsonSerializable(typeof(VerboseLoggingAggregateJson[]))]
+[JsonSerializable(typeof(VerboseLoggingSignatureJson))]
+[JsonSerializable(typeof(VerboseLoggingSummaryJson))]
+[JsonSerializable(typeof(NetworkEndpointJson))]
+[JsonSerializable(typeof(VerboseLoggingOutcomeReason))]
+[JsonSerializable(typeof(VerboseLoggingProvider))]
+[JsonSerializable(typeof(AccessType))]
+[JsonSerializable(typeof(VerboseLoggingResourceType))]
+[JsonSerializable(typeof(NetworkDecisionReason))]
+[JsonSerializable(typeof(ConfigurationRecommendation))]
+[JsonSerializable(typeof(string[][]))]
 [JsonSerializable(typeof(IsolationSessionProvisionMetadata))]
 [JsonSerializable(typeof(ProvisionMetadata))]
 [JsonSerializable(typeof(ValidationResult))]
@@ -219,6 +232,9 @@ internal static class MxcJson
         JsonSerializer.SerializeToNode(value, TypeInfo<T>(options));
 
     internal static T? Deserialize<T>(string json, JsonSerializerOptions options) =>
+        JsonSerializer.Deserialize(json, TypeInfo<T>(options));
+
+    internal static T? Deserialize<T>(ReadOnlySpan<byte> json, JsonSerializerOptions options) =>
         JsonSerializer.Deserialize(json, TypeInfo<T>(options));
 
     internal static T? Deserialize<T>(string json) => Deserialize<T>(json, Options);

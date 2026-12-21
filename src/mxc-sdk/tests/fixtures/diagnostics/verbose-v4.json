@@ -1,0 +1,23 @@
+{
+  "version": 4,
+  "signatures": [{
+    "signature": {
+      "provider": "learningModeNetworkDecision",
+      "providerGuid": "{301EC03D-2951-5EFB-6D99-59C64628BBFC}",
+      "eventId": 1,
+      "eventName": "NetworkDecisionV1",
+      "reason": "schemaUnavailable",
+      "pid": 0,
+      "properties": []
+    },
+    "count": 1
+  }],
+  "summary": {
+    "totalOccurrences": 1,
+    "overflowOccurrences": 0,
+    "actionableOverflowOccurrences": 0,
+    "aggregateGroupsTruncated": false,
+    "processedEventsTruncated": true,
+    "actionableLimitReached": false
+  }
+}

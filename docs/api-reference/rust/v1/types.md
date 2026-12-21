@@ -6,6 +6,124 @@ Public entrypoint: `mxc_sdk::v1`. [Operations](api.md) | [Overview](README.md)
 
 Declarations include public fields, variants, constructors, and members. Inherited SDK members remain defined on their base type; implementation-only helpers and external framework APIs are not expanded.
 
+## Capture diagnostics
+
+These types are exported only from `mxc_sdk::v1::diagnostics`. Result structs
+have private fields, own their data, and implement `Debug`, `Clone`,
+`PartialEq`, and `Eq`. Vocabulary enums additionally implement `Copy`, `Hash`,
+`PartialOrd`, `Ord`, `Display`, and `AsRef<str>`. Each enum's
+`as_str(self) -> &'static str` returns its exact artifact spelling, such as
+`schemaUnavailable` or `ui`. All six enums are non-exhaustive.
+
+```rust
+#[non_exhaustive]
+pub enum VerboseLoggingOutcomeReason {
+    Actionable,
+    UnsupportedEventSchema,
+    SchemaUnavailable,
+    EventPayloadMalformed,
+    DecoderLimitReached,
+    UnsupportedPropertyEncoding,
+    MissingObjectType,
+    MissingObjectName,
+    UnsupportedObjectType,
+    UnusableResourcePath,
+    UnresolvedCapability,
+    ComActivation,
+    ComInterfaceCall,
+    NotActionable,
+    IntentionalNetworkPolicyDeny,
+    ProxyContainment,
+    UnknownNetworkReason,
+    IncompleteNetworkEndpoint,
+}
+
+#[non_exhaustive]
+pub enum VerboseLoggingProvider {
+    KernelGeneral,
+    PrivacyAuditingPermissiveLearningMode,
+    LearningModeNetworkDecision,
+    Seatbelt,
+}
+
+#[non_exhaustive]
+pub enum AccessType { Read, Write, Execute, Unknown }
+#[non_exhaustive]
+pub enum ResourceType { File, Ui, Network, Capability, Other }
+#[non_exhaustive]
+pub enum NetworkDecisionReason {
+    AppIsolationMissingCapability,
+    DirectDefaultDeny,
+    AuthoredExplicitDeny,
+    AllowExclusion,
+    ProxyContainment,
+}
+#[non_exhaustive]
+pub enum ConfigurationRecommendation {
+    AddCapability,
+    AddEgressAllow,
+    ReviewEgressDeny,
+    ReviewAllowExclusion,
+    UseConfiguredProxy,
+}
+
+pub struct VerboseLoggingDocument { /* private fields */ }
+impl VerboseLoggingDocument {
+    pub fn version(&self) -> u32;
+    pub fn signatures(&self) -> &[VerboseLoggingAggregate];
+    pub fn summary(&self) -> &VerboseLoggingDocumentSummary;
+}
+
+pub struct VerboseLoggingAggregate { /* private fields */ }
+impl VerboseLoggingAggregate {
+    pub fn signature(&self) -> &VerboseLoggingSignature;
+    pub fn count(&self) -> u64;
+}
+
+pub struct VerboseLoggingSignature { /* private fields */ }
+impl VerboseLoggingSignature {
+    pub fn provider(&self) -> VerboseLoggingProvider;
+    pub fn provider_guid(&self) -> &str;
+    pub fn event_id(&self) -> u16;
+    pub fn event_name(&self) -> Option<&str>;
+    pub fn reason(&self) -> VerboseLoggingOutcomeReason;
+    pub fn pid(&self) -> u32;
+    pub fn access_type(&self) -> Option<AccessType>;
+    pub fn resource_type(&self) -> Option<ResourceType>;
+    pub fn network_decision_reason(&self) -> Option<NetworkDecisionReason>;
+    pub fn configuration_recommendation(&self) -> Option<ConfigurationRecommendation>;
+    pub fn network_endpoint(&self) -> Option<&NetworkEndpoint>;
+    pub fn properties(&self) -> &[(String, String)];
+}
+
+pub struct NetworkEndpoint { /* private fields */ }
+impl NetworkEndpoint {
+    pub fn protocol(&self) -> &str;
+    pub fn remote_address(&self) -> &str;
+    pub fn remote_port(&self) -> Option<u16>;
+}
+
+pub struct VerboseLoggingDocumentSummary { /* private fields */ }
+impl VerboseLoggingDocumentSummary {
+    pub fn total_occurrences(&self) -> u64;
+    pub fn overflow_occurrences(&self) -> u64;
+    pub fn actionable_overflow_occurrences(&self) -> u64;
+    pub fn aggregate_groups_truncated(&self) -> bool;
+    pub fn processed_events_truncated(&self) -> bool;
+    pub fn actionable_limit_reached(&self) -> bool;
+}
+```
+
+`version` retains the artifact version. Optional values are not inferred;
+omitted and JSON-null fields normalize to `None`. Properties retain order and
+duplicate names. Counts are occurrences, not unique denials; summary accounting
+and flags are not recomputed. `provider_guid` may be a Seatbelt bundle identifier.
+Endpoint protocol/address strings are retained without additional normalization.
+Recommendations are existing capture advice, not applied policy. See the
+[capture guide](../../../learning-mode.md#verbose-logging-event-signatures) for
+classification meanings and limits. Direct JSON deserialization/serialization
+of these public types is not provided.
+
 ## `mxc_sdk::v1::AvailableBackend`
 
 One host-available backend, plus its effective isolation tier (if any).

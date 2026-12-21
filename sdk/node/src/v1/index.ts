@@ -70,6 +70,23 @@ export type { MxcPtySize } from './mxc-pty-process.js';
 export * as policy from './policy/index.js';
 
 export {
+  parseVerboseLoggingDocument,
+  VerboseLoggingOutcomeReason,
+  VerboseLoggingProvider,
+  AccessType,
+  ResourceType,
+  NetworkDecisionReason,
+  ConfigurationRecommendation,
+} from './diagnostics.js';
+export type {
+  VerboseLoggingDocument,
+  VerboseLoggingAggregate,
+  VerboseLoggingSignature,
+  VerboseLoggingDocumentSummary,
+  NetworkEndpoint,
+} from './diagnostics.js';
+
+export {
   SDK_CONTRACT_VERSION,
   LifecycleContainmentKind,
   ContainerId,

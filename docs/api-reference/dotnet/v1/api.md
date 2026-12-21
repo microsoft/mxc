@@ -5,7 +5,28 @@
 Public entrypoint: `Microsoft.Mxc.Sdk.V1`. [Types](types.md) | [Overview](README.md)
 
 Signatures describe the typed consumer API and omit implementation bodies.
-Callers do not supply JSON or a schema version.
+Execution operations take typed requests; callers do not select a schema version.
+The diagnostics reader accepts verbose capture artifact JSON separately.
+
+## `Microsoft.Mxc.Sdk.V1.MxcDiagnostics` - ParseVerboseLoggingDocument
+
+```csharp
+public static VerboseLoggingDocument ParseVerboseLoggingDocument(string json);
+```
+
+Synchronously parse a complete verbose artifact of version 3, 4, 5, or 6
+through the matching native library into [immutable diagnostics](types.md#capture-diagnostics).
+Unsupported versions, fields, vocabulary, malformed JSON, trailing data,
+literal NUL, and invalid Unicode throw `MxcException` with
+`ErrorCode.MalformedRequest`. Null input throws `ArgumentNullException`.
+An unavailable or incompatible native library or invalid native result produces
+`ErrorCode.BackendError`. Results retain exact `ulong` counts and need no
+disposal. Parsing performs no file I/O, backend probing, capture, or redaction
+and does not require a capture-capable host. Enum use does not load native code.
+Malformed-input messages contain only a fixed category and numeric location
+when available, use printable ASCII, and are at most 512 UTF-8 bytes.
+Input field names, values, and parser error text are not copied into messages,
+details, or inner exceptions.
 
 ## Choosing a launch operation
 

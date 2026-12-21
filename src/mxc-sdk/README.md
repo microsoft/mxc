@@ -89,6 +89,33 @@ directional policy. For existing-container execution, `ExecutionRequest.network`
 is a runtime-only `ProcessNetworkPolicy`; it cannot change provision-time
 policy.
 
+## Read capture diagnostics
+
+Read the verbose sibling of a successful capture's actual output path
+(`denials.<run-id>.json` -> `denials.<run-id>.verbose.json`), then parse it:
+
+```rust,no_run
+use mxc_sdk::v1::diagnostics::{
+    parse_verbose_logging_document, VerboseLoggingOutcomeReason,
+};
+
+let json = std::fs::read_to_string("denials.example.verbose.json")?;
+let document = parse_verbose_logging_document(&json)?;
+for group in document.signatures() {
+    if group.signature().reason() == VerboseLoggingOutcomeReason::SchemaUnavailable {
+        println!("Schema unavailable: {} occurrences", group.count());
+    }
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The reader supports artifact versions 3-6, preserves `u64` counts and optional
+fields, and rejects unsupported versions, fields, and vocabulary. It performs
+no file I/O, backend probing, or redaction itself and works without capture
+support on the current host. Results own their data. See the
+[diagnostics types](https://github.com/microsoft/mxc/blob/main/docs/api-reference/rust/v1/types.md#capture-diagnostics)
+and [capture guide](https://github.com/microsoft/mxc/blob/main/docs/learning-mode.md#verbose-logging-event-signatures).
+
 ## Lifecycle API
 
 Typed lifecycle operations are available under `v1`. `ProvisionRequest`
