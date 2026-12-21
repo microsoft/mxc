@@ -774,6 +774,7 @@ impl ContainerSettings {
     ///
     /// # Safety
     /// `sdk` must hold valid, currently-loaded function pointers.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn build(
         sdk: &WslcSdk,
         image: &str,
