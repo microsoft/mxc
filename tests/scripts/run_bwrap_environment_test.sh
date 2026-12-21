@@ -132,4 +132,33 @@ if grep -q 'LEAK_[0-9]*=\[[1-9]' <<<"$OUT"; then
 fi
 pass "no sandbox pid exposes a host variable"
 
+ARGUMENT_LIMIT_CONFIG="$(mktemp)" || fail "could not create the argument-limit config"
+trap 'rm -f "$ARGUMENT_LIMIT_CONFIG"' EXIT
+python3 - "$ARGUMENT_LIMIT_CONFIG" <<'PY' || fail "could not write the argument-limit config"
+import json
+import sys
+
+with open(sys.argv[1], "w", encoding="utf-8") as config:
+    json.dump(
+        {
+            "version": "1.0.0",
+            "containerId": "CLI-bubblewrap-Argument-limit",
+            "containment": "bubblewrap",
+            "process": {
+                "commandLine": "echo BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN",
+                "timeout": 20000,
+                "env": [f"MXC_ARGUMENT_{index}=value" for index in range(3001)],
+            },
+        },
+        config,
+    )
+PY
+RC=0
+OUT=$("$LXC_EXEC" --experimental "$ARGUMENT_LIMIT_CONFIG" 2>&1) || RC=$?
+[ "$RC" != 0 ] || fail "an oversized request was accepted" "$OUT"
+grep -qE 'Bubblewrap: argument count [0-9]+ exceeds maximum of 9000' <<<"$OUT" ||
+    fail "an oversized request did not report the argument limit" "$OUT"
+expect_absent "an oversized request does not run the workload" "BWRAP_ARGUMENT_LIMIT_WORKLOAD_RAN"
+pass "an oversized request reports the argument limit"
+
 echo "All $PASS_COUNT Bubblewrap environment assertions passed."
