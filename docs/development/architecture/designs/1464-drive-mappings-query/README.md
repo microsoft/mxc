@@ -3,7 +3,7 @@
 > **Audience:** MXC developers
 
 - **Status:** Proposed
-- **Issue:** [#1464](https://github.com/microsoft/mxc/issues/1464). Maintainer scope acceptance is pending.
+- **Issue:** [#2025](https://github.com/microsoft/mxc/issues/2025). Maintainer scope acceptance is pending.
 - **Contributor:** @almedina_microsoft
 - **Implementation PRs:** [#1974](https://github.com/microsoft/mxc/pull/1974). Implementation must not merge before maintainer design approval.
 
@@ -314,7 +314,7 @@ required validation host must not count as passing coverage.
 
 ## Delivery and documentation
 
-1. Coordinate scope in [#1464](https://github.com/microsoft/mxc/issues/1464),
+1. Coordinate scope in [#2025](https://github.com/microsoft/mxc/issues/2025),
    obtain `feature-accepted`, and confirm the coordinated Windows support
    contract and its availability on test images.
 2. Obtain maintainer design approval before merging implementation.
@@ -348,4 +348,3 @@ change is included.
 - [ ] Answers are concise; diagrams explain the design without repeating the text.
 - [ ] Maintainers have approved the spec and its status is Accepted before merge.
 - [ ] Windows support contract and CI prerequisites are confirmed.
-- [x] Design folder uses tracking issue number 1464.
