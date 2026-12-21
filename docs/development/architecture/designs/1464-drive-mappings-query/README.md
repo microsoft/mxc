@@ -272,6 +272,46 @@ Retain child-token checks, but do not use them in place of the actual queries.
 With the opt-in enabled, also verify that ungranted file access remains denied
 and a deny-network policy still blocks connections and access to share contents.
 
+### SDK regression coverage and scheduled execution
+
+The executor suite does not establish SDK coverage. Extend the existing
+development-JSON scenarios below, reusing the query probe and capability-dependent
+fixture from the regression scenario rather than adding a separate test framework.
+Run the omitted/empty/false/true comparison through each claimed execution mode.
+Use `1.1.0-alpha` for the new field; preserve published-contract rejection.
+
+| SDK path | Cases to extend and required assertions |
+| --- | --- |
+| Rust capture and streaming | Extend `dev_json_processcontainer_capture_and_pipes`; verify the setting reaches Windows and the query returns the expected denial or target. |
+| .NET capture and streaming | Extend `MxcProcessTests.DevJson_CapturesOutputAndStreamsInput`, including its prepared-request variant; verify the same query results through run and streaming entry points. |
+| Node capture and streaming | Extend `V1.Dev runJson captures output and exit status` and `V1.Dev spawnJson supports bidirectional pipes` in `sdk/node/tests/integration/dev.test.ts`; verify policy and query results through both paths. |
+| Node executor-backed PTY | Extend `V1.Dev spawnWithPtyJson supports an interactive terminal` in the same suite; verify the query result, and preserve terminal input, output, and exit-status behavior. |
+
+For policy preparation, extend Rust
+`dev_json_processcontainer_policy_feedback_restricts_current_request` and add
+drive-query removal scenarios alongside the existing .NET `DevEntryPointTests`
+and Node development-JSON preparation tests. Verify preparation launches no
+workload, removes an enabled opt-in and any explicit capability entry when
+required, and returns a candidate that the caller can explicitly accept.
+Execute that candidate through the SDK and verify query permission is not
+silently re-enabled. Retain the file and network restriction checks.
+
+Schedule these SDK cases through `Invoke-ProcessContainerStreamingTests` in
+`scripts/ci/run_backend_validation_tests.ps1`, in addition to the executor suite:
+
+- Register new or renamed Rust cases in the exact-name selection and
+  `Get-LibtestFailure` required-test checks.
+- Register .NET cases and development-contract theory variants in the applicable
+  class selection and `Get-XunitSuiteFailure` required-result checks.
+- Register Node cases in `$requiredNodeTests`, which controls both the execution
+  name filter and `Get-NodeSuiteFailure` required-result checks.
+
+Update the corresponding discovery requirements in
+`scripts/ci/build-windows-sdk-test-bundle.ps1` and include the shared probe and
+fixtures in the bundle. Require feature-scenario results, not just discovery of
+an existing parent test. A missing, filtered, or skipped feature scenario on a
+required validation host must not count as passing coverage.
+
 ## Delivery and documentation
 
 1. Coordinate scope in [#1464](https://github.com/microsoft/mxc/issues/1464),
