@@ -185,6 +185,9 @@ impl ProcessContainerCapability {
     /// delimiter. Learning-mode capabilities are reserved for MXC's dedicated
     /// learning-mode and denial-capture controls.
     pub fn new(value: String) -> Result<Self, String> {
+        if value.trim().eq_ignore_ascii_case("driveMappingsQuery") {
+            return Err(crate::mxc_contract::DRIVE_MAPPINGS_QUERY_RESERVED_MESSAGE.to_string());
+        }
         if value.contains(',') {
             return Err(
                 "capability must not contain a comma; provide multiple capabilities as separate array entries, for example [\"internetClient\", \"privateNetworkClientServer\"]"

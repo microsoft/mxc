@@ -30,6 +30,12 @@ Its bindings are generated into the private
 PSEC describes the request passed to Windows; PSEP describes returned
 creation-policy refusal details. Neither schema defines the public MXC request
 JSON contract.
+
+The PSEC 1.4 copy preserves the upstream service, named-pipe, and COM fields:
+`com` remains at vtable offset 32 and `drive_mappings_query` is appended at 34.
+An enabled drive-query field requires both schema 1.4 and advertised support;
+MXC never encodes it in an older specification or through the capabilities list.
+
 PSEP also defines the canonical result versions, limits and flags used by its
 decoder. Refresh that schema and regenerate rather than copying its numeric
 definitions from a native header.

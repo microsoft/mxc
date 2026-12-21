@@ -70,6 +70,8 @@ pub enum SecurityEnvironmentSupport {
     FileSystemEnumerate = 0x0000_0000_0000_0004,
     /// The ingress policy table.
     NetworkIngress = 0x0000_0000_0000_0008,
+    /// Querying existing drive-letter mappings without granting their contents.
+    DriveMappingsQuery = 0x0000_0000_0000_0040,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -81,6 +83,7 @@ pub(crate) struct SecurityEnvironmentVersion {
 impl SecurityEnvironmentVersion {
     pub(crate) const V1_0: Self = Self { major: 1, minor: 0 };
     pub(crate) const V1_1: Self = Self { major: 1, minor: 1 };
+    pub(crate) const V1_4: Self = Self { major: 1, minor: 4 };
 }
 
 impl SecurityEnvironmentSupport {
@@ -88,6 +91,7 @@ impl SecurityEnvironmentSupport {
         match self {
             Self::FileSystemDeny => SecurityEnvironmentVersion::V1_0,
             Self::FileSystemEnumerate | Self::NetworkIngress => SecurityEnvironmentVersion::V1_1,
+            Self::DriveMappingsQuery => SecurityEnvironmentVersion::V1_4,
         }
     }
 }

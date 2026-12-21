@@ -15,7 +15,7 @@ import {
   PolicyFailureResourceKinds, PolicyFailureValueKinds, PolicyFailureAccessValues, PolicyFailureFlags,
   PolicyFailureVersions,
 } from '@microsoft/mxc-sdk/v1/dev';
-import { MxcError, policy } from '@microsoft/mxc-sdk/v1';
+import { MxcError, policy, run } from '@microsoft/mxc-sdk/v1';
 import { createPrivateWindowsTempDir, isLinuxRoot, sandboxSkipReason } from './test-helpers.js';
 import { verifyPackagedRuntime } from './packaged-runtime-test.js';
 
@@ -81,14 +81,114 @@ async function readAll(stream: NodeJS.ReadableStream): Promise<string> {
   return text;
 }
 
+type DriveQueryRequest = {
+  process: { commandLine: string; cwd: string };
+  processContainer: { driveMappings?: { allowQuery?: boolean }; capabilities?: string[] };
+};
+
+function driveQueryRequests(): Record<string, DriveQueryRequest> {
+  const manifest = process.env.MXC_DRIVE_MAPPINGS_FIXTURE;
+  assert.ok(manifest, 'required shared drive-query fixture; run the ProcessContainer validation suite');
+  return JSON.parse(fs.readFileSync(manifest, 'utf8')) as Record<string, DriveQueryRequest>;
+}
+
+function assertDriveQueryOutput(stdout: string, stderr: string) {
+  assert.match(stdout, /NATIVE_POLICY_OK/);
+  assert.ok(stderr.includes('DRIVE_MAPPING_QUERY_CHECKED:fixed,subst,network;file-denied;network-denied'), stderr);
+}
+
+async function exerciseDriveQuery(mode: 'capture' | 'pipes' | 'PTY') {
+  for (const [setting, request] of Object.entries(driveQueryRequests())) {
+    if (mode === 'capture') {
+      const output = await runJson(JSON.stringify(request), { experimental: true });
+      assert.equal(output.exitCode, 0, `${setting}: ${output.stderr}`);
+      assert.equal(output.timedOut, false);
+      assertDriveQueryOutput(output.stdout, output.stderr);
+    } else if (mode === 'pipes') {
+      request.process.commandLine += ' -DriveQueryInput';
+      const child = await spawnJson(JSON.stringify(request), { experimental: true });
+      try {
+        assert.ok(child.standardInput && child.standardOutput && child.standardError);
+        const stdout = readAll(child.standardOutput);
+        const stderr = readAll(child.standardError);
+        child.standardInput.end('ping-pong\r\n');
+        const result = await child.wait();
+        const text = await stdout;
+        const errors = await stderr;
+        assert.equal(result.exitCode, 0, `${setting}: ${errors}`);
+        assert.equal(result.timedOut, false);
+        assertDriveQueryOutput(text, errors);
+        assert.match(text, /DRIVE_MAPPING_PIPE:ping-pong/);
+      } finally { child.dispose(); }
+    } else {
+      request.process.commandLine += ' -DriveQueryInput';
+      const terminal = await spawnWithPtyJson(JSON.stringify(request), {
+        experimental: true, size: { rows: 30, columns: 160 },
+      });
+      try {
+        const output = readAll(terminal.output);
+        terminal.resize({ rows: 40, columns: 160 });
+        terminal.input.write('ping-pong\r\n');
+        const result = await terminal.wait();
+        const text = await output;
+        assert.equal(result.exitCode, 0, `${setting}: ${text}`);
+        assert.equal(result.timedOut, false);
+        assertDriveQueryOutput(text, text);
+        assert.match(text, /DRIVE_MAPPING_PIPE:ping-pong/);
+      } finally { terminal.dispose(); }
+    }
+  }
+}
+
+async function exerciseDriveQueryPreparation() {
+  const request = driveQueryRequests().false;
+  request.processContainer.driveMappings = { allowQuery: true };
+  const sentinel = path.join(request.process.cwd, `node-drive-query-${process.pid}.executed`);
+  assert.equal(fs.existsSync(sentinel), false);
+  request.process.commandLine += ` -DriveQuerySentinel "${sentinel}"`;
+  const failures: PolicyFailures = {
+    formatVersion: PolicyFailureVersions.Format,
+    results: [{
+      version: PolicyFailureVersions.Result,
+      minimumReaderVersion: PolicyFailureVersions.MinimumReader,
+      outcome: PolicyFailureOutcomes.Blocked,
+      details: [{
+        failureClass: PolicyFailureClasses.EnforcementMode,
+        failureReason: PolicyFailureReasons.CapabilityNotAllowed,
+        requiredAction: PolicyFailureActions.RemoveCapability,
+        resourceKind: PolicyFailureResourceKinds.Capability,
+        valueKind: PolicyFailureValueKinds.None,
+        flags: PolicyFailureFlags.HasActionableDetails | PolicyFailureFlags.ResourceComplete,
+        requestedValue: '0', requiredValue: '0', resource: 'driveMappingsQuery',
+      }],
+    }],
+  };
+  const prepared = await preparePolicyJson(JSON.stringify(request), failures, { experimental: true });
+  assert.equal(fs.existsSync(sentinel), false, 'preparation launched the workload');
+  assert.equal(JSON.parse(prepared.requestJson).processContainer.driveMappings.allowQuery, false);
+  assert.deepEqual(prepared.changes.map(change => change.path), ['/processContainer/driveMappings/allowQuery']);
+  const output = await runJson(prepared.requestJson, { experimental: true });
+  assert.equal(output.exitCode, 0, output.stderr);
+  assertDriveQueryOutput(output.stdout, output.stderr);
+  assert.equal(fs.existsSync(sentinel), true);
+  fs.unlinkSync(sentinel);
+  request.processContainer.capabilities = [' DRIVEMAPPINGSQUERY '];
+  await assert.rejects(preparePolicyJson(JSON.stringify(request), failures), (error: unknown) => {
+    assert.ok(error instanceof MxcError);
+    assert.match(error.message, /processContainer\.driveMappings\.allowQuery/);
+    return true;
+  });
+}
+
 for (const version of ['1.0.0', '1.1.0-alpha']) {
+  const driveQuery = windows && version === '1.1.0-alpha';
   const request = (commandLine: string) => JSON.stringify({
     version,
     containment: 'process',
     process: { commandLine, timeout: 30000 },
   });
 
-  it(`V1.Dev runJson captures output and exit status (${version})`, { skip: creationSkip }, async () => {
+  it(`V1.Dev runJson captures output and exit status (${version})${driveQuery ? ' - V1.Dev drive mappings query capture' : ''}`, { skip: creationSkip, timeout: 180000 }, async () => {
     const result = await runJson(request(windows
       ? 'cmd.exe /c "echo DEV_CAPTURE_OK & echo DEV_CAPTURE_ERR 1>&2 & exit /b 7"'
       : "printf 'DEV_CAPTURE_OK\\n'; printf 'DEV_CAPTURE_ERR\\n' >&2; exit 7"));
@@ -97,9 +197,10 @@ for (const version of ['1.0.0', '1.1.0-alpha']) {
     assert.ok(result.stdout.includes('DEV_CAPTURE_OK'));
     assert.ok(result.stderr.includes('DEV_CAPTURE_ERR'));
     assert.ok(Array.isArray(result.warnings));
+    if (driveQuery) await exerciseDriveQuery('capture');
   });
 
-  it(`V1.Dev spawnJson supports bidirectional pipes (${version})`, { skip: creationSkip }, async () => {
+  it(`V1.Dev spawnJson supports bidirectional pipes (${version})${driveQuery ? ' - V1.Dev drive mappings query pipes' : ''}`, { skip: creationSkip, timeout: 180000 }, async () => {
     const proc = await spawnJson(request(windows
       ? 'cmd.exe /v:on /c "set /p L= & echo DEV_PIPE:!L! & echo DEV_PIPE_ERR 1>&2 & exit /b 9"'
       : 'IFS= read -r line; printf "DEV_PIPE:%s\\n" "$line"; printf "DEV_PIPE_ERR\\n" >&2; exit 9'),
@@ -119,13 +220,14 @@ for (const version of ['1.0.0', '1.1.0-alpha']) {
     } finally {
       proc.dispose();
     }
+    if (driveQuery) await exerciseDriveQuery('pipes');
   });
 
   it(`V1.Dev spawnWithExtendedOptionsJson with inherited stdio uses the calling process stdio (${version})`, { skip: creationSkip }, async () => {
     assertUsedCallerStdio(await runInheritedStdioHost('dev', request(inheritedStdioCommand)));
   });
 
-  it(`V1.Dev spawnWithPtyJson supports an interactive terminal (${version})`, { skip: creationSkip }, async () => {
+  it(`V1.Dev spawnWithPtyJson supports an interactive terminal (${version})${driveQuery ? ' - V1.Dev drive mappings query PTY' : ''}`, { skip: creationSkip, timeout: 180000 }, async () => {
     const command = windows ? 'cmd.exe'
       : 'test -t 0 && test -t 1 || exit 12; IFS= read -r value; '
         + 'stty size; printf "DEV_PTY_%s\\n" "$value"; exit 13';
@@ -147,6 +249,7 @@ for (const version of ['1.0.0', '1.1.0-alpha']) {
     } finally {
       terminal.dispose();
     }
+    if (driveQuery) await exerciseDriveQuery('PTY');
   });
 }
 
@@ -164,6 +267,42 @@ it('V1.Dev rejects unknown fields and unregistered exact versions through native
     validateProcessJson(unknownField),
     (error: unknown) => error instanceof MxcError && error.code === 'malformed_request',
   );
+});
+
+it('V1.Dev rejects reserved drive-query capabilities before creation and preparation', async () => {
+  for (const version of ['0.9.0-alpha', '1.0.0', '1.1.0-alpha']) {
+    for (const capability of ['driveMappingsQuery', ' DRIVEMAPPINGSQUERY\t']) {
+      for (const enabled of [undefined, false, true]) {
+        if (version !== '1.1.0-alpha' && enabled !== undefined) continue;
+        const request = JSON.stringify({
+          version, containment: 'processcontainer',
+          process: { commandLine: 'MXC_DRIVE_QUERY_MUST_NOT_EXECUTE.exe' },
+          processContainer: {
+            capabilities: [capability],
+            ...(enabled === undefined ? {} : { driveMappings: { allowQuery: enabled } }),
+          },
+        });
+        const rejected = (error: unknown) => {
+          assert.ok(error instanceof MxcError);
+          assert.equal(error.code, 'malformed_request');
+          assert.match(error.message, /processContainer\.driveMappings\.allowQuery/);
+          return true;
+        };
+        await assert.rejects(runJson(request), rejected);
+        await assert.rejects(preparePolicyJson(request, {
+          formatVersion: PolicyFailureVersions.Format, results: [],
+        }), rejected);
+      }
+    }
+  }
+  await assert.rejects(run({
+    command: 'MXC_DRIVE_QUERY_MUST_NOT_EXECUTE.exe',
+    containment: { type: 'processcontainer', config: { capabilities: [' DRIVEMAPPINGSQUERY '] } },
+  }), (error: unknown) => {
+    assert.ok(error instanceof MxcError);
+    assert.match(error.message, /processContainer\.driveMappings\.allowQuery/);
+    return true;
+  });
 });
 it('V1.Dev bounds terminal policy failures at native preparation without creating a workload', async () => {
   const report: PolicyFailures = {
@@ -218,9 +357,9 @@ it('V1.Dev preparation without observations returns the request unchanged on eve
   });
 });
 
-it('V1.Dev prepares filesystem ceilings for caller-accepted strict creation', {
+it('V1.Dev prepares filesystem ceilings for caller-accepted strict creation - V1.Dev drive mappings query preparation', {
   skip: windows ? sandboxSkipReason : 'Windows ProcessContainer only',
-  timeout: 90000,
+  timeout: 180000,
 }, async () => {
   const directory = createPrivateWindowsTempDir('mxc-policy-preparation', import.meta.dirname);
   try {
@@ -374,6 +513,7 @@ it('V1.Dev prepares filesystem ceilings for caller-accepted strict creation', {
   } finally {
     fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+  await exerciseDriveQueryPreparation();
 });
 
 it('V1.Dev installs both npm packages and discovers NVX without overrides', {

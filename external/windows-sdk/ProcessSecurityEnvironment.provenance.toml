@@ -17,18 +17,28 @@
 repository = "Windows OS (internal Azure DevOps)"
 # The PSEC schema is a Windows OS containment contract. Record the source change
 # and the Windows build used for the MXC end-to-end validation.
+# This is the previous baseline validation, not validation of the 1.4 extension.
 validated_windows_build = "10.0.26690.0"
-source_pull_request = 16528893
+baseline_pull_request = 16528893
 # Azure DevOps PR 16307987 is the RELATED Learning Mode trace ABI change — it is
 # NOT the pull request that introduced or last modified this PSEC schema.
 # Recorded for traceability only; do not represent it as the schema's origin.
 related_trace_abi_pull_request = 16307987
 
 [schema]
+# PSEC 1.4 drive-query extension coordinated with microsoft/mxc#1975.
+# Includes upstream services, named-pipe and COM fields before the appended field.
+# Proposed OS work is tracked by !17830330. This is a proposed PR commit,
+# not an official OS commit or published contract.
+source_pull_request = 17830330
+source_state = "proposed-pr"
+source_commit = "219a5b1e4ba62dc5843d9c96bb22ee07603146e7"
+local_schema = 'onecore\base\appmodel\execmodel\processmodel\lib\schema.psec\ProcessSecurityEnvironment.fbs'
+source_design = "https://github.com/microsoft/mxc/pull/1975"
 # SHA-256 of external/windows-sdk/ProcessSecurityEnvironment.fbs, computed over
 # the LF-normalized (git-blob) content so it is checkout-independent regardless
 # of autocrlf. Verified by regenerate.ps1 and the CI drift gate.
-sha256 = "736cacef37a6c97a0cb97c7132da462a3b51811fca8f1e4076cac51085dfa516"
+sha256 = "18c148bf301cc96b2def442be728609765a2837605530e3d9326231aee6926b7"
 
 [policy_result]
 # ExperimentalProcessSecurityEnvironmentPolicyResult.fbs uses the same pinned
@@ -44,7 +54,7 @@ sha256 = "faa6a4e83fb334ffef27e3869139a3736a1859a5659840ba6f8b4b1e0242fa7d"
 # (added in Rust 1.89).
 flatc_version = "25.12.19"
 flatc_release = "https://github.com/google/flatbuffers/releases/tag/v25.12.19"
-generated_date = "2026-09-14"
+generated_date = "2026-12-21"
 
 # Exact GitHub release assets for flatc 25.12.19. The CI drift gate downloads the
 # platform asset, verifies its SHA-256 against these values, unzips it, and

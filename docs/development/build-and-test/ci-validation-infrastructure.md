@@ -283,10 +283,27 @@ invalid path after normalization removes duplicate entries.
 The policy suite also runs development
 `processContainer.driveMappings.allowQuery` cases. They inspect
 the child token for `driveMappingsQuery` with the object omitted, empty,
-disabled, and enabled, and verify that unlisted file access stays denied
-without changing fixture ACLs. A separate query compares the sandbox's system
-drive target with a host `QueryDosDeviceW` control. Access denied is reported
-as an unexercised Windows ACL prerequisite, not a successful query test.
+disabled, and enabled. Paired `QueryDosDeviceW` calls on the same host must deny
+omitted/empty/false and return the unrestricted control's exact targets with true
+for fixed, private `subst`, and mapped-network drives. Ungranted file reads,
+deny-network TCP connections, and share-content reads remain blocked.
+Fixture ACLs must remain unchanged.
+
+These are required scenarios, not optional successes or skips. The host needs
+PSEC 1.4, support flag `0x40`, the coordinated Windows query-only grants and
+updated `basesrv.dll`, and an enabled Tessera Phase 6 feature. Reboot after
+deploying Windows components and recreate private mappings on that image.
+The test account must be able to create a caller-owned local SMB share and two
+private drive letters; no production share or stored credentials are used.
+The suite restores only its own share, mappings, and TCP listener in `finally`.
+It does not deploy OS files, change feature configuration, or alter host ACLs.
+
+`Invoke-ProcessContainerStreamingTests` creates the shared fixture and exports
+`MXC_DRIVE_MAPPINGS_FIXTURE` to Rust, .NET, and Node development-JSON tests.
+The same probe checks capture, pipes, Node executor-backed PTY, and explicitly
+accepted preparation candidates. The SDK bundle includes the probe assets.
+Required output markers, .NET development theory results, and feature-specific
+Node test names prevent filtered or skipped scenarios from counting as coverage.
 
 The native CLI contract boundary cases include
 the six network-policy rejection shapes and a launched valid control for each

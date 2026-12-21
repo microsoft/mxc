@@ -296,8 +296,10 @@ fn capability_matches(entry: &str, capability: &str) -> bool {
 }
 
 fn has_capability(request: &ExecutionRequest, capability: &str, network_capture: bool) -> bool {
-    (capability.eq_ignore_ascii_case("networkLoopback")
-        && unrestricted_host_loopback_allowed(&request.policy))
+    (capability.eq_ignore_ascii_case(DRIVE_MAPPINGS_QUERY_CAPABILITY)
+        && super::base_container_helpers::drive_mappings_query_enabled(&request.policy))
+        || (capability.eq_ignore_ascii_case("networkLoopback")
+            && unrestricted_host_loopback_allowed(&request.policy))
         || effective_capabilities(request, network_capture)
             .iter()
             .any(|entry| capability_matches(entry, capability))

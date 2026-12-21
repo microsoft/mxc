@@ -99,6 +99,122 @@ function New-NativeProbeRequest {
     }
 }
 
+function New-NativeDriveQueryFixture {
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$ProbeScript
+    )
+    $fixture = @{ Root = $Root; Requests = @{}; Share = $null; Subst = $null; NetworkDrive = $null; Listener = $null }
+    try {
+        New-Item -ItemType Directory -Path $Root -ErrorAction Stop | Out-Null
+        $access = [Security.AccessControl.DirectorySecurity]::new()
+        $access.SetAccessRuleProtection($true, $false)
+        $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $access.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $owner, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($Root), $access)
+        foreach ($child in 'rw', 'unlisted', 'share') {
+            New-Item -ItemType Directory -Path (Join-Path $Root $child) | Out-Null
+        }
+        Set-Content -LiteralPath (Join-Path $Root 'unlisted\seed.txt') -Value 'private' -NoNewline
+        Set-Content -LiteralPath (Join-Path $Root 'share\seed.txt') -Value 'network-control' -NoNewline
+        if (-not ('MxcDriveQueryControl' -as [type])) {
+            Add-Type @'
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MxcDriveQueryControl {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint QueryDosDeviceW(string name, StringBuilder target, uint length);
+}
+'@
+        }
+        $free = @(90..70 | ForEach-Object {
+            $drive = "$([char]$_):"
+            $target = [Text.StringBuilder]::new(32768)
+            if (-not [MxcDriveQueryControl]::QueryDosDeviceW($drive, $target, $target.Capacity)) {
+                $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                if ($code -eq 2) { $drive } else { throw "Drive availability control failed: $drive ($code)" }
+            }
+        })
+        if ($free.Count -lt 2) { throw 'Drive query coverage requires two unused drive letters.' }
+        & (Join-Path $env:SystemRoot 'System32\subst.exe') $free[0] (Join-Path $Root 'rw')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not create the private subst fixture.' }
+        $fixture.Subst = $free[0]
+        $shareName = 'mxc_drive_' + [guid]::NewGuid().ToString('N')
+        $caller = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        New-SmbShare -Name $shareName -Path (Join-Path $Root 'share') -FullAccess $caller -ErrorAction Stop | Out-Null
+        $fixture.Share = $shareName
+        $remote = "\\localhost\$shareName"
+        New-SmbMapping -LocalPath $free[1] -RemotePath $remote -Persistent $false -ErrorAction Stop | Out-Null
+        $fixture.NetworkDrive = $free[1]
+        if ((Get-Content -LiteralPath "$($fixture.NetworkDrive)\seed.txt" -Raw) -cne 'network-control') {
+            throw 'The unrestricted mapped-network-drive read control failed.'
+        }
+        $fixture.Listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $fixture.Listener.Start()
+        $port = $fixture.Listener.LocalEndpoint.Port
+        $control = [Net.Sockets.TcpClient]::new()
+        try { $control.Connect('127.0.0.1', $port) } finally { $control.Dispose() }
+        $mappings = @(
+            foreach ($drive in @($env:SystemDrive, $fixture.Subst, $fixture.NetworkDrive)) {
+                $target = [Text.StringBuilder]::new(32768)
+                if (-not [MxcDriveQueryControl]::QueryDosDeviceW($drive, $target, $target.Capacity)) {
+                    throw "Unrestricted QueryDosDeviceW control failed: $drive"
+                }
+                @{ drive = $drive; target = $target.ToString() }
+            }
+        )
+        foreach ($setting in 'omitted', 'empty', 'false', 'true') {
+            $spec = ConvertTo-NativeProbeArgument @{
+                capability = ($setting -eq 'true'); query = $true; mappings = $mappings
+                networkPort = $port; shareFile = "$remote\seed.txt"
+            }
+            $request = New-NativeProbeRequest `
+                -PowerShell (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+                -ProbeScript $ProbeScript -Mode 'drive-mappings' -ScratchRoot $Root `
+                -Cwd (Join-Path $Root 'rw') -ReadWrite (Join-Path $Root 'rw') -ProbeArguments @($spec)
+            $request.version = '1.1.0-alpha'
+            $request.network = @{ egress = @{ default = 'deny' }; ingress = @{ default = 'deny'; hostLoopback = 'deny' } }
+            if ($setting -ne 'omitted') {
+                $request.processContainer.driveMappings = @{}
+                if ($setting -ne 'empty') {
+                    $request.processContainer.driveMappings.allowQuery = ($setting -eq 'true')
+                }
+            }
+            $fixture.Requests[$setting] = $request
+        }
+        $fixture.Security = Get-NativeFixtureSecuritySnapshot -Paths @(
+            $Root, (Join-Path $Root 'rw'), (Join-Path $Root 'unlisted'),
+            (Join-Path $Root 'unlisted\seed.txt'), (Join-Path $Root 'share'))
+        $fixture.Manifest = Join-Path $Root 'drive-query-requests.json'
+        $fixture.Requests | ConvertTo-Json -Depth 15 | Set-Content -LiteralPath $fixture.Manifest
+        return $fixture
+    } catch {
+        Remove-NativeDriveQueryFixture -Fixture $fixture
+        throw
+    }
+}
+
+function Remove-NativeDriveQueryFixture {
+    param([Parameter(Mandatory)][hashtable]$Fixture)
+    try {
+        if ($Fixture.NetworkDrive) {
+            Remove-SmbMapping -LocalPath $Fixture.NetworkDrive -Force -ErrorAction Stop
+        }
+    } finally {
+        try {
+            if ($Fixture.Share) { Remove-SmbShare -Name $Fixture.Share -Force -ErrorAction Stop }
+        } finally {
+            if ($Fixture.Listener) { $Fixture.Listener.Stop() }
+            if ($Fixture.Subst) {
+                & (Join-Path $env:SystemRoot 'System32\subst.exe') $Fixture.Subst /D
+                if ($LASTEXITCODE -ne 0) { throw "Could not remove owned subst fixture $($Fixture.Subst)." }
+            }
+            if ($Fixture.Security) { Assert-NativeFixtureSecurity -Name 'drive query fixture' -Snapshot $Fixture.Security }
+        }
+    }
+}
+
 function Test-NativeProcessContainerSuccess {
     param(
         [Parameter(Mandatory)][object]$Result,

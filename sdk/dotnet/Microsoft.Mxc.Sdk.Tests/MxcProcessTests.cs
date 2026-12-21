@@ -35,6 +35,7 @@ public class MxcProcessTests
         if (preparePolicy)
         {
             await RunPreparedFilesystemScenarioAsync(version);
+            await RunDriveQueryScenariosAsync(preparePolicy: true);
             return;
         }
         var options = new Dev.JsonOptions();
@@ -64,6 +65,101 @@ public class MxcProcessTests
         Assert.False(outcome.TimedOut);
         Assert.Equal(9, outcome.ExitCode);
         Assert.Contains("DEV_PIPE:ping-pong", Encoding.UTF8.GetString(stdout));
+        if (OperatingSystem.IsWindows() && version == "1.1.0-alpha")
+            await RunDriveQueryScenariosAsync(preparePolicy: false);
+    }
+
+    internal static JsonObject DriveQueryRequests()
+    {
+        var manifest = Environment.GetEnvironmentVariable("MXC_DRIVE_MAPPINGS_FIXTURE");
+        Assert.False(string.IsNullOrEmpty(manifest),
+            "required shared drive-query fixture; run the ProcessContainer validation suite");
+        return JsonNode.Parse(File.ReadAllText(manifest!))!.AsObject();
+    }
+
+    internal static void AssertDriveQueryOutput(string stdout, string stderr)
+    {
+        Assert.Contains("NATIVE_POLICY_OK", stdout);
+        Assert.Contains("DRIVE_MAPPING_QUERY_CHECKED:fixed,subst,network;file-denied;network-denied", stderr);
+    }
+
+    internal static (string Json, string Sentinel) PrepareDriveQueryRequest()
+    {
+        var request = DriveQueryRequests()["false"]!.AsObject();
+        request["processContainer"]!["driveMappings"]!["allowQuery"] = true;
+        var sentinel = Path.Combine(request["process"]!["cwd"]!.GetValue<string>(),
+            $"dotnet-drive-query-{Guid.NewGuid():N}.executed");
+        request["process"]!["commandLine"] = request["process"]!["commandLine"]!.GetValue<string>()
+            + $" -DriveQuerySentinel \"{sentinel}\"";
+        var failures = new Dev.PolicyFailures
+        {
+            Results = [new()
+            {
+                Outcome = Dev.PolicyFailureOutcomes.Blocked,
+                Details = [new()
+                {
+                    FailureClass = Dev.PolicyFailureClasses.EnforcementMode,
+                    FailureReason = Dev.PolicyFailureReasons.CapabilityNotAllowed,
+                    RequiredAction = Dev.PolicyFailureActions.RemoveCapability,
+                    ResourceKind = Dev.PolicyFailureResourceKinds.Capability,
+                    Flags = Dev.PolicyFailureFlags.HasActionableDetails | Dev.PolicyFailureFlags.ResourceComplete,
+                    Resource = "driveMappingsQuery",
+                }],
+            }],
+        };
+        var prepared = Dev.MxcContainer.PreparePolicyJson(request.ToJsonString(), failures,
+            new Dev.PolicyPreparationOptions { Experimental = true });
+        Assert.False(File.Exists(sentinel), "preparation launched the workload");
+        Assert.False(JsonNode.Parse(prepared.RequestJson)!["processContainer"]!["driveMappings"]!["allowQuery"]!.GetValue<bool>());
+        Assert.Equal("/processContainer/driveMappings/allowQuery", Assert.Single(prepared.Changes).Path);
+        return (prepared.RequestJson, sentinel);
+    }
+
+    private static async Task RunDriveQueryScenariosAsync(bool preparePolicy)
+    {
+        var options = new Dev.JsonOptions { Experimental = true };
+        var prepared = preparePolicy ? PrepareDriveQueryRequest() : default;
+        var requests = preparePolicy
+            ? new[] { JsonNode.Parse(prepared.Json)!.AsObject() }
+            : DriveQueryRequests().Select(entry => entry.Value!.AsObject()).ToArray();
+        try
+        {
+            foreach (var request in requests)
+            {
+                var captured = await Dev.MxcContainer.RunJsonAsync(
+                    request.ToJsonString(), options, TestContext.Current.CancellationToken);
+                Assert.False(captured.TimedOut);
+                Assert.Equal(0, captured.ExitCode);
+                AssertDriveQueryOutput(captured.Stdout, captured.Stderr);
+                if (preparePolicy) Assert.True(File.Exists(prepared.Sentinel));
+            }
+            TestContext.Current.TestOutputHelper?.WriteLine(
+                preparePolicy ? "MXC_DRIVE_QUERY_OK:dotnet:prepared:capture" : "MXC_DRIVE_QUERY_OK:dotnet:capture");
+            foreach (var request in requests)
+            {
+                request["process"]!["commandLine"] = request["process"]!["commandLine"]!.GetValue<string>() + " -DriveQueryInput";
+                using var process = await Dev.MxcContainer.SpawnJsonAsync(
+                    request.ToJsonString(), options, TestContext.Current.CancellationToken);
+                using var stdin = process.StandardInput;
+                Assert.NotNull(stdin);
+                var output = process.WaitForExitWithOutputAsync(TestContext.Current.CancellationToken);
+                await stdin.WriteAsync(Encoding.UTF8.GetBytes("ping-pong\r\n"), TestContext.Current.CancellationToken);
+                stdin.Dispose();
+                var (outcome, stdout, stderr) = await output;
+                Assert.False(outcome.TimedOut);
+                Assert.Equal(0, outcome.ExitCode);
+                var text = Encoding.UTF8.GetString(stdout);
+                AssertDriveQueryOutput(text, Encoding.UTF8.GetString(stderr));
+                Assert.Contains("DRIVE_MAPPING_PIPE:ping-pong", text);
+            }
+            TestContext.Current.TestOutputHelper?.WriteLine(
+                preparePolicy ? "MXC_DRIVE_QUERY_OK:dotnet:prepared:pipes" : "MXC_DRIVE_QUERY_OK:dotnet:pipes");
+            if (preparePolicy) TestContext.Current.TestOutputHelper?.WriteLine("MXC_DRIVE_QUERY_OK:dotnet:prepared");
+        }
+        finally
+        {
+            if (preparePolicy && File.Exists(prepared.Sentinel)) File.Delete(prepared.Sentinel);
+        }
     }
 
     private static async Task RunPreparedFilesystemScenarioAsync(string version)

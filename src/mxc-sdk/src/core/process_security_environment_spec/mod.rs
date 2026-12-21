@@ -11,6 +11,8 @@ pub mod process_security_environment_layout {
     pub use self::schema_version_generated::*;
     mod process_security_environment_generated;
     pub use self::process_security_environment_generated::*;
+    mod services_policy_generated;
+    pub use self::services_policy_generated::*;
     mod proxy_info_generated;
     pub use self::proxy_info_generated::*;
     mod ip_subnet_generated;
@@ -27,4 +29,8 @@ pub mod process_security_environment_layout {
     pub use self::ingress_policy_generated::*;
     mod network_policy_generated;
     pub use self::network_policy_generated::*;
+    mod com_class_list_generated;
+    pub use self::com_class_list_generated::*;
+    mod com_policy_generated;
+    pub use self::com_policy_generated::*;
 } // process_security_environment_layout

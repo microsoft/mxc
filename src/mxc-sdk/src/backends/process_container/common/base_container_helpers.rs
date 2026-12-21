@@ -25,6 +25,14 @@ use crate::process_container_common::secenv::SecurityEnvironmentVersion;
 pub(super) const LOOPBACK_NETWORK_PEER: &str = "MXC-Loopback";
 pub(super) const DRIVE_MAPPINGS_QUERY_CAPABILITY: &str = "driveMappingsQuery";
 
+pub(super) fn drive_mappings_query_enabled(policy: &ContainerPolicy) -> bool {
+    policy
+        .drive_mappings
+        .as_ref()
+        .and_then(|mappings| mappings.allow_query)
+        .unwrap_or(false)
+}
+
 pub(super) fn has_conflicting_proxy_identity(policy: &ContainerPolicy) -> bool {
     policy.allowed_proxy_peer.is_some() && unrestricted_host_loopback_allowed(policy)
 }
@@ -37,6 +45,11 @@ pub(super) fn build_psec_v1_security_environment_spec(
     assert_eq!(
         version.major, 1,
         "build_psec_v1_security_environment_spec only supports PSEC major version 1"
+    );
+    assert!(
+        !drive_mappings_query_enabled(&request.policy)
+            || version >= SecurityEnvironmentVersion::V1_4,
+        "drive-mapping queries require PSEC 1.4 or later"
     );
     let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(1024);
     let capabilities = effective_capabilities(request, capture_network_decisions);
@@ -60,6 +73,8 @@ pub(super) fn build_psec_v1_security_environment_spec(
         fs_deny: non_empty_paths(&request.policy.denied_paths),
         fs_enumerate: non_empty_paths(&request.policy.enumerate_paths),
         network_policy: Some(Box::new(build_psec_v1_network_policy(&request.policy))),
+        drive_mappings_query: drive_mappings_query_enabled(&request.policy),
+        ..Default::default()
     };
     let spec = spec.pack(&mut builder);
     finish_process_security_environment_buffer(&mut builder, spec);
@@ -78,14 +93,6 @@ pub(super) fn effective_capabilities(
         .cloned()
         .collect();
     add_default_network_capabilities(policy, &mut capabilities);
-    if policy
-        .drive_mappings
-        .as_ref()
-        .and_then(|mappings| mappings.allow_query)
-        .unwrap_or(false)
-    {
-        ensure_capability(&mut capabilities, DRIVE_MAPPINGS_QUERY_CAPABILITY);
-    }
     if capture_requests_internet_capability(policy, capture_network_decisions) {
         // Let outbound attempts pass the capability gate so Tessera's egress
         // policy makes and records the decision. Proxy mode must remain direct-

@@ -29,6 +29,13 @@ impl<'a> ProcessSecurityEnvironment<'a> {
     pub const VT_FS_DENY: ::flatbuffers::VOffsetT = 16;
     pub const VT_NETWORK_POLICY: ::flatbuffers::VOffsetT = 18;
     pub const VT_FS_ENUMERATE: ::flatbuffers::VOffsetT = 20;
+    pub const VT_SERVICES: ::flatbuffers::VOffsetT = 22;
+    pub const VT_NP_ALLOW: ::flatbuffers::VOffsetT = 24;
+    pub const VT_NP_DENY: ::flatbuffers::VOffsetT = 26;
+    pub const VT_NP_ALLOW_PREFIX: ::flatbuffers::VOffsetT = 28;
+    pub const VT_NP_DENY_PREFIX: ::flatbuffers::VOffsetT = 30;
+    pub const VT_COM: ::flatbuffers::VOffsetT = 32;
+    pub const VT_DRIVE_MAPPINGS_QUERY: ::flatbuffers::VOffsetT = 34;
 
     #[inline]
     pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -46,6 +53,24 @@ impl<'a> ProcessSecurityEnvironment<'a> {
     ) -> ::flatbuffers::WIPOffset<ProcessSecurityEnvironment<'bldr>> {
         let mut builder = ProcessSecurityEnvironmentBuilder::new(_fbb);
         builder.add_ui_restrictions(args.ui_restrictions);
+        if let Some(x) = args.com {
+            builder.add_com(x);
+        }
+        if let Some(x) = args.np_deny_prefix {
+            builder.add_np_deny_prefix(x);
+        }
+        if let Some(x) = args.np_allow_prefix {
+            builder.add_np_allow_prefix(x);
+        }
+        if let Some(x) = args.np_deny {
+            builder.add_np_deny(x);
+        }
+        if let Some(x) = args.np_allow {
+            builder.add_np_allow(x);
+        }
+        if let Some(x) = args.services {
+            builder.add_services(x);
+        }
         if let Some(x) = args.fs_enumerate {
             builder.add_fs_enumerate(x);
         }
@@ -67,6 +92,7 @@ impl<'a> ProcessSecurityEnvironment<'a> {
         if let Some(x) = args.version {
             builder.add_version(x);
         }
+        builder.add_drive_mappings_query(args.drive_mappings_query);
         builder.add_disallow_win32k_system_calls(args.disallow_win32k_system_calls);
         builder.finish()
     }
@@ -104,6 +130,29 @@ impl<'a> ProcessSecurityEnvironment<'a> {
                 .map(|s| alloc::string::ToString::to_string(s))
                 .collect()
         });
+        let services = self.services().map(|x| alloc::boxed::Box::new(x.unpack()));
+        let np_allow = self.np_allow().map(|x| {
+            x.iter()
+                .map(|s| alloc::string::ToString::to_string(s))
+                .collect()
+        });
+        let np_deny = self.np_deny().map(|x| {
+            x.iter()
+                .map(|s| alloc::string::ToString::to_string(s))
+                .collect()
+        });
+        let np_allow_prefix = self.np_allow_prefix().map(|x| {
+            x.iter()
+                .map(|s| alloc::string::ToString::to_string(s))
+                .collect()
+        });
+        let np_deny_prefix = self.np_deny_prefix().map(|x| {
+            x.iter()
+                .map(|s| alloc::string::ToString::to_string(s))
+                .collect()
+        });
+        let com = self.com().map(|x| alloc::boxed::Box::new(x.unpack()));
+        let drive_mappings_query = self.drive_mappings_query();
         ProcessSecurityEnvironmentT {
             version,
             capabilities,
@@ -114,6 +163,13 @@ impl<'a> ProcessSecurityEnvironment<'a> {
             fs_deny,
             network_policy,
             fs_enumerate,
+            services,
+            np_allow,
+            np_deny,
+            np_allow_prefix,
+            np_deny_prefix,
+            com,
+            drive_mappings_query,
         }
     }
 
@@ -230,6 +286,97 @@ impl<'a> ProcessSecurityEnvironment<'a> {
             >>(ProcessSecurityEnvironment::VT_FS_ENUMERATE, None)
         }
     }
+    #[inline]
+    pub fn services(&self) -> Option<ServicesPolicy<'a>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe {
+            self._tab
+                .get::<::flatbuffers::ForwardsUOffset<ServicesPolicy>>(
+                    ProcessSecurityEnvironment::VT_SERVICES,
+                    None,
+                )
+        }
+    }
+    #[inline]
+    pub fn np_allow(
+        &self,
+    ) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe {
+            self._tab.get::<::flatbuffers::ForwardsUOffset<
+                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+            >>(ProcessSecurityEnvironment::VT_NP_ALLOW, None)
+        }
+    }
+    #[inline]
+    pub fn np_deny(
+        &self,
+    ) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe {
+            self._tab.get::<::flatbuffers::ForwardsUOffset<
+                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+            >>(ProcessSecurityEnvironment::VT_NP_DENY, None)
+        }
+    }
+    #[inline]
+    pub fn np_allow_prefix(
+        &self,
+    ) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe {
+            self._tab.get::<::flatbuffers::ForwardsUOffset<
+                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+            >>(ProcessSecurityEnvironment::VT_NP_ALLOW_PREFIX, None)
+        }
+    }
+    #[inline]
+    pub fn np_deny_prefix(
+        &self,
+    ) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe {
+            self._tab.get::<::flatbuffers::ForwardsUOffset<
+                ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+            >>(ProcessSecurityEnvironment::VT_NP_DENY_PREFIX, None)
+        }
+    }
+    #[inline]
+    pub fn com(&self) -> Option<ComPolicy<'a>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe {
+            self._tab.get::<::flatbuffers::ForwardsUOffset<ComPolicy>>(
+                ProcessSecurityEnvironment::VT_COM,
+                None,
+            )
+        }
+    }
+    #[inline]
+    pub fn drive_mappings_query(&self) -> bool {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe {
+            self._tab
+                .get::<bool>(
+                    ProcessSecurityEnvironment::VT_DRIVE_MAPPINGS_QUERY,
+                    Some(false),
+                )
+                .unwrap()
+        }
+    }
 }
 
 impl ::flatbuffers::Verifiable for ProcessSecurityEnvironment<'_> {
@@ -268,6 +415,25 @@ impl ::flatbuffers::Verifiable for ProcessSecurityEnvironment<'_> {
             .visit_field::<::flatbuffers::ForwardsUOffset<
                 ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<&'_ str>>,
             >>("fs_enumerate", Self::VT_FS_ENUMERATE, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<ServicesPolicy>>(
+                "services",
+                Self::VT_SERVICES,
+                false,
+            )?
+            .visit_field::<::flatbuffers::ForwardsUOffset<
+                ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<&'_ str>>,
+            >>("np_allow", Self::VT_NP_ALLOW, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<
+                ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<&'_ str>>,
+            >>("np_deny", Self::VT_NP_DENY, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<
+                ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<&'_ str>>,
+            >>("np_allow_prefix", Self::VT_NP_ALLOW_PREFIX, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<
+                ::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<&'_ str>>,
+            >>("np_deny_prefix", Self::VT_NP_DENY_PREFIX, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<ComPolicy>>("com", Self::VT_COM, false)?
+            .visit_field::<bool>("drive_mappings_query", Self::VT_DRIVE_MAPPINGS_QUERY, false)?
             .finish();
         Ok(())
     }
@@ -298,6 +464,29 @@ pub struct ProcessSecurityEnvironmentArgs<'a> {
             ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
         >,
     >,
+    pub services: Option<::flatbuffers::WIPOffset<ServicesPolicy<'a>>>,
+    pub np_allow: Option<
+        ::flatbuffers::WIPOffset<
+            ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+        >,
+    >,
+    pub np_deny: Option<
+        ::flatbuffers::WIPOffset<
+            ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+        >,
+    >,
+    pub np_allow_prefix: Option<
+        ::flatbuffers::WIPOffset<
+            ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+        >,
+    >,
+    pub np_deny_prefix: Option<
+        ::flatbuffers::WIPOffset<
+            ::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<&'a str>>,
+        >,
+    >,
+    pub com: Option<::flatbuffers::WIPOffset<ComPolicy<'a>>>,
+    pub drive_mappings_query: bool,
 }
 impl<'a> Default for ProcessSecurityEnvironmentArgs<'a> {
     #[inline]
@@ -312,6 +501,13 @@ impl<'a> Default for ProcessSecurityEnvironmentArgs<'a> {
             fs_deny: None,
             network_policy: None,
             fs_enumerate: None,
+            services: None,
+            np_allow: None,
+            np_deny: None,
+            np_allow_prefix: None,
+            np_deny_prefix: None,
+            com: None,
+            drive_mappings_query: false,
         }
     }
 }
@@ -409,6 +605,78 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> ProcessSecurityEnvironmentBui
         );
     }
     #[inline]
+    pub fn add_services(&mut self, services: ::flatbuffers::WIPOffset<ServicesPolicy<'b>>) {
+        self.fbb_
+            .push_slot_always::<::flatbuffers::WIPOffset<ServicesPolicy>>(
+                ProcessSecurityEnvironment::VT_SERVICES,
+                services,
+            );
+    }
+    #[inline]
+    pub fn add_np_allow(
+        &mut self,
+        np_allow: ::flatbuffers::WIPOffset<
+            ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<&'b str>>,
+        >,
+    ) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+            ProcessSecurityEnvironment::VT_NP_ALLOW,
+            np_allow,
+        );
+    }
+    #[inline]
+    pub fn add_np_deny(
+        &mut self,
+        np_deny: ::flatbuffers::WIPOffset<
+            ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<&'b str>>,
+        >,
+    ) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+            ProcessSecurityEnvironment::VT_NP_DENY,
+            np_deny,
+        );
+    }
+    #[inline]
+    pub fn add_np_allow_prefix(
+        &mut self,
+        np_allow_prefix: ::flatbuffers::WIPOffset<
+            ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<&'b str>>,
+        >,
+    ) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+            ProcessSecurityEnvironment::VT_NP_ALLOW_PREFIX,
+            np_allow_prefix,
+        );
+    }
+    #[inline]
+    pub fn add_np_deny_prefix(
+        &mut self,
+        np_deny_prefix: ::flatbuffers::WIPOffset<
+            ::flatbuffers::Vector<'b, ::flatbuffers::ForwardsUOffset<&'b str>>,
+        >,
+    ) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(
+            ProcessSecurityEnvironment::VT_NP_DENY_PREFIX,
+            np_deny_prefix,
+        );
+    }
+    #[inline]
+    pub fn add_com(&mut self, com: ::flatbuffers::WIPOffset<ComPolicy<'b>>) {
+        self.fbb_
+            .push_slot_always::<::flatbuffers::WIPOffset<ComPolicy>>(
+                ProcessSecurityEnvironment::VT_COM,
+                com,
+            );
+    }
+    #[inline]
+    pub fn add_drive_mappings_query(&mut self, drive_mappings_query: bool) {
+        self.fbb_.push_slot::<bool>(
+            ProcessSecurityEnvironment::VT_DRIVE_MAPPINGS_QUERY,
+            drive_mappings_query,
+            false,
+        );
+    }
+    #[inline]
     pub fn new(
         _fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
     ) -> ProcessSecurityEnvironmentBuilder<'a, 'b, A> {
@@ -442,6 +710,13 @@ impl ::core::fmt::Debug for ProcessSecurityEnvironment<'_> {
         ds.field("fs_deny", &self.fs_deny());
         ds.field("network_policy", &self.network_policy());
         ds.field("fs_enumerate", &self.fs_enumerate());
+        ds.field("services", &self.services());
+        ds.field("np_allow", &self.np_allow());
+        ds.field("np_deny", &self.np_deny());
+        ds.field("np_allow_prefix", &self.np_allow_prefix());
+        ds.field("np_deny_prefix", &self.np_deny_prefix());
+        ds.field("com", &self.com());
+        ds.field("drive_mappings_query", &self.drive_mappings_query());
         ds.finish()
     }
 }
@@ -457,6 +732,13 @@ pub struct ProcessSecurityEnvironmentT {
     pub fs_deny: Option<alloc::vec::Vec<alloc::string::String>>,
     pub network_policy: Option<alloc::boxed::Box<NetworkPolicyT>>,
     pub fs_enumerate: Option<alloc::vec::Vec<alloc::string::String>>,
+    pub services: Option<alloc::boxed::Box<ServicesPolicyT>>,
+    pub np_allow: Option<alloc::vec::Vec<alloc::string::String>>,
+    pub np_deny: Option<alloc::vec::Vec<alloc::string::String>>,
+    pub np_allow_prefix: Option<alloc::vec::Vec<alloc::string::String>>,
+    pub np_deny_prefix: Option<alloc::vec::Vec<alloc::string::String>>,
+    pub com: Option<alloc::boxed::Box<ComPolicyT>>,
+    pub drive_mappings_query: bool,
 }
 impl Default for ProcessSecurityEnvironmentT {
     fn default() -> Self {
@@ -470,6 +752,13 @@ impl Default for ProcessSecurityEnvironmentT {
             fs_deny: None,
             network_policy: None,
             fs_enumerate: None,
+            services: None,
+            np_allow: None,
+            np_deny: None,
+            np_allow_prefix: None,
+            np_deny_prefix: None,
+            com: None,
+            drive_mappings_query: false,
         }
     }
 }
@@ -500,6 +789,25 @@ impl ProcessSecurityEnvironmentT {
             let w: alloc::vec::Vec<_> = x.iter().map(|s| _fbb.create_string(s)).collect();
             _fbb.create_vector(&w)
         });
+        let services = self.services.as_ref().map(|x| x.pack(_fbb));
+        let np_allow = self.np_allow.as_ref().map(|x| {
+            let w: alloc::vec::Vec<_> = x.iter().map(|s| _fbb.create_string(s)).collect();
+            _fbb.create_vector(&w)
+        });
+        let np_deny = self.np_deny.as_ref().map(|x| {
+            let w: alloc::vec::Vec<_> = x.iter().map(|s| _fbb.create_string(s)).collect();
+            _fbb.create_vector(&w)
+        });
+        let np_allow_prefix = self.np_allow_prefix.as_ref().map(|x| {
+            let w: alloc::vec::Vec<_> = x.iter().map(|s| _fbb.create_string(s)).collect();
+            _fbb.create_vector(&w)
+        });
+        let np_deny_prefix = self.np_deny_prefix.as_ref().map(|x| {
+            let w: alloc::vec::Vec<_> = x.iter().map(|s| _fbb.create_string(s)).collect();
+            _fbb.create_vector(&w)
+        });
+        let com = self.com.as_ref().map(|x| x.pack(_fbb));
+        let drive_mappings_query = self.drive_mappings_query;
         ProcessSecurityEnvironment::create(
             _fbb,
             &ProcessSecurityEnvironmentArgs {
@@ -512,6 +820,13 @@ impl ProcessSecurityEnvironmentT {
                 fs_deny,
                 network_policy,
                 fs_enumerate,
+                services,
+                np_allow,
+                np_deny,
+                np_allow_prefix,
+                np_deny_prefix,
+                com,
+                drive_mappings_query,
             },
         )
     }

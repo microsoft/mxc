@@ -539,6 +539,63 @@ public class DevEntryPointTests
         Assert.Equal(ErrorCode.UnsupportedContainment, unsupported.Code);
     }
 
+    [Fact]
+    public async Task DriveQueryPreparationRemovesPermissionWithoutLaunching()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows()
+            && Environment.GetEnvironmentVariable("MXC_E2E_PSEC_CAPABLE_HOST") == "1",
+            "requires the shared ProcessContainer drive-query fixture");
+        var (json, sentinel) = MxcProcessTests.PrepareDriveQueryRequest();
+        try
+        {
+            Assert.False(File.Exists(sentinel));
+            var result = await Dev.MxcContainer.RunJsonAsync(json,
+                new Dev.JsonOptions { Experimental = true }, TestContext.Current.CancellationToken);
+            Assert.Equal(0, result.ExitCode);
+            MxcProcessTests.AssertDriveQueryOutput(result.Stdout, result.Stderr);
+            Assert.True(File.Exists(sentinel));
+        }
+        finally { if (File.Exists(sentinel)) File.Delete(sentinel); }
+    }
+
+    [Fact]
+    public async Task DriveQueryReservedCapabilityIsRejectedWithoutLaunching()
+    {
+        foreach (var version in new[] { "0.9.0-alpha", "1.0.0", "1.1.0-alpha" })
+        foreach (var name in new[] { "driveMappingsQuery", " DRIVEMAPPINGSQUERY\t" })
+        {
+            var request = new JsonObject
+            {
+                ["version"] = version,
+                ["containment"] = "processcontainer",
+                ["process"] = new JsonObject { ["commandLine"] = "MXC_DRIVE_QUERY_MUST_NOT_EXECUTE.exe" },
+                ["processContainer"] = new JsonObject { ["capabilities"] = new JsonArray(name) },
+            };
+            foreach (var enabled in new bool?[] { null, false, true })
+            {
+                if (version != "1.1.0-alpha" && enabled is not null) continue;
+                if (enabled is not null)
+                    request["processContainer"]!["driveMappings"] = new JsonObject { ["allowQuery"] = enabled };
+                var error = Assert.Throws<MxcException>(() =>
+                    Dev.MxcContainer.PreparePolicyJson(request.ToJsonString(), new()));
+                Assert.Equal(ErrorCode.MalformedRequest, error.Code);
+                Assert.Contains("processContainer.driveMappings.allowQuery", error.Message);
+                error = await Assert.ThrowsAsync<MxcException>(() =>
+                    Dev.MxcContainer.RunJsonAsync(request.ToJsonString(),
+                        cancellationToken: TestContext.Current.CancellationToken));
+                Assert.Equal(ErrorCode.MalformedRequest, error.Code);
+                Assert.Contains("processContainer.driveMappings.allowQuery", error.Message);
+            }
+        }
+        var typed = new ContainerRequest("MXC_DRIVE_QUERY_MUST_NOT_EXECUTE.exe")
+        {
+            Containment = new Containment.ProcessContainer { Capabilities = [" DRIVEMAPPINGSQUERY "] },
+        };
+        var typedError = await Assert.ThrowsAsync<MxcException>(() =>
+            MxcContainer.RunAsync(typed, cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Contains("processContainer.driveMappings.allowQuery", typedError.Message);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

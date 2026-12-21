@@ -255,7 +255,7 @@ that can be executed independently.
         "leastPrivilege": false,           // true is rejected: PSEC has no LPAC token option
         "capabilities": ["internetClient"],
         "driveMappings": {                // 1.1.0-alpha: request drive-letter query permission
-            "allowQuery": false           // Adds driveMappingsQuery when true; default false
+            "allowQuery": false           // True requires PSEC 1.4 and advertised drive-query support
         },
         "filesystem": {
             "enumeratePaths": ["C:\\tools"] // Query/list entries without reading file contents

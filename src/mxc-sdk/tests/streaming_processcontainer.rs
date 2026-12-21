@@ -388,6 +388,110 @@ fn dev_json_processcontainer_capture_and_pipes() {
         assert!(text.contains("DEV_PIPE:ping-pong"), "{text}");
         assert_eq!(process.wait().expect("wait"), WaitResult::Exited(9));
     }
+    let fixtures = drive_query_requests();
+    for (setting, request) in fixtures.as_object().expect("drive query requests") {
+        let output = dev::run_json(&request.to_string(), JsonOptions { experimental: true })
+            .unwrap_or_else(|error| panic!("drive query capture {setting}: {error}"));
+        assert_eq!(output.outcome, WaitResult::Exited(0));
+        assert_drive_query_output(&output.stdout, &output.stderr);
+    }
+    println!("MXC_DRIVE_QUERY_OK:rust:capture");
+    for (setting, request) in fixtures.as_object().unwrap() {
+        let mut request = request.clone();
+        request["process"]["commandLine"] = format!(
+            "{} -DriveQueryInput",
+            request["process"]["commandLine"].as_str().unwrap(),
+        )
+        .into();
+        let mut child = dev::spawn_json(&request.to_string(), JsonOptions { experimental: true })
+            .unwrap_or_else(|error| panic!("drive query pipes {setting}: {error}"));
+        let mut stdin = child.take_stdin().unwrap();
+        stdin.write_all(b"ping-pong\r\n").unwrap();
+        drop(stdin);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        child
+            .take_stdout()
+            .unwrap()
+            .read_to_end(&mut stdout)
+            .unwrap();
+        child
+            .take_stderr()
+            .unwrap()
+            .read_to_end(&mut stderr)
+            .unwrap();
+        assert_eq!(child.wait().unwrap(), WaitResult::Exited(0));
+        assert_drive_query_output(&stdout, &stderr);
+        assert!(String::from_utf8_lossy(&stdout).contains("DRIVE_MAPPING_PIPE:ping-pong"));
+    }
+    println!("MXC_DRIVE_QUERY_OK:rust:pipes");
+}
+
+fn drive_query_requests() -> serde_json::Value {
+    let path = std::env::var("MXC_DRIVE_MAPPINGS_FIXTURE")
+        .expect("required drive-query fixture; run the scheduled ProcessContainer suite");
+    serde_json::from_slice(&std::fs::read(path).expect("shared drive-query fixture")).unwrap()
+}
+
+fn assert_drive_query_output(stdout: &[u8], stderr: &[u8]) {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
+    assert!(stdout.contains("NATIVE_POLICY_OK"), "{stdout}\n{stderr}");
+    assert!(
+        stderr
+            .contains("DRIVE_MAPPING_QUERY_CHECKED:fixed,subst,network;file-denied;network-denied"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+fn drive_query_preparation_removes_permission() {
+    use mxc_sdk::v1::dev::{
+        self, JsonOptions, PolicyFailureDetail as D, PolicyFailureResult as R, PolicyFailures,
+    };
+    let mut request = drive_query_requests()["false"].clone();
+    request["processContainer"]["driveMappings"]["allowQuery"] = true.into();
+    let sentinel = std::path::PathBuf::from(request["process"]["cwd"].as_str().unwrap())
+        .join("rust-drive-query-preparation.executed");
+    assert!(!sentinel.exists());
+    request["process"]["commandLine"] = format!(
+        "{} -DriveQuerySentinel \"{}\"",
+        request["process"]["commandLine"].as_str().unwrap(),
+        sentinel.display(),
+    )
+    .into();
+    let mut detail = D::default();
+    detail.failure_class = D::CLASS_ENFORCEMENT_MODE;
+    detail.failure_reason = D::REASON_CAPABILITY_NOT_ALLOWED;
+    detail.required_action = D::ACTION_REMOVE_CAPABILITY;
+    detail.resource_kind = D::RESOURCE_KIND_CAPABILITY;
+    detail.flags = D::FLAG_HAS_ACTIONABLE_DETAILS | D::FLAG_RESOURCE_COMPLETE;
+    detail.resource = Some("driveMappingsQuery".into());
+    let mut report = R::default();
+    report.outcome = R::OUTCOME_BLOCKED;
+    report.details.push(detail);
+    let mut failures = PolicyFailures::default();
+    failures.results.push(report);
+    let prepared =
+        dev::prepare_policy_json(&request.to_string(), &failures, Default::default()).unwrap();
+    assert!(!sentinel.exists(), "preparation launched the workload");
+    let candidate: serde_json::Value = serde_json::from_str(&prepared.request_json).unwrap();
+    assert_eq!(
+        candidate["processContainer"]["driveMappings"]["allowQuery"],
+        false
+    );
+    assert_eq!(prepared.changes.len(), 1);
+    let output = dev::run_json(&prepared.request_json, JsonOptions { experimental: true }).unwrap();
+    assert_eq!(output.outcome, WaitResult::Exited(0));
+    assert_drive_query_output(&output.stdout, &output.stderr);
+    assert!(sentinel.exists());
+    std::fs::remove_file(sentinel).unwrap();
+    request["processContainer"]["capabilities"] = serde_json::json!([" DRIVEMAPPINGSQUERY "]);
+    let error =
+        dev::prepare_policy_json(&request.to_string(), &failures, Default::default()).unwrap_err();
+    assert!(error
+        .message
+        .contains("processContainer.driveMappings.allowQuery"));
+    println!("MXC_DRIVE_QUERY_OK:rust:prepared");
 }
 
 #[test]
@@ -398,6 +502,7 @@ fn dev_json_processcontainer_policy_feedback_restricts_current_request() {
         PolicyFailureResult as R, PolicyFailures, PreparedPolicyRequest,
     };
 
+    drive_query_preparation_removes_permission();
     let directory = tempfile::tempdir().expect("policy preparation workspace");
     // An inherited temp-directory grant to app packages would bypass the reduced policy.
     mxc_sdk::mxc_common::filesystem_security::set_owner_only_dacl(directory.path(), true)

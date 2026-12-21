@@ -63,7 +63,8 @@ use crate::mxc_common::script_runner::get_timeout_milliseconds;
 use crate::mxc_common::string_util;
 use crate::mxc_common::validator::{validate_network_policy_support, NetworkPolicySupport};
 use crate::process_container_common::base_container_helpers::{
-    build_psec_v1_security_environment_spec, has_conflicting_proxy_identity,
+    build_psec_v1_security_environment_spec, drive_mappings_query_enabled,
+    has_conflicting_proxy_identity,
 };
 use crate::process_container_common::capture_output::write_capture_denials_document;
 use crate::process_container_common::job_object::UiJobObject;
@@ -266,6 +267,7 @@ pub(crate) enum BaseContainerRequestDecision {
     DeniedPathsUnsupported,
     EnumeratePathsUnsupported,
     NativeCaptureUnavailable,
+    DriveMappingsQueryUnavailable { reason: String },
 }
 
 impl BaseContainerRequestDecision {
@@ -282,6 +284,12 @@ impl BaseContainerRequestDecision {
                      expected a fully qualified Windows filesystem path; \
                      ProcessContainer does not resolve policy paths against process.cwd",
                     escape_diagnostic_text(path)
+                ));
+            }
+            Self::DriveMappingsQueryUnavailable { reason } => {
+                return Some(format!(
+                    "processContainer.driveMappings.allowQuery requires native PSEC 1.4 and \
+                     PSE_SUPPORT_DRIVE_MAPPINGS_QUERY (0x40): {reason}"
                 ));
             }
             Self::Unavailable => "Windows ProcessContainer is unavailable: PSEC is not enabled",
@@ -467,6 +475,10 @@ impl BaseContainerRunner {
             version =
                 version.max(SecurityEnvironmentSupport::FileSystemEnumerate.required_version());
         }
+        if drive_mappings_query_enabled(&request.policy) {
+            version =
+                version.max(SecurityEnvironmentSupport::DriveMappingsQuery.required_version());
+        }
 
         version
     }
@@ -478,6 +490,11 @@ impl BaseContainerRunner {
         request: &ExecutionRequest,
         psec_version: SecurityEnvironmentVersion,
     ) -> ScriptResponse {
+        if drive_mappings_query_enabled(&request.policy) {
+            return ScriptResponse::unavailable(
+                "processContainer.driveMappings.allowQuery requires native PSEC schema 1.4 or later; the host cannot support the selected specification version",
+            );
+        }
         if psec_version == SecurityEnvironmentVersion::V1_0 {
             // SDK v2: unavailable (backend_unavailable). See docs/development/plans/sdk-v2-error-codes.md.
             return ScriptResponse::rejected(PSEC_BASELINE_UNSUPPORTED_MSG);
@@ -497,6 +514,32 @@ impl BaseContainerRunner {
     ) -> BaseContainerRequestDecision {
         if let Some(rejection) = Self::filesystem_path_rejection(request) {
             return rejection;
+        }
+        if drive_mappings_query_enabled(&request.policy) {
+            let reason = if !Self::is_base_container_api_present() {
+                Some("the process security-environment API is unavailable".to_string())
+            } else {
+                let support = || -> Result<Option<String>, LearningModeError> {
+                    let api = secenv::SecurityEnvironmentApi::load()?;
+                    if !api.supports_version(1, 4)? {
+                        return Ok(Some("the host does not support schema 1.4".into()));
+                    }
+                    Ok(
+                        (!api.query_support(SecurityEnvironmentSupport::DriveMappingsQuery)?).then(
+                            || "the host does not advertise the drive-query support bit".into(),
+                        ),
+                    )
+                };
+                match support() {
+                    Ok(reason) => reason,
+                    Err(error) => Some(format!(
+                        "the required API is unavailable or its support query failed: {error}"
+                    )),
+                }
+            };
+            if let Some(reason) = reason {
+                return BaseContainerRequestDecision::DriveMappingsQueryUnavailable { reason };
+            }
         }
         if !Self::is_base_container_api_present() {
             return BaseContainerRequestDecision::Unavailable;
@@ -640,7 +683,12 @@ impl BaseContainerRunner {
         let version = Self::choose_min_required_psec_version_for_request(request);
         let supported = secenv::supports_version(version).map_err(|error| {
             ScriptResponse::unavailable(&format!(
-                "failed to query Process Security Environment contract support: {error}"
+                "{}failed to query Process Security Environment contract support: {error}",
+                if drive_mappings_query_enabled(&request.policy) {
+                    "processContainer.driveMappings.allowQuery: "
+                } else {
+                    ""
+                },
             ))
         })?;
         if !supported {
@@ -3651,6 +3699,23 @@ mod tests {
             ),
             SecurityEnvironmentVersion::V1_0
         );
+    }
+
+    #[test]
+    fn drive_query_raises_minimum_version_only_when_enabled() {
+        for allow_query in [None, Some(false), Some(true)] {
+            let mut request = enumerate_request();
+            request.policy.drive_mappings =
+                Some(crate::mxc_common::models::DriveMappingsConfig { allow_query });
+            assert_eq!(
+                BaseContainerRunner::choose_min_required_psec_version_for_request(&request),
+                if allow_query == Some(true) {
+                    SecurityEnvironmentVersion::V1_4
+                } else {
+                    SecurityEnvironmentVersion::V1_1
+                },
+            );
+        }
     }
 
     fn identityless_proxy_request() -> ExecutionRequest {

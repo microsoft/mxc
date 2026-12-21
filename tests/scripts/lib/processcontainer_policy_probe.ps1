@@ -10,7 +10,9 @@ param(
     [string]$SecurityReady,
     [string]$SecurityRelease,
     [string]$GrantedShortAlias,
-    [string]$UiProbe
+    [string]$UiProbe,
+    [switch]$DriveQueryInput,
+    [string]$DriveQuerySentinel
 )
 
 $ErrorActionPreference = 'Stop'
@@ -86,6 +88,12 @@ Assert-Probe ([bool]$SecurityReady -eq [bool]$SecurityRelease) 'Security handsha
 switch ($Mode) {
     'drive-mappings' {
         $spec = Read-Spec
+        if ($DriveQuerySentinel) { [IO.File]::WriteAllText($DriveQuerySentinel, 'executed') }
+        if ($DriveQueryInput) {
+            $line = [Console]::ReadLine()
+            Assert-Probe ($line -ceq 'ping-pong') 'Drive query interactive input changed'
+            [Console]::WriteLine("DRIVE_MAPPING_PIPE:$line")
+        }
         Add-Type @'
 using System;
 using System.ComponentModel;
@@ -154,15 +162,29 @@ public static class MxcDriveMappings {
             'driveMappingsQuery capability did not match the requested permission'
         Assert-Blocked { [IO.File]::ReadAllText([IO.Path]::Combine($Root, 'unlisted\seed.txt')) }
         if ($spec.query) {
-            $target = [Text.StringBuilder]::new(32768)
-            $length = [MxcDriveMappings]::QueryDosDeviceW($spec.drive, $target, $target.Capacity)
-            if ($length -eq 0) {
+            Assert-Probe (@($spec.mappings).Count -eq 3) 'Drive-query coverage requires fixed, subst, and network controls'
+            foreach ($mapping in $spec.mappings) {
+                $target = [Text.StringBuilder]::new(32768)
+                $length = [MxcDriveMappings]::QueryDosDeviceW($mapping.drive, $target, $target.Capacity)
                 $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-                Assert-Probe ($errorCode -eq 5) "QueryDosDeviceW failed unexpectedly: $errorCode"
-                [Console]::Error.WriteLine('DRIVE_MAPPING_QUERY_UNAVAILABLE: Windows has not granted driveMappingsQuery access to this drive mapping.')
-            } else {
-                Assert-Probe ($target.ToString() -ceq $spec.target) 'Drive mapping target differs from the host control'
+                if ($spec.capability) {
+                    Assert-Probe ($length -gt 0) "Opted-in QueryDosDeviceW failed: $($mapping.drive) ($errorCode)"
+                    Assert-Probe ($target.ToString() -ceq $mapping.target) 'Drive mapping target differs from the host control'
+                } else {
+                    Assert-Probe ($length -eq 0 -and $errorCode -eq 5) `
+                        "QueryDosDeviceW must deny the same mapping without opt-in: $($mapping.drive) ($errorCode)"
+                }
             }
+            $client = [Net.Sockets.TcpClient]::new()
+            try {
+                $attempt = $client.ConnectAsync('127.0.0.1', [int]$spec.networkPort)
+                try { [void]$attempt.Wait(2000) } catch { }
+                Assert-Probe (-not $client.Connected) 'Drive-query permission bypassed deny-network policy'
+            } finally { $client.Dispose() }
+            $read = $false
+            try { [void][IO.File]::ReadAllText($spec.shareFile); $read = $true } catch { }
+            Assert-Probe (-not $read) 'Drive-query permission granted network share contents'
+            [Console]::Error.WriteLine('DRIVE_MAPPING_QUERY_CHECKED:fixed,subst,network;file-denied;network-denied')
         }
     }
     'denied-file' {

@@ -30,6 +30,9 @@ mod version;
 pub mod dev;
 pub mod published;
 
+pub(crate) const DRIVE_MAPPINGS_QUERY_RESERVED_MESSAGE: &str =
+    "driveMappingsQuery is reserved; use processContainer.driveMappings.allowQuery in the development contract instead";
+
 pub use registry::{
     descriptor, supported_versions, ContractDescriptor, ContractRequestRoot, ContractStatus,
     CONTRACTS,

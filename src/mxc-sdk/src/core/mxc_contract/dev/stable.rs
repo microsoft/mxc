@@ -201,6 +201,9 @@ impl ProcessContainerCapability {
     /// delimiter. Learning-mode capabilities are reserved for MXC's dedicated
     /// learning-mode and denial-capture controls.
     pub fn new(value: String) -> Result<Self, String> {
+        if value.trim().eq_ignore_ascii_case("driveMappingsQuery") {
+            return Err(crate::mxc_contract::DRIVE_MAPPINGS_QUERY_RESERVED_MESSAGE.to_string());
+        }
         if value.contains(',') {
             return Err(
                 "capability must not contain a comma; provide multiple capabilities as separate array entries, for example [\"internetClient\", \"privateNetworkClientServer\"]"
@@ -266,7 +269,8 @@ fn capability_schema_pattern() -> String {
         .map(|value| ascii_case_insensitive_literal(value))
         .collect::<Vec<_>>()
         .join("|");
-    format!(r"^(?![\s\S]*,)(?!(?:{reserved})$)[\s\S]*$")
+    let drive_query = ascii_case_insensitive_literal("driveMappingsQuery");
+    format!(r"^(?![\s\S]*,)(?!(?:{reserved})$)(?!\s*{drive_query}\s*$)[\s\S]*$")
 }
 
 #[cfg(feature = "schema-gen")]
@@ -328,7 +332,7 @@ pub struct ProcessContainer {
 #[cfg_attr(feature = "schema-gen", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProcessContainerDriveMappings {
-    /// Request the driveMappingsQuery capability. Defaults to false.
+    /// Allow querying existing drive mappings through PSEC 1.4. Defaults to false.
     /// Windows must grant this capability query access to drive mappings;
     /// it does not grant file access or permission to change mappings.
     #[serde(default)]

@@ -1525,6 +1525,14 @@ fn normalize_common_request_ir(
         // Reject direct capability-array use case-insensitively because Windows
         // derives capability SIDs case-insensitively.
         if let Some(caps) = ac.capabilities {
+            if caps
+                .iter()
+                .any(|capability| capability.trim().eq_ignore_ascii_case("driveMappingsQuery"))
+            {
+                return Err(WxcError::ConfigParse(
+                    crate::mxc_contract::DRIVE_MAPPINGS_QUERY_RESERVED_MESSAGE.to_string(),
+                ));
+            }
             if let Some(invalid) = caps.iter().find(|capability| capability.contains(',')) {
                 let msg = format!(
                     "processContainer.capabilities entry '{invalid}' must not contain a comma; \
@@ -4858,6 +4866,54 @@ mod tests {
                 expected,
             );
             assert!(request.policy.capabilities.is_empty());
+        }
+    }
+
+    #[test]
+    fn drive_query_reserved_capability_rejects_all_contracts_and_preparation() {
+        for version in ["0.9.0-alpha", "1.0.0", "1.1.0-alpha"] {
+            for name in [
+                "driveMappingsQuery",
+                "DRIVEMAPPINGSQUERY",
+                " \tdRiVeMaPpInGsQuErY\r\n",
+            ] {
+                for setting in [None, Some(false), Some(true)] {
+                    if version != "1.1.0-alpha" && setting.is_some() {
+                        continue;
+                    }
+                    let mut request = serde_json::json!({
+                        "version": version, "containment": "processcontainer",
+                        "process": {"commandLine": "must-not-run"},
+                        "processContainer": {"capabilities": [name]},
+                    });
+                    if let Some(setting) = setting {
+                        request["processContainer"]["driveMappings"] =
+                            serde_json::json!({"allowQuery": setting});
+                    }
+                    let error =
+                        load_mxc_request_from_json(&request.to_string(), &mut test_logger())
+                            .unwrap_err()
+                            .to_mxc_error();
+                    assert!(
+                        error
+                            .message
+                            .contains("processContainer.driveMappings.allowQuery"),
+                        "{error}"
+                    );
+                    let error = crate::v1::dev::prepare_policy_json(
+                        &request.to_string(),
+                        &Default::default(),
+                        Default::default(),
+                    )
+                    .unwrap_err();
+                    assert!(
+                        error
+                            .message
+                            .contains("processContainer.driveMappings.allowQuery"),
+                        "{error}"
+                    );
+                }
+            }
         }
     }
 

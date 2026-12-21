@@ -50,50 +50,41 @@ fn runtime_proxy_request(proxy: &TcpListener) -> ExecutionRequest {
 }
 
 #[test]
-fn drive_mappings_query_flows_from_json_into_psec_capabilities() {
+fn drive_mappings_query_flows_from_json_into_dedicated_psec_field() {
     for (settings, enabled) in [
         (None, false),
         (Some(json!({})), false),
         (Some(json!({"allowQuery": false})), false),
         (Some(json!({"allowQuery": true})), true),
     ] {
-        for capabilities in [
-            json!(["registryRead"]),
-            json!(["DRIVEMAPPINGSQUERY", "registryRead"]),
-        ] {
-            let mut config = json!({
-                "version": "1.1.0-alpha",
-                "containment": "processcontainer",
-                "process": {"commandLine": "must-not-run"},
-                "processContainer": {"capabilities": capabilities},
-            });
-            if let Some(settings) = &settings {
-                config["processContainer"]["driveMappings"] = settings.clone();
-            }
-            let MxcRequest::OneShot(request) =
-                load_mxc_request_from_json(&config.to_string(), &mut Logger::new(Mode::Buffer))
-                    .unwrap()
-            else {
-                panic!("expected create-and-run request");
-            };
-            let bytes = build_psec_v1_security_environment_spec(
-                &request,
-                SecurityEnvironmentVersion::V1_0,
-                false,
-            );
-            let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
-            let capabilities: Vec<_> = spec.capabilities().unwrap().split(',').collect();
-            let explicit = config["processContainer"]["capabilities"][0] == "DRIVEMAPPINGSQUERY";
-            assert_eq!(
-                capabilities
-                    .iter()
-                    .filter(|name| name.eq_ignore_ascii_case("driveMappingsQuery"))
-                    .count(),
-                usize::from(enabled || explicit),
-            );
-            assert!(capabilities.contains(&"registryRead"));
-            assert_eq!(spec.version().minor(), 0);
+        let mut config = json!({
+            "version": "1.1.0-alpha",
+            "containment": "processcontainer",
+            "process": {"commandLine": "must-not-run"},
+            "processContainer": {"capabilities": ["registryRead"]},
+        });
+        if let Some(settings) = &settings {
+            config["processContainer"]["driveMappings"] = settings.clone();
         }
+        let MxcRequest::OneShot(request) =
+            load_mxc_request_from_json(&config.to_string(), &mut Logger::new(Mode::Buffer))
+                .unwrap()
+        else {
+            panic!("expected create-and-run request");
+        };
+        let bytes = build_psec_v1_security_environment_spec(
+            &request,
+            if enabled {
+                SecurityEnvironmentVersion::V1_4
+            } else {
+                SecurityEnvironmentVersion::V1_0
+            },
+            false,
+        );
+        let spec = psec_layout::root_as_process_security_environment(&bytes).unwrap();
+        assert_eq!(spec.capabilities(), Some("registryRead"));
+        assert_eq!(spec.drive_mappings_query(), enabled);
+        assert_eq!(spec.version().minor(), if enabled { 4 } else { 0 });
     }
 }
 

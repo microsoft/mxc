@@ -75,18 +75,21 @@ fn filesystem_ceiling(path: &str, maximum: u64) -> PolicyFailures {
 }
 
 #[test]
-fn policy_preparation_removes_drive_query_from_every_effective_source() {
+fn policy_preparation_removes_dedicated_drive_query_without_reenabling_it() {
     let _host = PolicyCapabilityGuard::set(true, true, true);
     let mut api = reset();
     api.version_support = Some(version);
     let _scope = ApiScope(INJECTED_API.with(|slot| slot.replace(Some(api))));
+    STATE.with(|state| {
+        state.borrow_mut().support_flags |= SecurityEnvironmentSupport::DriveMappingsQuery as u64
+    });
     let original = json!({
         "version": "1.1.0-alpha",
         "containment": "processcontainer",
         "process": {"commandLine": "cmd.exe /d /c echo mxc-policy-child"},
         "processContainer": {
             "driveMappings": {"allowQuery": true},
-            "capabilities": ["registryRead", "DRIVEMAPPINGSQUERY"],
+            "capabilities": ["registryRead"],
         },
     });
     let prepared = prepare_candidate(
@@ -108,6 +111,8 @@ fn policy_preparation_removes_drive_query_from_every_effective_source() {
         assert_eq!(state.specifications.len(), 1);
         let spec = psec::root_as_process_security_environment(&state.specifications[0]).unwrap();
         assert_eq!(spec.capabilities(), Some("registryRead"));
+        assert!(!spec.drive_mappings_query());
+        assert_eq!(spec.version().minor(), 0);
     });
 }
 

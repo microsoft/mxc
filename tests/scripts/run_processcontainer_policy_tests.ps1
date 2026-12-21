@@ -104,8 +104,8 @@ function Invoke-PolicyCase {
     )
     if ($ObserveSecurity) {
         if ($Reject -or $Observe) { throw 'Live SDDL observation requires its own coordinated workload.' }
-        $securityReady = Join-Path $ScratchRoot "rw\$Name.security-ready"
-        $securityRelease = Join-Path $ScratchRoot "rw\$Name.security-release"
+        $securityReady = Join-Path $Request.process.cwd "$Name.security-ready"
+        $securityRelease = Join-Path $Request.process.cwd "$Name.security-release"
         $Request.process.commandLine += ' -SecurityReady "' + $securityReady + '" -SecurityRelease "' + $securityRelease + '"'
     }
     if ($Reject) {
@@ -246,44 +246,35 @@ function New-FilesystemPolicyRequest {
 }
 $filesystem = New-FilesystemPolicyRequest
 Invoke-PolicyCase -Name 'filesystem-grants-denials-and-aliases' -Request $filesystem -ObserveSecurity
-foreach ($setting in @('omitted', 'empty', 'false', 'true')) {
-    $spec = ConvertTo-NativeProbeArgument @{ capability = ($setting -eq 'true'); query = $false }
-    $driveMappings = New-PolicyRequest -Mode 'drive-mappings' -ProbeArguments @($spec)
-    $driveMappings.version = '1.1.0-alpha'
-    if ($setting -ne 'omitted') {
-        $driveMappings.processContainer.driveMappings = @{}
-        if ($setting -ne 'empty') {
-            $driveMappings.processContainer.driveMappings.allowQuery = ($setting -eq 'true')
+foreach ($version in '0.9.0-alpha', '1.0.0', '1.1.0-alpha') {
+    foreach ($name in 'driveMappingsQuery', ' DRIVEMAPPINGSQUERY ') {
+        foreach ($setting in 'omitted', 'false', 'true') {
+            if ($version -ne '1.1.0-alpha' -and $setting -ne 'omitted') { continue }
+            $reserved = New-PolicyRequest -Mode 'denial'
+            $reserved.version = $version
+            $reserved.processContainer.capabilities = @($name)
+            if ($setting -ne 'omitted') {
+                $reserved.processContainer.driveMappings = @{ allowQuery = ($setting -eq 'true') }
+            }
+            Invoke-PolicyCase -Name "drive-reserved-$version-$($name.Length)-$setting" -Request $reserved -Reject `
+                -RejectionMessage 'driveMappingsQuery is reserved; use processContainer.driveMappings.allowQuery in the development contract instead'
         }
     }
-    Invoke-PolicyCase -Name "drive-mappings-$setting-token-and-filesystem" -Request $driveMappings -ObserveSecurity
 }
-Add-Type @'
-using System.Runtime.InteropServices;
-using System.Text;
-public static class MxcHostDriveMapping {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint QueryDosDeviceW(string name, StringBuilder target, uint length);
-}
-'@
-$systemDrive = [IO.Path]::GetPathRoot($env:SystemRoot).TrimEnd('\')
-$hostDriveTarget = [Text.StringBuilder]::new(32768)
-if (-not [MxcHostDriveMapping]::QueryDosDeviceW($systemDrive, $hostDriveTarget, $hostDriveTarget.Capacity)) {
-    throw "Host QueryDosDeviceW control failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
-}
-$querySpec = ConvertTo-NativeProbeArgument @{
-    capability = $true; query = $true; drive = $systemDrive; target = $hostDriveTarget.ToString()
-}
-$driveQuery = New-PolicyRequest -Mode 'drive-mappings' -ProbeArguments @($querySpec)
-$driveQuery.version = '1.1.0-alpha'
-$driveQuery.processContainer.driveMappings = @{ allowQuery = $true }
-Invoke-PolicyCase -Name 'drive-mappings-query-matches-host-target' -Request $driveQuery -ValidateResult {
-    param($Result)
-    if ($Result.Stderr.Contains('DRIVE_MAPPING_QUERY_UNAVAILABLE:')) {
-        Write-Host 'NOT EXERCISED: drive query access requires the Windows driveMappingsQuery ACL grants; token handoff was checked separately.'
-        return $false
+$driveFixture = New-NativeDriveQueryFixture -Root (Join-Path $ScratchRoot 'drive-query') -ProbeScript $ProbeScript
+try {
+    foreach ($setting in 'omitted', 'empty', 'false', 'true') {
+        Invoke-PolicyCase -Name "drive-mappings-$setting-same-host-query-token-file-network" `
+            -Request $driveFixture.Requests[$setting] -ObserveSecurity -ValidateResult {
+                param($Result)
+                if (-not $Result.Stderr.Contains('DRIVE_MAPPING_QUERY_CHECKED:fixed,subst,network;file-denied;network-denied')) {
+                    throw 'Required same-host query scenario did not execute.'
+                }
+                return $true
+            }
     }
-    return $true
+} finally {
+    Remove-NativeDriveQueryFixture -Fixture $driveFixture
 }
 $secret = Join-Path $ScratchRoot 'rw\secret.txt'
 Set-Content -LiteralPath $secret -Value 'DENIED_FILE_CONTROL' -NoNewline

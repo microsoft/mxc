@@ -1310,7 +1310,7 @@
       "type": "object"
     },
     "ProcessContainerCapability": {
-      "pattern": "^(?![\\s\\S]*,)(?!(?:[lL][eE][aA][rR][nN][iI][nN][gG][mM][oO][dD][eE][lL][oO][gG][gG][iI][nN][gG]|[pP][eE][rR][mM][iI][sS][sS][iI][vV][eE][lL][eE][aA][rR][nN][iI][nN][gG][mM][oO][dD][eE])$)[\\s\\S]*$",
+      "pattern": "^(?![\\s\\S]*,)(?!(?:[lL][eE][aA][rR][nN][iI][nN][gG][mM][oO][dD][eE][lL][oO][gG][gG][iI][nN][gG]|[pP][eE][rR][mM][iI][sS][sS][iI][vV][eE][lL][eE][aA][rR][nN][iI][nN][gG][mM][oO][dD][eE])$)(?!\\s*[dD][rR][iI][vV][eE][mM][aA][pP][pP][iI][nN][gG][sS][qQ][uU][eE][rR][yY]\\s*$)[\\s\\S]*$",
       "type": "string"
     },
     "ProcessContainerDriveMappings": {
@@ -1318,7 +1318,7 @@
       "description": "ProcessContainer drive-letter mapping permissions.",
       "properties": {
         "allowQuery": {
-          "description": "Request the driveMappingsQuery capability. Defaults to false. Windows must grant this capability query access to drive mappings; it does not grant file access or permission to change mappings.",
+          "description": "Allow querying existing drive mappings through PSEC 1.4. Defaults to false. Windows must grant this capability query access to drive mappings; it does not grant file access or permission to change mappings.",
           "type": "boolean"
         }
       },

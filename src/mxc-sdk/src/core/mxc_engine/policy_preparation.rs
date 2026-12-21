@@ -36,7 +36,11 @@ pub(crate) fn prepare_policy_json(
     let request = super::parse_one_shot_json(json, experimental, &mut logger).map_err(|error| {
         Error::new(
             error.code,
-            "policy preparation requires a valid create-and-run request in a registered JSON contract",
+            if error.message.contains(crate::mxc_contract::DRIVE_MAPPINGS_QUERY_RESERVED_MESSAGE) {
+                crate::mxc_contract::DRIVE_MAPPINGS_QUERY_RESERVED_MESSAGE
+            } else {
+                "policy preparation requires a valid create-and-run request in a registered JSON contract"
+            },
         )
     })?;
     super::experimental::require_experimental_optin(

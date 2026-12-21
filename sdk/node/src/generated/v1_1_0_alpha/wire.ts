@@ -651,7 +651,7 @@ export type ProcessContainerCapability = string;
  */
 export interface ProcessContainerDriveMappings {
   /**
-   * Request the driveMappingsQuery capability. Defaults to false. Windows must grant this capability query access to drive mappings; it does not grant file access or permission to change mappings.
+   * Allow querying existing drive mappings through PSEC 1.4. Defaults to false. Windows must grant this capability query access to drive mappings; it does not grant file access or permission to change mappings.
    */
   allowQuery?: boolean;
 }

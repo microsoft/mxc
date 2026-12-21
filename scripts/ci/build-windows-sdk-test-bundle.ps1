@@ -229,6 +229,10 @@ foreach ($name in 'run_isolation_session_tests.ps1', 'run_isolation_session_stat
 }
 $helperPaths = @(& (Join-Path $PSScriptRoot 'stage-isolation-session-test-helpers.ps1') `
     -SourceDirectory (Join-Path $repoRoot 'tests\scripts') -ScriptsDirectory $scriptsOut)
+$probeAssets = New-Directory (Join-Path $scriptsOut 'lib')
+foreach ($name in 'NativeProcessContainer.ps1', 'processcontainer_policy_probe.ps1') {
+    Copy-Item -LiteralPath (Join-Path $repoRoot "tests\scripts\lib\$name") -Destination $probeAssets
+}
 
 $integrationOut = New-Directory (Join-Path $OutputDirectory 'sdk-integration')
 Copy-Item -Path (Join-Path $integrationRoot 'dist\isolation-session-*.test.js'), (Join-Path $integrationRoot 'dist\windows-process-container.test.js'), (Join-Path $integrationRoot 'dist\dev.test.js'), (Join-Path $integrationRoot 'dist\wslc-state-aware.test.js'), (Join-Path $integrationRoot 'dist\wslc-e2e.test.js'), (Join-Path $integrationRoot 'dist\nvx-json.test.js'), (Join-Path $integrationRoot 'dist\packaged-runtime-test.js'), (Join-Path $integrationRoot 'dist\test-helpers.js') -Destination (New-Directory (Join-Path $integrationOut 'dist'))
@@ -319,7 +323,9 @@ $required = @(
     'test_scripts\run_isolation_session_tests.ps1',
     'test_scripts\run_isolation_session_state_aware_tests.ps1',
     'test_scripts\run_isolation_session_resize_smoke.ps1',
-    'test_scripts\run_isolation_session_network_test.ps1'
+    'test_scripts\run_isolation_session_network_test.ps1',
+    'test_scripts\lib\NativeProcessContainer.ps1',
+    'test_scripts\lib\processcontainer_policy_probe.ps1'
 )
 if ($Architecture -eq 'x64') {
     $required += @(
@@ -402,11 +408,18 @@ Assert-Discovery '.NET public merged-pipes test' 'MxcProcessTests\.SpawnWithExte
 Assert-Discovery '.NET exact-JSON creation tests' 'MxcProcessTests\.DevJson_CapturesOutputAndStreamsInput' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.MxcProcessTests'
 }
-Assert-Discovery '.NET prepared exact-JSON creation test' 'MxcProcessTests\.DevJson_CapturesOutputAndStreamsInput\(version: \\"1\.1\.0-alpha\\", preparePolicy: True\)' {
-    & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -preEnumerateTheories -class '*.MxcProcessTests'
+foreach ($prepared in 'False', 'True') {
+    Assert-Discovery ".NET drive-query creation (prepared=$prepared)" ('MxcProcessTests\.DevJson_CapturesOutputAndStreamsInput\(version: \\"1\.1\.0-alpha\\", preparePolicy: ' + $prepared + '\)') {
+        & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -preEnumerateTheories -class '*.MxcProcessTests'
+    }
 }
 Assert-Discovery '.NET non-executing preparation test' 'DevEntryPointTests\.PolicyPreparationReturnsOwnedNativeRequestsWithoutLaunching' {
     & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.DevEntryPointTests'
+}
+foreach ($test in 'DriveQueryPreparationRemovesPermissionWithoutLaunching', 'DriveQueryReservedCapabilityIsRejectedWithoutLaunching') {
+    Assert-Discovery ".NET drive-query $test" "DevEntryPointTests\.$test" {
+        & (Join-Path $dotnetOut 'Microsoft.Mxc.Sdk.Tests.exe') -list full -class '*.DevEntryPointTests'
+    }
 }
 foreach ($test in 'PolicyPreparationStoragePreservesLargeTextWithoutHtmlExpansion',
     'PolicyPreparationStoragePreservesDuplicateCommentMembers') {
@@ -466,6 +479,9 @@ try {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/dev.test.js
     }
     Assert-Discovery 'Node prepared exact-JSON creation test' 'V1.Dev prepares filesystem ceilings for caller-accepted strict creation' {
+        & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/dev.test.js
+    }
+    Assert-Discovery 'Node drive-query scenarios' '(?s)(?=.*V1.Dev drive mappings query capture)(?=.*V1.Dev drive mappings query pipes)(?=.*V1.Dev drive mappings query PTY)(?=.*V1.Dev drive mappings query preparation)(?=.*V1.Dev rejects reserved drive-query capabilities before creation and preparation)' {
         & (Join-Path $OutputDirectory 'node\node.exe') --test --test-force-exit dist/dev.test.js
     }
     Assert-Discovery 'Node NVX JSON lifecycle suite' 'V1.Dev NVX JSON lifecycle capture, live streams and overflow recovery' {

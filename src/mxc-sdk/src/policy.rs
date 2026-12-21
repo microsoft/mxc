@@ -1122,6 +1122,17 @@ mod tests {
         let error =
             build_request_with_containment(&policy, &containment, TEST_COMMAND, None).unwrap_err();
         assert!(error.message.contains("must not contain a comma"));
+        for name in ["driveMappingsQuery", " DRIVEMAPPINGSQUERY\t"] {
+            let containment = Containment::ProcessContainer(ProcessContainerConfig {
+                capabilities: vec![name.to_string()],
+                ..ProcessContainerConfig::default()
+            });
+            let error = build_request_with_containment(&policy, &containment, TEST_COMMAND, None)
+                .unwrap_err();
+            assert!(error
+                .message
+                .contains("processContainer.driveMappings.allowQuery"));
+        }
     }
 
     // `ui` must be emitted only when the caller supplied one.

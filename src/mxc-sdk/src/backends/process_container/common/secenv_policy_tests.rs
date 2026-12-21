@@ -4,6 +4,7 @@
 use super::*;
 use crate::core_modules::process_security_environment_policy_result::experimental_process_security_environment_policy_result as layout;
 use crate::mxc_common::policy_failures::{PolicyFailureDetail, MAX_RESULTS};
+use serde_json::json;
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{E_FAIL, S_OK};
 use windows::Win32::System::Com::CoTaskMemAlloc;
@@ -27,6 +28,8 @@ struct FakeState {
     handle: bool,
     support_status: HRESULT,
     support_flags: u64,
+    version_status: HRESULT,
+    supported_minor: u32,
     getter_status: HRESULT,
     report: PolicyFailureResult,
     payload_override: Option<Vec<u8>>,
@@ -47,6 +50,8 @@ impl Default for FakeState {
             handle: false,
             support_status: S_OK,
             support_flags: EXPERIMENTAL_PSE_SUPPORT_POLICY_RESULT,
+            version_status: S_OK,
+            supported_minor: 4,
             getter_status: S_OK,
             report: PolicyFailureResult {
                 outcome: PolicyFailureResult::OUTCOME_BLOCKED,
@@ -152,11 +157,14 @@ impl Drop for ApiScope {
 
 unsafe extern "system" fn version(_: u32, available: *mut u8, minor: *mut u32) -> HRESULT {
     // SAFETY: native version-query outputs are valid for this fake.
-    unsafe {
-        *available = 1;
-        *minor = 3;
-    }
-    S_OK
+    STATE.with(|state| {
+        let state = state.borrow();
+        unsafe {
+            *available = 1;
+            *minor = state.supported_minor;
+        }
+        state.version_status
+    })
 }
 
 struct UnusedCapture;
@@ -300,6 +308,10 @@ fn drive_mappings_query_reaches_psec_creation_without_a_workload_on_refusal() {
         let mut api = reset();
         api.version_support = Some(version);
         let _scope = ApiScope(INJECTED_API.with(|slot| slot.replace(Some(api))));
+        STATE.with(|state| {
+            state.borrow_mut().support_flags |=
+                SecurityEnvironmentSupport::DriveMappingsQuery as u64
+        });
         let request = parsed_request(
             &serde_json::json!({
                 "version": "1.1.0-alpha",
@@ -323,13 +335,114 @@ fn drive_mappings_query_reaches_psec_creation_without_a_workload_on_refusal() {
             assert!(!state.calls.contains(&"launch"));
             let spec = crate::process_security_environment_spec::process_security_environment_layout::
                 root_as_process_security_environment(&state.specifications[0]).unwrap();
-            assert_eq!(spec.capabilities(), Some(if enabled {
-                "registryRead,driveMappingsQuery"
-            } else {
-                "registryRead"
-            }));
+            assert_eq!(spec.capabilities(), Some("registryRead"));
+            assert_eq!(spec.drive_mappings_query(), enabled);
+            assert_eq!(spec.version().major(), 1);
+            assert_eq!(spec.version().minor(), if enabled { 4 } else { 0 });
         });
     }
+}
+
+#[test]
+fn drive_query_support_refusals_match_probe_and_do_not_create_environments() {
+    use crate::mxc_common::mxc_error::MxcErrorCode;
+    use crate::process_container_common::base_container_runner::BaseContainerRunner;
+    use crate::process_container_common::probe::run_probe;
+    use crate::process_container_common::test_env::PolicyCapabilityGuard;
+
+    let _host = PolicyCapabilityGuard::set(true, true, true);
+    for (minor, flags, status, version_status, version_api, expected) in [
+        (3, 0x40, S_OK, S_OK, true, "schema 1.4"),
+        (4, 0, S_OK, S_OK, true, "support bit"),
+        (4, 0x40, E_FAIL, S_OK, true, "support query failed"),
+        (4, 0x40, S_OK, E_FAIL, true, "support query failed"),
+        (4, 0x40, S_OK, S_OK, false, "schema 1.4"),
+    ] {
+        let mut api = reset();
+        api.version_support = version_api.then_some(version);
+        let _scope = ApiScope(INJECTED_API.with(|slot| slot.replace(Some(api))));
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.supported_minor = minor;
+            state.support_flags = flags;
+            state.support_status = status;
+            state.version_status = version_status;
+        });
+        for setting in [
+            None,
+            Some(json!({})),
+            Some(json!({"allowQuery":false})),
+            Some(json!({"allowQuery":true})),
+        ] {
+            let mut config = json!({
+                "version":"1.1.0-alpha", "containment":"processcontainer",
+                "process":{"commandLine":"must-not-run"}, "processContainer":{},
+            });
+            if let Some(setting) = setting {
+                config["processContainer"]["driveMappings"] = setting;
+            }
+            let request = parsed_request(&config.to_string());
+            if config["processContainer"]["driveMappings"]["allowQuery"] == true {
+                let error = BaseContainerRunner::for_request(&request)
+                    .err()
+                    .expect("unsupported request");
+                assert_eq!(error.code, MxcErrorCode::BackendUnavailable);
+                assert!(
+                    error
+                        .message
+                        .contains("processContainer.driveMappings.allowQuery"),
+                    "{error}"
+                );
+                assert!(error.message.contains(expected), "{error}");
+                assert_eq!(
+                    run_probe(&request).error.as_deref(),
+                    Some(error.message.as_str())
+                );
+                let public_error =
+                    crate::v1::dev::spawn_json(&config.to_string(), Default::default())
+                        .err()
+                        .expect("public creation must reject unsupported drive queries");
+                assert_eq!(public_error.code, crate::v1::ErrorCode::BackendUnavailable);
+                assert_eq!(public_error.message, error.message);
+            } else {
+                assert!(BaseContainerRunner::can_backend_service_request(&request)
+                    .can_service_request());
+            }
+        }
+        STATE.with(|state| assert!(!state.borrow().calls.contains(&"create")));
+    }
+}
+
+#[test]
+fn drive_query_missing_api_is_rejected_before_creation_and_matches_probe() {
+    use crate::process_container_common::base_container_runner::BaseContainerRunner;
+    use crate::process_container_common::probe::run_probe;
+    use crate::process_container_common::test_env::CaptureCapabilityGuard;
+
+    let _host = CaptureCapabilityGuard::set(false, false);
+    let api = reset();
+    let _scope = ApiScope(INJECTED_API.with(|slot| slot.replace(Some(api))));
+    let request = parsed_request(
+        r#"{
+        "version":"1.1.0-alpha", "containment":"processcontainer",
+        "process":{"commandLine":"must-not-run"},
+        "processContainer":{"driveMappings":{"allowQuery":true}}
+    }"#,
+    );
+    let error = BaseContainerRunner::for_request(&request).err().unwrap();
+    assert_eq!(
+        error.code,
+        crate::mxc_common::mxc_error::MxcErrorCode::BackendUnavailable
+    );
+    assert!(error
+        .message
+        .contains("processContainer.driveMappings.allowQuery"));
+    assert!(error.message.contains("API is unavailable"));
+    assert_eq!(
+        run_probe(&request).error.as_deref(),
+        Some(error.message.as_str())
+    );
+    STATE.with(|state| assert!(!state.borrow().calls.contains(&"create")));
 }
 
 fn prepare_candidate(
