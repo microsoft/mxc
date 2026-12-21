@@ -56,23 +56,33 @@ query brokering; host ACL edits; or publishing new typed SDK inputs.
 | `driveMappings: {}` | Add no capability; preserve object presence |
 | `allowQuery: false` | Add no capability |
 | `allowQuery: true` | Require Windows drive-query support, then set PSEC `drive_mappings_query` to true |
+| `driveMappingsQuery` in `processContainer.capabilities` | Reject before creation, regardless of `allowQuery` or host support |
 | Null, non-object settings, non-boolean value, or unknown member | Reject during contract parsing |
 
-Defaults belong in the ProcessContainer backend, not shared parsing. Omitted,
-empty, and false settings do not require drive-query support or change existing
-creation behavior. False is not an explicit denial of access granted
-independently by Windows. An explicit capability name is not a substitute for
-the dedicated PSEC field or the support check.
+Defaults belong in the ProcessContainer backend, not shared parsing. For
+otherwise valid requests, omitted, empty, and false settings do not require
+drive-query support or change existing creation behavior. False is not an
+explicit denial of access granted independently by Windows.
+
+Reserve `driveMappingsQuery` in the caller-supplied capability list, comparing
+case-insensitively after trimming surrounding whitespace. Reuse the reserved-name
+validation pattern used for learning-mode capabilities. Reject the entry even
+when `allowQuery` is true or the Windows feature is disabled, with an actionable
+message directing callers to `processContainer.driveMappings.allowQuery` in the
+development contract. Do not ignore the entry or translate it into an opt-in.
+Other capability names retain their existing validation and behavior.
 
 The permission is assigned when creating the process security environment.
 It does not guarantee that every query succeeds: Windows still checks the
 queried object and its current ACL. A query denied by Windows is returned to
 the workload normally; MXC does not retry outside containment.
 
-If policy preparation removes this capability, remove any explicit capability
-entry and set an enabled `allowQuery` to false in the returned candidate.
-Otherwise normal creation would silently add it back. Preparation does not
-grant access, modify host state, or launch a workload.
+If policy preparation removes query permission from a valid request, set an
+enabled `allowQuery` to false in the returned candidate. Otherwise normal
+creation would silently enable it again. A request containing the reserved
+capability-list entry is invalid and must also be rejected by preparation,
+not repaired into an accepted request. Preparation does not grant access,
+modify host state, or launch a workload.
 
 ## Execution and container lifecycle support
 
@@ -115,6 +125,15 @@ generated bindings, and support enum with this OS contract; do not infer support
 from the Windows build number, MXC JSON version, or successful capability
 assignment.
 
+Host support does not select the request's serialized version.
+`choose_min_required_psec_version_for_request()` must raise the minimum to
+PSEC 1.4 when `allowQuery` is true, retaining any higher version required by
+other policy fields. Serialize that selected version with
+`drive_mappings_query: true`; never send an enabled field in PSEC 1.0 through
+1.3. Omitted, empty, and false settings do not raise the minimum by themselves.
+If the host cannot support the selected version, reject rather than retrying
+with an older version or dropping the field.
+
 Use the same decision in `BaseContainerRunner::can_backend_service_request()`
 and request-aware probing. Missing support, a missing API, or a failed support
 query rejects the request before environment or workload creation. Follow the
@@ -140,11 +159,18 @@ guarantee that a request or an individual mapping is supported.
   to the development contract, `1.1.0-alpha`.
 - Preserve absent object, empty object, false, and true through the development
   adapter and shared normalization into the backend.
-- Published `0.9.0-alpha` and `1.0.0` contracts remain unchanged and reject
-  the new property. Published request behavior gets no implicit capability.
+- Published `0.9.0-alpha` and `1.0.0` field sets and released schema artifacts
+  remain unchanged and reject the new property.
+- The reserved-name rejection applies to all supported JSON contracts and typed
+  V1 SDK requests that supply `driveMappingsQuery` in the capability list,
+  including case and surrounding-whitespace variants. This intentionally
+  tightens runtime validation of previously accepted inputs; it is not a
+  backwards-compatible pass-through. Maintainer approval must explicitly cover
+  this compatibility change before implementation is merged. Existing requests
+  without the reserved entry retain their behavior.
 - Existing development JSON entry points can carry the field; retain their
   normal experimental authorization requirements.
-- No public Rust, .NET, or Node signatures or typed SDK request inputs change.
+- No public Rust, .NET, or Node signatures or typed SDK request shapes change.
   A separate API proposal is therefore not included. Promotion to a published
   contract and typed SDK support require separate review.
 
@@ -165,7 +191,7 @@ sequenceDiagram
             MXC-->>Caller: backend_unavailable with specific reason
             Note over MXC,Workload: No environment or workload is created
         else Support established
-            MXC->>MXC: Set PSEC drive_mappings_query to true
+            MXC->>MXC: Select PSEC 1.4 or later and set drive_mappings_query to true
         end
     end
     opt Request passes all support and policy checks
@@ -222,11 +248,14 @@ builds and feature configuration must be supplied before claiming OS coverage.
 | Scenario | Required assertion |
 | --- | --- |
 | Omitted, empty, false, and true settings | Preserve presence in parsing; only true derives the capability; inspect real child token |
-| Explicit capability name without feature support | Does not bypass support checks or replace the dedicated PSEC field |
+| Reserved capability-list entry, including case and whitespace variants | Reject with omitted/false/true opt-in on supported and unsupported hosts; no environment or workload is created |
+| Reserved entry in published contracts and typed V1 SDK requests | Same rejection; ordinary capability-list requests without the reserved name retain their behavior |
 | Invalid shapes and published contracts | Reject before creating a sandbox |
 | Other backends and lifecycle requests | Valid control succeeds; adding the incompatible section fails |
+| PSEC version selection | True selects the maximum of PSEC 1.4 and the minimum required by other fields; omitted/empty/false alone preserve existing selection |
+| Serialized PSEC specification | Decode the buffer passed to native creation; true carries the selected version of at least 1.4 and the enabled field, never a 1.0-1.3 version |
 | PSEC creation refusal | Dedicated opt-in reaches the native boundary; no workload sentinel is produced |
-| Preparation removes capability | Both sources are removed; accepted candidate reaches PSEC without the capability |
+| Preparation removes query permission | Candidate sets the opt-in to false and reaches PSEC without the capability; an invalid reserved-name entry is rejected, not repaired |
 | Fixed-drive query on supported Windows | Paired queries on the same mapping deny omitted/empty/false settings and return the host control's target with true; see regression coverage below |
 | Private `subst` and mapped-network-drive fixtures | Resolve fixture targets with true; restore caller-owned fixtures in finally blocks |
 | Least-privilege interaction | Ungranted file access stays denied; observed host ACLs remain unchanged |
@@ -240,7 +269,9 @@ builds and feature configuration must be supplied before claiming OS coverage.
 | Supported host denies a particular mapping | Workload receives the normal query error; no brokering or privilege retry |
 
 Add contract fixtures and parser tests, PSEC-boundary tests, and preparation
-regressions. Regenerate schema and TypeScript artifacts using registered
+regressions. Version assertions must inspect the actual buffer passed to
+`CreateProcessSecurityEnvironment`, not just the host-support probe or the
+version-selection helper. Regenerate schema and TypeScript artifacts using registered
 codegen; do not hand-edit them. No existing CI check is removed.
 Positive query scenarios require successful unrestricted controls and must not
 count skips on unconfigured hosts as successful enforcement coverage.
@@ -291,8 +322,9 @@ For policy preparation, extend Rust
 `dev_json_processcontainer_policy_feedback_restricts_current_request` and add
 drive-query removal scenarios alongside the existing .NET `DevEntryPointTests`
 and Node development-JSON preparation tests. Verify preparation launches no
-workload, removes an enabled opt-in and any explicit capability entry when
-required, and returns a candidate that the caller can explicitly accept.
+workload, sets an enabled opt-in to false when query permission must be removed,
+and returns a candidate that the caller can explicitly accept. Inputs containing
+the reserved capability name must fail validation rather than produce a candidate.
 Execute that candidate through the SDK and verify query permission is not
 silently re-enabled. Retain the file and network restriction checks.
 
@@ -318,8 +350,13 @@ required validation host must not count as passing coverage.
    obtain `feature-accepted`, and confirm the coordinated Windows support
    contract and its availability on test images.
 2. Obtain maintainer design approval before merging implementation.
-3. Deliver the development contract, adapter, backend support checks and PSEC handoff,
-   preparation handling, generated artifacts, and functional tests separately.
+3. Land all MXC-side implementation together in
+   [#1974](https://github.com/microsoft/mxc/pull/1974): the development contract
+   and adapter, reserved capability-name validation, backend support checks,
+   PSEC version selection and handoff, policy preparation, generated artifacts,
+   functional tests, and scheduled validation wiring. No intermediate change
+   may accept `allowQuery: true` without its support checks, enforcement, and
+   functional coverage. The Windows OS changes remain a separate prerequisite.
 4. Update the development policy reference, schema examples, ProcessContainer
    filesystem guide, and validation runbook with the approved support contract.
 
