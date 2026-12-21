@@ -227,7 +227,7 @@ builds and feature configuration must be supplied before claiming OS coverage.
 | Other backends and lifecycle requests | Valid control succeeds; adding the incompatible section fails |
 | PSEC creation refusal | Dedicated opt-in reaches the native boundary; no workload sentinel is produced |
 | Preparation removes capability | Both sources are removed; accepted candidate reaches PSEC without the capability |
-| Fixed-drive query on supported Windows | Host control succeeds; sandbox returns matching target with true |
+| Fixed-drive query on supported Windows | Paired queries on the same mapping deny omitted/empty/false settings and return the host control's target with true; see regression coverage below |
 | Private `subst` and mapped-network-drive fixtures | Resolve fixture targets with true; restore caller-owned fixtures in finally blocks |
 | Least-privilege interaction | Ungranted file access stays denied; observed host ACLs remain unchanged |
 | Network isolation | With network policy set to deny, enabling drive-mapping queries does not enable network connections or access to share contents |
@@ -245,6 +245,32 @@ codegen; do not hand-edit them. No existing CI check is removed.
 Positive query scenarios require successful unrestricted controls and must not
 count skips on unconfigured hosts as successful enforcement coverage.
 Network fixtures must not depend on production shares or credentials.
+
+### Regression coverage: QueryDosDeviceW opt-in
+
+Turn the failure tracked by [#2025](https://github.com/microsoft/mxc/issues/2025)
+into a regression scenario in the existing ProcessContainer policy suite and
+probe. On the same patched Windows host, with drive-query support enabled,
+query the same eligible local drive mapping using fresh sandboxes. Keep the
+caller, mapping, and remaining policy unchanged, with normal sandbox enforcement,
+no explicit `driveMappingsQuery` capability entry, and no host ACL changes.
+
+| Configuration | Required query result |
+| --- | --- |
+| Unrestricted control | Succeeds and establishes the expected target |
+| `driveMappings` omitted | Denied |
+| `driveMappings: {}` | Denied |
+| `allowQuery: false` | Denied |
+| `allowQuery: true` | Succeeds and returns the control's expected target |
+
+A fixture that already allows the omitted, empty, or false case cannot count
+as evidence that the opt-in grants access. Denial on an older or different host
+does not replace this same-host comparison. Missing support, unsuitable fixtures,
+or skipped queries must not count as a passing regression.
+
+Retain child-token checks, but do not use them in place of the actual queries.
+With the opt-in enabled, also verify that ungranted file access remains denied
+and a deny-network policy still blocks connections and access to share contents.
 
 ## Delivery and documentation
 
