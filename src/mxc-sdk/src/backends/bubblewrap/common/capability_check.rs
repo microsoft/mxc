@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::io::Read;
 use std::process::Child;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,11 +10,21 @@ use crate::bwrap_common::proxy_network::{has_exited_unreaped, STARTUP_TIMEOUT};
 
 pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Result<(), String> {
     let path = format!("/proc/{child_pid}/status");
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let start = Instant::now();
+    let deadline = start + STARTUP_TIMEOUT;
+    // The PID usually arrives a few milliseconds before bwrap drops its capabilities.
+    // Bound the extra /proc reads if a launcher stalls.
+    let fast_until = start + Duration::from_millis(20);
+    let mut status = String::with_capacity(4096);
     loop {
-        let status = std::fs::read_to_string(&path).map_err(|error| {
-            format!("Bubblewrap: could not read the sandbox's capabilities from {path}: {error}")
-        })?;
+        status.clear();
+        std::fs::File::open(&path)
+            .and_then(|mut file| file.read_to_string(&mut status))
+            .map_err(|error| {
+                format!(
+                    "Bubblewrap: could not read the sandbox's capabilities from {path}: {error}"
+                )
+            })?;
         if capabilities_dropped(&status)? {
             return Ok(());
         }
@@ -22,7 +33,8 @@ pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Resu
         {
             return Err("Bubblewrap: bwrap exited during sandbox setup".into());
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(format!(
                 "Bubblewrap: the sandbox still held capabilities {}s after startup ({}), so the \
                  workload was not started. Bubblewrap ignores a refused capability drop when run \
@@ -32,7 +44,12 @@ pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Resu
                 capability_summary(&status),
             ));
         }
-        thread::sleep(Duration::from_millis(10));
+        let delay = if now < fast_until {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(10)
+        };
+        thread::sleep(delay.min(deadline.saturating_duration_since(now)));
     }
 }
 
