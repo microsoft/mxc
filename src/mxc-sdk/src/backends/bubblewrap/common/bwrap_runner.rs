@@ -750,6 +750,8 @@ impl BubblewrapScriptRunner {
         );
         if args.len() > MAX_BWRAP_ARGUMENTS {
             stop_proxy_network(&mut proxy_network, logger);
+
+            // SDK v2: rejected (policy_validation). See docs/development/plans/sdk-v2-error-codes.md.
             return Err(ScriptResponse::error(&format!(
                 "Bubblewrap: argument count {} exceeds maximum of {MAX_BWRAP_ARGUMENTS}.",
                 args.len()
