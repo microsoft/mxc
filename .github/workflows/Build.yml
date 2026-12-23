@@ -53,6 +53,11 @@ jobs:
     with:
       production-build-result: ${{ needs.windows-build.result }}
 
+  x64-performance-experiment:
+    if: ${{ github.event_name == 'pull_request' }}
+    needs: windows-build
+    uses: ./.github/workflows/Experimental.Windows.X64.Job.yml
+
   linux:
     needs: dependency-feed-check
     uses: ./.github/workflows/Build.Linux.Job.yml
