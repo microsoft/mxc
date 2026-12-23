@@ -192,7 +192,22 @@ workload exits. On kernels before 5.3, which lack `pidfd_open`, root launches
 fail before the workload starts.
 
 Unprivileged callers keep their existing UID/GID behavior and do not require
-subordinate allocations.
+subordinate allocations. Terminal wait also waits for the sandbox's PID
+namespace to finish exiting, including when the Bubblewrap launcher is killed
+or crashes. Exit polling still reports the launcher's status without waiting;
+call wait after it reports an exit to complete that cleanup.
+
+Exit confirmation uses `/proc`, which startup already requires to check the
+sandbox's capabilities. It needs no helper process, thread or library, and
+wait allocates no new resources for it. Each unprivileged sandbox keeps one
+status descriptor above standard I/O until its exit is confirmed. The namespace
+must finish exiting within five seconds after the launcher; otherwise wait
+reports a cleanup error, even if the workload timed out.
+Wait reads that descriptor on the calling thread. A seccomp policy that kills,
+suspends or alters `read` or `lseek` there affects confirmation; install such a
+policy only after wait returns.
+If the calling process itself dies, Bubblewrap's parent-death cleanup still
+applies, but no terminal wait result can be returned.
 
 ### Host tool lookup
 

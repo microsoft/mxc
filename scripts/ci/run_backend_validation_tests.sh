@@ -112,6 +112,27 @@ case "$backend" in
                  "and iproute2. Failing rather than reporting an unverified guarantee." >&2
             exit 1
         fi
+        if [[ "$EUID" -eq 0 ]]; then
+            echo "Bubblewrap SDK lifecycle regressions require an unprivileged caller." >&2
+            exit 2
+        fi
+        lifecycle_status=0
+        for case in unprivileged_sdk_wait_retires_the_namespace \
+            unprivileged_sdk_host_policy_preserves_spawn \
+            unprivileged_sdk_confirmation_failure_remains_an_error; do
+            test_name="backend_modules::bubblewrap::common::identity::tests::$case"
+            executable="$binary_directory/mxc-filesystem-probe-tests"
+            if ! "$executable" --list --ignored --exact "$test_name" | grep -Fx "$test_name: test"; then
+                echo "Missing Bubblewrap SDK lifecycle test: $test_name" >&2
+                lifecycle_status=1
+                continue
+            fi
+            MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1 "$executable" --ignored --exact "$test_name" \
+                || lifecycle_status=1
+        done
+        if [[ "$lifecycle_status" -ne 0 ]]; then
+            exit "$lifecycle_status"
+        fi
         exit "$inbound_status"
         ;;
     lxc)

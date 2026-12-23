@@ -2609,6 +2609,45 @@ mod tests {
     use crate::bwrap_common::bwrap_command::{COMPAT_RUN_LINK, COMPAT_RUN_TARGET};
 
     #[test]
+    fn closed_startup_reader_reports_failure_before_release() {
+        const FIXTURE: &str = "MXC_BWRAP_CLOSED_STARTUP_READER";
+        const TEST: &str = concat!(
+            "backend_modules::bubblewrap::common::proxy_network::tests::",
+            "closed_startup_reader_reports_failure_before_release"
+        );
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(FIXTURE, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        // SAFETY: this re-executed fixture alone uses ignored SIGPIPE, like an embedding caller.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) },
+            libc::SIG_ERR
+        );
+        let mut startup = BwrapStartup::configure(&mut Vec::new()).unwrap();
+        startup.child_spawned();
+        let error = startup
+            .release()
+            .expect_err("no sandbox-side gate readers remain");
+        assert!(
+            error.contains(&std::io::Error::from_raw_os_error(libc::EPIPE).to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn child_information_failure_keeps_the_launcher_unreaped_for_cleanup() {
         let mut startup = BwrapStartup {
             info_reader: File::open("/dev/null").expect("empty child information"),

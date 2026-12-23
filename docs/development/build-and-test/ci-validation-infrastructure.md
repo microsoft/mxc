@@ -164,6 +164,39 @@ the workload never starts and the supervisor is reaped. The Linux build's
 `streaming_bubblewrap` suite checks the setup diagnostic and absence of workload
 file writes through SDK `run`, `spawn`, and `spawn_with_pty`.
 
+### Bubblewrap terminal cleanup
+
+The Linux build runs the shared namespace-exit regressions through
+`streaming_bubblewrap` in strict mode on x64 and ARM64. Scheduled validation
+runs them from the staged `mxc-filesystem-probe-tests` library binary, after
+the existing filesystem, unprivileged CLI and root lanes. Its ignored
+entrypoints under `backend_modules::bubblewrap::common::identity::tests` are:
+
+| Entrypoint | Required behavior |
+|------------|-------------------|
+| `unprivileged_sdk_wait_retires_the_namespace` | Public wait reports kill, launcher crash and timeout only after namespace exit, and dropping a live handle waits for it, through pipes and PTY. Exit polling still reports the launcher's status before then, and polling a PTY from another thread during that wait returns at once. |
+| `unprivileged_sdk_host_policy_preserves_spawn` | Fatal caller-only `fchmod` and `pidfd_open` policies preserve execution; after exit polling reports an exit, wait needs no new descriptors or socketpair. Inherited launches preserve closed and restored stdin. |
+| `unprivileged_sdk_confirmation_failure_remains_an_error` | Failed exit observation remains a cleanup error, including after timeout and on repeated wait and exit polling, through pipes and PTY. |
+
+These scenarios need an unprivileged caller, working Bubblewrap, `/proc`,
+and permission to trace the fixture's own descendants and install seccomp
+filters. No runtime compiler, observer library or additional executable is
+required. Missing prerequisites, including a root caller, fail strict validation;
+ordinary local runs may skip root callers or unavailable Bubblewrap/ptrace support.
+
+The retirement test holds a descendant at its ptrace exit event, while it
+still owns a FIFO writer. Neither terminal wait nor dropping a live handle may
+return until the test releases that exit, while exit polling already reports
+the launcher's status; the FIFO must report EOF immediately when they return.
+A repeated wait must return the same result.
+The backend retains the process-status file opened for startup's capability
+check rather than reopening a numeric PID path. Linux finishes namespace
+descendant cleanup before publishing init's zombie state; the retained proc
+inode also reports `ESRCH` after that particular process is reaped.
+Wait confirms namespace exit on the calling thread without creating a thread,
+process or descriptor. Confirmation-error cases synchronize an errno filter
+across threads to exercise real observation failure.
+
 Both the standalone bundle builder and the Azure two-branch package template use the shared helper stager. The Azure template loads it from its `self` checkout (`lock-check`), but resolves helper sources against the selected main or feature checkout. Older suites that do not dot-source `LoopbackAnchor.ps1` do not require or package it. Referencing suites must include it, including in the standalone builder's required-file check. Run `scripts/ci/test-isolation-session-test-helpers.ps1` for the offline staging regression checks.
 
 The standalone bundle builder publishes the .NET tests for `net10.0`.
@@ -544,6 +577,12 @@ and verifies that the SDK host's identity, groups, and user namespace stay
 unchanged. It then repeats as a root caller whose primary GID is 1000 and
 whose standard input is closed. Both the build and scheduled validation
 require these cases; missing prerequisites do not count as passing coverage.
+An isolated timeout case denies watchdog reaping only after the launcher has
+been reaped. The first public wait must still report the root caller's timeout;
+repeated waits and exit polling must report the cleanup failure as an error, as
+they did before.
+The root fixture also requires each strict unprivileged lifecycle entrypoint
+to fail for a root caller, rather than silently skipping its assertions.
 The same payload runs `root_backend_hostname_pin_uses_mapped_identity` against
 private mount fixtures. It checks hostname pins from private supervisor storage
 through the backend's programmatic request path; request JSON still restricts
