@@ -1,13 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Builds the `bwrap` CLI argument vector from an [`ExecutionRequest`].
-//!
-//! This module is platform-agnostic: it only produces a `Vec<String>` of
-//! arguments without spawning any processes, so it compiles and can be
-//! unit-tested on every host (Windows, macOS, Linux).
+//! Builds the `bwrap` CLI arguments and logs expansion counts without starting processes.
 
 use std::collections::HashSet;
+use std::fmt::Write;
 
 use crate::mxc_common::filesystem_resolve::FsIntent;
 use crate::mxc_common::models::ContainerPolicy;
@@ -813,6 +810,7 @@ pub fn build_args_classified(
         &[],
         &policy_mounts(&request.policy),
         true,
+        &mut String::new(),
         |_| Vec::new(),
     )
 }
@@ -830,6 +828,7 @@ pub(crate) fn build_args_classified_with_mode(
     resolver_args: &[String],
     mounts: &[PolicyMount],
     private_tmp: bool,
+    logger: &mut impl Write,
     grant_links: impl FnOnce(&[String]) -> Vec<String>,
 ) -> Vec<String> {
     // -- Namespace isolation (all unshared by default) ---------------------
@@ -863,6 +862,7 @@ pub(crate) fn build_args_classified_with_mode(
     // filesystems down first, then apply user-supplied policy mounts last
     // so they always win when paths overlap (e.g. `readwritePaths:
     // ["/tmp/workspace"]` must beat the standard `--tmpfs /tmp`).
+    let args_before = args.len();
     for path in BASELINE_RO_BIND_PATHS {
         // Binding a host symlink would mount its target a second time, where
         // a mask on the target's real path does not reach.
@@ -875,6 +875,11 @@ pub(crate) fn build_args_classified_with_mode(
             None => args.extend(["--ro-bind-try".into(), (*path).into(), (*path).into()]),
         }
     }
+    let _ = writeln!(
+        logger,
+        "Added {} BaselinePaths arguments",
+        args.len() - args_before
+    );
 
     // Recreate the standard `/var/run -> /run` compatibility symlink. Some
     // distros (older RHEL/CentOS-era, some container images) write
@@ -897,6 +902,7 @@ pub(crate) fn build_args_classified_with_mode(
         args.extend(["--tmpfs".into(), "/tmp".into()]);
     }
     args.extend_from_slice(resolver_args);
+    let _ = writeln!(logger, "Added {} Resolver arguments", resolver_args.len());
 
     // Policy mounts, emitted in most-specific-path-wins order so a deeper path
     // always overrides a shallower ancestor with a different intent regardless
@@ -908,7 +914,11 @@ pub(crate) fn build_args_classified_with_mode(
     // (it does, in the runner before `build_args`), so exact same-path conflicts
     // are already collapsed to the strictest intent.
     let mut denied_directories = Vec::new();
+    let mut readwrite_arguments = 0;
+    let mut readonly_arguments = 0;
+    let mut denied_arguments = 0;
     for mount in mounts {
+        let args_before = args.len();
         match mount.intent {
             // Read-write: override the base ro-bind and any standard mount.
             FsIntent::ReadWrite => {
@@ -950,17 +960,37 @@ pub(crate) fn build_args_classified_with_mode(
                 }
             }
         }
+        let added = args.len() - args_before;
+        match mount.intent {
+            FsIntent::ReadWrite => readwrite_arguments += added,
+            FsIntent::ReadOnly => readonly_arguments += added,
+            FsIntent::Denied => denied_arguments += added,
+        }
     }
 
     // Links are recreated after the policy mounts, which could otherwise hide
     // them, and before the masks they may sit in become read-only.
     let grant_link_args = grant_links(&args);
+    let args_before = args.len();
     args.extend(grant_link_args);
+    let _ = writeln!(
+        logger,
+        "Added {} GrantLinks arguments",
+        args.len() - args_before
+    );
 
     // Child mounts need their mountpoints created before the masks become read-only.
+    let args_before = args.len();
     for destination in denied_directories {
         args.extend(["--remount-ro".into(), destination.clone()]);
     }
+    denied_arguments += args.len() - args_before;
+    let _ = writeln!(
+        logger,
+        "Added {readwrite_arguments} ReadWritePaths arguments"
+    );
+    let _ = writeln!(logger, "Added {readonly_arguments} ReadOnlyPaths arguments");
+    let _ = writeln!(logger, "Added {denied_arguments} DeniedPaths arguments");
 
     // -- Working directory -------------------------------------------------
     if let Some(dir) = start_directory(request) {
@@ -971,6 +1001,7 @@ pub(crate) fn build_args_classified_with_mode(
     // Clear the inherited environment, then set only the vars from the
     // request so the sandbox has a minimal, predictable environment.
     args.push("--clearenv".into());
+    let args_before = args.len();
     for env_str in resolved_env(request) {
         // An entry with no `=` names no variable, so it is dropped here too.
         if let Some((key, value)) = env_str.split_once('=') {
@@ -982,6 +1013,11 @@ pub(crate) fn build_args_classified_with_mode(
             args.extend(["--setenv".into(), key.into(), value.into()]);
         }
     }
+    let _ = writeln!(
+        logger,
+        "Added {} Environment arguments",
+        args.len() - args_before
+    );
 
     // -- Network proxy env vars -------------------------------------------
     // Cooperating tools route through the externally managed proxy; raw
@@ -989,12 +1025,18 @@ pub(crate) fn build_args_classified_with_mode(
     //
     // We deliberately do NOT set NO_PROXY here. Exempting any destination
     // would let cooperating clients bypass the configured proxy policy.
+    let args_before = args.len();
     if let Some(addr) = proxy_address {
         let url = addr.to_url();
         for key in PROXY_SET_KEYS {
             args.extend(["--setenv".into(), (*key).into(), url.clone()]);
         }
     }
+    let _ = writeln!(
+        logger,
+        "Added {} ProxyEnvironment arguments",
+        args.len() - args_before
+    );
 
     if let Some(fd) = seccomp_fd {
         args.extend(["--seccomp".into(), fd.to_string()]);
@@ -1020,6 +1062,31 @@ mod tests {
     }
 
     #[test]
+    fn argument_counts_report_expanded_denials_and_environment() {
+        let mut request = base_request();
+        request.policy.denied_paths = vec!["/directory".into(), "/file".into()];
+        request.env = Some(vec!["FIRST=value".into(), "SECOND=value".into()]);
+        let mut log = String::new();
+
+        build_args_classified_with_mode(
+            &request,
+            None,
+            &HashSet::from(["/file".to_string()]),
+            ResolvedNetworkMode::Isolated,
+            None,
+            &[],
+            &[],
+            &policy_mounts(&request.policy),
+            true,
+            &mut log,
+            |_| Vec::new(),
+        );
+
+        assert!(log.contains("Added 7 DeniedPaths arguments\n"), "{log}");
+        assert!(log.contains("Added 6 Environment arguments\n"), "{log}");
+    }
+
+    #[test]
     fn security_options_precede_the_command_in_every_network_mode() {
         let request = base_request();
         let proxy = ProxyAddress::new("127.0.0.1".into(), 3128);
@@ -1038,6 +1105,7 @@ mod tests {
                 &[],
                 &policy_mounts(&request.policy),
                 true,
+                &mut String::new(),
                 |mount_args| {
                     assert!(
                         sandbox_layout(mount_args).is_some(),
@@ -1089,6 +1157,7 @@ mod tests {
             &resolver,
             &policy_mounts(&request.policy),
             true,
+            &mut String::new(),
             |_| Vec::new(),
         );
         let temporary = args
@@ -1135,6 +1204,7 @@ mod tests {
             &[],
             &policy_mounts(&request.policy),
             true,
+            &mut String::new(),
             |_| Vec::new(),
         );
         assert_eq!(args, expected);
@@ -2431,6 +2501,7 @@ mod tests {
             &[],
             &policy_mounts(&request.policy),
             true,
+            &mut String::new(),
             |_| Vec::new(),
         );
 
@@ -2502,6 +2573,7 @@ mod tests {
             resolver_args,
             mounts,
             true,
+            &mut String::new(),
             |layout| {
                 let planned = plan_grant_links(layout, grants);
                 let args = planned.args.clone();
@@ -2605,6 +2677,7 @@ mod tests {
             &[],
             &policy_mounts(&request.policy),
             false,
+            &mut String::new(),
             |layout| plan_grant_links(layout, &grants).args,
         );
 
@@ -2911,6 +2984,7 @@ mod tests {
                 &resolver,
                 &policy_mounts(&request.policy),
                 true,
+                &mut String::new(),
                 |layout| {
                     assert!(sandbox_layout(layout).is_some(), "{mode:?}: {layout:?}");
                     Vec::new()
@@ -2939,6 +3013,7 @@ mod tests {
             &[],
             &policy_mounts(&request.policy),
             true,
+            &mut String::new(),
             |layout| {
                 assert!(layout
                     .windows(3)
