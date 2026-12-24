@@ -43,7 +43,7 @@ Linux / macOS (`.sh`):
 | `run_processcontainer_network_loopback_test.ps1` | Focused default-deny, explicit-deny, and explicit-allow host-loopback checks under both ingress defaults | Native PSEC; `curl.exe`; host loopback; no internet fixture |
 | `run_processcontainer_filesystem_enumerate_test.ps1` | Focused request-probe agreement, enumeration-only enforcement, unsupported-host refusal, and unchanged fixture ACLs | Native PSEC; Windows PowerShell 5.1; no UI probe or internet fixture |
 | `run_processcontainer_filesystem_matrix_test.ps1` | Filesystem grant combinations: single-file, nested, duplicate, denied, and enumerate grants; path forms including paths longer than `MAX_PATH`; absent targets; junctions and symbolic links; moves and deletes; volume roots; and a read-only working directory. Leaves its fixture in `TEMP` | Native PSEC; Windows PowerShell 5.1; symbolic-link creation (elevated or Developer Mode) with `-RequireSymlink`, and PSEC denied-path and enumeration-only support with `-RequireDeniedPaths` and `-RequireEnumeratePaths`; CI passes all three |
-| `run_processcontainer_policy_tests.ps1` | Native filesystem policy, CLI contract boundaries, final-path regression #694, functional UI policy matrix, atom isolation, and host-controlled privilege removal | Native PSEC; Windows PowerShell 5.1; `wxc-ui-probe.exe`; no PLM |
+| `run_processcontainer_policy_tests.ps1` | Native filesystem policy, CLI contract boundaries, final-path regression #694, functional UI policy matrix, atom isolation, host-controlled privilege removal, and DLL-init diagnostics for an MSYS-like path and an ordinary path | Native PSEC; Windows PowerShell 5.1; `wxc-ui-probe.exe`; staged `mxc-dll-init-exit.exe`; no PLM |
 | `run_processcontainer_contract_tests.ps1` | Focused minimum/stable/development contract launches, capabilities and registry access, lifecycle/telemetry options, malformed network policies, embedded NUL `containerId` rejection, capture-output path rejection before execution, and unsupported versions | Native PSEC; Windows PowerShell 5.1 |
 | `run_processcontainer_workload_tests.ps1` | **Manual only, not wired into CI:** 19 native runtime scenarios covering PowerShell 7, Git, Node, Python, file I/O, child processes, and runtime directory changes | Native PSEC; missing optional interpreters are reported as skips |
 | `test_processcontainer_workload_environment.ps1` | **Manual host-only regression:** Git fixture setup preserves absent, empty, and existing caller environment variables, including failure paths | Git and PowerShell 7; no sandbox backend |
@@ -116,10 +116,13 @@ remote ProcessContainer proxies, and retired `defaultPolicy`. Each version
 also launches a valid network-policy control; these cases require no external
 connectivity. Parser/contract tests remain in the build jobs as well.
 
-Scheduled jobs pass the prebuilt final-path probe from the Windows SDK
-test bundle through `-FinalPathProbe`; missing artifacts fail rather than
-triggering compilation on validation hosts. Direct local policy runs compile
-that small fixture with the inbox .NET Framework compiler when no probe is supplied.
+Scheduled jobs pass the prebuilt final-path probe and the DLL-init fixture
+from the Windows SDK test bundle through `-FinalPathProbe` and
+`-DllInitProbe`. A missing DLL-init fixture fails before the policy cases.
+Validation hosts do not compile it. Direct local policy runs compile the
+final-path fixture with the inbox .NET Framework compiler when no probe is
+supplied. The DLL-init fixture has no local compiler fallback, so a direct
+run passes `-DllInitProbe` as well. `-ServicesOnly` does not use that fixture.
 
 Run the restored application workloads explicitly:
 
