@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::mxc_common::sandbox_process::group_kill;
 
-/// Also the longest a disarmed monitor keeps its thread alive.
+/// Maximum interval between provider checks while the workload runs.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Terminates the sandbox if its network provider dies while the workload runs.
@@ -62,7 +62,7 @@ impl ProviderMonitor {
                 if thread_disarmed.load(Ordering::SeqCst) {
                     return;
                 }
-                thread::sleep(POLL_INTERVAL);
+                thread::park_timeout(POLL_INTERVAL);
             }
 
             if !lost_provider {
@@ -103,6 +103,7 @@ impl ProviderMonitor {
     pub(crate) fn disarm(&mut self) -> bool {
         self.disarmed.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
         self.provider_lost()

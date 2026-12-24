@@ -947,6 +947,15 @@ unsafe fn run_child_operation(operation: &ChildOperation, socket: libc::c_int) -
     0
 }
 
+/// Watch an unreaped child without taking ownership of its exit status.
+pub(super) fn child_pidfd(child: &std::process::Child) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes no pointers and returns a new descriptor on success.
+    let fd =
+        unsafe { open_process(child.id() as libc::pid_t) }.map_err(io::Error::from_raw_os_error)?;
+    // SAFETY: this is the sole owner of the freshly opened descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 unsafe fn open_process(pid: libc::pid_t) -> Result<libc::c_int, i32> {
     let pidfd = libc::syscall(libc::SYS_pidfd_open, pid, 0_u32);
     if pidfd < 0 {
