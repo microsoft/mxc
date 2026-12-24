@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -23,6 +23,7 @@ use crate::mxc_common::sandbox_process::group_kill;
 use crate::mxc_common::termination_signals;
 use nix::errno::Errno;
 use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
+use nix::poll::{poll, PollFd, PollFlags};
 use nix::sys::socket::{socket, AddressFamily, SockFlag, SockType};
 use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
 use nix::unistd::{access, dup2, pipe2, AccessFlags, Pid};
@@ -655,31 +656,35 @@ impl BwrapStartup {
     pub(crate) fn child_pid(&mut self, child: &Child) -> Result<u32, String> {
         set_nonblocking(self.info_reader.as_raw_fd())?;
         let deadline = Instant::now() + STARTUP_TIMEOUT;
-        let mut json = Vec::new();
+        let mut json = Vec::with_capacity(512);
         let mut chunk = [0_u8; 512];
 
         loop {
-            match self.info_reader.read(&mut chunk) {
-                Ok(0) => {}
-                Ok(count) => json.extend_from_slice(&chunk[..count]),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            let closed = match self.info_reader.read(&mut chunk) {
+                Ok(0) => true,
+                Ok(count) => {
+                    json.extend_from_slice(&chunk[..count]);
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&json) {
+                        let pid = value.get("child-pid").and_then(|pid| pid.as_u64()).ok_or_else(|| {
+                            format!("Bubblewrap: bwrap child information omitted 'child-pid': {value}")
+                        })?;
+                        return u32::try_from(pid).map_err(|_| {
+                            format!("Bubblewrap: bwrap reported an out-of-range child PID: {pid}")
+                        });
+                    }
+                    false
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    false
+                }
                 Err(error) => {
                     return Err(format!(
                         "Bubblewrap: failed to read bwrap child information: {error}"
-                    ));
+                    ))
                 }
-            }
-
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&json) {
-                if let Some(pid) = value.get("child-pid").and_then(|pid| pid.as_u64()) {
-                    return u32::try_from(pid).map_err(|_| {
-                        format!("Bubblewrap: bwrap reported an out-of-range child PID: {pid}")
-                    });
-                }
-                return Err(format!(
-                    "Bubblewrap: bwrap child information omitted 'child-pid': {value}"
-                ));
-            }
+            };
 
             if has_exited_unreaped(child.id())
                 .map_err(|error| format!("Bubblewrap: failed to inspect bwrap startup: {error}"))?
@@ -689,7 +694,21 @@ impl BwrapStartup {
             if Instant::now() >= deadline {
                 return Err("Bubblewrap: timed out waiting for bwrap child information".into());
             }
-            thread::sleep(Duration::from_millis(10));
+            // A closed pipe stays readable. Give the launcher time to exit so the
+            // caller can collect its diagnostic without reaping it here.
+            if closed {
+                thread::sleep(Duration::from_millis(10));
+            } else {
+                let mut info = [PollFd::new(self.info_reader.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut info, 10_u16) {
+                    Ok(_) | Err(Errno::EINTR) => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "Bubblewrap: failed to poll child information: {error}"
+                        ))
+                    }
+                }
+            }
         }
     }
 
@@ -2607,6 +2626,28 @@ pub(crate) fn has_exited_unreaped(pid: u32) -> std::io::Result<bool> {
 mod tests {
     use super::*;
     use crate::bwrap_common::bwrap_command::{COMPAT_RUN_LINK, COMPAT_RUN_TARGET};
+
+    #[test]
+    fn child_information_spanning_multiple_reads_survives_writer_close() {
+        let mut startup = BwrapStartup::configure(&mut Vec::new()).expect("create startup pipes");
+        let mut writer = File::from(startup.info_writer.take().expect("information writer"));
+        startup.child_spawned();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("start launcher");
+        // The PID is beyond the first read. EOF can arrive with readable bytes.
+        let payload = format!(r#"{{"padding":"{}","child-pid":42}}"#, "x".repeat(600));
+        let publisher = thread::spawn(move || writer.write_all(payload.as_bytes()));
+        let result = startup.child_pid(&child);
+        let _ = child.kill();
+        child.wait().expect("reap launcher");
+        publisher
+            .join()
+            .expect("join publisher")
+            .expect("write information");
+        assert_eq!(result, Ok(42));
+    }
 
     #[test]
     fn child_information_failure_keeps_the_launcher_unreaped_for_cleanup() {
