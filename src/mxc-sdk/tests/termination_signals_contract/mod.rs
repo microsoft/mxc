@@ -5,14 +5,15 @@
 //! the host process has them blocked, as `lxc-exec`'s cleanup watchdog does.
 //! A blocked signal survives `fork` and `execve`, so unless the backend unblocks
 //! them at spawn, Ctrl-C, `kill` and `timeout(1)` cannot stop the workload and
-//! its `trap`s for them never run.
+//! its `trap`s for them never run. A signal the host ignores must stay ignored,
+//! as `nohup` relies on.
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 use mxc_sdk::v1::{spawn, spawn_with_pty, ContainerRequest, WaitResult};
-use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+use nix::sys::signal::{SigHandler, SigSet, SigmaskHow, Signal};
 
 /// The shell signals itself, so delivery happens before `kill` returns and
 /// nothing races. A trap rather than the default action, because the shell may
@@ -22,6 +23,15 @@ pub const COMMAND: &str = "for sig in HUP INT TERM; do \
                                kill -s \"$sig\" $$; \
                            done";
 
+/// Sends the three signals to the shell itself, which survives only if they
+/// are ignored. Ignored on entry, they cannot be trapped or reset.
+#[allow(dead_code)] // Only the Seatbelt suite uses this.
+pub const IGNORED_COMMAND: &str = "for sig in HUP INT TERM; do \
+                                       kill -s \"$sig\" $$; \
+                                   done; \
+                                   echo SURVIVED";
+
+const SIGNALS: [Signal; 3] = [Signal::SIGHUP, Signal::SIGINT, Signal::SIGTERM];
 const FIXTURE_ENV: &str = "MXC_TERMINATION_SIGNALS_FIXTURE";
 const FIXTURE_DONE: &str = "TERMINATION_SIGNALS_FIXTURE_DONE";
 
@@ -40,15 +50,54 @@ pub fn assert_delivered_despite_host_mask(
     test_name: &str,
     request: impl Fn() -> ContainerRequest,
 ) -> bool {
+    in_fixture(test_name, HostSignals::Blocked, || {
+        assert_delivered(request)
+    })
+}
+
+/// Runs [`IGNORED_COMMAND`] through `spawn` and `spawn_with_pty` in a process
+/// that ignores the three signals, and asserts the workload survived them.
+/// Re-runs `test_name` as a child process, like
+/// [`assert_delivered_despite_host_mask`].
+#[allow(dead_code)] // Only the Seatbelt suite calls this.
+pub fn assert_ignored_signals_stay_ignored(
+    test_name: &str,
+    request: impl Fn() -> ContainerRequest,
+) -> bool {
+    in_fixture(test_name, HostSignals::Ignored, || {
+        assert_run(&request, |mode, output| {
+            assert!(
+                output
+                    .lines()
+                    .any(|line| line.trim_end().ends_with("SURVIVED")),
+                "{mode}: an ignored signal stopped the workload. Output:\n{output}"
+            );
+        });
+    })
+}
+
+#[derive(Clone, Copy)]
+enum HostSignals {
+    Blocked,
+    Ignored,
+}
+
+fn in_fixture(test_name: &str, host: HostSignals, run: impl FnOnce()) -> bool {
     if std::env::var_os(FIXTURE_ENV).is_some() {
         let current = SigSet::thread_get_mask().expect("read signal mask");
-        for signal in [Signal::SIGHUP, Signal::SIGINT, Signal::SIGTERM] {
-            assert!(
-                current.contains(signal),
-                "fixture must start with {signal} blocked"
-            );
+        for signal in SIGNALS {
+            match host {
+                HostSignals::Blocked => assert!(
+                    current.contains(signal),
+                    "fixture must start with {signal} blocked"
+                ),
+                HostSignals::Ignored => assert!(
+                    is_ignored(signal),
+                    "fixture must start with {signal} ignored"
+                ),
+            }
         }
-        assert_delivered(request);
+        run();
         println!("{FIXTURE_DONE}");
         return true;
     }
@@ -57,16 +106,25 @@ pub fn assert_delivered_despite_host_mask(
     command
         .args(["--exact", test_name, "--nocapture"])
         .env(FIXTURE_ENV, "1");
-    // SAFETY: `pthread_sigmask` is async-signal-safe, and the closure builds
-    // its set on the stack and allocates nothing.
+    // SAFETY: `pthread_sigmask` and `sigaction` are async-signal-safe, and the
+    // closure builds its values on the stack and allocates nothing.
     unsafe {
-        command.pre_exec(|| {
-            let mut mask = SigSet::empty();
-            mask.add(Signal::SIGHUP);
-            mask.add(Signal::SIGINT);
-            mask.add(Signal::SIGTERM);
-            nix::sys::signal::pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&mask), None)
-                .map_err(std::io::Error::from)
+        command.pre_exec(move || {
+            match host {
+                HostSignals::Blocked => {
+                    let mut mask = SigSet::empty();
+                    for signal in SIGNALS {
+                        mask.add(signal);
+                    }
+                    nix::sys::signal::pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&mask), None)?;
+                }
+                HostSignals::Ignored => {
+                    for signal in SIGNALS {
+                        nix::sys::signal::signal(signal, SigHandler::SigIgn)?;
+                    }
+                }
+            }
+            Ok(())
         });
     }
     let output = command.output().expect("run signal fixture");
@@ -80,7 +138,22 @@ pub fn assert_delivered_despite_host_mask(
     false
 }
 
+fn is_ignored(signal: Signal) -> bool {
+    // SAFETY: a zeroed `sigaction` is a valid output buffer, and a null new
+    // action only reads the current one.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::sigaction(signal as libc::c_int, std::ptr::null(), &mut current) };
+    assert_eq!(rc, 0, "read the {signal} action");
+    current.sa_sigaction == libc::SIG_IGN
+}
+
 fn assert_delivered(request: impl Fn() -> ContainerRequest) {
+    assert_run(&request, assert_caught);
+}
+
+/// Runs the workload with pipes and then with a PTY, checks each exited with
+/// 0, and passes its output to `check`.
+fn assert_run(request: &impl Fn() -> ContainerRequest, check: impl Fn(&str, &str)) {
     let output = spawn(request(), Default::default())
         .expect("spawn")
         .wait_with_output()
@@ -92,7 +165,7 @@ fn assert_delivered(request: impl Fn() -> ContainerRequest) {
         "pipes: stdout: {stdout}\nstderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_caught("pipes", &stdout);
+    check("pipes", &stdout);
 
     let terminal = spawn_with_pty(request(), Default::default()).expect("spawn_with_pty");
     let mut reader = terminal.try_clone_reader().expect("PTY reader");
@@ -104,15 +177,17 @@ fn assert_delivered(request: impl Fn() -> ContainerRequest) {
     let outcome = terminal.wait().expect("wait");
     let output = reader_thread.join().expect("PTY reader thread");
     assert_eq!(outcome, WaitResult::Exited(0), "pty: output: {output}");
-    assert_caught("pty", &output);
+    check("pty", &output);
 }
 
 fn assert_caught(mode: &str, output: &str) {
+    // A macOS terminal echoes the end-of-input byte sent when stdin closes as
+    // "^D", which can share a line with the first trap's output.
     for sig in ["HUP", "INT", "TERM"] {
         assert!(
             output
                 .lines()
-                .any(|line| line.trim_end() == format!("CAUGHT_{sig}")),
+                .any(|line| line.trim_end().ends_with(&format!("CAUGHT_{sig}"))),
             "{mode}: SIG{sig} sent to the workload never reached its trap. Output:\n{output}"
         );
     }

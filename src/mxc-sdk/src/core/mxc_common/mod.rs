@@ -76,9 +76,9 @@ pub mod system_dir;
 #[cfg(unix)]
 pub mod interruptible_reader;
 
-// Signal-mask handling for child processes, shared by the LXC and Bubblewrap
-// backends.
-#[cfg(target_os = "linux")]
+// Signal handling for child processes, shared by the LXC, Bubblewrap and
+// Seatbelt backends.
+#[cfg(unix)]
 pub mod termination_signals;
 
 // Host-path resolution shared by Linux backends and Seatbelt.
