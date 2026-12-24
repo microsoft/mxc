@@ -21,6 +21,8 @@ pub mod job_object;
 #[cfg(target_os = "windows")]
 pub mod launch_diagnostics;
 #[cfg(target_os = "windows")]
+mod named_pipe_device;
+#[cfg(target_os = "windows")]
 mod native_capture;
 #[cfg(target_os = "windows")]
 mod network_policy_helpers;

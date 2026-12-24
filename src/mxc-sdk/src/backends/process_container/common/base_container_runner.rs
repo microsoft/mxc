@@ -1208,6 +1208,37 @@ impl BaseContainerRunner {
             }
         };
 
+        // The child is still suspended, so its package SID can be read before
+        // any guest call to CreatePipe. CreatePipe names live on the
+        // machine-wide device, which has no per-container directory. Absence
+        // of a package SID leaves the device unchanged.
+        let pipe_grant = match crate::process_container_common::named_pipe_device::grant_for_process(
+            pi.hProcess,
+            logger,
+        ) {
+            Ok(grant) => grant,
+            Err(()) => {
+                let mut message = String::from(
+                    "named-pipe device grant could not be recorded for a package SID that \
+                     already has an entry, so the launch was rejected",
+                );
+                if let Err(error) = job.terminate_and_wait(u32::MAX) {
+                    let _ = write!(message, "; teardown also failed: {error}");
+                }
+                unsafe {
+                    let _ = CloseHandle(pi.hProcess);
+                    let _ = CloseHandle(pi.hThread);
+                }
+                if let Some(error) = capture_session
+                    .take()
+                    .and_then(|session| session.finish(None).err())
+                {
+                    let _ = write!(message, "; learning-mode teardown also failed: {error}");
+                }
+                return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &message));
+            }
+        };
+
         // The child was created suspended; now that it is in the job object (so
         // every descendant it spawns is captured), resume its main thread.
         // SAFETY: `pi.hThread` is the just-created, still-owned main-thread
@@ -1273,6 +1304,7 @@ impl BaseContainerRunner {
             identity,
             capture_session,
             security_environment,
+            pipe_grant,
             managed_capture: managed_capture.take(),
             capture_output_path,
             retain_capture_etl: capture_denials
@@ -1341,6 +1373,8 @@ struct BaseChild {
     /// Non-capture PSEC environment retained until the child exits so policy
     /// enforcement outlives the process tree.
     security_environment: Option<ProcessSecurityEnvironment>,
+    /// Package-SID named-pipe grant, removed when this child is torn down.
+    pipe_grant: Option<crate::process_container_common::named_pipe_device::PipeDeviceGrant>,
     /// Protected per-run ETL path and its cleanup guard.
     managed_capture: Option<ManagedCapturePath>,
     /// Resolved JSON denials deliverable path (caller-specified or a managed
@@ -1445,6 +1479,9 @@ struct BaseContainerSandboxProcess {
     capture_session: Option<Box<dyn CaptureSessionOps>>,
     /// Non-capture PSEC environment, closed after the child exits and is reaped.
     security_environment: Option<ProcessSecurityEnvironment>,
+    /// Package-SID named-pipe grant. Dropped in teardown, after the child is
+    /// reaped, so guest CreatePipe calls during the run still see it.
+    pipe_grant: Option<crate::process_container_common::named_pipe_device::PipeDeviceGrant>,
     /// Protected per-run ETL path and its cleanup guard.
     managed_capture: Option<ManagedCapturePath>,
     /// Resolved JSON denials deliverable path.
@@ -1491,6 +1528,7 @@ impl BaseContainerSandboxProcess {
             teardown_result: None,
             capture_session: child.capture_session.take(),
             security_environment: child.security_environment.take(),
+            pipe_grant: child.pipe_grant.take(),
             managed_capture: child.managed_capture.take(),
             capture_output_path: child.capture_output_path.take(),
             retain_capture_etl: child.retain_capture_etl,
@@ -1516,6 +1554,9 @@ impl BaseContainerSandboxProcess {
         if let Some(result) = &self.teardown_result {
             return result.clone().map_err(std::io::Error::other);
         }
+        // The child has been reaped. Drop the pipe grant before capture teardown
+        // so a later launch does not keep an ACE for a process that is gone.
+        drop(self.pipe_grant.take());
         // Seal the learning-mode ETL trace now that the child has exited and
         // been reaped (both `wait` and `Drop` kill + reap before calling this).
         // Seal the ETL, decode it into the JSON denials deliverable, and either
