@@ -324,6 +324,8 @@ impl Held {
 #[test]
 #[serial_test::serial(isolation_session)]
 fn concurrent_one_shot_runs_stay_isolated() {
+    use std::sync::{mpsc, Mutex};
+
     skip_unless_supported!();
     const RUNS: usize = 3;
     const BEAT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -335,23 +337,37 @@ fn concurrent_one_shot_runs_stay_isolated() {
     /// wait for it unbounded. Far above any healthy run.
     const WORKLOAD_DEADLINE_MS: u32 = 300_000;
 
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    // Run 0 is held until every sibling has announced, so its teardown happens
-    // while they are known to be running, and it announces when that teardown
-    // has returned so nothing releases a sibling before it has.
-    let (tear_down_tx, tear_down_rx) = std::sync::mpsc::channel::<()>();
-    let tear_down_rx = std::sync::Arc::new(std::sync::Mutex::new(tear_down_rx));
-    let (torn_down_tx, torn_down_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    fn wait_for_permission(gate: &Mutex<mpsc::Receiver<()>>, worker: usize, permission: &str) {
+        // Release the lock before reporting an error so other workers can read the channel.
+        let result = gate.lock().expect("permission channel").recv_timeout(BEAT);
+        match result {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("worker {worker}: coordinator stopped before granting {permission}");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("worker {worker} timed out waiting for {permission}");
+            }
+        }
+    }
 
-    let threads: Vec<_> = (0..RUNS)
-        .map(|i| {
+    let runs = std::thread::scope(|scope| {
+        // Keep the gate senders here so a coordinator panic disconnects waiting
+        // workers before the scope joins them.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (tear_down_tx, tear_down_rx) = std::sync::mpsc::channel::<()>();
+        let tear_down_rx = std::sync::Arc::new(std::sync::Mutex::new(tear_down_rx));
+        let (torn_down_tx, torn_down_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+
+        let mut threads = Vec::new();
+        for i in 0..RUNS {
             let started_tx = started_tx.clone();
             let torn_down_tx = torn_down_tx.clone();
             let tear_down_rx = std::sync::Arc::clone(&tear_down_rx);
             let release_rx = std::sync::Arc::clone(&release_rx);
-            std::thread::spawn(move || {
+            threads.push(scope.spawn(move || {
                 let marker = format!("marker-concurrent-{i}");
                 // Run 0 finishes immediately so its teardown is what the others
                 // are held across. A sibling announces, blocks on stdin, and
@@ -404,11 +420,7 @@ fn concurrent_one_shot_runs_stay_isolated() {
                     // Held until every sibling has announced, so the teardown
                     // below lands while they are running rather than possibly
                     // before they exist.
-                    tear_down_rx
-                        .lock()
-                        .expect("teardown gate")
-                        .recv_timeout(BEAT)
-                        .expect("every sibling must announce before run 0 tears down");
+                    wait_for_permission(&tear_down_rx, i, "permission to tear down");
                     let outcome = sandbox.wait().expect("wait");
                     drop(sandbox);
                     for _ in 1..RUNS {
@@ -419,11 +431,7 @@ fn concurrent_one_shot_runs_stay_isolated() {
                 }
 
                 // Held in its own workload until run 0's teardown has returned.
-                release_rx
-                    .lock()
-                    .expect("release channel")
-                    .recv_timeout(BEAT)
-                    .expect("run 0 must finish and tear down");
+                wait_for_permission(&release_rx, i, "permission to continue");
 
                 // Silence proof: nothing may have arrived while held. Without
                 // it, a sibling that ignored its gate would have produced its
@@ -490,35 +498,50 @@ fn concurrent_one_shot_runs_stay_isolated() {
                         stream_ended,
                     },
                 )
-            })
-        })
-        .collect();
+            }));
+        }
 
-    // Every run is executing, not merely spawned. Only then is run 0 allowed to
-    // tear down, so its teardown lands while the siblings are running.
-    for _ in 0..RUNS {
-        started_rx
-            .recv_timeout(BEAT)
-            .expect("every run must report that it started");
-    }
-    tear_down_tx
-        .send(())
-        .expect("run 0 must still be waiting to tear down");
-    // Release only once run 0's teardown has returned, so every sibling was
-    // held across it rather than merely near it.
-    torn_down_rx
-        .recv_timeout(BEAT)
-        .expect("run 0 must tear its session down");
-    for _ in 1..RUNS {
-        release_tx
+        // Every run is executing, not merely spawned. Only then is run 0 allowed to
+        // tear down, so its teardown lands while the siblings are running.
+        for _ in 0..RUNS {
+            started_rx
+                .recv_timeout(BEAT)
+                .expect("every run must report that it started");
+        }
+        tear_down_tx
             .send(())
-            .expect("every sibling must still be waiting");
-    }
+            .expect("run 0 must still be waiting to tear down");
+        drop(tear_down_tx);
+        // Release only once run 0's teardown has returned, so every sibling was
+        // held across it rather than merely near it.
+        torn_down_rx
+            .recv_timeout(BEAT)
+            .expect("run 0 must tear its session down");
+        for _ in 1..RUNS {
+            release_tx
+                .send(())
+                .expect("every sibling must still be waiting");
+        }
+        drop(release_tx);
+
+        threads.into_iter().map(|t| t.join()).collect::<Vec<_>>()
+    });
 
     let mut failures = Vec::new();
     let mut accounts = Vec::new();
-    for thread in threads {
-        let (marker, outcome, stdout, held) = thread.join().expect("a run thread must not panic");
+    for (i, run) in runs.into_iter().enumerate() {
+        let (marker, outcome, stdout, held) = match run {
+            Ok(result) => result,
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic");
+                failures.push(format!("worker {i} panicked: {message}"));
+                continue;
+            }
+        };
         if outcome != mxc_sdk::v1::WaitResult::Exited(0) {
             failures.push(format!("{marker}: outcome was {outcome:?}"));
         }
