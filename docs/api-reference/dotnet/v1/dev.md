@@ -8,6 +8,15 @@ where applicable. MXC validates the unchanged document against its declared
 contract; unregistered versions and unknown fields are rejected.
 Phase-specific methods require the matching JSON `phase`.
 
+Authorized Windows Sandbox JSON requests run as the guest-local standard
+account `MxcWorkload`, with its own profile, `HKCU`, temp directory, and default
+working directory. Administrator-dependent commands are unsupported. Place
+mapped data outside reserved controller, Windows, work, and profile paths.
+Upgrade the executor, guest, and daemon together; stop older lifecycle sessions
+before restarting them, because new clients refuse their execution protocol.
+See the [backend security model](../../../backends/windows-sandbox/windows-sandbox.md#security-model)
+and [approved compatibility correction](../../../development/architecture/versioning.md#security-servicing-exception-windows-sandbox-workload-authority).
+
 Use `JsonOptions` for non-PTY calls and `PtyJsonOptions` for PTY calls.
 Both define `Experimental`, independently of the JSON version; PTY options
 also define `MxcPtySize? Size` (24 rows by 80 columns by default).
