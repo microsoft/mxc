@@ -121,6 +121,13 @@ function Invoke-ProcessContainerTests {
     Invoke-ProcessContainerStreamingTests
     Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_base_container_network_tests.ps1') `
         -Arguments @{ BinDir = $binaryDirectoryPath }
+    if ($Architecture -eq 'x64') {
+        Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_processcontainer_packaged_proxy_test.ps1') `
+            -Arguments @{
+                BinDir = $binaryDirectoryPath
+                FixtureDirectory = (Join-Path $binaryDirectoryPath 'windows-sdk-bundle\process-proxy')
+            }
+    }
     $finalPathProbe = Join-Path $binaryDirectoryPath 'windows-sdk-bundle\inproc\mxc-final-path-probe.exe'
     Assert-File -Path $finalPathProbe
     Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_processcontainer_policy_tests.ps1') `
