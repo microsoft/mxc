@@ -36,6 +36,7 @@ const os = require("os");
 const crypto = require("crypto");
 const { join, relative, sep } = require("path");
 const { execFileSync } = require("child_process");
+const { downloadReleaseAsset } = require("./lib/download-release-asset");
 
 const repoRoot = join(__dirname, "..", "..");
 const provenancePath = join(
@@ -158,7 +159,7 @@ function cliFlatc() {
   return null;
 }
 
-function acquireFlatc(prov, tmp) {
+async function acquireFlatc(prov, tmp) {
   const provided = cliFlatc();
   if (provided) {
     const v = flatcReportedVersion(provided);
@@ -188,12 +189,10 @@ function acquireFlatc(prov, tmp) {
   const url = `https://github.com/google/flatbuffers/releases/download/v${prov.flatcVersion}/${asset.name}`;
   const zip = join(tmp, asset.name);
   console.log(`Downloading pinned flatc asset ${asset.name} ...`);
-  execFileSync("curl", ["-fsSL", "-o", zip, url], {
-    stdio: ["ignore", "ignore", "inherit"],
-  });
+  await downloadReleaseAsset(url, zip);
   const got = sha256File(zip);
   if (got !== asset.sha256) {
-    fail(
+    throw new Error(
       `flatc asset SHA-256 mismatch for ${asset.name}:\n` +
         `    expected: ${asset.sha256}\n` +
         `    actual:   ${got}`
@@ -388,34 +387,38 @@ for (const { committedSrcDir, layout } of contracts) {
   }
 }
 
-// --- 3. Real regenerate-and-diff with the exact pinned flatc ----------------
-const tmpBase = fs.mkdtempSync(join(os.tmpdir(), "mxc-psec-"));
-let comparedCount = 0;
-try {
-  const flatc = acquireFlatc(provInfo, tmpBase);
-  for (const contract of contracts) {
-    const genSrc = regenerate(flatc, tmpBase, contract);
-    comparedCount += diffTrees(contract.committedSrcDir, genSrc, contract.layout);
+async function checkGeneratedArtifacts() {
+  // --- 3. Real regenerate-and-diff with the exact pinned flatc --------------
+  const tmpBase = fs.mkdtempSync(join(os.tmpdir(), "mxc-psec-"));
+  let comparedCount = 0;
+  try {
+    const flatc = await acquireFlatc(provInfo, tmpBase);
+    for (const contract of contracts) {
+      const genSrc = regenerate(flatc, tmpBase, contract);
+      comparedCount += diffTrees(contract.committedSrcDir, genSrc, contract.layout);
+    }
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
   }
-} finally {
-  fs.rmSync(tmpBase, { recursive: true, force: true });
-}
 
-// --- 4. Consolidated SDK module compiles (cross-target validation) -----------
-try {
-  execFileSync("cargo", ["check", "-q", "-p", "mxc-sdk", "--lib"], {
-    cwd: join(repoRoot, "src"),
-    stdio: ["ignore", "ignore", "inherit"],
-  });
-} catch (e) {
-  fail(
-    `committed crate failed to compile via ` +
-      `'cargo check -p mxc-sdk --lib': ${e.message}`
+  // --- 4. Consolidated SDK module compiles (cross-target validation) ---------
+  try {
+    execFileSync("cargo", ["check", "-q", "-p", "mxc-sdk", "--lib"], {
+      cwd: join(repoRoot, "src"),
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+  } catch (e) {
+    fail(
+      `committed crate failed to compile via ` +
+        `'cargo check -p mxc-sdk --lib': ${e.message}`
+    );
+  }
+
+  console.log(
+    `PSEC codegen OK: ${contracts.length} schemas match provenance, ` +
+      `regenerated with pinned flatc ${provInfo.flatcVersion} and diffed ${comparedCount} files ` +
+      `(no drift), all carry the do-not-modify header, and the SDK module compiles.`
   );
 }
 
-console.log(
-  `PSEC codegen OK: ${contracts.length} schemas match provenance, ` +
-    `regenerated with pinned flatc ${provInfo.flatcVersion} and diffed ${comparedCount} files ` +
-    `(no drift), all carry the do-not-modify header, and the SDK module compiles.`
-);
+checkGeneratedArtifacts().catch((e) => fail(e.message));
