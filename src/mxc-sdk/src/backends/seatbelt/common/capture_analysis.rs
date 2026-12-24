@@ -1,11 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Parses tagged Seatbelt reports from `log stream --style ndjson` output and
-//! turns them into `captureDenials` results. Platform-agnostic so the parsing
-//! is unit-tested on every host.
+//! Parses tagged Seatbelt reports from `log stream` or `log show` ndjson
+//! output and turns them into `captureDenials` results. Platform-agnostic so
+//! the parsing is unit-tested on every host.
 
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde::Deserialize;
 
@@ -52,7 +53,13 @@ pub(crate) struct SandboxLogEvent {
     pub(crate) message: String,
     /// Unified-log timestamp, e.g. `2026-01-02 03:04:05.123456-0700`.
     pub(crate) timestamp: Option<String>,
+    /// Identifies this log entry in both `log stream` and `log show` output.
+    pub(crate) entry: Option<LogEntryId>,
 }
+
+/// A log entry's `machTimestamp` and a hash of its message. `log stream` and
+/// `log show` can report different `threadID`s for the same kernel entry.
+pub(crate) type LogEntryId = (u64, u64);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StreamLine {
@@ -66,9 +73,11 @@ struct NdjsonEvent {
     #[serde(rename = "eventMessage")]
     event_message: Option<String>,
     timestamp: Option<String>,
+    #[serde(rename = "machTimestamp")]
+    mach_timestamp: Option<u64>,
 }
 
-/// Classifies one `log stream` output line for the run tagged `tag`.
+/// Classifies one `log` ndjson output line for the run tagged `tag`.
 pub(crate) fn parse_stream_line(line: &str, tag: &str) -> StreamLine {
     let Ok(event) = serde_json::from_str::<NdjsonEvent>(line.trim_end()) else {
         return StreamLine::Ignored;
@@ -92,9 +101,15 @@ pub(crate) fn parse_stream_line(line: &str, tag: &str) -> StreamLine {
         _ if rest.is_empty()
             || rest == crate::seatbelt_common::profile_builder::GRANT_TAG_SUFFIX =>
         {
+            let entry = event.mach_timestamp.map(|mach_timestamp| {
+                let mut hasher = DefaultHasher::new();
+                message.hash(&mut hasher);
+                (mach_timestamp, hasher.finish())
+            });
             StreamLine::Event(SandboxLogEvent {
                 message,
                 timestamp: event.timestamp,
+                entry,
             })
         }
         _ => StreamLine::Ignored,
@@ -411,6 +426,8 @@ mod tests {
         serde_json::json!({
             "eventMessage": message,
             "timestamp": "2026-01-02 03:04:05.123456-0700",
+            "machTimestamp": 10173415568522u64,
+            "threadID": 2151468,
             "processID": 0,
         })
         .to_string()
@@ -444,13 +461,15 @@ mod tests {
             format!("Sandbox: cat(7) deny(1) file-read-data /etc/hosts\n{TAG}"),
             format!("Sandbox: app(7) allow mach-lookup com.apple.x\n{TAG}:grant"),
         ] {
+            let StreamLine::Event(event) = parse_stream_line(&line(&message), TAG) else {
+                panic!("not an event: {message}");
+            };
+            assert_eq!(event.message, message);
             assert_eq!(
-                parse_stream_line(&line(&message), TAG),
-                StreamLine::Event(SandboxLogEvent {
-                    message,
-                    timestamp: Some("2026-01-02 03:04:05.123456-0700".to_string()),
-                })
+                event.timestamp.as_deref(),
+                Some("2026-01-02 03:04:05.123456-0700")
             );
+            assert!(event.entry.is_some());
         }
         // Another run's tag that shares this tag as a prefix, and untagged reports.
         for message in [
@@ -462,10 +481,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_same_entry_matches_across_log_stream_and_log_show() {
+        let entry = |message: &str, mach_timestamp: u64, thread_id: u64, timestamp: &str| {
+            let line = serde_json::json!({
+                "eventMessage": format!("{message}\n{TAG}"),
+                "timestamp": timestamp,
+                "machTimestamp": mach_timestamp,
+                "threadID": thread_id,
+            });
+            match parse_stream_line(&line.to_string(), TAG) {
+                StreamLine::Event(event) => event.entry.expect("entry id"),
+                other => panic!("not an event: {other:?}"),
+            }
+        };
+        let report = "Sandbox: Python(69529) allow file-read-data /dev/ptyvb";
+        // Observed for one kernel entry: the two commands differ in threadID
+        // and timestamp.
+        let streamed = entry(report, 10370867572557, 2358847, "16:21:04.419615");
+        let stored = entry(report, 10370867572557, 2358880, "16:21:04.419728");
+        assert_eq!(streamed, stored);
+        assert_ne!(
+            streamed,
+            entry(
+                "Sandbox: Python(69529) allow file-write-data /dev/ptyvb",
+                10370867572557,
+                2358847,
+                "16:21:04.419615"
+            )
+        );
+        assert_ne!(
+            streamed,
+            entry(report, 10370867572686, 2358847, "16:21:04.419615")
+        );
+    }
+
     fn event(message: &str) -> SandboxLogEvent {
         SandboxLogEvent {
             message: format!("{message}\n{TAG}"),
             timestamp: Some("2026-01-02 03:04:05.123456-0700".to_string()),
+            entry: None,
         }
     }
 

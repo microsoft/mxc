@@ -432,7 +432,7 @@ the V1.Dev JSON API for [Rust](../../api-reference/rust/v1/dev.md),
 |---|---|---|
 | `mode` | `"block"` | `"block"`: blocked accesses stay blocked and are recorded. `"allow"`: accesses the policy would block by default are allowed and recorded, and MXC prints a warning. This includes a written `egress` or `ingress` `default: "deny"` and custom list defaults. Settings left out of the config, such as `keychainAccess` or `ui.clipboard`, also don't block. Still enforced: `deniedPaths`, `ingress.hostLoopback: "deny"`, `nestedPty`, customMach/IoKit/POSIX `deny` entries, `customPosixShm` list levels, and explicit `keychainAccess` and `ui` settings.|
 | `outputPath` | a temp file | Absolute path, or one starting with `~/`. The parent directory must exist. |
-| `retainEtl` | `false` | Keeps the raw `log stream` output next to the report as `.seatbelt.log`, readable only by you. The pointer line's `etlPath` names it. The field shares its name with Windows; the file isn't an ETL. |
+| `retainEtl` | `false` | Keeps the raw macOS log lines next to the report as `.seatbelt.log`, readable only by you. The pointer line's `etlPath` names it. The field shares its name with Windows; the file isn't an ETL. |
 
 MXC adds a per-run ID to the file name (`denials.json` becomes
 `denials.<pid>_<id>.json`). Names without an extension get `.json` first.
@@ -469,7 +469,7 @@ file.
 
 **Limits**
 
-MXC counts repeated denials as they arrive instead of storing each one, so a
+MXC counts repeated denials instead of storing each one, so a
 workload that hits the same denial many times doesn't push other denials out
 of the report. The report lists at most 10,000 different denials, and the
 verbose file at most 4,096 groups; extra groups are only counted. MXC skips
@@ -493,9 +493,26 @@ adds a warning; the report and verbose file are not affected.
   marked truncated. macOS limits each report to about 1 KB. The access is
   still blocked in `block` mode and allowed in `allow` mode.
 
-- MXC reads the reports with `log stream`. If it can't collect every report
-  before the workload exits, the verbose file sets `processedEventsTruncated`
-  to `true`. Accounts that can't run `log stream` haven't been tested.
+- A denials report isn't guaranteed to be complete. macOS can drop a few
+  reports without any sign, usually at the start of a workload. If the saved
+  log misses reports that `log stream` saw, MXC adds them, marks the report
+  truncated, and prints a warning.
+
+- MXC reads the reports with `log show` after the workload exits. This adds
+  about a second to each run. A `log stream` runs alongside the workload to
+  confirm that reports are being logged and to catch any that the saved log
+  misses. macOS sometimes takes much longer to make the newest reports
+  available, so MXC keeps retrying for up to 60 seconds. After 60 seconds,
+  the report is marked truncated. After heavy logging, the saved log can
+  stay slow, so runs take longer and reports are more often marked
+  truncated. To fix this, restart the Mac or run `sudo killall logd`.
+
+- Logging very large bursts of denials, such as hundreds of thousands in a
+  minute, can cause macOS to quarantine the kernel logs. When this
+  happens, MXC reads denials from the live `log stream` instead, marks the
+  report truncated, and prints a warning. The live log can drop denials when
+  many processes are denied at once, so the report may be incomplete. To
+  restore saving, restart the Mac or run `sudo killall logd`.
 
 ## Process environment
 
