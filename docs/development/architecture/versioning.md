@@ -169,6 +169,7 @@ reasons:
   state-aware APIs select stable `1.0.0` internally and expose only the
   backends supported by that contract. Capabilities the published contract does
   not declare — Windows Sandbox state-aware, `wslc.provision.portMappings`,
+  `wslc.namedVolumes`,
   and WSLc session operations (`provision-session`, `deprovision-session`,
   and `wslc.provision.sessionId`) — require MXC request JSON declaring
   `1.1.0-alpha`, or the in-process engine with that contract.

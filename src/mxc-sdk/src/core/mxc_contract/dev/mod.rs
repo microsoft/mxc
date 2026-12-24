@@ -273,4 +273,4 @@ pub use state_aware::{
 pub use state_aware::{StateAwareWslc, WslcContainment, WslcProvision, WslcProvisionRequest};
 pub use state_aware::{StopPhase, StopRequest};
 pub use state_aware::{WindowsSandboxContainment, WindowsSandboxProvisionRequest};
-pub use wslc::{OneShotWslc, PortMapping, TransportProtocol};
+pub use wslc::{NamedVolume, NamedVolumeOwner, OneShotWslc, PortMapping, TransportProtocol};

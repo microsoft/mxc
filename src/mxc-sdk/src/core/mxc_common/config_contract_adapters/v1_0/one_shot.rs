@@ -237,6 +237,7 @@ fn convert_wslc(value: contract::OneShotWslc) -> wire::Wslc {
                 .map(convert_wslc_port_mapping)
                 .collect()
         }),
+        named_volumes: None,
     }
 }
 

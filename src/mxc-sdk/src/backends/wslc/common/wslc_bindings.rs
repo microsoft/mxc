@@ -214,6 +214,9 @@ impl WslcSdk {
             WslcOpenContainer,
             WslcGetContainerID,
             WslcGetContainerState,
+            // Named volumes.
+            WslcCreateSessionVhdVolume,
+            WslcSetContainerSettingsNamedVolumes,
         );
         if missing.is_empty() {
             return Ok(());
