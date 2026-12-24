@@ -39,6 +39,10 @@ const result = await runJson(JSON.stringify({
 console.log(result.stdout);
 ```
 
+MicroVM capture buffers stdout and stderr in host memory without a fixed MXC
+output limit. For large or untrusted output, use `spawnJson` or
+`spawnInContainerJson` and consume both streams concurrently.
+
 ## Run to completion
 
 ```typescript

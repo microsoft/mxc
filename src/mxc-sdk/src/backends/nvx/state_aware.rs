@@ -62,7 +62,6 @@ fn validate_exec_before_worker(
 
 pub(crate) fn dispatch_exec(
     bound: crate::mxc_common::state_aware_binding::BoundStateAwareRequest<NvxStateAwareRunner>,
-    buffered_output: bool,
 ) -> Result<Box<dyn crate::mxc_common::sandbox_process::SandboxProcess>, MxcError> {
     use crate::mxc_common::state_aware_binding::BoundStateAwareOperation;
     let BoundStateAwareOperation::Exec { sandbox_id, .. } = bound.operation() else {
@@ -74,11 +73,7 @@ pub(crate) fn dispatch_exec(
     validate_exec_before_worker(bound.request(), sandbox_id)?;
 
     super::run_with_sufficient_stack(move || {
-        let mut runner = if buffered_output {
-            NvxStateAwareRunner::for_buffered_output()
-        } else {
-            NvxStateAwareRunner::new()
-        };
+        let mut runner = NvxStateAwareRunner::new();
         let handle =
             crate::mxc_common::state_aware_dispatch::dispatch_state_aware_exec(&mut runner, bound);
         let handle = runner.finish(handle)?;
@@ -91,7 +86,6 @@ pub(crate) fn dispatch_exec(
 
 pub(crate) struct NvxStateAwareRunner {
     client: std::cell::RefCell<Option<NvxClient>>,
-    capture_limit: Option<usize>,
     provisioned_id: std::cell::RefCell<Option<SandboxId>>,
     sensitive_proxy: std::cell::Cell<bool>,
 }
@@ -100,16 +94,9 @@ impl NvxStateAwareRunner {
     pub(crate) fn new() -> Self {
         Self {
             client: std::cell::RefCell::new(None),
-            capture_limit: None,
             provisioned_id: std::cell::RefCell::new(None),
             sensitive_proxy: std::cell::Cell::new(true),
         }
-    }
-
-    pub(crate) fn for_buffered_output() -> Self {
-        let mut runner = Self::new();
-        runner.capture_limit = Some(super::runtime::CAPTURE_LIMIT_BYTES);
-        runner
     }
 
     fn client(&self) -> Result<std::cell::Ref<'_, NvxClient>, MxcError> {
@@ -265,14 +252,7 @@ impl StatefulSandboxBackend for NvxStateAwareRunner {
             .validate_exec(&request)
             .map_err(|error| super::runner::protect_native_error(error, "validate_exec", true))?;
         drop(client);
-        super::runner::exec_existing(
-            self.take_client()?,
-            sandbox_id,
-            &request,
-            stdio,
-            self.capture_limit,
-            true,
-        )
+        super::runner::exec_existing(self.take_client()?, sandbox_id, &request, stdio, true)
     }
 
     fn stop(

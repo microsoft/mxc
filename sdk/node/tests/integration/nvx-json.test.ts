@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { getAvailableBackends, MxcError } from '@microsoft/mxc-sdk/v1';
+import { getAvailableBackends } from '@microsoft/mxc-sdk/v1';
 import * as dev from '@microsoft/mxc-sdk/v1/dev';
 
 const enabled = process.platform === 'win32' && process.arch === 'x64'
@@ -11,19 +11,29 @@ const enabled = process.platform === 'win32' && process.arch === 'x64'
 const options = { experimental: true };
 const image = 'mcr.microsoft.com/azurelinux/base/core:3.0';
 
-it('V1.Dev NVX JSON lifecycle capture, live streams and overflow recovery',
+it('V1.Dev NVX JSON lifecycle capture, live streams and large output',
   { skip: !enabled, timeout: 600_000 }, async () => {
     assert.ok(
       getAvailableBackends().some(backend => backend.backend === 'microvm'),
       'the packaged NVX runtime must be discoverable on the MicroVM validation host',
     );
-    const request = (commandLine: string) => JSON.stringify({
+    const request = (commandLine: string, timeout = 30000) => JSON.stringify({
       version: '1.1.0-alpha', containment: 'microvm', microvm: { image },
-      process: { commandLine, timeout: 30000 },
+      process: { commandLine, timeout },
     });
     const oneShot = await dev.runJson(request("printf 'NVX_ONESHOT\\n'"), options);
     assert.equal(oneShot.exitCode, 0);
     assert.match(oneShot.stdout, /NVX_ONESHOT/);
+    const half = 32 * 1024 * 1024;
+    const largeCommand = `head -c ${half} /dev/zero | tr '\\000' a; head -c ${half + 1} /dev/zero | tr '\\000' b >&2`;
+    const checkLarge = (output: { stdout: string; stderr: string; exitCode: number }) => {
+      assert.equal(output.exitCode, 0);
+      assert.equal(output.stdout.length, half);
+      assert.equal(output.stderr.length, half + 1);
+      assert.match(output.stdout, /^a+$/);
+      assert.match(output.stderr, /^b+$/);
+    };
+    checkLarge(await dev.runJson(request(largeCommand, 120000), options));
     const provision = JSON.stringify({
       version: '1.1.0-alpha', phase: 'provision', containment: 'microvm', microvm: { image },
     });
@@ -65,9 +75,7 @@ it('V1.Dev NVX JSON lifecycle capture, live streams and overflow recovery',
         assert.match(stderr, /NVX_LIVE_ERR/);
         assert.equal((await exit).exitCode, 0);
       } finally { proc.dispose(); }
-      await assert.rejects(dev.runInContainerJson(exec(
-        'head -c 33554432 /dev/zero; head -c 33554433 /dev/zero >&2', 0), options),
-      (error: unknown) => error instanceof MxcError && error.code === 'backend_error');
+      checkLarge(await dev.runInContainerJson(exec(largeCommand, 120000), options));
       const reused = await dev.runInContainerJson(exec("printf 'REUSE_OK\\n'"), options);
       assert.equal(reused.exitCode, 0);
       assert.match(reused.stdout, /REUSE_OK/);

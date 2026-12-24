@@ -60,6 +60,12 @@ For SDK-enforced timeouts, in-container capture returns partial text without
 waiting for output streams to close. Read failures reject promptly, and
 cleanup preserves the original read or wait error.
 
+MicroVM capture buffers stdout and stderr in host memory without a fixed MXC
+output limit. Large or untrusted output can exhaust memory. For potentially
+large output, use `spawnJson` or `spawnInContainerJson` and consume both
+streams concurrently. Callers can track the output and terminate the process
+if it exceeds an application-defined byte limit.
+
 On WSLC, `spawnJson` and `spawnInContainerJson` return a process whose
 `standardInput` is writable. Ending it, or waiting without taking it, gives
 the command end-of-file; `runJson` and `runInContainerJson` give the command
