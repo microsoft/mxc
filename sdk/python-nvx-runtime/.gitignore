@@ -1,0 +1,6 @@
+build/
+dist/
+src/
+setup.py
+LICENSE.md
+*.egg-info/

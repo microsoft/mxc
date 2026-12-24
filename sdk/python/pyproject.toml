@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=77", "wheel>=0.45"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "microsoft-mxc"
+dynamic = ["version"]
+description = "Typed, in-process Python SDK for Microsoft eXecution Container"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE.md"]
+authors = [{name = "Microsoft Corporation"}]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/microsoft/mxc"
+Documentation = "https://github.com/microsoft/mxc/tree/main/docs/api-reference/python/v1"
+
+[project.optional-dependencies]
+dev = [
+    "build>=1.2", "wheel>=0.45", "pytest>=8", "pytest-asyncio>=0.24",
+    "ruff>=0.9", "mypy>=1.14", "uv==0.13.10", "PyYAML>=6",
+    "packaging>=26.4", "markdown-it-py>=4.3",
+]
+
+[tool.setuptools.dynamic]
+version = {attr = "mxc._version.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mxc = ["py.typed", "_native/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["native: requires a matching native runtime", "functional: executes a real containment backend"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src"]
