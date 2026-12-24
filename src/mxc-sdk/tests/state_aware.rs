@@ -275,6 +275,34 @@ fn the_optin_admits_an_experimental_backend() {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_sandbox_rejects_writable_payload_shares_before_provision() {
+    let executable = std::env::current_exe().unwrap();
+    let payload = executable.parent().unwrap();
+    for source in [payload, payload.parent().unwrap()] {
+        let request = serde_json::json!({
+            "version": "1.1.0-alpha",
+            "phase": "provision",
+            "containment": "windows_sandbox",
+            "filesystem": { "readwritePaths": [source] }
+        });
+        let error = dev::validate_provision_json(
+            &request.to_string(),
+            dev::JsonOptions { experimental: true },
+        )
+        .expect_err("a writable payload share must fail before provisioning");
+        assert_eq!(error.code, ErrorCode::PolicyValidation);
+        assert!(
+            error
+                .message
+                .contains("overlaps Windows Sandbox payload directory"),
+            "{}",
+            error.message
+        );
+    }
+}
+
 /// The gate's refusal names no failing call, because no platform API is in
 /// flight when it fires — the same shape a malformed request produces. It
 /// offers no hint either.

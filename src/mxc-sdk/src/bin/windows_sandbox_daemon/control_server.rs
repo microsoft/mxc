@@ -660,7 +660,9 @@ mod tests {
         // Send the auth line, then a valid ExecStart frame. The server's
         // admission classifier sees GuestSlot::Booting and must respond with
         // `ERR not ready` after consuming the request frame.
-        s.write_all(b"EXEC test-nonce-deadbeef\n").await.unwrap();
+        s.write_all(format!("EXEC test-nonce-deadbeef {IPC_PROTOCOL_VERSION}\n").as_bytes())
+            .await
+            .unwrap();
         let start = ExecStart {
             script_code: "echo hi".to_string(),
             working_directory: String::new(),
@@ -688,7 +690,9 @@ mod tests {
         .await;
 
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"EXEC test-nonce-deadbeef\n").await.unwrap();
+        s.write_all(format!("EXEC test-nonce-deadbeef {IPC_PROTOCOL_VERSION}\n").as_bytes())
+            .await
+            .unwrap();
         let start = ExecStart {
             script_code: "echo hi".to_string(),
             working_directory: String::new(),
@@ -713,7 +717,9 @@ mod tests {
         let (addr, shutdown, handle) = spawn_test_server(GuestSlot::Booting).await;
 
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"EXEC test-nonce-deadbeef\n").await.unwrap();
+        s.write_all(format!("EXEC test-nonce-deadbeef {IPC_PROTOCOL_VERSION}\n").as_bytes())
+            .await
+            .unwrap();
         // Send a bogus length prefix that's not followed by valid JSON.
         // The length is well under MAX_IPC_FRAME so the daemon won't reject
         // on size; instead it should fail to decode the JSON and reply with
@@ -806,6 +812,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_exec_is_refused_before_frame_admission() {
+        let (addr, shutdown, handle) = spawn_test_server(GuestSlot::Booting).await;
+        for suffix in ["", " 1"] {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socket
+                .write_all(format!("EXEC test-nonce-deadbeef{suffix}\n").as_bytes())
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+            assert_eq!(
+                read_to_string(&mut socket).await,
+                format!(
+                    "{IPC_ERR} {IPC_ERR_PROTOCOL} client v1 != daemon v{IPC_PROTOCOL_VERSION}\n"
+                )
+            );
+        }
+        shutdown.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn stop_with_correct_nonce_replies_ok_and_shuts_down() {
         let (addr, shutdown, handle) = spawn_test_server(GuestSlot::Booting).await;
 
@@ -856,7 +887,9 @@ mod tests {
         let _held = holder.lock().await;
 
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"EXEC test-nonce-deadbeef\n").await.unwrap();
+        s.write_all(format!("EXEC test-nonce-deadbeef {IPC_PROTOCOL_VERSION}\n").as_bytes())
+            .await
+            .unwrap();
         let start = ExecStart {
             script_code: "echo hi".to_string(),
             working_directory: String::new(),
