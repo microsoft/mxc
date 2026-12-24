@@ -288,6 +288,8 @@ public sealed class Seatbelt : Containment
 
 WSL Container backend configuration.
 
+`Image` defaults to `alpine:latest` and cannot represent an omitted name. The tar is imported under that value only when the name is not already cached. A cached name skips the tar. A JSON request that sets a tar and omits the name is rejected.
+
 ```csharp
 public sealed class Wslc : Containment
 {
@@ -1610,6 +1612,8 @@ public sealed class WslcPortMapping
 ## `Microsoft.Mxc.Sdk.V1.WslcProvisionRequest`
 
 WSLC provision request.
+
+A null `Image` with a non-empty `ImageTarPath` is rejected. An explicit name, including `alpine:latest`, imports the tar only when that name is not already cached. A cached name skips the tar.
 
 ```csharp
 public sealed class WslcProvisionRequest : ProvisionRequest

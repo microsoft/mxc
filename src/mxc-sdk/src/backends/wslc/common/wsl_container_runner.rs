@@ -508,6 +508,21 @@ impl WSLContainerRunner {
         ))
         .into_response())
     }
+
+    fn reject_unnamed_tar(&self) -> Result<(), ScriptResponse> {
+        let image = if self.config.image_omitted {
+            None
+        } else {
+            Some(self.config.image.as_str())
+        };
+        policy::reject_unnamed_image_tar(
+            image,
+            self.config.image_tar_path.as_deref(),
+            "wslc.image",
+            "wslc.imageTarPath",
+        )
+        .map_err(as_wslc_rejection)
+    }
 }
 
 impl ScriptRunner for WSLContainerRunner {
@@ -521,6 +536,7 @@ impl ScriptRunner for WSLContainerRunner {
     fn validate_runner(&self, request: &ExecutionRequest) -> Result<(), ScriptResponse> {
         reject_embedded_nul_container_id(&request.container_id)?;
         self.validate_target_os()?;
+        self.reject_unnamed_tar()?;
         reject_unsupported_lifecycle(request)?;
 
         container_steps::check_sizing_against_host(self.session_sizing())?;
@@ -924,6 +940,7 @@ impl WSLContainerRunner {
         stdin: InitStdin,
     ) -> Result<StartedContainer, ScriptResponse> {
         self.validate_target_os()?;
+        self.reject_unnamed_tar()?;
         let _ = writeln!(logger, "{START_CONTAINER_BANNER}");
 
         // WSLc provision-time filesystem-policy gate (D6 normalization → D3
@@ -2283,6 +2300,45 @@ mod tests {
         );
         assert!(response.error_message.contains("wslc.targetOs"));
         assert!(!logger.get_buffer().contains(START_CONTAINER_BANNER));
+    }
+
+    #[test]
+    fn run_rejects_an_omitted_image_tar_before_sdk_load() {
+        let request = ExecutionRequest {
+            containment: crate::mxc_common::models::ContainmentBackend::Wslc,
+            script_code: "echo hi".to_string(),
+            ..Default::default()
+        };
+        let config = WslcConfig {
+            image_omitted: true,
+            image_tar_path: Some(r"C:\images\custom.tar".to_string()),
+            ..WslcConfig::default()
+        };
+        let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
+        let mut runner = WSLContainerRunner::new(&config);
+        let response = runner.execute(&request, &mut logger);
+
+        assert_eq!(
+            response.failure_phase,
+            crate::mxc_common::models::FailurePhase::Rejected
+        );
+        assert!(response.error_message.contains("wslc.imageTarPath"));
+        assert!(response.error_message.contains("docker export"));
+        assert!(!logger.get_buffer().contains(START_CONTAINER_BANNER));
+    }
+
+    #[test]
+    fn validate_runner_accepts_an_explicit_alpine_tar() {
+        let runner = WSLContainerRunner::new(&WslcConfig {
+            image: "alpine:latest".to_string(),
+            image_tar_path: Some(r"C:\images\custom.tar".to_string()),
+            ..WslcConfig::default()
+        });
+        let request = ExecutionRequest {
+            containment: crate::mxc_common::models::ContainmentBackend::Wslc,
+            ..Default::default()
+        };
+        assert!(runner.validate_runner(&request).is_ok());
     }
 
     #[test]
