@@ -1,0 +1,43 @@
+name: Rust cache
+description: Cache dependencies using only the toolchains selected by the Cargo workspaces.
+inputs:
+  workspaces:
+    description: Cargo workspaces and optional target directories.
+    default: '.'
+  key:
+    description: Additional job-specific cache key.
+    default: ''
+  shared-key:
+    description: Cache namespace shared between jobs.
+    default: ''
+  cache-targets:
+    description: Cache compiled dependency outputs as well as Cargo downloads.
+    default: 'true'
+  cache-on-failure:
+    description: Save the cache even when a build fails.
+    default: 'false'
+outputs:
+  cache-hit:
+    description: Whether the primary cache key matched exactly.
+    value: ${{ steps.cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - id: toolchains
+      shell: pwsh
+      working-directory: ${{ github.workspace }}
+      env:
+        MXC_RUST_CACHE_WORKSPACES: ${{ inputs.workspaces }}
+      run: '& (Join-Path $env:GITHUB_ACTION_PATH ''select-toolchains.ps1'')'
+
+    - id: cache
+      uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      env:
+        MXC_RUST_CACHE_TOOLCHAINS: ${{ steps.toolchains.outputs.toolchains }}
+      with:
+        workspaces: ${{ inputs.workspaces }}
+        key: ${{ inputs.key }}
+        shared-key: ${{ inputs.shared-key }}
+        cache-targets: ${{ inputs.cache-targets }}
+        cache-on-failure: ${{ inputs.cache-on-failure }}
+        cmd-format: ${{ steps.toolchains.outputs.cmd-format }}
