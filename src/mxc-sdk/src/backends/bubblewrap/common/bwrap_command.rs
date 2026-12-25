@@ -895,9 +895,15 @@ pub(crate) fn build_args_classified_with_mode(
     ]);
 
     // Standard virtual filesystems (applied before policy mounts so policy
-    // paths under /dev, /proc, or /tmp survive).
-    args.extend(["--dev".into(), "/dev".into()]);
-    args.extend(["--proc".into(), "/proc".into()]);
+    // paths under /dev, /proc, or /tmp survive). A bind of `/` would replace
+    // /dev with the host's, mounted `nodev`, where even /dev/null cannot be
+    // written, so /dev and /proc follow that bind instead.
+    let dev_and_proc = ["--dev", "/dev", "--proc", "/proc"];
+    let grants_root =
+        |mount: &PolicyMount| mount.destination == "/" && mount.intent != FsIntent::Denied;
+    if !mounts.iter().any(grants_root) {
+        args.extend(dev_and_proc.map(String::from));
+    }
     if private_tmp {
         args.extend(["--tmpfs".into(), "/tmp".into()]);
     }
@@ -965,6 +971,9 @@ pub(crate) fn build_args_classified_with_mode(
             FsIntent::ReadWrite => readwrite_arguments += added,
             FsIntent::ReadOnly => readonly_arguments += added,
             FsIntent::Denied => denied_arguments += added,
+        }
+        if grants_root(mount) {
+            args.extend(dev_and_proc.map(String::from));
         }
     }
 
@@ -2061,6 +2070,53 @@ mod tests {
         assert_after("--bind", "/tmp/workspace");
         assert_after("--ro-bind", "/tmp/data");
         assert_after("--tmpfs", "/tmp/secrets");
+    }
+
+    #[test]
+    fn a_root_grant_keeps_the_sandbox_dev_and_proc() {
+        let position = |args: &[String], expected: &[&str]| {
+            args.windows(expected.len())
+                .position(|window| window == expected)
+                .unwrap_or_else(|| panic!("{expected:?} missing from {args:?}"))
+        };
+        for (grant, readonly) in [("--ro-bind", true), ("--bind", false)] {
+            let mut request = base_request();
+            let roots = vec!["/".to_string()];
+            if readonly {
+                request.policy.readonly_paths = roots;
+            } else {
+                request.policy.readwrite_paths = roots;
+            }
+            request.policy.readwrite_paths.push("/dev/shm".into());
+            request.policy.readonly_paths.push("/dev".into());
+            request.policy.denied_paths = vec!["/proc".into()];
+            let args = build_args(&request, None);
+
+            let root = position(&args, &[grant, "/", "/"]);
+            let dev = position(&args, &["--dev", "/dev"]);
+            let proc = position(&args, &["--proc", "/proc"]);
+            assert!(root < dev && root < proc, "{args:?}");
+
+            // Entries that name these paths still win over the sandbox's own.
+            assert!(dev < position(&args, &["--ro-bind", "/dev", "/dev"]));
+            assert!(dev < position(&args, &["--bind", "/dev/shm", "/dev/shm"]));
+            assert!(proc < position(&args, &["--tmpfs", "/proc"]));
+
+            // The grant covers the host's /tmp.
+            assert!(position(&args, &["--tmpfs", "/tmp"]) < root);
+        }
+    }
+
+    #[test]
+    fn a_denied_root_hides_the_sandbox_dev_and_proc() {
+        let mut request = base_request();
+        request.policy.denied_paths = vec!["/".into()];
+        let args = build_args(&request, None);
+        let mask = policy_mount_pos(&args, "--tmpfs", "/");
+        for (option, path) in [("--dev", "/dev"), ("--proc", "/proc")] {
+            let last = args.windows(2).rposition(|w| w == [option, path]).unwrap();
+            assert!(last < mask, "{args:?}");
+        }
     }
 
     // ------- Network proxy env-var injection tests ----------------------
