@@ -58,12 +58,13 @@ fi
 
 run_policy() {
     local filesystem="$1"
+    local command="${2:-echo WORKLOAD_STARTED; cat $VISIBLE; cat $CANARY; echo MODIFIED > $CANARY}"
     cat <<EOF | "$LXC_EXEC" --experimental --config /dev/stdin
 {
   "version": "1.0.0",
   "containment": "bubblewrap",
   "process": {
-    "commandLine": "echo WORKLOAD_STARTED; cat $VISIBLE; cat $CANARY; echo MODIFIED > $CANARY",
+    "commandLine": "$command",
     "timeout": 30000
   },
   "filesystem": {$filesystem}
@@ -127,6 +128,16 @@ for field in readwritePaths readonlyPaths deniedPaths; do
     done
 done
 echo "PASS: parent segments rejected; canonical nested policies preserved."
+
+OUTPUT=$(run_policy "\"readonlyPaths\":[\"/\"]" \
+    "cat $VISIBLE; echo discarded > /dev/null && echo DEV_NULL_WRITABLE" 2>&1 || true)
+if ! grep -q VISIBLE_ORIGINAL <<< "$OUTPUT" ||
+    ! grep -q '^DEV_NULL_WRITABLE' <<< "$OUTPUT"; then
+    echo "FAIL: a readonlyPaths entry of / must keep /dev/null writable."
+    echo "$OUTPUT"
+    exit 1
+fi
+echo "PASS: a readonlyPaths entry of / keeps /dev/null writable."
 
 # Clean up
 sudo rm -rf "$RW_DIR" "$RO_DIR" "$DENIED_DIR"

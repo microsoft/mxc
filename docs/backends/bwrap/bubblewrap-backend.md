@@ -473,6 +473,12 @@ A stalled probe rejects startup rather than leaving a policy check unenforced.
 | `deniedPaths` (directory or missing path) | `--tmpfs <real path>`, then `--remount-ro <real path>` | Masked with a read-only tmpfs |
 | `deniedPaths` (file) | `--ro-bind /dev/null <real path>` | Masked with `/dev/null` (a tmpfs would turn the file into a directory) |
 
+A `readwritePaths` or `readonlyPaths` entry of `/` does not replace the sandbox's
+own `/dev` and `/proc`, so `/dev/null` stays writable. It does cover `/tmp`,
+which becomes the host's. List a host directory such as `/dev/shm` to use it as
+well. Listing `/dev` or a device node does not make host devices usable, because
+`bwrap` binds them with `nodev`.
+
 Policy paths containing a `..` segment are rejected before sandbox setup.
 Supply a fully resolved path without `..`. MXC orders mounts from parent
 directories to their children; counting unresolved parent segments could apply
