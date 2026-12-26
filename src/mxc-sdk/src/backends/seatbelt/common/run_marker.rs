@@ -166,7 +166,7 @@ impl RunMarker {
 
     /// Sends termination signals without waiting for them to take effect.
     pub(super) fn kill_members(&mut self, timeout: Duration) -> std::io::Result<()> {
-        self.clean_up_members(timeout, false, process_exit_state, signal)
+        self.clean_up_members(timeout, false, list_all_pids, process_exit_state, signal)
     }
 
     /// Stops and kills remaining members and observes their exit.
@@ -175,6 +175,7 @@ impl RunMarker {
         self.clean_up_members(
             timeout,
             true,
+            list_all_pids,
             |pid| {
                 #[cfg(test)]
                 if UNAVAILABLE_EXIT_PROBE.get() == Some(pid) {
@@ -190,15 +191,16 @@ impl RunMarker {
         &mut self,
         timeout: Duration,
         observe_exits: bool,
+        mut list_pids: impl FnMut() -> std::io::Result<Vec<libc::pid_t>>,
         mut observe_exit: impl FnMut(libc::pid_t) -> std::io::Result<Option<ProcessExitState>>,
         mut send_signal: impl FnMut(AuditToken, libc::c_int) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         const CLEAN_SCANS: usize = 2;
         const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+        const DISCOVERY_INTERVAL: Duration = Duration::from_millis(100);
 
-        let deadline = Instant::now() + timeout;
-        // SAFETY: `getpid` has no preconditions.
-        let current_pid = unsafe { libc::getpid() };
+        let mut next_discovery = Instant::now();
+        let deadline = next_discovery + timeout;
         let mut failed_signals = HashSet::new();
         let mut clean_scans = 0;
         let mut first_error = None;
@@ -215,59 +217,23 @@ impl RunMarker {
                         }
                     });
             }
-            let mut found = Vec::new();
-            for pid in list_all_pids()? {
-                if pid <= 0 || pid == current_pid {
-                    continue;
+            // While exits are pending, poll those identities without a system-wide scan each time.
+            let scan_due =
+                !observe_exits || self.pending_exits.is_empty() || Instant::now() >= next_discovery;
+            let mut found_new_member = false;
+            if scan_due {
+                found_new_member = self.scan_and_signal_members(
+                    list_pids()?,
+                    &mut send_signal,
+                    &mut failed_signals,
+                    &mut first_error,
+                );
+                next_discovery = Instant::now() + DISCOVERY_INTERVAL;
+                if !found_new_member && (!observe_exits || self.pending_exits.is_empty()) {
+                    clean_scans += 1;
+                } else {
+                    clean_scans = 0;
                 }
-                let (token, unique_id) = match process_identity(pid) {
-                    Ok(Some(identity)) => identity,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                        continue;
-                    }
-                };
-                let identity = (pid, unique_id);
-                if unique_id <= self.newest_before_run
-                    || self.pending_exits.get(&identity) == Some(&Some(token.val[7]))
-                    || failed_signals.contains(&identity)
-                    || !self.is_member(token)
-                {
-                    continue;
-                }
-                // Stop all before killing any, so none can react to another's death.
-                if let Some(error) = send_signal(token, libc::SIGSTOP)
-                    .err()
-                    .filter(|error| error.raw_os_error() != Some(libc::ESRCH))
-                {
-                    first_error.get_or_insert(error);
-                }
-                found.push((token, identity));
-            }
-
-            let found_new_member = !found.is_empty();
-            for (token, identity) in found {
-                match send_signal(token, libc::SIGKILL) {
-                    Ok(()) => {
-                        self.pending_exits.insert(identity, Some(token.val[7]));
-                    }
-                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
-                        // An exec can invalidate the token without ending the process.
-                        self.pending_exits.insert(identity, None);
-                    }
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                        failed_signals.insert(identity);
-                    }
-                }
-            }
-
-            let pending = observe_exits && !self.pending_exits.is_empty();
-            if !found_new_member && !pending {
-                clean_scans += 1;
-            } else {
-                clean_scans = 0;
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -277,7 +243,7 @@ impl RunMarker {
             if clean_scans == CLEAN_SCANS {
                 return first_error.map_or(Ok(()), Err);
             }
-            if pending {
+            if observe_exits && !self.pending_exits.is_empty() {
                 std::thread::sleep(EXIT_POLL_INTERVAL.min(remaining));
             } else {
                 std::thread::yield_now();
@@ -294,6 +260,65 @@ impl RunMarker {
             };
             std::io::Error::new(std::io::ErrorKind::TimedOut, message)
         }))
+    }
+
+    fn scan_and_signal_members(
+        &mut self,
+        pids: Vec<libc::pid_t>,
+        mut send_signal: impl FnMut(AuditToken, libc::c_int) -> std::io::Result<()>,
+        failed_signals: &mut HashSet<(libc::pid_t, u64)>,
+        first_error: &mut Option<std::io::Error>,
+    ) -> bool {
+        // SAFETY: `getpid` has no preconditions.
+        let current_pid = unsafe { libc::getpid() };
+        let mut found = Vec::new();
+        for pid in pids {
+            if pid <= 0 || pid == current_pid {
+                continue;
+            }
+            let (token, unique_id) = match process_identity(pid) {
+                Ok(Some(identity)) => identity,
+                Ok(None) => continue,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            let identity = (pid, unique_id);
+            if unique_id <= self.newest_before_run
+                || self.pending_exits.get(&identity) == Some(&Some(token.val[7]))
+                || failed_signals.contains(&identity)
+                || !self.is_member(token)
+            {
+                continue;
+            }
+            // Stop all before killing any, so none can react to another's death.
+            if let Some(error) = send_signal(token, libc::SIGSTOP)
+                .err()
+                .filter(|error| error.raw_os_error() != Some(libc::ESRCH))
+            {
+                first_error.get_or_insert(error);
+            }
+            found.push((token, identity));
+        }
+
+        let found_new_member = !found.is_empty();
+        for (token, identity) in found {
+            match send_signal(token, libc::SIGKILL) {
+                Ok(()) => {
+                    self.pending_exits.insert(identity, Some(token.val[7]));
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                    // An exec can invalidate the token without ending the process.
+                    self.pending_exits.insert(identity, None);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    failed_signals.insert(identity);
+                }
+            }
+        }
+        found_new_member
     }
 }
 
@@ -568,6 +593,7 @@ mod tests {
         let kill_result = run.clean_up_members(
             Duration::from_secs(5),
             false,
+            list_all_pids,
             process_exit_state,
             |token, signum| {
                 if let Some(mut input) =
@@ -620,6 +646,7 @@ mod tests {
         let result = run.clean_up_members(
             Duration::from_secs(5),
             true,
+            list_all_pids,
             |pid| {
                 let mut state = process_exit_state(pid)?
                     .ok_or_else(|| std::io::Error::other("unreaped test member disappeared"))?;
@@ -665,6 +692,7 @@ mod tests {
             .clean_up_members(
                 Duration::ZERO,
                 true,
+                list_all_pids,
                 |_| Err(std::io::Error::from_raw_os_error(libc::EPERM)),
                 signal,
             )
@@ -676,6 +704,7 @@ mod tests {
         run.clean_up_members(
             Duration::from_secs(5),
             true,
+            list_all_pids,
             |_| {
                 if std::mem::replace(&mut first_probe, false) {
                     Err(std::io::Error::from_raw_os_error(libc::EPERM))
@@ -690,6 +719,36 @@ mod tests {
         )
         .expect("a later successful probe can prove exit despite an earlier error");
         assert!(run.pending_exits.is_empty());
+    }
+
+    #[test]
+    fn pending_exits_throttle_discovery_until_two_clean_scans() {
+        let mut run = RunMarker::new().unwrap();
+        run.pending_exits.insert((1, 42), Some(1));
+        let scans = std::cell::RefCell::new(Vec::new());
+        run.clean_up_members(
+            Duration::from_secs(5),
+            true,
+            || {
+                scans.borrow_mut().push(Instant::now());
+                Ok(Vec::new())
+            },
+            |_| {
+                Ok(Some(ProcessExitState {
+                    unique_id: 42,
+                    exited: scans.borrow().len() >= 2,
+                }))
+            },
+            |_, _| panic!("no processes to signal"),
+        )
+        .expect("exit confirmation and two clean scans");
+
+        let scans = scans.into_inner();
+        assert_eq!(scans.len(), 4, "two pending scans and two clean scans");
+        assert!(
+            scans[1].duration_since(scans[0]) >= Duration::from_millis(100),
+            "discovery rescanned too soon with an exit still pending"
+        );
     }
 
     #[test]

@@ -12,8 +12,11 @@
 mod inherited_stdio_contract;
 mod unix_pty_contract;
 
+use std::io::{BufRead, BufReader, Read};
+
 use mxc_sdk::v1::{
-    spawn, spawn_with_pty, ContainerRequest, FilesystemPolicy, SpawnWithPtyOptions, WaitResult,
+    spawn, spawn_with_pty, ContainerRequest, FilesystemPolicy, MxcProcess, SpawnWithPtyOptions,
+    WaitResult,
 };
 
 #[test]
@@ -539,10 +542,83 @@ fn seatbelt_pty_kill_sweeps_session_after_leader_exit() {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, Eq, PartialEq)]
+struct Descendant {
+    pid: libc::pid_t,
+    started: (u64, u64),
+}
+
+fn descendant_state(pid: libc::pid_t) -> Option<(Descendant, bool)> {
+    const INCLUDE_EXITING: u64 = 1;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer has the size and layout required by PROC_PIDTBSDINFO.
+    let copied = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            INCLUDE_EXITING,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if copied == 0 {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::ESRCH),
+            "process info for PID {pid}: {error}"
+        );
+        return None;
+    }
+    assert_eq!(copied, size, "truncated process info for PID {pid}");
+    // SAFETY: libproc initialized the complete record.
+    let info = unsafe { info.assume_init() };
+    Some((
+        Descendant {
+            pid,
+            started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+        },
+        info.pbi_status != libc::SZOMB,
+    ))
+}
+
+fn read_live_descendant(stream: impl Read) -> Descendant {
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .expect("read descendant pid");
+    let pid = line
+        .trim()
+        .strip_prefix("CHILD=")
+        .unwrap_or_else(|| panic!("expected a descendant pid, got {line:?}"))
+        .parse()
+        .expect("descendant pid");
+    let (descendant, live) = descendant_state(pid).expect("descendant should exist before wait");
+    assert!(live, "{descendant:?} should be live before wait");
+    descendant
+}
+
+fn assert_verified_wait(proc: &mut MxcProcess, descendant: Descendant, expected: WaitResult) {
+    let outcome = proc.wait().expect("wait yields an outcome");
+    let state = descendant_state(descendant.pid);
+    assert_eq!(outcome, expected);
+    assert!(
+        !state.is_some_and(|(identity, live)| identity == descendant && live),
+        "{descendant:?} was still live when wait returned"
+    );
+    let warnings = proc.warnings();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.contains("could not be confirmed terminated")),
+        "unexpected Seatbelt cleanup warning: {warnings:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn streaming_kill_terminates_process_tree() {
-    use std::io::{BufRead, BufReader};
-
     // The sandboxed shell backgrounds a `sleep` (a descendant), prints its
     // pid, then blocks. `kill()` must take the whole process group down,
     // including that descendant.
@@ -554,44 +630,15 @@ fn streaming_kill_terminates_process_tree() {
 
     assert!(proc.id() > 0, "id() should expose the child pid");
 
-    let stdout = proc.take_stdout().expect("stdout");
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read descendant pid");
-    let descendant: u32 = line
-        .trim()
-        .strip_prefix("CHILD=")
-        .expect("CHILD= prefix")
-        .parse()
-        .expect("descendant pid");
-
-    assert!(
-        pid_alive(descendant),
-        "descendant {descendant} should be running before kill"
-    );
+    let descendant = read_live_descendant(proc.take_stdout().expect("stdout"));
 
     proc.kill().expect("kill");
-    let _ = proc.wait();
-
-    let mut gone = false;
-    for _ in 0..60 {
-        if !pid_alive(descendant) {
-            gone = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(
-        gone,
-        "descendant {descendant} should be killed with the process tree"
-    );
+    assert_verified_wait(&mut proc, descendant, WaitResult::Exited(-1));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn streaming_timeout_kills_process_tree() {
-    use std::io::{BufRead, BufReader};
-
     // 1s timeout; the shell backgrounds a long sleep (descendant), prints its
     // pid, then blocks past the timeout. wait()'s timeout branch must group-
     // kill, taking the descendant down too.
@@ -601,51 +648,24 @@ fn streaming_timeout_kills_process_tree() {
     )
     .expect("spawn");
 
-    let stdout = proc.take_stdout().expect("stdout");
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read descendant pid");
-    let descendant: u32 = line
-        .trim()
-        .strip_prefix("CHILD=")
-        .expect("CHILD= prefix")
-        .parse()
-        .expect("descendant pid");
-
-    assert_eq!(
-        proc.wait().expect("wait yields an outcome"),
-        WaitResult::TimedOut,
-        "timed-out process should report a timeout"
-    );
-
-    let mut gone = false;
-    for _ in 0..60 {
-        if !pid_alive(descendant) {
-            gone = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(gone, "descendant {descendant} should be killed on timeout");
+    let descendant = read_live_descendant(proc.take_stdout().expect("stdout"));
+    assert_verified_wait(&mut proc, descendant, WaitResult::TimedOut);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn streaming_wait_returns_when_descendant_holds_not_taken_stream_open() {
-    // The foreground command exits immediately, but a backgrounded `sleep`
-    // inherits and holds stdout's write end open. We take NOTHING, so `wait()`
-    // drains stdout/stderr itself; with no timeout (wait-forever) it must still
-    // return promptly once the foreground child exits — the held-open descendant
-    // pipe must not wedge the discard drain (cr-002 regression).
-    let mut proc = spawn(seatbelt_request("sleep 30 & exit 0", 0), Default::default())
-        .expect("spawn should succeed");
+    // The shell reports its descendant on stderr and exits when wait() closes stdin.
+    // The descendant still holds unclaimed stdout open (cr-002 regression).
+    let mut proc = spawn(
+        seatbelt_request("sleep 30 & echo CHILD=$! >&2; read -r line; exit 0", 0),
+        Default::default(),
+    )
+    .expect("spawn");
+    let descendant = read_live_descendant(proc.take_stderr().expect("stderr"));
 
     let start = std::time::Instant::now();
-    assert_eq!(
-        proc.wait().expect("wait should return"),
-        WaitResult::Exited(0),
-        "foreground command exits 0"
-    );
+    assert_verified_wait(&mut proc, descendant, WaitResult::Exited(0));
     assert!(
         start.elapsed() < std::time::Duration::from_secs(10),
         "wait() must return promptly, not block on the descendant's 30s pipe hold \

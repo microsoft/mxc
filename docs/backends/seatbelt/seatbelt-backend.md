@@ -710,7 +710,8 @@ between discovery and signalling, MXC rechecks it instead of assuming the
 signal was delivered. Blocking wait checks that identified processes have
 exited, including those signalled by an earlier `kill()` or timeout. It can
 still see a process that has left the live process list while macOS releases
-its resources. It continues scanning for additional members while it checks.
+its resources. It checks known processes more often than it scans the system
+for additional members.
 
 ### Limits
 
