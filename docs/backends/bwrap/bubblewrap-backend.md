@@ -476,8 +476,28 @@ A stalled probe rejects startup rather than leaving a policy check unenforced.
 A `readwritePaths` or `readonlyPaths` entry of `/` does not replace the sandbox's
 own `/dev` and `/proc`, so `/dev/null` stays writable. It does cover `/tmp`,
 which becomes the host's. List a host directory such as `/dev/shm` to use it as
-well. Listing `/dev` or a device node does not make host devices usable, because
-`bwrap` binds them with `nodev`.
+well. On a host where `/dev/shm` is a symlink, list its target, such as
+`/run/shm`, and use that path in the workload, because the sandbox's own `/dev`
+does not have the symlink. Listing `/dev` or a device node does not make host
+devices usable, because `bwrap` binds them with `nodev`.
+
+An entry for a path below `/dev` or `/proc` applies to the sandbox's own copy,
+with or without a grant of `/`. An entry in any of the three lists that has no
+place there is rejected before the sandbox starts, and the error names its real
+path, after symlinks are resolved:
+
+| Entry | Result |
+|-------|--------|
+| `/proc`, or a path in it that is not about a process, such as `/proc/sys` | Applied if the host has the path, and rejected if not |
+| `/proc/<pid>` or a path in it, `/proc/self`, `/proc/mounts` and `/proc/net` included | Rejected, because the host's processes are not in the sandbox. `/proc/1` is accepted, where it covers the sandbox's own first process |
+| `/dev`, or an existing path in it such as `/dev/shm` | Applied |
+| `/dev/pts/<n>` | Rejected, because the host's terminals are not in the sandbox |
+| `/dev/ptmx` | Rejected with `bwrap` 0.12 and later, which does not mount on a symlink. To deny it, list `/dev/pts/ptmx` |
+
+These rejections do not apply below a directory that has its own entry, such as
+`/proc` in `readonlyPaths`, or when `/` is denied. A few files under
+`/proc/sys/net` exist only in the host's network namespace, and `bwrap` cannot
+start with an entry for one of those.
 
 Policy paths containing a `..` segment are rejected before sandbox setup.
 Supply a fully resolved path without `..`. MXC orders mounts from parent

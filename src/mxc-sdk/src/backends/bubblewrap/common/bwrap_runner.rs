@@ -207,6 +207,8 @@ impl SandboxBackend for BubblewrapScriptRunner {
             }
             None => request,
         };
+        check_private_proc_and_dev(&request.policy, launch.bwrap_version)
+            .map_err(|error| error.into_response())?;
         let baseline_links = bwrap_command::baseline_links(host_link_target).map_err(|error| {
             ScriptResponse::failed(FailurePhase::LaunchFailed, &format!("Bubblewrap: {error}"))
         })?;
@@ -1543,6 +1545,95 @@ fn is_file_mask_target(path: &str) -> bool {
     std::fs::symlink_metadata(path)
         .map(|md| !md.file_type().is_dir())
         .unwrap_or(false)
+}
+
+/// Refuse an entry below `/proc` or `/dev` that names nothing in the sandbox's
+/// own copy of them. bwrap cannot create a mountpoint there, so it would fail
+/// without saying which entry to change.
+fn check_private_proc_and_dev(
+    policy: &ContainerPolicy,
+    version: bwrap_version::BwrapVersion,
+) -> Result<(), FilesystemPolicyError> {
+    let entries = [
+        ("readwritePaths", &policy.readwrite_paths),
+        ("readonlyPaths", &policy.readonly_paths),
+        ("deniedPaths", &policy.denied_paths),
+    ];
+    let paths = || {
+        entries
+            .iter()
+            .flat_map(|(list, paths)| paths.iter().map(move |path| (*list, path)))
+    };
+    // The mask of a denied `/` hides both copies and takes any mountpoint.
+    if paths().any(|(list, path)| list == "deniedPaths" && Path::new(path) == Path::new("/")) {
+        return Ok(());
+    }
+
+    let mut probe = crate::mxc_common::filesystem_probe::FilesystemProbe::default();
+    for (list, entry) in paths() {
+        let path = Path::new(entry);
+        let Some((root, inside)) = ["/proc", "/dev"]
+            .into_iter()
+            .find_map(|root| Some((root, path.strip_prefix(root).ok()?)))
+        else {
+            continue;
+        };
+        // An entry for a directory in between, `/proc` and `/dev` included,
+        // replaces that part of the sandbox's own copy.
+        let covered = paths().any(|(_, other)| {
+            let other = Path::new(other);
+            other != path && other.starts_with(root) && path.starts_with(other)
+        });
+        let Some(Component::Normal(first)) = inside.components().next() else {
+            continue;
+        };
+        if covered {
+            continue;
+        }
+
+        let reason = if inside == Path::new("ptmx") && root == "/dev" {
+            // The sandbox's /dev/ptmx is a symlink, which bwrap mounted
+            // through before 0.12.
+            if version < bwrap_version::BwrapVersion::new(0, 12, 0) {
+                continue;
+            }
+            if list == "deniedPaths" {
+                "names a symlink to pts/ptmx in the sandbox's own /dev, where bwrap 0.12 and \
+                 later cannot mount. Deny '/dev/pts/ptmx' instead"
+            } else {
+                "names a symlink to pts/ptmx in the sandbox's own /dev, where bwrap 0.12 and \
+                 later cannot mount. Remove the entry: the sandbox has its own /dev/ptmx"
+            }
+        } else if root == "/dev" {
+            let own = ["pts", "pts/ptmx"].map(Path::new).contains(&inside);
+            if own || !inside.starts_with("pts") {
+                continue;
+            }
+            "names a terminal of the host, which the sandbox's own /dev/pts does not show. Remove \
+             the entry"
+        } else if first != "1" && first.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            // Process 1 is the sandbox's own first process, so it is there.
+            "names a process of the host, which the sandbox's own /proc does not show. Remove the \
+             entry. Symlinks are resolved first, so /proc/self, /proc/mounts and /proc/net name \
+             the process that runs MXC"
+        } else {
+            let missing = probe
+                .run(entry, |path| {
+                    std::fs::symlink_metadata(path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
+                .map_err(FilesystemPolicyError::Host)?;
+            if !missing {
+                continue;
+            }
+            "does not exist, and nothing can be created in the sandbox's own /proc. Remove the \
+             entry"
+        };
+        return Err(FilesystemPolicyError::Policy(format!(
+            "Bubblewrap: refusing to start because {list} entry '{entry}' {reason}."
+        )));
+    }
+    Ok(())
 }
 
 struct GrantPlan {
@@ -3070,6 +3161,81 @@ mod tests {
             vec![real.join("secret").to_string_lossy().into_owned()],
             "`..` must fold so the mask targets the real denied path, not a bystander"
         );
+    }
+
+    fn private_mount_check(
+        readonly: &[&str],
+        denied: &[&str],
+        version: bwrap_version::BwrapVersion,
+    ) -> Result<(), String> {
+        let strings = |paths: &[&str]| paths.iter().map(|path| path.to_string()).collect();
+        let policy = ContainerPolicy {
+            readonly_paths: strings(readonly),
+            denied_paths: strings(denied),
+            ..Default::default()
+        };
+        check_private_proc_and_dev(&policy, version).map_err(|error| {
+            assert!(matches!(error, FilesystemPolicyError::Policy(_)));
+            error.message().to_owned()
+        })
+    }
+
+    #[test]
+    fn entries_with_no_place_in_the_private_proc_and_dev_are_rejected() {
+        let version = bwrap_version::BwrapVersion::new(0, 12, 0);
+        for (path, reason) in [
+            ("/proc/4242/environ", "process of the host"),
+            ("/proc/./4242", "process of the host"),
+            ("/proc/mxc-no-such-entry", "does not exist"),
+            ("/dev/pts/7", "terminal of the host"),
+            ("/dev/ptmx", "Deny '/dev/pts/ptmx'"),
+        ] {
+            for root in [&[][..], &["/"][..]] {
+                let error = private_mount_check(root, &[path], version).unwrap_err();
+                assert!(error.contains("deniedPaths"), "{error}");
+                assert!(error.contains(&format!("'{path}'")), "{error}");
+                assert!(error.contains(reason), "{error}");
+            }
+            let error = private_mount_check(&["/", path], &[], version).unwrap_err();
+            assert!(error.contains("readonlyPaths"), "{error}");
+            assert!(error.contains("Remove the entry"), "{error}");
+        }
+    }
+
+    #[test]
+    fn entries_that_the_private_proc_and_dev_can_hold_are_accepted() {
+        let version = bwrap_version::BwrapVersion::new(0, 12, 0);
+        for path in [
+            "/proc",
+            "/proc/1",
+            "/dev",
+            "/dev/shm",
+            "/dev/mxc-no-such-entry",
+            "/dev/pts",
+            "/dev/pts/ptmx",
+            "/processes/4242",
+        ] {
+            assert_eq!(private_mount_check(&["/"], &[path], version), Ok(()));
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            private_mount_check(&["/"], &["/proc/sys", "/proc/version"], version),
+            Ok(())
+        );
+
+        // An entry for a parent, or a denied `/`, replaces the sandbox's own.
+        for (readonly, denied) in [
+            (&["/proc"][..], &["/proc/4242/environ"][..]),
+            (&["/proc/4242"][..], &["/proc"][..]),
+            (&["/dev"][..], &["/dev/pts/7"][..]),
+            (&["/proc/4242"][..], &["/"][..]),
+        ] {
+            assert_eq!(private_mount_check(readonly, denied, version), Ok(()));
+        }
+
+        // Older releases mount through the sandbox's /dev/ptmx symlink.
+        let older = bwrap_version::BwrapVersion::new(0, 11, 2);
+        assert_eq!(private_mount_check(&["/"], &["/dev/ptmx"], older), Ok(()));
     }
 
     fn text(path: &Path) -> String {

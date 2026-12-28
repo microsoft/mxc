@@ -40,7 +40,9 @@ fi
 
 # Check nested restrictions and reject parent segments through the executor.
 POLICY_DIR=$(mktemp -d /tmp/mxc-bwrap-policy-paths.XXXXXX)
-trap 'rm -rf -- "$POLICY_DIR"' EXIT
+SHM_DIR=
+trap 'rm -rf -- "$POLICY_DIR" ${SHM_DIR:+"$SHM_DIR"}' EXIT
+SHM_DIR=$(mktemp -d "$(readlink -f /dev/shm)/mxc-bwrap-shm.XXXXXX")
 mkdir -p "$POLICY_DIR/work/secret" "$POLICY_DIR/work/a" "$POLICY_DIR/work/b"
 CANARY="$POLICY_DIR/work/secret/canary.txt"
 echo HOST_ORIGINAL > "$CANARY"
@@ -56,10 +58,11 @@ if [[ ! -f "$RESOLVER_TARGET" ]]; then
     exit 1
 fi
 
+EXECUTOR=("$LXC_EXEC")
 run_policy() {
     local filesystem="$1"
     local command="${2:-echo WORKLOAD_STARTED; cat $VISIBLE; cat $CANARY; echo MODIFIED > $CANARY}"
-    cat <<EOF | "$LXC_EXEC" --experimental --config /dev/stdin
+    cat <<EOF | "${EXECUTOR[@]}" --experimental --config /dev/stdin
 {
   "version": "1.0.0",
   "containment": "bubblewrap",
@@ -129,15 +132,80 @@ for field in readwritePaths readonlyPaths deniedPaths; do
 done
 echo "PASS: parent segments rejected; canonical nested policies preserved."
 
-OUTPUT=$(run_policy "\"readonlyPaths\":[\"/\"]" \
-    "cat $VISIBLE; echo discarded > /dev/null && echo DEV_NULL_WRITABLE" 2>&1 || true)
-if ! grep -q VISIBLE_ORIGINAL <<< "$OUTPUT" ||
-    ! grep -q '^DEV_NULL_WRITABLE' <<< "$OUTPUT"; then
-    echo "FAIL: a readonlyPaths entry of / must keep /dev/null writable."
-    echo "$OUTPUT"
+# Require exit status 0 and every marker, each at the start of a line.
+expect_success() {
+    local description="$1" filesystem="$2" command="$3" marker status=0
+    shift 3
+    OUTPUT=$(run_policy "$filesystem" "$command" 2>&1) || status=$?
+    for marker in "$@"; do
+        if [[ $status -ne 0 ]] || ! grep -q "^$marker" <<< "$OUTPUT"; then
+            echo "FAIL: $description (exit status $status, expected 0 and $marker)."
+            echo "$OUTPUT"
+            exit 1
+        fi
+    done
+    echo "PASS: $description."
+}
+
+DEV_NULL_CHECK="cat $VISIBLE; echo discarded > /dev/null && echo DEV_NULL_WRITABLE"
+expect_success "a readonlyPaths entry of / keeps /dev/null writable" \
+    '"readonlyPaths":["/"]' "$DEV_NULL_CHECK" VISIBLE_ORIGINAL DEV_NULL_WRITABLE
+
+# MXC refuses a writable grant of / to a user who cannot write there, so this
+# case runs in a temporary root that the user owns. The host's / is not changed.
+DISPOSABLE_ROOT="$POLICY_DIR/root"
+mkdir "$DISPOSABLE_ROOT"
+EXECUTOR=(bwrap --bind "$DISPOSABLE_ROOT" / --dev-bind /dev /dev --bind /proc /proc
+    --bind "$POLICY_DIR" "$POLICY_DIR" --ro-bind "$LXC_EXEC" /lxc-exec)
+for path in /usr /bin /sbin /lib /lib64 /etc; do
+    if [[ -L "$path" ]]; then
+        EXECUTOR+=(--symlink "$(readlink "$path")" "$path")
+    elif [[ -d "$path" ]]; then
+        EXECUTOR+=(--ro-bind "$path" "$path")
+    fi
+done
+EXECUTOR+=(/lxc-exec)
+expect_success "a readwritePaths entry of / keeps /dev/null writable" \
+    '"readwritePaths":["/"]' "$DEV_NULL_CHECK; echo ROOT_WRITTEN > /written.txt" \
+    VISIBLE_ORIGINAL DEV_NULL_WRITABLE
+if ! grep -q ROOT_WRITTEN "$DISPOSABLE_ROOT/written.txt"; then
+    echo "FAIL: a readwritePaths entry of / must write to the granted root."
     exit 1
 fi
-echo "PASS: a readonlyPaths entry of / keeps /dev/null writable."
+EXECUTOR=("$LXC_EXEC")
+
+# Entries for paths under /dev and /proc still apply on top of a grant of /.
+echo SHM_ORIGINAL > "$SHM_DIR/input"
+expect_success "entries for /dev/shm and /proc apply on top of a grant of /" \
+    "\"readonlyPaths\":[\"/\"],\"readwritePaths\":[\"$SHM_DIR\"],\"deniedPaths\":[\"/proc\"]" \
+    "cat $SHM_DIR/input; echo SHM_MODIFIED > $SHM_DIR/input; [ -e /proc/version ] || echo PROC_MASKED; $DEV_NULL_CHECK" \
+    SHM_ORIGINAL PROC_MASKED DEV_NULL_WRITABLE
+if ! grep -q SHM_MODIFIED "$SHM_DIR/input"; then
+    echo "FAIL: a readwritePaths entry under /dev/shm must reach the host directory."
+    exit 1
+fi
+expect_success "a deniedPaths entry for a file in the private /proc masks it" \
+    '"readonlyPaths":["/"],"deniedPaths":["/proc/version"]' \
+    "grep -q . /proc/version || echo VERSION_MASKED; grep -q . /proc/uptime && echo PROC_VISIBLE" \
+    VERSION_MASKED PROC_VISIBLE
+
+# This script's own process exists on the host and not in the sandbox.
+for filesystem in "\"readonlyPaths\":[\"/\"],\"deniedPaths\":[\"/proc/$$/environ\"]" \
+    "\"readonlyPaths\":[\"/\",\"/proc/$$\"]" "\"deniedPaths\":[\"/proc/$$/environ\"]"; do
+    if OUTPUT=$(run_policy "$filesystem" 2>&1); then
+        echo "FAIL: an entry for a host process was accepted: $filesystem"
+        echo "$OUTPUT"
+        exit 1
+    fi
+    if ! grep -Fq "'/proc/$$" <<< "$OUTPUT" ||
+        ! grep -Fq "names a process of the host" <<< "$OUTPUT" ||
+        grep -q WORKLOAD_STARTED <<< "$OUTPUT"; then
+        echo "FAIL: an entry for a host process must be rejected before the workload runs."
+        echo "$OUTPUT"
+        exit 1
+    fi
+done
+echo "PASS: entries for a host process are rejected."
 
 # Clean up
 sudo rm -rf "$RW_DIR" "$RO_DIR" "$DENIED_DIR"
