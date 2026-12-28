@@ -426,9 +426,10 @@ literal available in schema `1.1.0-alpha`:
         { "windowsPort": 8080, "containerPort": 80, "windowsAddress": "192.168.1.20" }
     ]
 }
+```
 
-- `network.ingress.default: "allow"` must be set to use `windowsAddress` with addresses that aren't loopback. 
-- `0.0.0.0` is accepted and includes every Windows IPv4 address, including `127.0.0.1`. It cannot be combined with another rule on the same `windowsPort`.
+- `network.ingress.default: "allow"` must be set to use `windowsAddress` with addresses that aren't loopback.
+- `0.0.0.0` is accepted and includes every Windows IPv4 address, including `127.0.0.1`. It cannot be combined with another IPv4 mapping on the same `windowsPort`.
 - Rejected: other `127.0.0.0/8`, multicast, broadcast, and IPv6 other than `::1`
 - Entries with the same `windowsPort` and `windowsAddress` are rejected.
 - The address picks where the port is exposed, not which clients may connect. The workload never sees the client's address.
