@@ -264,6 +264,12 @@ fn main() {
         if mode != "missing-sdk-lifecycle-discovery" {
             println!("windows_x64::signed_bundle_sdk_json_lifecycle: test");
         }
+        if mode != "missing-shared-lifecycle-discovery" {
+            println!("windows_shared_lifecycle::signed_bundle_shared_lifecycle_processes: test");
+        }
+        if mode != "missing-shared-lifecycle-failure-discovery" {
+            println!("windows_shared_lifecycle::shared_lifecycle_failure_preserves_records_and_stops_owned_vmms: test");
+        }
         if mode != "missing-network-discovery" {
             println!("windows_network::signed_bundle_network_rules_enforce_allow_deny_and_port_selectors: test");
         }
@@ -298,6 +304,12 @@ fn main() {
     }
     if mode != "missing-sdk-lifecycle" {
         println!("VM_EXECUTED SDK JSON lifecycle clone start state reuse live-owner rejection and adoption");
+    }
+    if mode != "missing-shared-lifecycle" {
+        println!("VM_EXECUTED shared lifecycle concurrent provision isolated guest state and cleanup");
+    }
+    if mode != "missing-shared-lifecycle-failure" {
+        println!("VM_EXECUTED shared lifecycle failure timeout and owned VMM cleanup");
     }
     if mode != "missing-sdk-clone-cleanup" {
         println!("VM_EXECUTED SDK JSON lifecycle same-process clone cleanup lease release and reuse");
@@ -729,6 +741,8 @@ test("artifact dispatcher executes prebuilt SDK tests and preserves the log", ()
   assert.match(log, /VM_EXECUTED facade /);
   assert.match(log, /VM_EXECUTED SDK JSON binary capture /);
   assert.match(log, /VM_EXECUTED SDK JSON lifecycle clone start state reuse live-owner rejection and adoption/);
+  assert.match(log, /VM_EXECUTED shared lifecycle concurrent provision isolated guest state and cleanup/);
+  assert.match(log, /VM_EXECUTED shared lifecycle failure timeout and owned VMM cleanup/);
   assert.match(log, /VM_EXECUTED SDK JSON lifecycle same-process clone cleanup lease release and reuse/);
   assert.match(log, /VM_EXECUTED snapshot memory explicit 256 clone and 512 resource cold boot guest sizing both modes/);
   assert.match(log, /VM_EXECUTED executor lifecycle provision\/dry-run clone start cross-process exec and cleanup/);
@@ -751,6 +765,8 @@ for (const [mode, message] of [
   ["missing-facade", /did not execute the facade VM scenario/],
   ["missing-sdk-json", /did not execute the SDK JSON capture VM scenario/],
   ["missing-sdk-lifecycle", /did not execute the SDK JSON lifecycle VM scenario/],
+  ["missing-shared-lifecycle", /did not execute the shared lifecycle VM scenario/],
+  ["missing-shared-lifecycle-failure", /did not execute the shared lifecycle failure cleanup VM scenario/],
   ["missing-sdk-clone-cleanup", /did not execute the SDK clone cleanup VM scenario/],
   ["missing-snapshot-memory", /did not execute the snapshot memory VM scenario/],
   ["missing-executor-lifecycle", /did not execute the executor lifecycle VM scenario/],
@@ -929,6 +945,8 @@ for (const [mode, message] of [
   ["missing-discovery", /did not discover windows_x64::signed_bundle_facade_create_and_run/],
   ["missing-sdk-json-discovery", /did not discover windows_x64::signed_bundle_sdk_json_capture/],
   ["missing-sdk-lifecycle-discovery", /did not discover windows_x64::signed_bundle_sdk_json_lifecycle/],
+  ["missing-shared-lifecycle-discovery", /did not discover windows_shared_lifecycle::signed_bundle_shared_lifecycle_processes/],
+  ["missing-shared-lifecycle-failure-discovery", /did not discover[\s\S]*windows_shared_lifecycle::shared_lifecycle_failure_preserves_records_and_stops_owned_vmms/],
   ["missing-interruption-discovery", /did not discover windows_x64::signed_bundle_executor_console_interrupt/],
   ["missing-image-reuse-discovery", /did not discover windows_x64::signed_bundle_executor_reuses_registered_images/],
   ["missing-platform-snapshots-discovery", /did not discover[\s\S]*windows_x64::signed_bundle_executor_starts_sandboxes_from_platform_snapshots/],
@@ -952,6 +970,8 @@ for (const [mode, message] of [
       "missing-discovery",
       "missing-sdk-json-discovery",
       "missing-sdk-lifecycle-discovery",
+      "missing-shared-lifecycle-discovery",
+      "missing-shared-lifecycle-failure-discovery",
       "missing-interruption-discovery",
       "missing-image-reuse-discovery",
       "missing-platform-snapshots-discovery",
