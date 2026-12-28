@@ -100,19 +100,8 @@ jobs:
 
       # Install Linux ARM64 toolchain for arm64 linux builds
       - script: |
-          set -euo pipefail
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          sudo dpkg --add-architecture arm64
-          . /etc/os-release
-          sources="$(mktemp)"
-          trap 'rm -f "$sources"' EXIT
-          for suite in "$VERSION_CODENAME" "$VERSION_CODENAME-updates" "$VERSION_CODENAME-security"; do
-            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://azure.archive.ubuntu.com/ubuntu $suite main universe" >> "$sources"
-            echo "deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports $suite main" >> "$sources"
-          done
-          apt_options=(-o "Dir::Etc::sourcelist=$sources" -o "Dir::Etc::sourceparts=-")
-          sudo apt-get "${apt_options[@]}" update
-          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends libssl-dev:arm64
+          bash scripts/ci/install-linux-arm64-tls.sh
+        workingDirectory: $(Build.SourcesDirectory)
         displayName: Install ARM64 toolchain and target OpenSSL
         condition: and(succeeded(), eq('${{ item.os }}', 'linux'), eq('${{ item.arch }}', 'arm64'))
 

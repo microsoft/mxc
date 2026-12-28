@@ -77,6 +77,12 @@ npm run test:integration
 
 # From sdk/dotnet/ (requires .NET SDK 10)
 dotnet test --solution Microsoft.Mxc.Sdk.slnx
+
+# From sdk/python/ (Python 3.12+, matching native assets staged)
+python -m ruff check .
+python -m ruff format --check .
+python -m mypy
+python -m pytest -q
 ```
 
 Prefer the smallest test command covering the change. Host-dependent backend suites live under `tests/scripts/`; use the applicable backend guide and `docs/development/build-and-test/ci-validation-infrastructure.md` before running or changing them.
@@ -123,7 +129,8 @@ Update documentation in the same change when behavior changes:
 - Experimental features: `docs/development/guides/authoring-a-new-feature.md`.
 - Versioning or promotion: `docs/development/architecture/versioning.md`.
 - Backend behavior: the corresponding guide under `docs/`.
-- SDK APIs: the affected SDK README and versioned references under `docs/api-reference/{rust,dotnet,node}/v*/`.
+- SDK APIs: the affected SDK README and versioned references under `docs/api-reference/{rust,dotnet,node,python}/v*/`.
+- Python SDK build, wheels and installed consumers: `docs/development/build-and-test/python-sdk.md`.
 - Telemetry: `docs/telemetry.md`.
 - CI validation: `docs/development/build-and-test/ci-validation-infrastructure.md`.
 
@@ -138,7 +145,7 @@ Do not duplicate detailed backend behavior here. Keep the canonical explanation 
 ## SDK API consistency
 
 - Publish every SDK operation, type, probe, discovery API, telemetry API, and helper only through a supported versioned (V*) namespace/module/entrypoint.
-- Before adding or changing an API or type, compare the corresponding Rust, .NET, and Node references under `docs/api-reference/`. Align names, field meanings, defaults, optional-field presence, input order, and result/ownership semantics across SDKs.
+- Before adding or changing an API or type, compare the corresponding Rust, .NET, Node, and Python references under `docs/api-reference/`. Align names, field meanings, defaults, optional-field presence, input order, and result/ownership semantics across SDKs.
 - Use language-idiomatic spelling and construction: Rust snake_case and enums, .NET PascalCase and closed SDK-owned classes, and TypeScript camelCase and discriminated unions. Do not force identical syntax or add convenience abstractions merely to imitate another language.
 - Keep authoring requests as typed data. Use consistent policy and backend configuration names; native adapters own wire mapping and the native engine owns semantic validation.
 - Keep API-specific controls in the API-specific options type. Creation takes request then options; existing-container execution takes identity, request, then options; .NET cancellation tokens come last.

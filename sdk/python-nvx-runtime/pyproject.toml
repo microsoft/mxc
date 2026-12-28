@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77", "wheel>=0.45"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "microsoft-mxc-nvx-runtime-win-amd64"
+dynamic = ["version"]
+description = "Optional signed Windows x64 MicroVM assets for the MXC Python SDK"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE.md"]
+authors = [{name = "Microsoft Corporation"}]
+
+[project.urls]
+Repository = "https://github.com/microsoft/mxc"
+
+[tool.setuptools.dynamic]
+version = {attr = "mxc_nvx_runtime._version.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mxc_nvx_runtime = ["aci-edge-sandboxes/**/*"]

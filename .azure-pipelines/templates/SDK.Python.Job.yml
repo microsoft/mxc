@@ -1,0 +1,204 @@
+parameters:
+- name: isOfficialBuild
+  type: boolean
+  default: false
+- name: targets
+  type: object
+  default:
+  - name: windows_x64
+    os: windows
+    target: x86_64-pc-windows-msvc
+    artifact: wxc-binaries-x86_64-pc-windows-msvc
+    testNative: true
+  - name: windows_arm64
+    os: windows
+    target: aarch64-pc-windows-msvc
+    artifact: wxc-binaries-aarch64-pc-windows-msvc
+    testNative: false
+  - name: linux_x64
+    os: linux
+    target: x86_64-unknown-linux-gnu
+    artifact: lxc-binaries-x86_64-unknown-linux-gnu
+    testNative: true
+  - name: linux_arm64
+    os: linux
+    target: aarch64-unknown-linux-gnu
+    artifact: lxc-binaries-aarch64-unknown-linux-gnu
+    testNative: false
+  - name: macos_arm64
+    os: macos
+    target: aarch64-apple-darwin
+    artifact: mxc-binaries-aarch64-apple-darwin
+    testNative: true
+
+jobs:
+- job: python_quality
+  displayName: Python SDK source checks
+  pool:
+    name: Azure-Pipelines-1ESPT-ExDShared
+    image: ubuntu-latest
+    os: linux
+  steps:
+  - checkout: self
+  - ${{ if eq(parameters.isOfficialBuild, true) }}:
+    - template: Cargo.Setup.Private.yml@self
+  - ${{ else }}:
+    - template: Cargo.Setup.Public.yml@self
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.12'
+  - script: python -m pip install -c sdk/python/requirements-ci.txt setuptools wheel build pytest pytest-asyncio ruff mypy uv PyYAML packaging markdown-it-py
+    displayName: Install Python validation tools
+  - script: |
+      set -euo pipefail
+      python -m ruff check .
+      python -m ruff format --check .
+      python -m mypy
+      python tools/check_abi.py
+      python tools/generate_contract.py --check
+      python tools/sync_version.py --check
+      python tools/generate_reference.py --check
+      python -m pytest -q -m "not native"
+    workingDirectory: $(Build.SourcesDirectory)/sdk/python
+    displayName: Validate Python source and contracts
+  - script: python -m pytest -q scripts/tests/test_python_sdk_packaging.py
+    displayName: Test Python packaging gates
+
+- ${{ each target in parameters.targets }}:
+  - job: package_python_${{ target.name }}
+    displayName: Python wheel (${{ target.target }})
+    dependsOn: python_quality
+    timeoutInMinutes: 45
+    pool:
+      ${{ if eq(target.os, 'windows') }}:
+        name: Azure-Pipelines-1ESPT-ExDShared
+        image: windows-latest
+        os: windows
+      ${{ if eq(target.os, 'linux') }}:
+        name: Azure-Pipelines-1ESPT-ExDShared
+        image: ubuntu-latest
+        os: linux
+      ${{ if eq(target.os, 'macos') }}:
+        name: Azure Pipelines
+        vmImage: macOS-15-arm64
+        os: macOS
+    templateContext:
+      outputs:
+      - output: pipelineArtifact
+        targetPath: $(Build.ArtifactStagingDirectory)/python-wheels
+        artifactName: python-wheels-${{ target.target }}
+    steps:
+    - checkout: self
+    - ${{ if eq(parameters.isOfficialBuild, true) }}:
+      - template: Cargo.Setup.Private.yml@self
+    - ${{ else }}:
+      - template: Cargo.Setup.Public.yml@self
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.14'
+        ${{ if eq(target.os, 'macos') }}:
+          architecture: arm64
+        ${{ else }}:
+          architecture: x64
+    - task: DownloadPipelineArtifact@2
+      inputs:
+        artifact: ${{ target.artifact }}
+        path: $(Pipeline.Workspace)/python-native
+    - script: python -m pip install -c sdk/python/requirements-ci.txt build setuptools wheel uv packaging markdown-it-py
+      displayName: Install wheel build tools
+    - ${{ if eq(target.os, 'linux') }}:
+      - script: python -m pip install auditwheel==6.8.2
+        displayName: Install Linux wheel repair tool
+      - script: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends patchelf bubblewrap
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+        displayName: Prepare Linux packaging and containment
+    - ${{ if eq(target.os, 'macos') }}:
+      - script: python -m pip install delocate
+        displayName: Install macOS wheel repair tool
+    - ${{ if eq(target.target, 'aarch64-unknown-linux-gnu') }}:
+      - script: |
+          bash scripts/ci/install-linux-arm64-tls.sh
+        displayName: Install matching ARM64 shared-library dependencies
+    - pwsh: |
+        $arguments = @('--target', '${{ target.target }}',
+          '--native-dir', '$(Pipeline.Workspace)/python-native',
+          '--output', '$(Build.ArtifactStagingDirectory)/python-wheels', '--wheelhouse')
+        if ('${{ target.os }}' -eq 'windows') { $arguments += '--require-wslc' }
+        if ('${{ target.target }}' -eq 'x86_64-pc-windows-msvc') {
+          $arguments += '--require-nvx'
+        }
+        if ('${{ target.target }}' -eq 'aarch64-unknown-linux-gnu') {
+          $arguments += @('--linux-library-path', '/usr/lib/aarch64-linux-gnu')
+        }
+        python scripts/ci/package-python-sdk.py @arguments
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        python scripts/ci/check-python-release.py --wheels '$(Build.ArtifactStagingDirectory)/python-wheels/*.whl'
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        python -m uv publish --no-config --dry-run --trusted-publishing never '$(Build.ArtifactStagingDirectory)/python-wheels/*.whl'
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      displayName: Package existing signed/native build artifacts
+    - ${{ if eq(target.testNative, true) }}:
+      - pwsh: |
+          $arguments = @('--wheel-directory', '$(Build.ArtifactStagingDirectory)/python-wheels',
+            '--offline', '--result', '$(Agent.TempDirectory)/python-sdk-results.xml')
+          if ('${{ target.os }}' -eq 'linux') { $arguments += @('--backend', 'bubblewrap') }
+          if ('${{ target.os }}' -eq 'macos') { $arguments += @('--backend', 'seatbelt') }
+          if ('${{ target.target }}' -eq 'x86_64-pc-windows-msvc') { $arguments += '--with-nvx' }
+          python scripts/ci/test-python-wheel.py @arguments
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        displayName: Test installed wheel outside checkout
+      - task: PublishTestResults@2
+        condition: always()
+        inputs:
+          testResultsFormat: JUnit
+          testResultsFiles: $(Agent.TempDirectory)/python-sdk-results.xml
+          failTaskOnFailedTests: true
+          failTaskOnMissingResultsFile: true
+
+- job: assemble_python_release
+  displayName: Assemble validated Python release payload
+  dependsOn:
+  - python_quality
+  - ${{ each target in parameters.targets }}:
+    - package_python_${{ target.name }}
+  pool:
+    name: Azure-Pipelines-1ESPT-ExDShared
+    image: windows-latest
+    os: windows
+  templateContext:
+    outputs:
+    - output: pipelineArtifact
+      targetPath: $(Build.ArtifactStagingDirectory)/python-release
+      artifactName: mxc-python-sdk-package
+  steps:
+  - checkout: self
+  - ${{ if eq(parameters.isOfficialBuild, true) }}:
+    - template: Cargo.Setup.Private.yml@self
+  - ${{ else }}:
+    - template: Cargo.Setup.Public.yml@self
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.14'
+  - ${{ each target in parameters.targets }}:
+    - task: DownloadPipelineArtifact@2
+      inputs:
+        artifact: python-wheels-${{ target.target }}
+        path: $(Pipeline.Workspace)/python-wheels/${{ target.name }}
+  - script: python -m pip install -c sdk/python/requirements-ci.txt packaging markdown-it-py
+    displayName: Install release metadata validation tools
+  - pwsh: |
+      $destination = '$(Build.ArtifactStagingDirectory)/python-release'
+      New-Item -ItemType Directory -Force $destination | Out-Null
+      Get-ChildItem '$(Pipeline.Workspace)/python-wheels' -Recurse -Filter 'microsoft_mxc*.whl' |
+        Copy-Item -Destination $destination
+      Copy-Item scripts/ci/check-python-release.py $destination
+      Copy-Item scripts/ci/publish-python-release.py $destination
+      Copy-Item sdk/python/requirements-ci.txt $destination
+      python scripts/ci/check-python-release.py --directory $destination
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    displayName: Verify complete platform/version inventory

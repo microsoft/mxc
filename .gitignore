@@ -25,6 +25,8 @@ bld/
 [Ll]ogs/
 
 # Test artifacts
+__pycache__/
+.pytest_cache/
 *.etl
 *.log
 microvm-perf-results*.json
