@@ -6,9 +6,9 @@ How MXC runs its backend end-to-end suites across real operating systems, what
 each job covers today, and what to change when you need to add, remove, or
 retire something.
 
-This document describes the GitHub Actions validation matrix and CI-only Linux
-platform-support tests.  Other PR-time build/lint/SDK validation is covered by
-[`pull-requests.md`](pull-requests.md); the individual local test scripts are documented in
+This document describes the GitHub Actions validation matrix only. PR-time
+build/lint/SDK validation is covered by [`pull-requests.md`](pull-requests.md);
+the individual local test scripts are documented in
 [`tests/scripts/README.md`](../../../tests/scripts/README.md).
 Offline TLS fixture coverage in GitHub Actions and Azure build/SDK jobs is
 also noted below.
@@ -116,7 +116,7 @@ source or Git inputs. Repository-consistency CI runs it as well.
 | `scripts/ci/resolve-validation-test-matrix.mjs` | Matrix validator + plan expander. Emits the GitHub Actions matrices. |
 | `scripts/ci/prepare-windows-host.ps1` | Per-backend Windows host preparation / prerequisite assertions, plus the `winget` repair and the workload-tooling install. Runs in Windows PowerShell, because it installs the `pwsh` the steps after it use. |
 | `scripts/ci/prepare-linux-host.sh` | Per-backend Linux package install and service startup (distro-aware), plus the workload-interpreter inventory. |
-| `scripts/ci/bwrap-root-ids.py` | Prepares and restores root UID/GID ranges and optional LXC mappings on disposable CI hosts. |
+| `scripts/ci/bwrap-root-ids.py` | Temporarily reserves root subordinate UID/GID ranges on disposable Bubblewrap CI hosts and restores their original configuration. |
 | `scripts/ci/prepare-macos-host.sh` | Per-backend macOS host preparation / prerequisite assertions. |
 | `scripts/ci/run_backend_validation_tests.ps1` | Windows dispatcher: backend id → existing backend suite. Also points `TEMP` at the directory CI passes as `-TempDirectory`, so logs get collected. |
 | `scripts/ci/run_backend_validation_tests.sh` | Linux/macOS dispatcher: backend id → existing backend suite. |
@@ -202,27 +202,12 @@ Windows jobs and macOS, so a hung backend fails
 while the log is still useful. Logs are
 uploaded either way — see [Log collection](#log-collection).
 
-## CI-only Linux platform-support tests
+## Linux Rust test packages
 
-Linux Rust test jobs run the SDK and FFI suites without elevation, with
-`MXC_PLATFORM_SUPPORT_HOST_TESTS=1` on the normal test command.
-GitHub Actions selects `lxc`, `mxc-sdk`, and `mxc_ffi`. Azure Pipelines selects
-those packages plus `unix_test_proxy`, `mxc-wslc-gateway`, and `mxc_schema_gen`.
-Both exclude workspace tools that are unsupported on Linux. Selecting
-`mxc_schema_gen` enables `mxc-sdk`'s `schema-gen` feature in Azure's test command;
-the corresponding GitHub Actions command does not enable that feature.
-A temporary per-user LXC configuration uses the runner's subordinate UID/GID
-ranges, and the SDK command runs in a delegated user scope.  The original
-configuration and home permissions are restored when the command exits,
-including on failure.
-System-LXC networking fixtures remain in the privileged LXC E2E jobs.
-The package fixture elevates itself to run scenarios that install and remove
-backend packages and proxy tools.  Test builds remain separate from published
-binary outputs.
-The .NET Linux SDK test job also enables those package scenarios through its
-existing test command.
-
-Do not enable these tests on a development host.
+Azure Pipelines selects `lxc`, `mxc-sdk`, `mxc_ffi`, `unix_test_proxy`,
+`mxc-wslc-gateway`, and `mxc_schema_gen`, excluding workspace tools that are
+unsupported on Linux. Selecting `mxc_schema_gen` enables `mxc-sdk`'s
+`schema-gen` feature in Azure's test command.
 
 ## The catalog
 
@@ -296,6 +281,13 @@ ProcessContainer filesystem policy list before workload execution. Rejection
 cases vary whether `process.cwd` is supplied and use a separate launcher
 directory. An overlapping-list case checks that the diagnostic identifies the
 invalid path after normalization removes duplicate entries.
+
+The policy suite also checks issue #1784 through
+`run_processcontainer_launch_diagnostics_test.ps1`: a real Windows PowerShell
+copy under a temporary `WindowsApps` directory must preserve zero/nonzero exit
+codes, stdout, stderr and a host-observed file without a false launch diagnostic.
+This exercises the path heuristic without requiring Store provisioning; the
+runner's optional `-PackagedPowerShell` adds an installed MSIX PowerShell check.
 
 The policy suite also runs the native CLI contract boundary cases, including
 the six network-policy rejection shapes and a launched valid control for each
@@ -572,7 +564,9 @@ that the resolver is not a regular file. It then makes the fixture readable
 and `0600`; only the readable contents may reach the workload.
 `root_missing_denied_path_overlay_uses_mapped_identity` denies a missing path
 beneath a read-only grant under umask `077`, which makes MXC's private overlay
-storage owner-only. With bwrap 0.11 or newer the workload must see an
+storage owner-only. It keeps a network-namespace bind mount present to check
+that an `nsfs` namespace identifier in `/proc/self/mountinfo` does not prevent
+overlay preparation. With bwrap 0.11 or newer the workload must see an
 empty, read-only mask and the host must stay unchanged; older bwrap must
 reject the launch.
 `root_launch_fails_closed_when_the_watchdog_cannot_open_the_sandbox` and

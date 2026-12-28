@@ -50,6 +50,23 @@ pub fn unblock_in_child(command: &mut std::process::Command) {
     }
 }
 
+/// Spawn `command` with [`TERMINATION_SIGNALS`] blocked on this thread, then
+/// restore the thread's mask. Use with [`unblock_in_child`]: until the child
+/// resets them, a signal arriving there would run this process's handlers, and
+/// the reset itself must run while they are blocked.
+pub fn spawn_with_signals_blocked(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    let previous = mask()
+        .thread_swap_mask(nix::sys::signal::SigmaskHow::SIG_BLOCK)
+        .map_err(std::io::Error::from)?;
+    let spawned = command.spawn();
+    let restored = previous.thread_set_mask().map_err(std::io::Error::from);
+    let child = spawned?;
+    restored?;
+    Ok(child)
+}
+
 /// Reset `signal` to its default action unless it is ignored.
 ///
 /// Must run while `signal` is blocked: one arriving between the two
@@ -119,6 +136,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn spawning_with_signals_blocked_restores_the_threads_mask() {
+        let before = SigSet::thread_get_mask().expect("read mask");
+        let mut command = Command::new("true");
+        unblock_in_child(&mut command);
+        let mut child = spawn_with_signals_blocked(&mut command).expect("spawn");
+        assert!(child.wait().expect("wait").success());
+        let after = SigSet::thread_get_mask().expect("read mask");
+        for signal in TERMINATION_SIGNALS {
+            assert_eq!(
+                before.contains(*signal),
+                after.contains(*signal),
+                "{signal}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_child_execs_with_the_signals_unblocked_and_ignored_ones_kept() {
         let mut command = Command::new("cat");

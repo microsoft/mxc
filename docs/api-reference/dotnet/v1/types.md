@@ -967,9 +967,6 @@ public sealed class ExecutionMetadata
 
 Support for the containment backends the public SDK can launch.
 
-On Linux, `Reason` explains why each unavailable backend failed its check,
-even when another backend works.  It is an empty string when both checks pass.
-
 ```csharp
 public sealed class PlatformSupport
 {

@@ -459,11 +459,6 @@ public class MxcContainerTests
     [Fact]
     public void GetPlatformSupport_ReturnsTypedNativeProbe()
     {
-        if (OperatingSystem.IsLinux())
-        {
-            LinuxPlatformSupportHost.Require();
-        }
-
         var support = MxcPlatform.GetPlatformSupport();
 
         Assert.NotNull(support.AvailableMethods);
