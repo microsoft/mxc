@@ -142,7 +142,7 @@ experimental authorization and suitable host/build support.
 | `processContainer.services` | Optional `enumerateVisible` boolean. Only explicit `true` grants enumeration of services visible to the sandbox, not creation, configuration, or control. Omission, `{}`, and `false` add no permission and do not revoke independent grants. Any present services section requires native Windows ProcessContainer and PSEC 1.3; unsupported hosts and other backends reject it. ProcessContainer is native-only and rejects requests if native PSEC is unavailable. Omitting the section preserves existing host compatibility. |
 | `lxc` | `distribution` and `release` strings, both required if this section is present. |
 | `seatbelt` | Optional `profileOverride` (raw profile), `nestedPty`, `keychainAccess` (booleans), `customMachLookups` and `customIoKits` (objects with optional `default`: `deny` or `allow`, default `deny`; `allow` and `deny` string arrays), `customMachRegisters` (optional `global` and `local` objects of the same shape), `customPosixShm` (optional `default`: `deny`, `read`, `readWrite`, `create`, or `own`, default `deny`; `read`, `readWrite`, `create`, `own`, and `deny` string arrays), `captureDenials` (`mode`: `block` or `allow`, default `block`; optional `outputPath` and `retainEtl`), `guiAccess` (boolean, deprecated), and `extraMachLookups` (string array, deprecated). `captureDenials` and the `custom*` objects cannot combine with `profileOverride`. |
-| `wslc` | Optional `image`, `imageTarPath`, `storagePath`, `targetOs` (strings), `cpuCount` and `memoryMb` (non-negative integers), `gpu` (boolean), and `portMappings` (array of `windowsPort` / `containerPort`, 1-65535, optional `protocol`: TCP only). These are create-and-run settings. The contract accepts any `targetOs` string, but the WSLc backend rejects values other than `"linux"`; omit it or use `"linux"`. |
+| `wslc` | Optional `image`, `imageTarPath`, `storagePath`, `targetOs` (strings), `cpuCount` and `memoryMb` (non-negative integers), `gpu` (boolean), and `portMappings` (array of `windowsPort` / `containerPort`, 1-65535, optional `protocol`: TCP only, optional `windowsAddress`: IP literal). These are create-and-run settings. The contract accepts any `targetOs` string, but the WSLc backend rejects values other than `"linux"`; omit it or use `"linux"`. |
 | `windowsSandbox` | Optional `idleTimeoutMs` (non-negative integer milliseconds), legacy `idleTimeout` (non-negative integer), and `daemonPipeName` (string). Compatibility fields, not live controls of the current execution path. |
 | `hyperlight` | Optional `runtime`: `agent` (default), `python`, `python-shell`, `node`, `bash`, or `dotnet-jit`. The command line supplies source for that guest runtime. |
 | `microvm` | Required explicit registry-qualified `image`. Optional positive integer `provision.memoryMib` selects guest memory when the verified runtime advertises `spec.memory`. See [NVX supported operations and policy](../../backends/nvx/nvx.md#supported-operations-and-policy). |
@@ -183,7 +183,7 @@ all admit optional `$schema`, `_comment`, and `telemetry.enabled`.
 |---|---|
 | `provision` / `isolation_session` | Required all-allow `network`; optional `isolationSession.provision.appId` (string). No filesystem, UI, or proxy. |
 | `provision-session` / `wslc` | Optional `wslc.provisionSession.cpuCount`, `memoryMb`, and `gpu`; no process, filesystem, network, or UI policy. |
-| `provision` / `wslc` | Optional `filesystem`, `network`, `runtimeConfig`, and `wslc.provision.image`, `imageTarPath`, `portMappings`, or `sessionId`. The JSON accepts `runtimeConfig`, but WSLc currently rejects `runtimeConfig.networkProxy` at provision. Port mappings require all-allow bridged networking; CPU/memory/GPU sizing belongs to the session, not the sandbox. No storage-path override. |
+| `provision` / `wslc` | Optional `filesystem`, `network`, `runtimeConfig`, and `wslc.provision.image`, `imageTarPath`, `portMappings`, or `sessionId`. The JSON accepts `runtimeConfig`; `runtimeConfig.networkProxy` follows the [WSLc lifecycle rules](../../backends/wslc/wslc-state-aware.md#supported-and-rejected-policy-fields). Port mappings without all-allow networking run behind the built-in proxy; CPU/memory/GPU sizing belongs to the session, not the sandbox. No storage-path override. |
 | `provision` / `windows_sandbox` | Optional `filesystem` only. No network, UI, proxy, or backend-specific settings; provision stores the immutable filesystem policy. Requires experimental authorization. |
 | `provision` / `w365_agents` | Checks out a session using `w365Agents.provision` settings (below). No process or local policy sections. Requires experimental authorization. |
 | `provision` / `microvm` | Required registry-qualified `microvm.image`; optional positive `microvm.provision.memoryMib` when the runtime advertises memory support. Optional filesystem read-only, read-write, and denied paths, directional network defaults/rules, and `runtimeConfig.networkProxy`, subject to NVX capabilities and limits. These settings are fixed at provision. No filesystem enumeration, UI, or session phases. Requires experimental authorization. |
@@ -293,8 +293,9 @@ Example WSLc provision with a container-specific TCP port mapping:
 ```
 
 Port mappings use non-zero ports from 1 to 65535, optionally specify
-`"protocol": "tcp"`, and reject duplicate `windowsPort` entries. They are
-installed when the container starts; a busy host port fails `start`.
+`"protocol": "tcp"` and a `windowsAddress`, and reject overlapping entries.
+Bridged sandboxes bind them at `start`; behind the built-in proxy, at
+`provision`. A busy host port fails that phase.
 For Windows Sandbox, a complete provision request is:
 
 ```json

@@ -2,7 +2,7 @@
 
 > **Audience:** MXC developers
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Issue:** [#1763](https://github.com/microsoft/mxc/issues/1763)
 - **Contributor:** `@theelliotm`
 - **Implementation PRs:** Not started.
@@ -180,11 +180,12 @@ flowchart LR
   egress: `egress.default: "allow"`, a rule covering the address, or a proxy.
   An egress `deny` entry for the host address blocks it in proxied mode.
 
-- **Shadowing:** after one container maps `0.0.0.0:P`, another can still map
-  a specific LAN address on `P` and receives that address's connections.
-  The reverse order, or `127.0.0.1` after `0.0.0.0`, fails with
-  `WSAEADDRINUSE`. This is WSLC's socket behavior; MXC doesn't track ports
-  across sandboxes. Use a specific address when this matters.
+- **Shadowing:** across containers, `0.0.0.0:P` and a specific LAN address on
+  `P` can be mapped in either order, and the specific mapping receives that
+  address's connections. `127.0.0.1` and `0.0.0.0` on one port fail with
+  `WSAEADDRINUSE` in either order. This is WSLC's socket behavior; MXC
+  doesn't track ports across sandboxes. Use a specific address when this
+  matters.
 
 - **Client address:** the workload sees the WSLC relay or the controller as
   the source, never the LAN client. A workload that must tell addresses apart
@@ -238,7 +239,7 @@ the LAN-unreachable check.
 | Same, bridged lifecycle | `start` fails naming the mapping; deprovision succeeds | Extend `run_wslc_state_aware_tests.ps1` |
 | Lifecycle provision on host IPv4, exec a server, deprovision, re-provision the same address and port | Reached during the sandbox; the port is reusable afterward | Extend `run_wslc_state_aware_tests.ps1` |
 | Bridged lifecycle on host IPv4: `start`, `stop`, `start` | Payload received after each `start`; port free while stopped | Extend `run_wslc_state_aware_tests.ps1` |
-| Second sandbox on the same port: wildcard then loopback, wildcard then LAN, and each reversed | Matches the measured [shadowing](#design-and-security) results | Extend the lifecycle CQ collision scenario |
+| Second sandbox on the same port: wildcard then loopback, wildcard then LAN, and each reversed | Matches the measured [shadowing](#design-and-security) results | Extend `run_wslc_state_aware_tests.ps1` |
 | Sandbox A maps `0.0.0.0`; proxied sandbox B with `egress.default: allow`, then with a deny entry for the host address | B reaches A's port through the host address; with the deny entry, refused | Extend Built-in Proxy Tests |
 | Configs valid today | Unchanged results; no ingress warning | Existing tests |
 | Policy identity, create-and-run and lifecycle | Omitted, `127.0.0.1` and `::ffff:127.0.0.1` hash as today; loopback, LAN and `0.0.0.0` hash differently | Unit tests |
@@ -261,9 +262,12 @@ the LAN-unreachable check.
     `stop`; another container took the port while it was stopped. The
     lifecycle CQ collision test already shows bridged bind failures at `start`.
   - Cross-container wildcard results are under
-    [shadowing](#design-and-security).
-  - The implementation PR re-runs these on WSL 3.0.5 and records the
-    results. If they differ, the supported version is narrowed.
+    [shadowing](#design-and-security). On WSL 3.1.0.15, MXC lifecycle
+    sandboxes mapped a specific address and `0.0.0.0` on one port, in either
+    order, for the Wi-Fi, Default Switch and WSL switch addresses.
+  - The create-and-run and lifecycle port-mapping tests, including the
+    shadowing and start-time failure cases, also pass on WSL 3.0.5.0 with
+    the WSL switch address.
 
 - **Not testable in CI:** connections from another machine, Windows Firewall
   prompts and rules, and an address disappearing after creation.

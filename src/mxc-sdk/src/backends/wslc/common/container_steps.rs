@@ -35,7 +35,7 @@
 
 use std::ffi::{c_void, CStr, CString};
 use std::fmt::Write;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -172,6 +172,32 @@ pub(crate) fn sdk_step_error_with_context(
     WslcError::sdk(context, hr, sdk_msg)
         .into_step_error()
         .with_api_failure(sdk_api_failure(operation, hr))
+}
+
+/// `context`, naming the port mappings when `hr` says WSLC couldn't bind one.
+/// WSLC doesn't report which mapping failed.
+pub(crate) fn port_mapping_bind_context(
+    context: &str,
+    hr: HRESULT,
+    mappings: &[PortMapping],
+) -> String {
+    const WSAEADDRINUSE: HRESULT = 0x8007_2740_u32 as HRESULT;
+    const WSAEADDRNOTAVAIL: HRESULT = 0x8007_2741_u32 as HRESULT;
+    if mappings.is_empty() || (hr != WSAEADDRINUSE && hr != WSAEADDRNOTAVAIL) {
+        return context.to_string();
+    }
+    let mappings = mappings
+        .iter()
+        .map(|m| {
+            format!(
+                "windowsPort {} on {}",
+                m.windows_port,
+                m.effective_windows_address()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{context}: could not bind a port mapping ({mappings})")
 }
 
 /// NUL-terminate `value` for a C string the WSLc SDK will read, rejecting an
@@ -702,33 +728,66 @@ impl ProcessSettings {
 // ContainerSettings builder
 // ---------------------------------------------------------------------------
 
-/// IPv4 `127.0.0.1` as a `sockaddr_in` (port, then address, in network order).
-/// `'static` because the SDK reads `windowsAddress` at `WslcCreateContainer`.
-static WINDOWS_LOOPBACK: sockaddr_storage = sockaddr_storage {
-    ss_family: 2, // AF_INET
-    __ss_pad1: [0, 0, 127, 0, 0, 1],
-    __ss_align: 0,
-    __ss_pad2: [0; 112],
-};
+/// The SDK form of port mappings, owning the Windows addresses the entries
+/// point at. The SDK reads them at `WslcCreateContainer`, so keep this alive
+/// until then.
+pub(crate) struct SdkPortMappings {
+    _addresses: Box<[sockaddr_storage]>,
+    mappings: Vec<WslcContainerPortMapping>,
+}
 
-/// The SDK form of `mappings`, bound to Windows `127.0.0.1` only.
-/// The parser rejects UDP today; the branch keeps this correct if an SDK
-/// update enables it.
-pub(crate) fn sdk_port_mappings(mappings: &[PortMapping]) -> Vec<WslcContainerPortMapping> {
-    mappings
-        .iter()
-        .map(|pm| WslcContainerPortMapping {
-            windowsPort: pm.windows_port,
-            containerPort: pm.container_port,
-            protocol: if pm.protocol == "udp" {
-                WslcPortProtocol::WSLC_PORT_PROTOCOL_UDP
-            } else {
-                WslcPortProtocol::WSLC_PORT_PROTOCOL_TCP
-            },
-            // The SDK only reads the address.
-            windowsAddress: ptr::from_ref(&WINDOWS_LOOPBACK).cast_mut(),
-        })
-        .collect()
+impl SdkPortMappings {
+    /// The parser rejects UDP today; the branch keeps this correct if an SDK
+    /// update enables it.
+    pub(crate) fn new(mappings: &[PortMapping]) -> Self {
+        let mut addresses: Box<[sockaddr_storage]> = mappings
+            .iter()
+            .map(|pm| windows_sockaddr(pm.effective_windows_address()))
+            .collect();
+        let mappings = mappings
+            .iter()
+            .zip(addresses.iter_mut())
+            .map(|(pm, address)| WslcContainerPortMapping {
+                windowsPort: pm.windows_port,
+                containerPort: pm.container_port,
+                protocol: if pm.protocol == "udp" {
+                    WslcPortProtocol::WSLC_PORT_PROTOCOL_UDP
+                } else {
+                    WslcPortProtocol::WSLC_PORT_PROTOCOL_TCP
+                },
+                windowsAddress: ptr::from_mut(address),
+            })
+            .collect();
+        Self {
+            _addresses: addresses,
+            mappings,
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[WslcContainerPortMapping] {
+        &self.mappings
+    }
+}
+
+/// `address` as a `sockaddr_in` or `sockaddr_in6` with port 0; WSLC takes the
+/// port from `windowsPort`.
+fn windows_sockaddr(address: IpAddr) -> sockaddr_storage {
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 23;
+    let mut bytes = [0u8; std::mem::size_of::<sockaddr_storage>()];
+    match address {
+        IpAddr::V4(v4) => {
+            bytes[..2].copy_from_slice(&AF_INET.to_ne_bytes());
+            bytes[4..8].copy_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            bytes[..2].copy_from_slice(&AF_INET6.to_ne_bytes());
+            bytes[8..24].copy_from_slice(&v6.octets());
+        }
+    }
+    // SAFETY: `sockaddr_storage` is plain integers of the same size, so any
+    // byte pattern is valid.
+    unsafe { std::mem::transmute::<[u8; 128], sockaddr_storage>(bytes) }
 }
 
 /// How a container joins the network.
@@ -758,7 +817,7 @@ pub struct ContainerSettings {
     _image_cstr: Vec<u8>,
     _wide_paths: Vec<(Vec<u16>, Vec<u8>)>,
     _volumes: Vec<WslcContainerVolume>,
-    _port_mappings: Vec<WslcContainerPortMapping>,
+    _port_mappings: SdkPortMappings,
     _names: Vec<CString>,
     _address: Option<Box<IN_ADDR>>,
     _networks: Vec<WslcContainerNetwork>,
@@ -789,10 +848,9 @@ impl ContainerSettings {
         }
 
         // Port mappings (host<->container). Empty list = no forwarding.
-        let mut port_vec: Vec<WslcContainerPortMapping> = Vec::new();
+        let sdk_mappings = SdkPortMappings::new(port_mappings);
         if !port_mappings.is_empty() {
-            port_vec = sdk_port_mappings(port_mappings);
-
+            let port_vec = sdk_mappings.as_slice();
             let hr = sdk.WslcSetContainerSettingsPortMappings(
                 &mut raw,
                 port_vec.as_ptr(),
@@ -929,7 +987,7 @@ impl ContainerSettings {
             _image_cstr: image_cstr,
             _wide_paths: wide_paths,
             _volumes: volumes,
-            _port_mappings: port_vec,
+            _port_mappings: sdk_mappings,
             _names: names,
             _address: address,
             _networks: networks,
@@ -1400,7 +1458,13 @@ pub unsafe fn create_daemon_container(
     );
     if hr != S_OK {
         let msg = err_msg.to_string_lossy();
-        return Err(sdk_step_error("WslcCreateContainer", hr, &msg));
+        let context = port_mapping_bind_context("WslcCreateContainer failed", hr, port_mappings);
+        return Err(sdk_step_error_with_context(
+            "WslcCreateContainer",
+            &context,
+            hr,
+            &msg,
+        ));
     }
     let _ = writeln!(logger, "[WSLC][daemon] Container created");
 
@@ -1419,6 +1483,7 @@ pub unsafe fn create_daemon_container(
 pub unsafe fn start_daemon_container(
     sdk: &WslcSdk,
     container: WslcContainer,
+    port_mappings: &[PortMapping],
     logger: &mut Logger,
 ) -> Result<(), WslcStepError> {
     let mut err_msg = CoTaskMemPWSTR::null();
@@ -1429,7 +1494,13 @@ pub unsafe fn start_daemon_container(
     );
     if hr != S_OK {
         let msg = err_msg.to_string_lossy();
-        return Err(sdk_step_error("WslcStartContainer", hr, &msg));
+        let context = port_mapping_bind_context("WslcStartContainer failed", hr, port_mappings);
+        return Err(sdk_step_error_with_context(
+            "WslcStartContainer",
+            &context,
+            hr,
+            &msg,
+        ));
     }
     let _ = writeln!(logger, "[WSLC][daemon] Container started");
     Ok(())
@@ -2083,17 +2154,37 @@ mod tests {
     };
 
     #[test]
-    fn port_mappings_bind_windows_ipv4_loopback() {
-        let mapping = PortMapping {
+    fn port_mappings_bind_their_windows_address() {
+        let mapping = |address: Option<&str>| PortMapping {
             windows_port: 8080,
             container_port: 80,
             protocol: "tcp".to_string(),
+            windows_address: address.map(|address| address.parse().unwrap()),
         };
-        let sdk = sdk_port_mappings(&[mapping]);
-        // SAFETY: points at the 'static WINDOWS_LOOPBACK.
-        let address = unsafe { &*sdk[0].windowsAddress };
-        assert_eq!(address.ss_family, 2);
-        assert_eq!(address.__ss_pad1, [0, 0, 127, 0, 0, 1]);
+        let sdk = SdkPortMappings::new(&[
+            mapping(None),
+            mapping(Some("192.168.1.20")),
+            mapping(Some("::ffff:10.0.0.5")),
+            mapping(Some("::1")),
+        ]);
+        let bytes = |i: usize| {
+            // SAFETY: `sdk` owns the 128-byte storage each entry points at.
+            unsafe { *sdk.as_slice()[i].windowsAddress.cast::<[u8; 128]>() }
+        };
+        let ipv4 = |octets: [u8; 4]| {
+            let mut expected = [0u8; 128];
+            expected[0] = 2;
+            expected[4..8].copy_from_slice(&octets);
+            expected
+        };
+        let mut ipv6_loopback = [0u8; 128];
+        ipv6_loopback[0] = 23;
+        ipv6_loopback[23] = 1;
+
+        assert_eq!(bytes(0), ipv4([127, 0, 0, 1]));
+        assert_eq!(bytes(1), ipv4([192, 168, 1, 20]));
+        assert_eq!(bytes(2), ipv4([10, 0, 0, 5]));
+        assert_eq!(bytes(3), ipv6_loopback);
     }
 
     #[test]

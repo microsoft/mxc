@@ -4,7 +4,7 @@
 use crate::mxc_common::error::WxcError;
 use crate::mxc_common::models::{ExecutionRequest, NetworkAction, PortMapping, ScriptResponse};
 use crate::mxc_common::mxc_error::MxcError;
-use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Declares which optional network policy features a backend enforces.
 ///
@@ -186,7 +186,8 @@ pub fn validate_exec_common(request: &ExecutionRequest) -> Result<(), MxcError> 
     Ok(())
 }
 
-/// Reject WSLC port mappings the WSLC runtime cannot apply.
+/// Reject WSLC port mappings the WSLC runtime cannot apply, and mappings
+/// that overlap on a Windows port and address.
 ///
 /// The exact JSON contract rejects a zero port and a non-TCP protocol
 /// structurally, but a caller building the runtime config directly hands over
@@ -214,16 +215,29 @@ pub fn validate_port_mappings(field_path: &str, mappings: &[PortMapping]) -> Res
         }
     }
 
-    let mut seen: HashSet<(u16, &str)> = HashSet::with_capacity(mappings.len());
-    for mapping in mappings {
-        if !seen.insert((mapping.windows_port, mapping.protocol.as_str())) {
-            return Err(WxcError::ConfigParse(format!(
-                "{field_path}: duplicate windowsPort {} for protocol '{}'",
-                mapping.windows_port, mapping.protocol
-            )));
+    for (later, mapping) in mappings.iter().enumerate() {
+        let address = mapping.effective_windows_address();
+        for (earlier, other) in mappings[..later].iter().enumerate() {
+            let other_address = other.effective_windows_address();
+            if other.windows_port == mapping.windows_port
+                && other.protocol == mapping.protocol
+                && addresses_overlap(address, other_address)
+            {
+                return Err(WxcError::ConfigParse(format!(
+                    "{field_path}[{later}]: windowsPort {} on {address} overlaps \
+                     {field_path}[{earlier}] on {other_address}",
+                    mapping.windows_port
+                )));
+            }
         }
     }
     Ok(())
+}
+
+/// `0.0.0.0` covers every IPv4 address.
+fn addresses_overlap(a: IpAddr, b: IpAddr) -> bool {
+    let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    a == b || (a == any && b.is_ipv4()) || (b == any && a.is_ipv4())
 }
 
 #[cfg(test)]
@@ -249,6 +263,14 @@ mod tests {
             windows_port,
             container_port,
             protocol: "tcp".to_string(),
+            windows_address: None,
+        }
+    }
+
+    fn port_mapping_on(address: &str, windows_port: u16, container_port: u16) -> PortMapping {
+        PortMapping {
+            windows_address: Some(address.parse().unwrap()),
+            ..port_mapping(windows_port, container_port)
         }
     }
 
@@ -267,11 +289,50 @@ mod tests {
                     .unwrap_err();
             assert!(
                 duplicate.to_string().ends_with(&format!(
-                    "{field_path}: duplicate windowsPort 80 for protocol 'tcp'"
+                    "{field_path}[1]: windowsPort 80 on 127.0.0.1 overlaps {field_path}[0] on \
+                     127.0.0.1"
                 )),
                 "{duplicate}"
             );
         }
+    }
+
+    #[test]
+    fn mappings_overlap_on_the_same_address_or_under_ipv4_any() {
+        for (first, second) in [
+            (None, Some("127.0.0.1")),
+            (None, Some("::ffff:127.0.0.1")),
+            (Some("192.168.1.5"), Some("192.168.1.5")),
+            (Some("0.0.0.0"), None),
+            (Some("192.168.1.5"), Some("0.0.0.0")),
+            (Some("::1"), Some("::1")),
+        ] {
+            let mapping = |address: Option<&str>, container_port| match address {
+                Some(address) => port_mapping_on(address, 8080, container_port),
+                None => port_mapping(8080, container_port),
+            };
+            let error = validate_port_mappings(
+                "wslc.portMappings",
+                &[mapping(first, 80), mapping(second, 81)],
+            )
+            .expect_err("overlapping mappings must be rejected");
+            assert!(error.to_string().contains("overlaps"), "{error}");
+        }
+    }
+
+    #[test]
+    fn mappings_on_distinct_addresses_may_share_a_windows_port() {
+        let mappings = [
+            port_mapping(8080, 80),
+            port_mapping_on("192.168.1.5", 8080, 81),
+            port_mapping_on("::1", 8080, 80),
+        ];
+        assert!(validate_port_mappings("wslc.portMappings", &mappings).is_ok());
+        let any_and_ipv6_loopback = [
+            port_mapping_on("0.0.0.0", 8080, 80),
+            port_mapping_on("::1", 8080, 81),
+        ];
+        assert!(validate_port_mappings("wslc.portMappings", &any_and_ipv6_loopback).is_ok());
     }
 
     #[test]
@@ -312,6 +373,7 @@ mod tests {
                 windows_port: 8080,
                 container_port: 80,
                 protocol: protocol.to_string(),
+                windows_address: None,
             };
             let error = validate_port_mappings("wslc.portMappings", &[mapping])
                 .expect_err("only 'tcp' is applicable");

@@ -1808,7 +1808,8 @@ mod tests {
         )
         .expect_err("duplicate windowsPort must be rejected");
         assert!(
-            err.message.contains("duplicate windowsPort"),
+            err.message
+                .contains("windowsPort 8080 on 127.0.0.1 overlaps"),
             "got: {}",
             err.message
         );

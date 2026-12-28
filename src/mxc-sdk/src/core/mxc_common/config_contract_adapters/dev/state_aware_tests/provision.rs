@@ -230,7 +230,10 @@ fn wslc_rejects_duplicate_windows_ports() {
         panic!("duplicate windowsPort must be rejected");
     };
     let message = error.to_string();
-    assert!(message.contains("duplicate windowsPort 8080"), "{message}");
+    assert!(
+        message.contains("windowsPort 8080 on 127.0.0.1 overlaps"),
+        "{message}"
+    );
     assert!(message.contains("wslc.provision.portMappings"), "{message}");
 }
 

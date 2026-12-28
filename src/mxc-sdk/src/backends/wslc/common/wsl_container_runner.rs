@@ -493,7 +493,7 @@ impl WSLContainerRunner {
     }
 
     fn network_mode(&self, request: &ExecutionRequest) -> Result<policy::NetworkMode, MxcError> {
-        policy::network_mode(request, !self.config.port_mappings.is_empty())
+        policy::network_mode(request, &self.config.port_mappings)
     }
 
     fn validate_target_os(&self) -> Result<(), ScriptResponse> {
@@ -1180,7 +1180,12 @@ impl WSLContainerRunner {
         );
         if hr != S_OK {
             let msg = err_msg.to_string_lossy();
-            return Err(sdk_error("WslcCreateContainer failed", hr, &msg));
+            let context = container_steps::port_mapping_bind_context(
+                "WslcCreateContainer failed",
+                hr,
+                port_mappings,
+            );
+            return Err(sdk_error(&context, hr, &msg));
         }
         let container_guard = WslcContainerGuard::from_raw(container, sdk.release_container_fn());
         let _ = writeln!(logger, "[WSLC] Container created");
@@ -1193,7 +1198,12 @@ impl WSLContainerRunner {
         );
         if hr != S_OK {
             let msg = err_msg.to_string_lossy();
-            return Err(sdk_error("WslcStartContainer failed", hr, &msg));
+            let context = container_steps::port_mapping_bind_context(
+                "WslcStartContainer failed",
+                hr,
+                port_mappings,
+            );
+            return Err(sdk_error(&context, hr, &msg));
         }
         let _ = writeln!(logger, "[WSLC] Container started");
 
@@ -2611,6 +2621,7 @@ mod tests {
                 windows_port: 8080,
                 container_port: 80,
                 protocol: "tcp".to_string(),
+                windows_address: None,
             }],
             ..Default::default()
         };
@@ -2634,6 +2645,7 @@ mod tests {
                 windows_port: 8080,
                 container_port: 80,
                 protocol: "tcp".to_string(),
+                windows_address: None,
             }],
             ..Default::default()
         };

@@ -115,6 +115,12 @@ function Test-WslcProbes([string]$Output, [System.Collections.IDictionary]$Probe
     return ""
 }
 
+# Config names are relative to tests\configs; configs written at test time are
+# passed as full paths.
+function Resolve-WslcConfig([string]$ConfigFile) {
+    if ([IO.Path]::IsPathRooted($ConfigFile)) { $ConfigFile } else { Join-Path $TestConfigs $ConfigFile }
+}
+
 # Helper: run a single WSLC test config
 function Run-WslcTest {
     param(
@@ -130,7 +136,7 @@ function Run-WslcTest {
         [scriptblock]$PostExitCheck = $null
     )
 
-    $configPath = Join-Path $TestConfigs $ConfigFile
+    $configPath = Resolve-WslcConfig $ConfigFile
     if (-not (Test-Path $configPath)) {
         Write-Host "  $ConfigFile ... " -NoNewline
         Write-Host "SKIP (file not found)" -ForegroundColor Yellow
@@ -499,7 +505,7 @@ function Add-WslcResult([string]$Name, [bool]$Pass, [string]$Reason, [string]$Ou
 function Start-WslcBackgroundRun([string]$ConfigFile) {
     $log = Join-Path $env:TEMP "mxc_wslc_$([guid]::NewGuid()).log"
     $proc = Start-Process -FilePath $WxcExec -PassThru -NoNewWindow `
-        -ArgumentList @("--debug", "`"$(Join-Path $TestConfigs $ConfigFile)`"") `
+        -ArgumentList @("--debug", "`"$(Resolve-WslcConfig $ConfigFile)`"") `
         -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     $null = $proc.Handle
     @{ Process = $proc; Log = $log }
@@ -542,7 +548,7 @@ $null = $results.Add((Run-WslcTest "wslc_network_egress_deny_rules.json" -ForceD
 # Proxied only because hostLoopback differs from the defaults. Reserved ranges
 # stay denied even under an allow default, and the exit code passes through.
 $null = $results.Add((Run-WslcTest "wslc_network_egress_reserved.json" -ExpectedExit 7 -ForceDebug -OutputNotContains $NotClean `
-    -OutputContains 'DNS  "host.wslc.internal" refused (host loopback denied)', "network.ingress.default 'allow' has no effect", $Clean `
+    -OutputContains 'DNS  "host.wslc.internal" refused (host loopback denied)', $Clean `
     -Probes ([ordered]@{
         DEFAULT = "200"; LOOPBACK = "403"; LOCALHOST = "403"; PROXY_SELF = "403"; GATEWAY_NET = "403"
         LINK_LOCAL = "403"; MULTICAST = "403"; UNSPECIFIED = "403"; HOST_LOOPBACK = "403"
@@ -563,27 +569,36 @@ $null = $results.Add((Run-WslcTest "wslc_network_egress_real_client.json" -Force
 $null = $results.Add((Run-WslcTest "wslc_network_egress_raw_frame.json" -ForceDebug -OutputNotContains $NotClean -OutputContains $Clean `
     -Probes ([ordered]@{ RAW_SOCKET = "DENIED"; RAW_REPLY = "NONE" })))
 
-# Read the workload's reply on a mapped Windows port, run $WhileOpen, then send
-# FROM_<port>. The workload exits once it receives that, so $WhileOpen runs
-# while the mapping is live. The proxy closes connections until the workload
-# listens, so retry until it replies.
-function Send-WslcMappedPort([int]$Port, $Run, [scriptblock]$WhileOpen = {}) {
+function New-WslcTcpClient([string]$Address) {
+    [Net.Sockets.TcpClient]::new([Net.IPAddress]::Parse($Address).AddressFamily)
+}
+function Test-WslcTcpConnect([string]$Address, [int]$Port) {
+    $client = New-WslcTcpClient $Address
+    try { return $client.ConnectAsync([Net.IPAddress]::Parse($Address), $Port).Wait(3000) } catch { return $false } finally { $client.Dispose() }
+}
+
+# Read the workload's reply on a mapped Windows address and port, check which
+# of $Unreachable accept connections on the port, then send $Message. The
+# workload exits once it receives that, so the check runs while the mapping is
+# live. The proxy closes connections until the workload listens, so retry
+# until it replies.
+function Send-WslcMappedPort([string]$Address, [int]$Port, $Run, [string[]]$Unreachable = @(), [string]$Message = "FROM_$Port") {
     $deadline = (Get-Date).AddSeconds(120)
     while (-not $Run.Process.HasExited -and (Get-Date) -lt $deadline) {
-        $client = [Net.Sockets.TcpClient]::new()
+        $client = New-WslcTcpClient $Address
         try {
-            $client.Connect("127.0.0.1", $Port)
+            $client.Connect([Net.IPAddress]::Parse($Address), $Port)
             $stream = $client.GetStream()
             $stream.ReadTimeout = 30000
             $reader = [IO.StreamReader]::new($stream)
             $reply = $reader.ReadLine()
             if ($reply) {
-                $check = & $WhileOpen $Port
-                $hello = [Text.Encoding]::ASCII.GetBytes("FROM_$Port`n")
+                $reached = @($Unreachable | Where-Object { Test-WslcTcpConnect $_ $Port })
+                $hello = [Text.Encoding]::ASCII.GetBytes("$Message`n")
                 $stream.Write($hello, 0, $hello.Length)
                 $client.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)
                 $null = $reader.ReadToEnd()
-                return @{ Reply = $reply.Trim(); Check = $check }
+                return @{ Reply = $reply.Trim(); Reached = $reached }
             }
         } catch {
         } finally {
@@ -591,43 +606,61 @@ function Send-WslcMappedPort([int]$Port, $Run, [scriptblock]$WhileOpen = {}) {
         }
         Start-Sleep 1
     }
-    return @{ Reply = ""; Check = $null }
+    return @{ Reply = ""; Reached = @() }
 }
 
-# Mappings bind Windows 127.0.0.1 only.
-$LanAddresses = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+# The host's IPv4 addresses other than loopback and link-local. Windows-address
+# tests map the first.
+$LanAddresses = @(Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | ForEach-Object IPAddress)
-function Test-WslcTcpConnect([string]$Address, [int]$Port) {
-    $client = [Net.Sockets.TcpClient]::new()
-    try { return $client.ConnectAsync($Address, $Port).Wait(3000) } catch { return $false } finally { $client.Dispose() }
+$HostAddress = $LanAddresses | Select-Object -First 1
+
+# Windows addresses a config's mappings expose on a port. 0.0.0.0 covers
+# every IPv4 address but not ::1.
+function Get-WslcExposedAddresses($Config, [int]$Port) {
+    foreach ($m in @($Config.wslc.portMappings | Where-Object { $_.windowsPort -eq $Port })) {
+        $address = if ($m.windowsAddress) { $m.windowsAddress } else { "127.0.0.1" }
+        if ($address -eq "0.0.0.0") { "127.0.0.1"; $LanAddresses } else { $address }
+    }
 }
 
-# Run a config whose workload serves its mappings in order, each with
-# `serve <containerPort> <n>`. Mappings maps each Windows port to the
-# container port expected to answer.
+# Run a config whose workload serves its endpoints in order, each with
+# `serve <containerPort> <n>`. Each endpoint is @{ Address; Port; To }: a
+# Windows address (default 127.0.0.1) and port, and the container port
+# expected to answer. While the first endpoint on each port is open, the port
+# must be unreachable on loopback and LAN addresses the config doesn't map.
 function Invoke-WslcMappedRun {
     param(
         [string]$ConfigFile,
-        [System.Collections.IDictionary]$Mappings,
+        [hashtable[]]$Endpoints,
+        [string]$As = "",
         [System.Collections.IDictionary]$Probes = [ordered]@{},
         [string[]]$OutputContains = @(),
         [string[]]$OutputNotContains = @()
     )
+    $config = Get-Content -Raw (Resolve-WslcConfig $ConfigFile) | ConvertFrom-Json
     $run = Start-WslcBackgroundRun $ConfigFile
     $reason = ""
+    $checked = @{}
     $n = 0
-    foreach ($mapping in $Mappings.GetEnumerator()) {
+    foreach ($endpoint in $Endpoints) {
         $n++
-        $port = $mapping.Key
-        $lanCheck = if ($n -eq 1) { { param($p) $LanAddresses | Where-Object { Test-WslcTcpConnect $_ $p } } } else { {} }
-        $sent = Send-WslcMappedPort $port $run $lanCheck
-        if ($sent.Reply -ne "MAPPED_$($mapping.Value)") {
-            $reason = "127.0.0.1:$port replied '$($sent.Reply)', expected 'MAPPED_$($mapping.Value)'"
+        $address = if ($endpoint.Address) { $endpoint.Address } else { "127.0.0.1" }
+        $port = $endpoint.Port
+        $unreachable = @()
+        if (-not $checked[$port]) {
+            $checked[$port] = $true
+            $exposed = @(Get-WslcExposedAddresses $config $port)
+            $unreachable = @(@("127.0.0.1", "::1") + $LanAddresses | Where-Object { $exposed -notcontains $_ })
+        }
+        $sent = Send-WslcMappedPort $address $port $run $unreachable
+        if ($sent.Reply -ne "MAPPED_$($endpoint.To)") {
+            $reason = "${address}:$port replied '$($sent.Reply)', expected 'MAPPED_$($endpoint.To)'"
             break
         }
-        # RECEIVED_n shows the mapping still worked after the LAN check.
+        # RECEIVED_n shows the mapping still worked after the reachability check.
         $Probes["RECEIVED_$n"] = "FROM_$port"
-        if ($sent.Check) { $reason = "Port $port is reachable on $($sent.Check -join ', ')"; break }
+        if ($sent.Reached) { $reason = "Port $port is reachable on $($sent.Reached -join ', ')"; break }
     }
     $bg = Complete-WslcBackgroundRun $run
     if (-not $reason) {
@@ -636,23 +669,21 @@ function Invoke-WslcMappedRun {
             elseif ($found = @($OutputNotContains + $NotClean) | Where-Object { $bg.Output.Contains($_) } | Select-Object -First 1) { "Output contains '$found'" }
             else { Test-WslcProbes $bg.Output $Probes }
     }
-    Add-WslcResult $ConfigFile (-not $reason) $reason $bg.Output
+    Add-WslcResult $(if ($As) { $As } else { $ConfigFile }) (-not $reason) $reason $bg.Output
 }
-
 # Port mappings are relayed by the proxy under every proxied posture, and stay
 # on the workload under bridged networking.
-Invoke-WslcMappedRun "wslc_network_egress_port_mapping.json" ([ordered]@{ 18080 = 8080 }) `
+Invoke-WslcMappedRun "wslc_network_egress_port_mapping.json" @{ Port = 18080; To = 8080 } `
     -Probes ([ordered]@{ PROXY = "403"; DNS = "REFUSED"; DIRECT = "BLOCKED" })
-Invoke-WslcMappedRun "wslc_network_egress_port_mapping_allow_rules.json" ([ordered]@{ 18081 = 8081 }) `
+Invoke-WslcMappedRun "wslc_network_egress_port_mapping_allow_rules.json" @{ Port = 18081; To = 8081 } `
     -Probes ([ordered]@{ ALLOWED = "200"; OTHER = "403"; DNS = "RESOLVED"; DIRECT = "BLOCKED" })
 # The workload can't reach the proxy's relay listeners.
-Invoke-WslcMappedRun "wslc_network_egress_port_mapping_allow_default.json" ([ordered]@{ 18082 = 8082; 18083 = 8083 }) `
+Invoke-WslcMappedRun "wslc_network_egress_port_mapping_allow_default.json" @{ Port = 18082; To = 8082 }, @{ Port = 18083; To = 8083 } `
     -Probes ([ordered]@{ ALLOWED = "200"; RELAY_PROXY = "403"; RELAY_DIRECT = "BLOCKED"; DIRECT = "BLOCKED" })
 # Two Windows ports mapped to one container port.
-Invoke-WslcMappedRun "wslc_network_egress_port_mapping_ingress_allow.json" ([ordered]@{ 18084 = 8084; 18085 = 8084 }) `
-    -OutputContains "accepts connections only through port mappings on Windows 127.0.0.1" `
+Invoke-WslcMappedRun "wslc_network_egress_port_mapping_ingress_allow.json" @{ Port = 18084; To = 8084 }, @{ Port = 18085; To = 8084 } `
     -Probes ([ordered]@{ PROXY = "403"; DNS = "REFUSED" })
-Invoke-WslcMappedRun "wslc_port_mapping_bridged_reached.json" ([ordered]@{ 18086 = 8086 }) `
+Invoke-WslcMappedRun "wslc_port_mapping_bridged_reached.json" @{ Port = 18086; To = 8086 } `
     -OutputNotContains "Built-in proxy ready"
 
 # A custom proxy is the only destination, relayed by the built-in proxy. Probes
@@ -667,12 +698,12 @@ $null = $results.Add((Run-WslcTest "wslc_network_egress_custom_proxy_ip.json" -F
     })))
 # TLS to the proxy verifies against its hostname through the relay.
 $null = $results.Add((Run-WslcTest "wslc_network_egress_custom_proxy_https_name.json" -ForceDebug -OutputNotContains $NotClean `
-    -OutputContains "Built-in proxy ready at https://one.one.one.one:8443", "accepts connections only through port mappings", $Clean `
+    -OutputContains "Built-in proxy ready at https://one.one.one.one:8443", $Clean `
     -Probes ([ordered]@{
         PROXY_ENV = "https://one\.one\.one\.one:8443"; RESOLVED = "10\.231\.1\.254"; TLS_PROXY = "VERIFIED"
         TLS_OTHER_NAME = "ERROR .*"; DIRECT = "BLOCKED"
     })))
-Invoke-WslcMappedRun "wslc_network_egress_port_mapping_network_proxy.json" ([ordered]@{ 18089 = 8089 }) `
+Invoke-WslcMappedRun "wslc_network_egress_port_mapping_network_proxy.json" @{ Port = 18089; To = 8089 } `
     -OutputContains "Built-in proxy ready at http://one.one.one.one:8080" `
     -Probes ([ordered]@{
         PROXY_ENV = "http://one\.one\.one\.one:8080"; RESOLVED = "10\.231\.1\.254"; VIA_PROXY = "[1-5]\d\d"; DIRECT = "BLOCKED"
@@ -727,7 +758,7 @@ try {
         $null = $results.Add((Run-WslcTest "wslc_network_bridged_host_loopback.json" -ForceDebug `
             -OutputContains "Session reaches Windows loopback as host.wslc.internal" -OutputNotContains "Built-in proxy ready" `
             -Probes ([ordered]@{ NO_PROXY = "host\.wslc\.internal"; HOST_DIRECT = "200"; DIRECT = "REACHED" })))
-        Invoke-WslcMappedRun "wslc_network_egress_port_mapping_host_loopback.json" ([ordered]@{ 18091 = 8091 }) `
+        Invoke-WslcMappedRun "wslc_network_egress_port_mapping_host_loopback.json" @{ Port = 18091; To = 8091 } `
             -Probes ([ordered]@{ HOST_DIRECT = "200"; DIRECT = "BLOCKED" })
         # A custom proxy on Windows 127.0.0.1 doesn't expose host.wslc.internal,
         # and the built-in proxy relays only the custom proxy's port.
@@ -766,7 +797,16 @@ $egressRejections = [ordered]@{
     "network_proxy_loopback"      = "runtimeConfig.networkProxy on Windows loopback must use 127.0.0.1 or localhost"
     "network_proxy_link_local"    = "runtimeConfig.networkProxy address 169.254.169.254 is inside 169.254.0.0/16"
     "port_mapping_udp"           = "unknown variant ``udp``"
-    "port_mapping_duplicate"     = "duplicate windowsPort 18087 for protocol 'tcp'"
+    "port_mapping_duplicate"     = "windowsPort 18087 on 127.0.0.1 overlaps"
+    "port_mapping_host_address"  = "windowsPort 18093 on 192.0.2.10 requires network.ingress.default 'allow'"
+    "port_mapping_wildcard"      = "windowsPort 18093 on 0.0.0.0 requires network.ingress.default 'allow'"
+    "port_mapping_mapped_ipv4"   = "windowsPort 18093 on 192.0.2.10 requires network.ingress.default 'allow'"
+    "port_mapping_loopback_alias" = "on 127.0.0.2 isn't supported: WSLC forwards only 127.0.0.1"
+    "port_mapping_multicast"     = "on 224.0.0.1 isn't supported: use a unicast address"
+    "port_mapping_broadcast"     = "on 255.255.255.255 isn't supported: use a unicast address"
+    "port_mapping_ipv6_any"      = "on :: isn't supported: WSLC doesn't forward IPv6 addresses other than ::1"
+    "port_mapping_ipv6"          = "on 2001:db8::1 isn't supported: WSLC doesn't forward IPv6 addresses other than ::1"
+    "port_mapping_hostname"      = "'host' is not an IP address literal"
 }
 foreach ($name in $egressRejections.Keys) {
     $null = $results.Add((Run-WslcTest "wslc_network_egress_$($name)_rejected.json" -ExpectedExit 1 `
@@ -775,6 +815,105 @@ foreach ($name in $egressRejections.Keys) {
 $null = $results.Add((Run-WslcTest "wslc_network_egress_network_proxy_unresolvable.json" -ExpectedExit -1 `
     -OutputContains "could not resolve runtimeConfig.networkProxy host 'mxc-proxy.invalid' on Windows" `
     -OutputNotContains "WSLC_EGRESS_RULES_SHOULD_NOT_RUN"))
+
+# An address on no Windows interface fails when WSLC binds it. The error names
+# the mapping, and the next run finds nothing left behind.
+$null = $results.Add((Run-WslcTest "wslc_network_egress_port_mapping_unbindable.json" -ExpectedExit -1 -ForceDebug `
+    -OutputContains "0x80072741", "could not bind a port mapping (windowsPort 18095 on 192.0.2.1)" `
+    -OutputNotContains (@("WSLC_EGRESS_RULES_SHOULD_NOT_RUN") + $NotClean)))
+
+# Mappings on the host's address, loopback and 0.0.0.0. Configs naming the
+# host's address are written at test time.
+$TempConfigs = [Collections.Generic.List[string]]::new()
+function New-WslcTempConfig([string]$Name, [string]$CommandLine, $Network, [object[]]$PortMappings, [string]$StoragePath) {
+    $config = [ordered]@{
+        version = "1.1.0-alpha"; containerId = "wslc-$($Name -replace '_', '-')"; containment = "wslc"
+        process = @{ commandLine = $CommandLine }; network = $Network
+        wslc = [ordered]@{ image = "alpine:latest"; portMappings = $PortMappings }
+    }
+    if ($StoragePath) { $config.wslc.storagePath = $StoragePath }
+    $path = Join-Path $env:TEMP "mxc_wslc_$Name.json"
+    [IO.File]::WriteAllText($path, ($config | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+    $TempConfigs.Add($path)
+    $path
+}
+$Serve = 'serve() { echo "MAPPED_$1" | timeout 120 nc -l -p "$1" > /tmp/r; echo "RECEIVED_$2=$(cat /tmp/r)"; }'
+$ProxyProbe = 'hp=${HTTPS_PROXY#http://}' + "`n" +
+    'p() { printf ''CONNECT %s HTTP/1.1\r\n\r\n'' "$1" | nc -w 10 "${hp%:*}" "${hp##*:}" | head -n1 | cut -d'' '' -f2; }'
+$BridgedNetwork = [ordered]@{ egress = @{ default = "allow" }; ingress = [ordered]@{ default = "allow"; hostLoopback = "allow" } }
+
+# Each address returns its own container port's payload. A 0.0.0.0 mapping is
+# reached on 127.0.0.1 and the host's address.
+function Invoke-WslcWindowsAddressRun([string]$Name, [int]$Base, $Network, [string]$Prelude, [hashtable]$RunArgs) {
+    $mappings = @(
+        @{ windowsAddress = $HostAddress; windowsPort = $Base; containerPort = 8100; protocol = "tcp" }
+        @{ windowsAddress = "127.0.0.1"; windowsPort = $Base + 1; containerPort = 8101; protocol = "tcp" }
+        @{ windowsAddress = $HostAddress; windowsPort = $Base + 1; containerPort = 8102; protocol = "tcp" }
+        @{ windowsAddress = "127.0.0.1"; windowsPort = $Base + 2; containerPort = 8103; protocol = "tcp" }
+        @{ windowsAddress = $HostAddress; windowsPort = $Base + 2; containerPort = 8103; protocol = "tcp" }
+        @{ windowsAddress = "::1"; windowsPort = $Base + 3; containerPort = 8104; protocol = "tcp" }
+        @{ windowsAddress = "0.0.0.0"; windowsPort = $Base + 4; containerPort = 8105; protocol = "tcp" }
+        @{ windowsAddress = "::1"; windowsPort = $Base + 4; containerPort = 8105; protocol = "tcp" }
+    )
+    $endpoints = @(foreach ($m in $mappings) {
+        $addresses = if ($m.windowsAddress -eq "0.0.0.0") { "127.0.0.1", $HostAddress } else { $m.windowsAddress }
+        foreach ($a in $addresses) { @{ Address = $a; Port = $m.windowsPort; To = $m.containerPort } }
+    })
+    $serves = for ($i = 0; $i -lt $endpoints.Count; $i++) { "serve $($endpoints[$i].To) $($i + 1)" }
+    $config = New-WslcTempConfig $Name ((@($Prelude, $Serve) + $serves | Where-Object { $_ }) -join "`n") $Network $mappings
+    Invoke-WslcMappedRun $config $endpoints -As "$Name ($HostAddress)" @RunArgs
+}
+
+if (-not $HostAddress) {
+    Add-WslcResult "Windows address mappings" $false "The host has no IPv4 address other than loopback and link-local"
+} else {
+    Invoke-WslcWindowsAddressRun "windows_address_proxied" 18100 `
+        ([ordered]@{ egress = @{ default = "deny" }; ingress = [ordered]@{ default = "allow"; hostLoopback = "deny" } }) `
+        "$ProxyProbe`necho PROXY=`$(p 1.1.1.1:443)" `
+        @{ OutputContains = @("Built-in proxy ready"); Probes = [ordered]@{ PROXY = "403" } }
+    Invoke-WslcWindowsAddressRun "windows_address_bridged" 18110 $BridgedNetwork "" `
+        @{ OutputNotContains = @("Built-in proxy ready") }
+
+    # A proxied sandbox reaches another session's 0.0.0.0 mapping through the
+    # host's address only when its egress allows that address. A runs in its
+    # own store, since a store serves one run at a time.
+    $listenerConfig = New-WslcTempConfig "windows_address_listener" `
+        'for i in 1 2 3 4 5 6; do r=$(echo MAPPED_8120 | timeout 120 nc -l -p 8120); echo "RECEIVED=$r"; [ "$r" = STOP ] && break; done' `
+        $BridgedNetwork @(@{ windowsAddress = "0.0.0.0"; windowsPort = 18120; containerPort = 8120; protocol = "tcp" }) $ColdCacheStore
+    $connect = 'hp=${HTTPS_PROXY#http://}' + "`n" +
+        'c() { { printf ''CONNECT %s HTTP/1.1\r\n\r\n'' "$1"; sleep 2; echo FROM_SANDBOX_B; } | timeout 30 nc -w 10 "${hp%:*}" "${hp##*:}" > /tmp/c; head -n1 /tmp/c | cut -d'' '' -f2; }' + "`n" +
+        "echo CROSS=`$(c ${HostAddress}:18120)"
+    $proxiedIngress = [ordered]@{ default = "deny"; hostLoopback = "deny" }
+    $denied = New-WslcTempConfig "windows_address_cross_denied" $connect `
+        ([ordered]@{ egress = [ordered]@{ default = "allow"; deny = @(@{ to = @(@{ cidr = "$HostAddress/32" }) }) }; ingress = $proxiedIngress }) @()
+    $allowed = New-WslcTempConfig "windows_address_cross_allowed" $connect `
+        ([ordered]@{ egress = @{ default = "allow" }; ingress = $proxiedIngress }) @()
+    $listener = Start-WslcBackgroundRun $listenerConfig
+    try {
+        $ready = Send-WslcMappedPort "127.0.0.1" 18120 $listener -Message "READY"
+        if ($ready.Reply -ne "MAPPED_8120") {
+            Add-WslcResult "windows_address_cross_sandbox" $false "127.0.0.1:18120 replied '$($ready.Reply)', expected 'MAPPED_8120'"
+        } else {
+            $null = $results.Add((Run-WslcTest $denied -As "windows_address_cross_denied" -ForceDebug `
+                -OutputContains "Built-in proxy ready", $Clean -OutputNotContains $NotClean -Probes ([ordered]@{ CROSS = "403" })))
+            $null = $results.Add((Run-WslcTest $allowed -As "windows_address_cross_allowed" -ForceDebug `
+                -OutputContains "Built-in proxy ready", $Clean -OutputNotContains $NotClean -Probes ([ordered]@{ CROSS = "200" })))
+            $null = Send-WslcMappedPort "127.0.0.1" 18120 $listener -Message "STOP"
+            $bg = Complete-WslcBackgroundRun $listener
+            $reason = if ($bg.Exit -ne 0) { "Expected exit 0, got $($bg.Exit)" }
+                elseif ($missing = @("RECEIVED=READY", "RECEIVED=FROM_SANDBOX_B", "RECEIVED=STOP") | Where-Object { -not $bg.Output.Contains($_) } | Select-Object -First 1) { "Output missing '$missing'" }
+                else { "" }
+            Add-WslcResult "windows_address_cross_sandbox (listener)" (-not $reason) $reason $bg.Output
+        }
+    } finally {
+        if (-not $listener.Process.HasExited) {
+            $listener.Process.Kill()
+            $null = Complete-WslcBackgroundRun $listener
+        }
+        Clear-ColdCacheStore
+    }
+}
+$TempConfigs | Remove-Item -ErrorAction SilentlyContinue
 
 # The proxy image is imported into each store on first use from the tar beside
 # wxc-exec. A copy of wxc-exec without the tar, then with the other

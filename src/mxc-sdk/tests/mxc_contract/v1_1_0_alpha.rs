@@ -38,6 +38,10 @@ pub(crate) const OPTIONAL_NULL_FIELD_ADDITIONS: &[(&str, &str)] = &[
         "wslc.portMappings[].protocol",
         r#""wslc": {"portMappings": [{"windowsPort": 8080, "containerPort": 80, "protocol": null}]}"#,
     ),
+    (
+        "wslc.portMappings[].windowsAddress",
+        r#""wslc": {"portMappings": [{"windowsPort": 8080, "containerPort": 80, "windowsAddress": null}]}"#,
+    ),
 ];
 
 #[path = "support/annotations.rs"]

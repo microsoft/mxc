@@ -229,10 +229,10 @@ impl StatefulSandboxBackend for WslcStateAwareRunner {
             crate::wslc_common::policy::network_policy_support(),
         )?;
         validate_provision_policy(request)?;
-        let has_port_mappings = config
-            .and_then(|config| config.port_mappings.as_ref())
-            .is_some_and(|mappings| !mappings.is_empty());
-        crate::wslc_common::policy::network_mode(request, has_port_mappings).map(drop)
+        let port_mappings = config
+            .and_then(|config| config.port_mappings.as_deref())
+            .unwrap_or_default();
+        crate::wslc_common::policy::network_mode(request, port_mappings).map(drop)
     }
 
     fn validate_provision_session(
@@ -829,19 +829,18 @@ fn build_provision_config(
         .as_ref()
         .and_then(|c| c.image.clone())
         .unwrap_or_else(|| DEFAULT_IMAGE.to_string());
-    let port_mappings: Vec<DaemonPortMapping> = config
+    let model_port_mappings = config
         .as_ref()
-        .and_then(|c| c.port_mappings.as_ref())
-        .map(|mappings| {
-            mappings
-                .iter()
-                .map(|mapping| DaemonPortMapping {
-                    windows_port: mapping.windows_port,
-                    container_port: mapping.container_port,
-                })
-                .collect()
-        })
+        .and_then(|c| c.port_mappings.clone())
         .unwrap_or_default();
+    let port_mappings: Vec<DaemonPortMapping> = model_port_mappings
+        .iter()
+        .map(|mapping| DaemonPortMapping {
+            windows_port: mapping.windows_port,
+            container_port: mapping.container_port,
+            windows_address: mapping.windows_address,
+        })
+        .collect();
     let image_tar_path = config.as_ref().and_then(|c| c.image_tar_path.clone());
     let session_id = config.and_then(|c| c.session_id);
     if let Some(session_id) = session_id.as_deref() {
@@ -868,7 +867,7 @@ fn build_provision_config(
     };
 
     let volumes = build_daemon_volumes(request)?;
-    let network = crate::wslc_common::policy::network_mode(request, !port_mappings.is_empty())?;
+    let network = crate::wslc_common::policy::network_mode(request, &model_port_mappings)?;
 
     Ok(ProvisionConfig {
         image,
@@ -1678,11 +1677,13 @@ mod tests {
                     windows_port: 8080,
                     container_port: 80,
                     protocol: "tcp".to_string(),
+                    windows_address: None,
                 },
                 crate::mxc_common::models::PortMapping {
                     windows_port: 8443,
                     container_port: 443,
                     protocol: "tcp".to_string(),
+                    windows_address: None,
                 },
             ]),
             ..Default::default()
@@ -1694,10 +1695,12 @@ mod tests {
                 DaemonPortMapping {
                     windows_port: 8080,
                     container_port: 80,
+                    windows_address: None,
                 },
                 DaemonPortMapping {
                     windows_port: 8443,
                     container_port: 443,
+                    windows_address: None,
                 },
             ]
         );
@@ -1746,6 +1749,7 @@ mod tests {
                 windows_port: 8080,
                 container_port: 80,
                 protocol: "tcp".to_string(),
+                windows_address: None,
             }]),
             ..Default::default()
         };

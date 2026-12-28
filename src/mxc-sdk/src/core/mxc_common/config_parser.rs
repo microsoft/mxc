@@ -1738,6 +1738,7 @@ fn normalize_common_request_ir(
                     windows_port: m.windows_port,
                     container_port: m.container_port,
                     protocol: "tcp".to_string(),
+                    windows_address: m.windows_address,
                 })
                 .collect();
             crate::mxc_common::validator::validate_port_mappings("wslc.portMappings", &converted)?;
@@ -3517,6 +3518,7 @@ mod tests {
                         windows_port: 18081,
                         container_port: 8080,
                         protocol: "tcp".into(),
+                        windows_address: None,
                     }]),
                 })),
             ),

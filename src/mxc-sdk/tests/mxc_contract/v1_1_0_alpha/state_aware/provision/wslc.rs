@@ -121,6 +121,8 @@ fn accepts_provision_port_mappings() {
         r#"[{"windowsPort": 8080, "containerPort": 80, "protocol": "tcp"}]"#,
         r#"[{"windowsPort": 8080, "containerPort": 80}, {"windowsPort": 8443, "containerPort": 443}]"#,
         r#"[{"windowsPort": 65535, "containerPort": 1}]"#,
+        r#"[{"windowsPort": 8080, "containerPort": 80, "windowsAddress": "192.168.1.10"}]"#,
+        r#"[{"windowsPort": 8080, "containerPort": 80, "windowsAddress": "::1"}]"#,
     ] {
         assert_valid(&request_with_additional_fields(&format!(
             r#""wslc": {{"provision": {{"portMappings": {mappings}}}}}"#
@@ -197,8 +199,20 @@ fn rejects_null_port_mapping_fields() {
         r#""wslc": {"provision": {"portMappings": [{"windowsPort": null, "containerPort": 80}]}}"#,
         r#""wslc": {"provision": {"portMappings": [{"windowsPort": 8080, "containerPort": null}]}}"#,
         r#""wslc": {"provision": {"portMappings": [{"windowsPort": 8080, "containerPort": 80, "protocol": null}]}}"#,
+        r#""wslc": {"provision": {"portMappings": [{"windowsPort": 8080, "containerPort": 80, "windowsAddress": null}]}}"#,
     ] {
         assert_invalid(&request_with_additional_fields(field));
+    }
+}
+
+#[test]
+fn rejects_non_ip_port_mapping_windows_addresses() {
+    for address in [r#""""#, r#""localhost""#, r#""192.168.1.10:80""#, "123"] {
+        assert_invalid(&request_with_additional_fields(&format!(
+            r#""wslc": {{"provision": {{"portMappings": [
+                {{"windowsPort": 8080, "containerPort": 80, "windowsAddress": {address}}}
+            ]}}}}"#
+        )));
     }
 }
 

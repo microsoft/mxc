@@ -110,17 +110,16 @@ applies only to the container that declared it. `cpuCount`, `memoryMb`, and
 the daemon leases its store from the slot pool rather than taking a caller-named
 path (see [Image store](#image-store)).
 
-The create-and-run `wslc.portMappings` list and `wslc.provision.portMappings` share
-one duplicate check, so two entries claiming the same `windowsPort` are
-rejected identically. Zero ports and non-TCP protocols are rejected when the
-version-specific JSON request is deserialized.
+The create-and-run `wslc.portMappings` list and `wslc.provision.portMappings` share the same
+[`windowsAddress` rules](wsl-container-getting-started.md#windows-address).
+Zero ports and non-TCP protocols are rejected when the version-specific JSON
+request is deserialized.
 
-The forward listens on `127.0.0.1` only, so a mapped port reaches the container
-from the host itself and not from other machines. For a bridged sandbox, WSLC
-installs it when the container starts, so a `windowsPort` that another process
-already holds on loopback fails the `start` phase. Behind the built-in proxy,
-the proxy container holds the port from `provision` to `deprovision`, so the
-conflict fails `provision`.
+For a bridged sandbox, WSLC binds the mapping's Windows address when the
+container starts and releases it at `stop`, so a `windowsPort` that another
+process holds fails the `start` phase. Behind the built-in proxy, the proxy
+container holds the port from `provision` to `deprovision`, so the conflict
+fails `provision`.
 
 ### Bridged networking
 
@@ -742,9 +741,9 @@ The network posture picks one of three modes at provision (see
 
 Bridged sandboxes aren't filtered. With the built-in proxy, egress rules and
 the custom proxy follow the create-and-run
-[filtering rules](wsl-container-getting-started.md#filtering), and
-`ingress.default: "allow"` has no effect. Provision returns the warnings these
-rules produce in its result's `warnings`, as create-and-run execution does.
+[filtering rules](wsl-container-getting-started.md#filtering). Provision
+returns the warnings these rules produce in its result's `warnings`, as
+create-and-run execution does.
 
 | Field | provision | start / stop / deprovision | exec |
 |-------|-----------|----------------------------|------|
@@ -837,9 +836,9 @@ success for a request it only partly honoured — a sandbox that is quietly not
 what was asked for. A refusal the caller can see is better.
 
 Upgrading an install that may have a live daemon therefore means stopping the
-old one first. `PROTOCOL_VERSION` is **13** as of the daemon running sandboxes
-behind the built-in proxy, so a client never sends a filtered posture to an
-older daemon that can't enforce it.
+old one first. `PROTOCOL_VERSION` is **14** as of port mappings carrying a
+Windows address, so a client never sends a LAN mapping to an older daemon that
+would listen on `127.0.0.1` instead.
 
 ## Daemon idle-timeout env overrides
 

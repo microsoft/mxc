@@ -254,6 +254,43 @@ impl schemars::JsonSchema for ImageReference {
     }
 }
 
+/// An IPv4 or IPv6 address literal, without a zone ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpLiteral(std::net::IpAddr);
+
+impl IpLiteral {
+    /// Returns the parsed address.
+    pub fn into_inner(self) -> std::net::IpAddr {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for IpLiteral {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        value
+            .parse()
+            .map(Self)
+            .map_err(|_| de::Error::custom(format!("'{value}' is not an IP address literal")))
+    }
+}
+
+#[cfg(feature = "schema-gen")]
+impl schemars::JsonSchema for IpLiteral {
+    fn schema_name() -> String {
+        "IpLiteral".to_owned()
+    }
+
+    fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut schema = <String as schemars::JsonSchema>::json_schema(generator).into_object();
+        schema
+            .string
+            .get_or_insert_with(Default::default)
+            .min_length = Some(1);
+        schema.into()
+    }
+}
+
 /// A JSON array that must contain at least one element.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NonEmptyVec<T>(Vec<T>);

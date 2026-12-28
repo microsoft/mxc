@@ -631,10 +631,10 @@ function Test-DaemonRunning {
     $null -ne (Get-Process -Name $DaemonProcName -ErrorAction SilentlyContinue)
 }
 
-# Bind port 0 on loopback so the OS picks a free ephemeral port, then release
-# it. WSLC forwards on 127.0.0.1 only, so that is the scope that has to be free.
+# Bind port 0 on every IPv4 address so the OS picks a port free on loopback
+# and the host's addresses, then release it.
 function Get-FreeTcpPort {
-    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, 0)
     $listener.Start()
     try {
         $listener.LocalEndpoint.Port
@@ -648,13 +648,14 @@ function Get-FreeTcpPort {
 # netns whether or not the host mapping was ever configured, so only this
 # round trip shows the forward exists.
 function Get-TcpResponse {
-    param([int]$Port, [int]$TimeoutMs = 5000, [int]$RetryMs = 250)
+    param([int]$Port, [string]$Address = '127.0.0.1', [int]$TimeoutMs = 5000, [int]$RetryMs = 250)
 
+    $ip = [System.Net.IPAddress]::Parse($Address)
     $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
     while ((Get-Date) -lt $deadline) {
-        $client = [System.Net.Sockets.TcpClient]::new()
+        $client = [System.Net.Sockets.TcpClient]::new($ip.AddressFamily)
         try {
-            $connect = $client.ConnectAsync('127.0.0.1', $Port)
+            $connect = $client.ConnectAsync($ip, $Port)
             if ($connect.Wait(1000) -and $client.Connected) {
                 $stream = $client.GetStream()
                 $stream.ReadTimeout = 2000
@@ -2180,8 +2181,7 @@ function New-PSandbox {
         [hashtable]$Network,
         [string]$Image = 'alpine:latest',
         [hashtable]$Provision = @{},
-        [string]$Proxy,
-        [string]$ExpectWarning
+        [string]$Proxy
     )
 
     $req = New-PProvisionRequest -Network $Network -Image $Image -Provision $Provision -Proxy $Proxy
@@ -2189,11 +2189,6 @@ function New-PSandbox {
     if (-not $envObj) { return $null }
     $id = [string]$envObj.result.sandboxId
     $script:pIds += $id
-    if ($ExpectWarning) {
-        $warnings = @($envObj.result.warnings | Where-Object { $_ })
-        Assert-True (@($warnings | Where-Object { $_ -match $ExpectWarning }).Count -eq 1) `
-            "provision returned the warning '$ExpectWarning' (got '$($warnings -join '; ')')"
-    }
     $null = Assert-ResultEnvelope (Invoke-StateAware -ConfigFile 'wslc_state_aware_start.json' -SandboxId $id) "start"
     $id
 }
@@ -2340,7 +2335,7 @@ try {
     } | Out-Null
 
     Run-StateAwareTest "P: an allow/allow/deny sandbox goes through the proxy without host loopback" {
-        $script:pLoopbackDeniedId = New-PSandbox -ExpectWarning "ingress\.default 'allow' has no effect" -Network @{
+        $script:pLoopbackDeniedId = New-PSandbox -Network @{
             egress = @{ default = 'allow' }
             ingress = @{ default = 'allow'; hostLoopback = 'deny' }
         }
@@ -2468,6 +2463,165 @@ try {
     }
     $pHostServer | Stop-Job
     $pHostServer | Remove-Job
+}
+
+# ---------------- Lifecycle CW: port mappings on Windows addresses ----------------
+
+# The host's first IPv4 address other than loopback and link-local stands in
+# for a LAN address.
+$cwHostAddress = Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred -ErrorAction SilentlyContinue |
+    Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } |
+    Select-Object -First 1 -ExpandProperty IPAddress
+$cwBridged = @{ egress = @{ default = 'allow' }; ingress = @{ default = 'allow'; hostLoopback = 'allow' } }
+$cwProxied = @{ egress = @{ default = 'deny' }; ingress = @{ default = 'allow'; hostLoopback = 'deny' } }
+$script:cwIds = @()
+
+function New-CwMapping([string]$Address, [int]$Port) {
+    @{ windowsAddress = $Address; windowsPort = $Port; containerPort = 8080; protocol = 'tcp' }
+}
+
+function Invoke-CwProvision([hashtable]$Network, [object[]]$Mappings) {
+    $req = New-PProvisionRequest -Network $Network -Image 'python:3.12-alpine' -Provision @{ portMappings = $Mappings }
+    $r = Invoke-StateAware -Request $req
+    $envObj = Parse-Envelope -Stdout $r.Stdout
+    if ((Envelope-Arm $envObj) -eq 'result') { $script:cwIds += [string]$envObj.result.sandboxId }
+    $r
+}
+
+function Start-CwSandbox([hashtable]$Network, [object[]]$Mappings, [string]$What) {
+    $envObj = Assert-ResultEnvelope (Invoke-CwProvision $Network $Mappings) "$What provision"
+    if (-not $envObj) { return $null }
+    $id = [string]$envObj.result.sandboxId
+    $start = Invoke-StateAware -ConfigFile 'wslc_state_aware_start.json' -SandboxId $id
+    if (-not (Assert-ResultEnvelope $start "$What start")) { return $null }
+    $id
+}
+
+function Remove-CwSandbox([string]$Id) {
+    try { $null = Invoke-StateAware -ConfigFile 'wslc_state_aware_stop.json' -SandboxId $Id } catch { }
+    $r = Invoke-StateAware -ConfigFile 'wslc_state_aware_deprovision.json' -SandboxId $Id
+    $script:cwIds = @($script:cwIds | Where-Object { $_ -ne $Id })
+    $r
+}
+
+function Test-CwPortFree([string]$Address, [int]$Port) {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Parse($Address), $Port)
+    try { $listener.Start(); $true } catch { $false } finally { $listener.Stop() }
+}
+
+if (-not $cwHostAddress) {
+    Run-StateAwareTest "CW: the host has an IPv4 address other than loopback and link-local" {
+        Assert-True $false "found no address for the Windows-address scenarios"
+    } | Out-Null
+} else {
+    try {
+        Run-StateAwareTest "CW: a proxied sandbox maps the host's address, and deprovision frees it ($cwHostAddress)" {
+            $port = Get-FreeTcpPort
+            foreach ($round in 'first', 'second') {
+                $id = Start-CwSandbox $cwProxied @(New-CwMapping $cwHostAddress $port) "$round sandbox"
+                if (-not $id) { return }
+                $null = Start-NwListener -SandboxId $id
+                $response = Get-TcpResponse -Address $cwHostAddress -Port $port
+                Assert-True ($response -match 'PER_SANDBOX_NETWORK_LISTENER') `
+                    "$round sandbox answers on ${cwHostAddress}:$port (got '$response')"
+                $loopback = Get-TcpResponse -Port $port -TimeoutMs 2000
+                Assert-True ($null -eq $loopback) "$round sandbox doesn't answer on 127.0.0.1:$port (got '$loopback')"
+                $null = Assert-ResultEnvelope (Remove-CwSandbox $id) "$round sandbox deprovision"
+            }
+        } | Out-Null
+
+        Run-StateAwareTest "CW: a bridged sandbox binds the host's address at start and frees it at stop" {
+            $port = Get-FreeTcpPort
+            $id = Start-CwSandbox $cwBridged @(New-CwMapping $cwHostAddress $port) "bridged"
+            if (-not $id) { return }
+            foreach ($round in 1, 2) {
+                if ($round -eq 2) {
+                    $start = Invoke-StateAware -ConfigFile 'wslc_state_aware_start.json' -SandboxId $id
+                    if (-not (Assert-ResultEnvelope $start "second start")) { return }
+                }
+                $null = Start-NwListener -SandboxId $id
+                $response = Get-TcpResponse -Address $cwHostAddress -Port $port
+                Assert-True ($response -match 'PER_SANDBOX_NETWORK_LISTENER') `
+                    "after start ${round}: answers on ${cwHostAddress}:$port (got '$response')"
+                if ($round -eq 1) {
+                    $stop = Invoke-StateAware -ConfigFile 'wslc_state_aware_stop.json' -SandboxId $id
+                    if (-not (Assert-ResultEnvelope $stop "stop")) { return }
+                    Assert-True (Test-CwPortFree $cwHostAddress $port) "${cwHostAddress}:$port is free while stopped"
+                }
+            }
+            $null = Assert-ResultEnvelope (Remove-CwSandbox $id) "deprovision"
+        } | Out-Null
+
+        Run-StateAwareTest "CW: provision rejects the host's address without ingress allow" {
+            $r = Invoke-CwProvision @{ egress = @{ default = 'allow' }; ingress = @{ default = 'deny' } } `
+                @(New-CwMapping $cwHostAddress (Get-FreeTcpPort))
+            $envObj = Assert-ErrorEnvelope $r 'policy_validation' "provision"
+            Assert-True ("$($envObj.error.message)" -match "on $([regex]::Escape($cwHostAddress)) requires network\.ingress\.default 'allow'") `
+                "the error names the mapping (got '$($envObj.error.message)')"
+        } | Out-Null
+
+        Run-StateAwareTest "CW: a bridged sandbox on an address no interface has fails at start" {
+            $port = Get-FreeTcpPort
+            $envObj = Assert-ResultEnvelope (Invoke-CwProvision $cwBridged @(New-CwMapping '192.0.2.1' $port)) "provision"
+            if (-not $envObj) { return }
+            $id = [string]$envObj.result.sandboxId
+            $startEnv = Assert-ErrorEnvelope (Invoke-StateAware -ConfigFile 'wslc_state_aware_start.json' -SandboxId $id) `
+                'backend_error' "start"
+            Assert-True ("$($startEnv.error.nativeCode)" -eq '0x80072741') `
+                "start carries nativeCode 0x80072741 (got '$($startEnv.error.nativeCode)')"
+            Assert-True ("$($startEnv.error.message)" -match "could not bind a port mapping \(windowsPort $port on 192\.0\.2\.1\)") `
+                "the error names the mapping (got '$($startEnv.error.message)')"
+            $null = Assert-ResultEnvelope (Remove-CwSandbox $id) "deprovision"
+        } | Out-Null
+
+        # A specific address and 0.0.0.0 on one port bind in either order, and
+        # the specific mapping takes that address's connections. 127.0.0.1
+        # and 0.0.0.0 collide in either order.
+        $cwShadowCases = @(
+            @{ First = '0.0.0.0'; Second = '127.0.0.1'; Binds = $false }
+            @{ First = '0.0.0.0'; Second = $cwHostAddress; Binds = $true }
+            @{ First = '127.0.0.1'; Second = '0.0.0.0'; Binds = $false }
+            @{ First = $cwHostAddress; Second = '0.0.0.0'; Binds = $true }
+        )
+        foreach ($case in $cwShadowCases) {
+            $outcome = if ($case.Binds) { 'both bind' } else { 'the second fails' }
+            Run-StateAwareTest "CW: $($case.First) then $($case.Second) on one port: $outcome" {
+                $port = Get-FreeTcpPort
+                $first = Start-CwSandbox $cwBridged @(New-CwMapping $case.First $port) "first sandbox"
+                if (-not $first) { return }
+                $null = Start-NwListener -SandboxId $first
+                $envObj = Assert-ResultEnvelope (Invoke-CwProvision $cwBridged @(New-CwMapping $case.Second $port)) "second provision"
+                if (-not $envObj) { return }
+                $second = [string]$envObj.result.sandboxId
+                $start = Invoke-StateAware -ConfigFile 'wslc_state_aware_start.json' -SandboxId $second
+                if ($case.Binds) {
+                    if (-not (Assert-ResultEnvelope $start "second start")) { return }
+                    $r = Invoke-StateAware -ConfigFile 'wslc_state_aware_exec_port_bind.json' -SandboxId $second
+                    Assert-True ($r.Stdout -match 'LISTENER_STARTED') "second sandbox's listener started"
+                    $payload = @{ ($case.First) = 'PER_SANDBOX_NETWORK_LISTENER'; ($case.Second) = 'STATE_AWARE_PORT_MAPPING_OK' }
+                    $specific = if ($case.First -eq '0.0.0.0') { $case.Second } else { $case.First }
+                    $response = Get-TcpResponse -Port $port
+                    Assert-True ($response -match $payload['0.0.0.0']) `
+                        "the 0.0.0.0 sandbox answers on 127.0.0.1:$port (got '$response')"
+                    $response = Get-TcpResponse -Address $specific -Port $port
+                    Assert-True ($response -match $payload[$specific]) `
+                        "the $specific sandbox answers on ${specific}:$port (got '$response')"
+                } else {
+                    $startEnv = Assert-ErrorEnvelope $start 'backend_error' "second start"
+                    Assert-True ("$($startEnv.error.nativeCode)" -eq '0x80072740') `
+                        "second start carries nativeCode 0x80072740 (got '$($startEnv.error.nativeCode)')"
+                }
+                foreach ($id in $second, $first) {
+                    $null = Assert-ResultEnvelope (Remove-CwSandbox $id) "deprovision"
+                }
+            } | Out-Null
+        }
+    } finally {
+        foreach ($id in $script:cwIds) {
+            Write-Host "[cleanup] deprovision of $id" -ForegroundColor DarkGray
+            try { $null = Remove-CwSandbox $id } catch { }
+        }
+    }
 }
 
 # ---------------- Lifecycle J: exec concurrency ----------------

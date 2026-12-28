@@ -309,6 +309,7 @@ mod tests {
             windows_port,
             container_port,
             protocol: "tcp".to_string(),
+            windows_address: None,
         }
     }
 
