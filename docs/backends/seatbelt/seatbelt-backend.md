@@ -432,7 +432,7 @@ the V1.Dev JSON API for [Rust](../../api-reference/rust/v1/dev.md),
 |---|---|---|
 | `mode` | `"block"` | `"block"`: blocked accesses stay blocked and are recorded. `"allow"`: accesses the policy would block by default are allowed and recorded, and MXC prints a warning. This includes a written `egress` or `ingress` `default: "deny"` and custom list defaults. Settings left out of the config, such as `keychainAccess` or `ui.clipboard`, also don't block. Still enforced: `deniedPaths`, `ingress.hostLoopback: "deny"`, `nestedPty`, customMach/IoKit/POSIX `deny` entries, `customPosixShm` list levels, and explicit `keychainAccess` and `ui` settings.|
 | `outputPath` | a temp file | Absolute path, or one starting with `~/`. The parent directory must exist. |
-| `retainEtl` | `false` | Keeps the raw macOS log lines next to the report as `.seatbelt.log`, readable only by you. The pointer line's `etlPath` names it. The field shares its name with Windows; the file isn't an ETL. |
+| `retainEtl` | `false` | Keeps the raw log entries next to the report as `.seatbelt.log`, readable only by you. The pointer line's `etlPath` names it. The field shares its name with Windows; the file isn't an ETL. |
 
 MXC adds a per-run ID to the file name (`denials.json` becomes
 `denials.<pid>_<id>.json`). Names without an extension get `.json` first.
@@ -493,27 +493,28 @@ adds a warning; the report and verbose file are not affected.
   marked truncated. macOS limits each report to about 1 KB. The access is
   still blocked in `block` mode and allowed in `allow` mode.
 
-- A denials report isn't guaranteed to be complete. macOS can drop a few
-  reports without any sign, usually at the start of a workload. If the saved
-  log misses denials that `log stream` saw, MXC adds them, marks the report
-  truncated, and prints a warning. `.seatbelt.log` holds only the saved log's
-  lines.
+- A denials report isn't guaranteed to be complete. The system log can drop
+  reports without any sign, usually at the start of a workload. When MXC
+  finds that denials may be missing, it marks the report truncated and prints
+  a warning.
 
-- MXC reads the reports with `log show` after the workload exits. This adds
-  about a second to each run. A `log stream` runs alongside the workload to
-  confirm that reports are being logged and to catch any that the saved log
-  misses. macOS sometimes takes much longer to make the newest reports
-  available, so MXC keeps retrying for up to 60 seconds. After 60 seconds,
-  the report is marked truncated. After heavy logging, the saved log can
-  stay slow, so runs take longer and reports are more often marked
-  truncated. To fix this, restart the Mac or run `sudo killall logd`.
+- MXC reads the denials after the workload exits, which adds about a second
+  to each run. If the newest denials are slow to appear in the log, MXC waits
+  up to 60 seconds in total, or 20 seconds for a single read of the log, and
+  then marks the report truncated. After heavy logging the log can stay slow;
+  to fix this, restart the Mac or run `sudo killall logd`.
 
-- Logging very large bursts of denials, such as hundreds of thousands in a
-  minute, can cause macOS to quarantine the kernel logs. When this
-  happens, MXC reads denials from the live `log stream` instead, marks the
-  report truncated, and prints a warning. The live log can drop denials when
-  many processes are denied at once, so the report may be incomplete. To
-  restore saving, restart the Mac or run `sudo killall logd`.
+- The account must be allowed to run `log stream` and `log show`. MXC checks
+  `log stream` before the workload starts but runs `log show` only after it
+  exits. If account or device-management policy blocks `log show`, the
+  workload still runs, but MXC returns an error and writes no report.
+
+- Very large bursts of logging, such as hundreds of thousands of denials in a
+  minute, can make the system stop saving kernel log entries. MXC then builds
+  the report from the denials it received live during the run, marks it
+  truncated, and prints a warning. Live entries can be dropped when many
+  processes are denied at once. To restore saving, restart the Mac or run
+  `sudo killall logd`.
 
 ## Process environment
 

@@ -18,7 +18,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::learning_mode_core::capture_diagnostics::CaptureAnalysis;
 use crate::seatbelt_common::capture_analysis::{
@@ -40,15 +40,15 @@ const MARKER_TARGET: &str = "/private/var/empty";
 const STREAM_MARKER_TIMEOUT: Duration = Duration::from_secs(10);
 const MARKER_TIMEOUT: Duration = Duration::from_secs(5);
 const SHOW_TIMEOUT: Duration = Duration::from_secs(20);
-// How long `finish` waits for the closing marker to reach the log store, or
-// `log stream` when kernel log saving has stopped. On CI hosts the marker
-// has taken up to 51 seconds to reach the log store.
-const COLLECT_TIMEOUT: Duration = Duration::from_secs(60);
+// On CI hosts the closing marker has taken up to 51 seconds to reach the log
+// store.
+const MAX_COLLECTION_WAIT: Duration = Duration::from_secs(60);
 // When a terminal user is told that collection is taking longer than usual.
 const SLOW_NOTE_AFTER: Duration = Duration::from_secs(5);
 // Widens the `log show` window so it still covers the ready marker.
 const WINDOW_MARGIN_SECS: u64 = 2;
 const RETRY: Duration = Duration::from_millis(250);
+const MAX_RETRY: Duration = Duration::from_secs(4);
 const POLL: Duration = Duration::from_millis(5);
 const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_STDERR_BYTES: u64 = 4 * 1024;
@@ -96,6 +96,8 @@ impl CollectedEvents {
 pub(crate) struct DenialCollector {
     tag: String,
     started: Instant,
+    /// Unlike `started`, keeps counting while the Mac sleeps.
+    started_at: SystemTime,
     trace: Option<File>,
     /// Print progress notes to stderr while `finish` waits.
     progress_notes: bool,
@@ -104,6 +106,9 @@ pub(crate) struct DenialCollector {
     stream: Option<LogProcess>,
     /// What `stream` read, once stopped.
     streamed: Option<CollectedEvents>,
+    /// What `stream` printed to stderr, if it exited before its closing
+    /// marker.
+    stream_exited: Option<String>,
     /// Markers seen by `stream`.
     markers: Receiver<CaptureMarker>,
     /// The stream's raw output, kept only for `trace` in case the report
@@ -131,6 +136,7 @@ impl DenialCollector {
         progress_notes: bool,
     ) -> Result<Self, String> {
         let started = Instant::now();
+        let started_at = SystemTime::now();
         let quarantined_at_start = kernel_log_quarantine();
         let stream_output = trace
             .is_some()
@@ -150,10 +156,12 @@ impl DenialCollector {
         Ok(Self {
             tag: tag.to_string(),
             started,
+            started_at,
             trace,
             progress_notes,
             stream: Some(stream),
             streamed: None,
+            stream_exited: None,
             markers,
             stream_output,
             quarantined_at_start,
@@ -166,19 +174,17 @@ impl DenialCollector {
     /// stream alone once macOS is found to have stopped saving kernel log
     /// messages.
     pub(crate) fn finish(self) -> Result<CollectedEvents, String> {
-        let mut notes = WaitNotes::new(self.progress_notes, timeout(COLLECT_TIMEOUT));
+        let mut notes = WaitNotes::new(self.progress_notes, timeout(MAX_COLLECTION_WAIT));
         let result = self.collect(&mut notes);
         if notes.slow {
             match &result {
-                Ok(collected) if collected.drained() && collected.missed_by_log_store == 0 => {
-                    notes.say("MXC: all denials collected.")
-                }
                 Ok(collected)
                     if collected.kernel_log_quarantined.is_some()
                         || collected.missed_by_log_store > 0 =>
                 {
                     notes.say("MXC: read some or all denials from the live log instead.")
                 }
+                Ok(collected) if collected.drained() => notes.say("MXC: all denials collected."),
                 Ok(_) => notes.say(
                     "MXC: stopped waiting; the denials report may be missing the run's latest \
                      denials.",
@@ -190,18 +196,15 @@ impl DenialCollector {
     }
 
     fn collect(mut self, notes: &mut WaitNotes) -> Result<CollectedEvents, String> {
-        emit_marker(
-            &self.tag,
-            CaptureMarker::Done,
-            Instant::now() + timeout(MARKER_TIMEOUT),
-        )?;
+        self.emit_done(notes)?;
         if let Some(since) = self.quarantined_at_start.or_else(kernel_log_quarantine) {
-            return Ok(self.collect_from_stream(since, notes));
+            return self.collect_from_stream(since, notes);
         }
+        let mut retry = RETRY;
         let stored = loop {
             let trace = self.trace.as_ref().map(reset_trace).transpose();
             let trace = trace.map_err(|e| format!("could not reset trace file: {e}"))?;
-            let window = self.started.elapsed().as_secs() + WINDOW_MARGIN_SECS;
+            let window = self.elapsed().as_secs() + WINDOW_MARGIN_SECS;
             let mut log = LogProcess::show(&self.tag, window, trace)?;
             let show_deadline = (Instant::now() + timeout(SHOW_TIMEOUT)).min(notes.deadline);
             let status = wait_until(&mut log.child, show_deadline, || {
@@ -224,24 +227,64 @@ impl DenialCollector {
                 }
                 Err(error) => return Err(format!("could not wait for '{LOG_TOOL} show': {error}")),
             }
-            if collected.drained() || Instant::now() + RETRY >= notes.deadline {
+            let remaining = notes.deadline.saturating_duration_since(Instant::now());
+            if collected.drained() || remaining <= RETRY {
                 break collected;
             }
             // Missing reports will not be saved later.
             if let Some(since) = kernel_log_quarantine() {
-                return Ok(self.collect_from_stream(since, notes));
+                let mut streamed = self.collect_from_stream(since, notes)?;
+                streamed.analyzer.add_missing(&collected.analyzer);
+                streamed.lines_skipped |= collected.lines_skipped;
+                return Ok(streamed);
             }
-            std::thread::sleep(RETRY);
+            std::thread::sleep(retry.min(remaining - RETRY));
+            retry = (retry * 2).min(MAX_RETRY);
             notes.check();
             self.stop_stream_at_marker();
+            // In case macOS dropped the earlier closing marker.
+            self.emit_done(notes)?;
         };
         Ok(self.add_streamed_reports(stored, notes))
     }
 
+    fn emit_done(&self, notes: &WaitNotes) -> Result<(), String> {
+        let deadline = (Instant::now() + timeout(MARKER_TIMEOUT)).min(notes.deadline);
+        emit_marker(&self.tag, CaptureMarker::Done, deadline)
+    }
+
+    /// Time since `start`, including any time the Mac slept.
+    fn elapsed(&self) -> Duration {
+        let wall = self.started_at.elapsed().unwrap_or_default();
+        wall.max(self.started.elapsed())
+    }
+
+    /// Stops at once and returns what the stream has read, without reading
+    /// the log store. For runs whose report will not be written.
+    pub(crate) fn stop_now(mut self) -> CollectedEvents {
+        self.read_stream(Instant::now(), &mut WaitNotes::new(false, Duration::ZERO))
+    }
+
     /// Returns what the stream read.
-    fn collect_from_stream(mut self, quarantined: u64, notes: &mut WaitNotes) -> CollectedEvents {
-        let mut collected = self.wait_for_stream(notes.deadline, notes);
+    fn collect_from_stream(
+        mut self,
+        quarantined: u64,
+        notes: &mut WaitNotes,
+    ) -> Result<CollectedEvents, String> {
+        let mut collected = self.read_stream(notes.deadline, notes);
+        if let Some(stderr) = &self.stream_exited {
+            return Err(with_log_stderr(
+                format!("'{LOG_TOOL} stream' exited unexpectedly"),
+                stderr,
+            ));
+        }
         collected.kernel_log_quarantined = Some(quarantined);
+        Ok(collected)
+    }
+
+    /// Returns what the stream read by `deadline`, copying it to the trace.
+    fn read_stream(&mut self, deadline: Instant, notes: &mut WaitNotes) -> CollectedEvents {
+        let mut collected = self.wait_for_stream(deadline, notes);
         if let (Some(trace), Some(output), None) =
             (&self.trace, &self.stream_output, &collected.trace_error)
         {
@@ -272,7 +315,8 @@ impl DenialCollector {
     fn stop_stream_at_marker(&mut self) {
         while self.stream.is_some() {
             match self.markers.try_recv() {
-                Ok(CaptureMarker::Done) | Err(TryRecvError::Disconnected) => self.stop_stream(),
+                Ok(CaptureMarker::Done) => self.stop_stream(false),
+                Err(TryRecvError::Disconnected) => self.stop_stream(true),
                 Ok(CaptureMarker::Ready) => {}
                 Err(TryRecvError::Empty) => break,
             }
@@ -287,17 +331,23 @@ impl DenialCollector {
                 .saturating_duration_since(Instant::now())
                 .min(RETRY);
             match self.markers.recv_timeout(wait) {
-                Ok(CaptureMarker::Done) | Err(RecvTimeoutError::Disconnected) => self.stop_stream(),
-                _ if Instant::now() >= deadline => self.stop_stream(),
+                Ok(CaptureMarker::Done) => self.stop_stream(false),
+                Err(RecvTimeoutError::Disconnected) => self.stop_stream(true),
+                _ if Instant::now() >= deadline => self.stop_stream(false),
                 _ => notes.check(),
             }
         }
         self.streamed.take().unwrap_or_default()
     }
 
-    fn stop_stream(&mut self) {
+    /// `exited` means the stream ended its output by itself.
+    fn stop_stream(&mut self, exited: bool) {
         if let Some(stream) = self.stream.take() {
-            self.streamed = Some(stream.stop().0);
+            let (streamed, stderr) = stream.stop();
+            if exited && !streamed.done {
+                self.stream_exited = Some(stderr);
+            }
+            self.streamed = Some(streamed);
         }
     }
 }
@@ -320,13 +370,12 @@ impl WaitNotes {
             deadline: started + limit,
             slow: false,
         };
-        // The workload may have left its last stderr line unterminated.
-        notes.say("\nMXC: collecting sandbox denials from the macOS log...");
+        notes.say("MXC: collecting sandbox denials from the macOS log...");
         notes
     }
 
     fn check(&mut self) {
-        if self.enabled && !self.slow && self.started.elapsed() >= timeout(SLOW_NOTE_AFTER) {
+        if self.enabled && !self.slow && self.started.elapsed() >= slow_note_after() {
             self.slow = true;
             let left = self.deadline.saturating_duration_since(Instant::now());
             self.say(&format!(
@@ -337,9 +386,15 @@ impl WaitNotes {
     }
 
     fn say(&self, note: &str) {
-        if self.enabled {
-            eprintln!("{note}");
+        if !self.enabled {
+            return;
         }
+        #[cfg(test)]
+        if let Some(notes) = test_tools::get().notes {
+            notes.lock().unwrap().push(note.to_string());
+            return;
+        }
+        eprintln!("{note}");
     }
 }
 
@@ -350,7 +405,8 @@ impl WaitNotes {
 /// will. `None` when this cannot be determined.
 fn kernel_log_quarantine() -> Option<u64> {
     #[cfg(test)]
-    if let Some(statistics) = test_tools::get().logd_statistics {
+    if let Some(path) = test_tools::get().logd_statistics {
+        let statistics = std::fs::read_to_string(path).unwrap_or_default();
         return kernel_quarantine_since(&statistics, 0);
     }
     // The format of these files is undocumented.
@@ -358,7 +414,7 @@ fn kernel_log_quarantine() -> Option<u64> {
         "/private/var/db/diagnostics/logdata.statistics.1.jsonl",
         "/private/var/db/diagnostics/logdata.statistics.0.jsonl",
     ];
-    let logd_started = logd_start_time()?;
+    let logd_started = process_start_time(find_logd_pid()?)?;
     let since_logd_started = std::time::UNIX_EPOCH + Duration::from_secs(logd_started);
     let mut statistics = Vec::new();
     for path in STATISTICS {
@@ -385,23 +441,27 @@ fn kernel_quarantine_since(statistics: &str, logd_started: u64) -> Option<u64> {
         .max()
 }
 
-fn logd_start_time() -> Option<u64> {
+fn find_logd_pid() -> Option<libc::pid_t> {
     const LOGD: &[u8] = b"/usr/libexec/logd";
     let mut pids = vec![0 as libc::pid_t; 16 * 1024];
     let size = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).ok()?;
     // SAFETY: `proc_listallpids` writes at most `size` bytes into `pids`.
     let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
     let count = usize::try_from(count).ok()?.min(pids.len());
-    let logd = pids[..count].iter().copied().find(|&pid| {
+    pids[..count].iter().copied().find(|&pid| {
         let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         // SAFETY: `proc_pidpath` writes at most `path.len()` bytes into `path`.
         let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
         usize::try_from(len).is_ok_and(|len| path.get(..len) == Some(LOGD))
-    })?;
+    })
+}
+
+/// When `pid` started, in Unix seconds.
+fn process_start_time(pid: libc::pid_t) -> Option<u64> {
     // `proc_pidinfo` refuses other users' processes, but `sysctl` does not.
     // The start time's seconds are the first field of the returned
     // `kinfo_proc`, as `ps -o lstart` reads them.
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, logd];
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
     let mut info = [0u8; 1024];
     let mut len = info.len();
     // SAFETY: `sysctl` writes at most `len` bytes into `info` and updates `len`.
@@ -723,7 +783,7 @@ fn predicate(tag: &str) -> String {
 
 fn stream_command(tag: &str) -> Vec<String> {
     #[cfg(test)]
-    if let Some(command) = test_tools::get().stream {
+    if let Some(command) = test_tools::get().replace_stream {
         return command;
     }
     [LOG_TOOL, "stream", "--style", "ndjson", "--predicate"]
@@ -735,7 +795,7 @@ fn stream_command(tag: &str) -> Vec<String> {
 
 fn show_command(tag: &str, window_secs: u64) -> Vec<String> {
     #[cfg(test)]
-    if let Some(command) = test_tools::get().show {
+    if let Some(command) = test_tools::get().replace_show {
         return command;
     }
     let window = format!("{window_secs}s");
@@ -756,7 +816,7 @@ fn show_command(tag: &str, window_secs: u64) -> Vec<String> {
 
 fn marker_command() -> Command {
     #[cfg(test)]
-    if let Some(command) = test_tools::get().marker {
+    if let Some(command) = test_tools::get().replace_marker {
         let mut probe = Command::new(&command[0]);
         probe.args(&command[1..]);
         return probe;
@@ -764,6 +824,14 @@ fn marker_command() -> Command {
     let mut probe = Command::new(MARKER_PROBE);
     probe.args(["-d", MARKER_TARGET]);
     probe
+}
+
+fn slow_note_after() -> Duration {
+    #[cfg(test)]
+    if let Some(after) = test_tools::get().slow_note_after {
+        return after;
+    }
+    timeout(SLOW_NOTE_AFTER)
 }
 
 fn timeout(default: Duration) -> Duration {
@@ -786,21 +854,25 @@ fn with_log_stderr(message: String, stderr: &str) -> String {
 /// Lets tests replace the collector's commands and timeouts on their thread.
 #[cfg(test)]
 pub(crate) mod test_tools {
+    use super::{CaptureMarker, MARKER_TARGET};
     use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     #[derive(Clone, Default)]
     pub(crate) struct TestTools {
-        /// Replaces `log stream` and its arguments.
-        pub(crate) stream: Option<Vec<String>>,
-        /// Replaces `log show` and its arguments.
-        pub(crate) show: Option<Vec<String>>,
-        /// Replaces the marker probe and its arguments.
-        pub(crate) marker: Option<Vec<String>>,
+        pub(crate) replace_stream: Option<Vec<String>>,
+        pub(crate) replace_show: Option<Vec<String>>,
+        pub(crate) replace_marker: Option<Vec<String>>,
         /// Replaces every timeout.
         pub(crate) timeout: Option<Duration>,
-        /// Replaces logd's statistics records.
-        pub(crate) logd_statistics: Option<String>,
+        /// Replaces the delay before the slow-collection note.
+        pub(crate) slow_note_after: Option<Duration>,
+        /// Receives the progress notes instead of stderr.
+        pub(crate) notes: Option<Arc<Mutex<Vec<String>>>>,
+        /// Replaces logd's statistics files. A missing file has no records.
+        pub(crate) logd_statistics: Option<PathBuf>,
     }
 
     thread_local! {
@@ -814,20 +886,15 @@ pub(crate) mod test_tools {
     pub(super) fn get() -> TestTools {
         TOOLS.with(|current| current.borrow().clone())
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn report(tag: &str, path: &str) -> String {
+    pub(crate) fn report(tag: &str, path: &str) -> String {
         serde_json::json!({
             "eventMessage": format!("Sandbox: cat(7) deny(1) file-read-data {path}\n{tag}"),
         })
         .to_string()
     }
 
-    fn marker(tag: &str, marker: CaptureMarker) -> String {
+    pub(crate) fn marker(tag: &str, marker: CaptureMarker) -> String {
         serde_json::json!({
             "eventMessage": format!(
                 "Sandbox: ls(8) deny(1) file-read-metadata {MARKER_TARGET}\n{tag}:{}",
@@ -836,6 +903,64 @@ mod tests {
         })
         .to_string()
     }
+
+    pub(crate) const LOGD_STATISTICS: &str = r#"{"record":"logd snapshot","client":"\/usr\/bin\/log","unixTime":1796859121}
+{"record":"logd quarantine","client":"\/kernel","timeCovered":38,"unixTime":1795136610}
+{"record":"logd quarantine","client":"\/usr\/libexec\/trustd","timeCovered":53,"unixTime":1796857710}
+{"record":"logd quarantine","client":"\/kernel","timeCovered":53,"unixTime":1796857704}
+"#;
+
+    /// Replaces `log stream` and `log show` with scripts run from a directory
+    /// holding `ready.ndjson`, `done.ndjson`, and the `/secret`, `/streamed`
+    /// and `/late` denies `report.ndjson`, `streamed.ndjson` and `late.ndjson`.
+    /// Copying `quarantine.ndjson` to `statistics.ndjson` quarantines the
+    /// kernel log.
+    pub(crate) fn fake_log(tag: &str, stream: &str, show: &str) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, line) in [
+            ("ready", marker(tag, CaptureMarker::Ready)),
+            ("done", marker(tag, CaptureMarker::Done)),
+            ("report", report(tag, "/secret")),
+            ("streamed", report(tag, "/streamed")),
+            ("late", report(tag, "/late")),
+            ("quarantine", LOGD_STATISTICS.trim_end().to_string()),
+        ] {
+            std::fs::write(directory.path().join(format!("{name}.ndjson")), line + "\n").unwrap();
+        }
+        let script = |script: &str| {
+            let script = format!("cd '{}' && {script}", directory.path().display());
+            Some(vec!["/bin/sh".to_string(), "-c".to_string(), script])
+        };
+        set(TestTools {
+            replace_stream: script(stream),
+            replace_show: script(show),
+            replace_marker: Some(vec!["/usr/bin/true".to_string()]),
+            timeout: Some(Duration::from_secs(1)),
+            logd_statistics: Some(directory.path().join("statistics.ndjson")),
+            ..Default::default()
+        });
+        directory
+    }
+
+    pub(crate) const FULL_STREAM: &str =
+        "cat ready.ndjson streamed.ndjson done.ndjson; exec /bin/sleep 60";
+    pub(crate) const STORED_STREAM: &str =
+        "cat ready.ndjson report.ndjson done.ndjson; exec /bin/sleep 60";
+
+    /// Makes the kernel log of the current `fake_log` quarantined.
+    pub(crate) fn quarantine_kernel_log() {
+        let statistics = get().logd_statistics.unwrap();
+        std::fs::write(statistics, LOGD_STATISTICS).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_tools::{
+        fake_log, marker, quarantine_kernel_log, report, FULL_STREAM, LOGD_STATISTICS,
+        STORED_STREAM,
+    };
+    use super::*;
 
     fn read(input: String, tag: &str, trace: Option<&mut Vec<u8>>, limit: u64) -> CollectedEvents {
         let mut collected = CollectedEvents::default();
@@ -916,7 +1041,7 @@ mod tests {
     #[test]
     fn a_stalled_marker_probe_cannot_hold_startup_past_its_deadline() {
         test_tools::set(test_tools::TestTools {
-            marker: Some(vec!["/bin/sleep".to_string(), "60".to_string()]),
+            replace_marker: Some(vec!["/bin/sleep".to_string(), "60".to_string()]),
             timeout: Some(Duration::from_secs(1)),
             ..Default::default()
         });
@@ -928,50 +1053,6 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(error.contains("could not confirm within 1s"), "{error}");
-    }
-
-    const LOGD_STATISTICS: &str = r#"{"record":"logd snapshot","client":"\/usr\/bin\/log","unixTime":1796859121}
-{"record":"logd quarantine","client":"\/kernel","timeCovered":38,"unixTime":1795136610}
-{"record":"logd quarantine","client":"\/usr\/libexec\/trustd","timeCovered":53,"unixTime":1796857710}
-{"record":"logd quarantine","client":"\/kernel","timeCovered":53,"unixTime":1796857704}
-"#;
-
-    /// Replaces `log stream` and `log show` with scripts run from a directory
-    /// holding `ready.ndjson`, `done.ndjson`, and the `/secret`, `/streamed`
-    /// and `/late` denies `report.ndjson`, `streamed.ndjson` and `late.ndjson`.
-    fn fake_log(tag: &str, stream: &str, show: &str) -> tempfile::TempDir {
-        let directory = tempfile::tempdir().unwrap();
-        for (name, line) in [
-            ("ready", marker(tag, CaptureMarker::Ready)),
-            ("done", marker(tag, CaptureMarker::Done)),
-            ("report", report(tag, "/secret")),
-            ("streamed", report(tag, "/streamed")),
-            ("late", report(tag, "/late")),
-        ] {
-            std::fs::write(directory.path().join(format!("{name}.ndjson")), line + "\n").unwrap();
-        }
-        let script = |script: &str| {
-            let script = format!("cd '{}' && {script}", directory.path().display());
-            Some(vec!["/bin/sh".to_string(), "-c".to_string(), script])
-        };
-        test_tools::set(test_tools::TestTools {
-            stream: script(stream),
-            show: script(show),
-            marker: Some(vec!["/usr/bin/true".to_string()]),
-            timeout: Some(Duration::from_secs(1)),
-            logd_statistics: Some(String::new()),
-        });
-        directory
-    }
-
-    const FULL_STREAM: &str = "cat ready.ndjson streamed.ndjson done.ndjson; exec /bin/sleep 60";
-    const STORED_STREAM: &str = "cat ready.ndjson report.ndjson done.ndjson; exec /bin/sleep 60";
-
-    fn set_logd_statistics(statistics: &str) {
-        test_tools::set(test_tools::TestTools {
-            logd_statistics: Some(statistics.to_string()),
-            ..test_tools::get()
-        });
     }
 
     /// Finishes a capture whose `log show` is replaced by `show`. The stream
@@ -1110,7 +1191,7 @@ mod tests {
     fn a_quarantined_kernel_log_is_read_from_the_stream() {
         let tag = "mxc-capture-quarantinestart";
         let _directory = fake_log(tag, FULL_STREAM, "exit 1");
-        set_logd_statistics(LOGD_STATISTICS);
+        quarantine_kernel_log();
         let trace = tempfile::tempfile().unwrap();
 
         let collector = DenialCollector::start(tag, Some(trace.try_clone().unwrap()), false);
@@ -1132,7 +1213,7 @@ mod tests {
         let tag = "mxc-capture-quarantinerun";
         let _directory = fake_log(tag, FULL_STREAM, "cat ready.ndjson report.ndjson");
         let collector = DenialCollector::start(tag, None, false).unwrap();
-        set_logd_statistics(LOGD_STATISTICS);
+        quarantine_kernel_log();
 
         let collected = collector.finish().unwrap();
 
@@ -1148,7 +1229,7 @@ mod tests {
             "cat ready.ndjson streamed.ndjson; exec /bin/sleep 60",
             "exit 1",
         );
-        set_logd_statistics(LOGD_STATISTICS);
+        quarantine_kernel_log();
         let started = Instant::now();
 
         let collected = DenialCollector::start(tag, None, false)
@@ -1159,6 +1240,97 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(!collected.drained());
         assert_eq!(resources(collected), ["/streamed"]);
+    }
+
+    #[test]
+    fn a_quarantine_found_while_retrying_keeps_the_stored_denials() {
+        let tag = "mxc-capture-quarantineretry";
+        let _directory = fake_log(
+            tag,
+            FULL_STREAM,
+            "cat ready.ndjson report.ndjson; cp quarantine.ndjson statistics.ndjson",
+        );
+
+        let collected = DenialCollector::start(tag, None, false)
+            .unwrap()
+            .finish()
+            .unwrap();
+
+        assert!(collected.kernel_log_quarantined.is_some());
+        assert_eq!(resources(collected), ["/streamed", "/secret"]);
+    }
+
+    #[test]
+    fn a_stream_that_exits_early_fails_a_quarantined_capture() {
+        let tag = "mxc-capture-streamexit";
+        let _directory = fake_log(
+            tag,
+            "cat ready.ndjson streamed.ndjson; echo 'log: stream ended' >&2",
+            "exit 1",
+        );
+        quarantine_kernel_log();
+
+        let error = DenialCollector::start(tag, None, false)
+            .unwrap()
+            .finish()
+            .err()
+            .expect("the only source failed");
+
+        assert!(error.contains("exited unexpectedly"), "{error}");
+        assert!(error.contains("log: stream ended"), "{error}");
+    }
+
+    #[test]
+    fn a_lost_done_marker_is_logged_again() {
+        let tag = "mxc-capture-doneagain";
+        let directory = fake_log(
+            tag,
+            STORED_STREAM,
+            "if [ \"$(wc -l < markers)\" -ge 2 ]; then cat ready.ndjson report.ndjson done.ndjson; \
+             else cat ready.ndjson report.ndjson; fi",
+        );
+        let collector = DenialCollector::start(tag, None, false).unwrap();
+        let marker = format!("echo >> '{}/markers'", directory.path().display());
+        test_tools::set(test_tools::TestTools {
+            replace_marker: Some(vec!["/bin/sh".to_string(), "-c".to_string(), marker]),
+            ..test_tools::get()
+        });
+
+        let collected = collector.finish().unwrap();
+
+        assert!(collected.drained());
+        assert_eq!(resources(collected), ["/secret"]);
+    }
+
+    #[test]
+    fn a_slow_quarantined_capture_does_not_claim_every_denial() {
+        let tag = "mxc-capture-quarantinenote";
+        let _directory = fake_log(
+            tag,
+            "cat ready.ndjson; /bin/sleep 0.5; cat streamed.ndjson done.ndjson; \
+             exec /bin/sleep 60",
+            "exit 1",
+        );
+        quarantine_kernel_log();
+        let notes = std::sync::Arc::default();
+        test_tools::set(test_tools::TestTools {
+            slow_note_after: Some(Duration::ZERO),
+            notes: Some(std::sync::Arc::clone(&notes)),
+            ..test_tools::get()
+        });
+
+        let collected = DenialCollector::start(tag, None, true)
+            .unwrap()
+            .finish()
+            .unwrap();
+
+        assert!(collected.drained());
+        let notes = notes.lock().unwrap();
+        assert_eq!(
+            notes.last().map(String::as_str),
+            Some("MXC: read some or all denials from the live log instead."),
+            "{notes:?}"
+        );
     }
 
     fn process_exits(pid: libc::pid_t) -> bool {
