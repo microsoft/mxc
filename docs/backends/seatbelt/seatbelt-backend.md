@@ -708,8 +708,8 @@ signal number (130, 143 or 129). This also works when the program that started
 `mxc-exec-mac` blocked these signals.
 
 With `captureDenials` or `--audit`, it still writes the denials report before
-exiting, which can take a few seconds. Press Ctrl-C again to exit without the
-report.
+exiting. This usually takes a few seconds, but can take up to about a minute if
+the log is slow. Press Ctrl-C again to exit without the report.
 
 ### How MXC finds the run's processes
 

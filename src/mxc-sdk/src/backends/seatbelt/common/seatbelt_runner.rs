@@ -56,7 +56,7 @@ use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 use crate::seatbelt_common::default_env::DEFAULT_SANDBOX_PATH;
 use crate::seatbelt_common::default_env::{env_pairs, resolved_env};
 use crate::seatbelt_common::denial_capture::{
-    time_since, CollectedEvents, DenialCollector, MAX_TRACE_BYTES,
+    time_since, CollectedEvents, DenialCollector, MAX_COLLECTION_WAIT, MAX_TRACE_BYTES,
 };
 #[cfg(test)]
 use crate::seatbelt_common::profile_builder::build_profile_with_proxy;
@@ -343,7 +343,10 @@ fn spawn_exec(
 
     // From here on, a stop signal kills the run's processes instead of just
     // ending the executor.
-    let Some(launch) = stop_signals::begin_launch(&marker) else {
+    let collection_wait = capture
+        .as_ref()
+        .map_or(Duration::ZERO, |_| MAX_COLLECTION_WAIT);
+    let Some(launch) = stop_signals::begin_launch(&marker, collection_wait) else {
         return Err(discard_capture(
             capture,
             launch_failed_response("Seatbelt: interrupted before the workload started".into()),

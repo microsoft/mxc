@@ -29,9 +29,9 @@ use super::run_marker::{process_identity, signal, ProcessIdentity, RunMarker};
 
 const SIGNALS: [Signal; 3] = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP];
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the executor may take to finish after the kill. It covers the
-/// run's own bounded cleanup: killing processes (5 s) and waiting for the last
-/// `captureDenials` log entries (5 s), plus 5 s to spare.
+/// How long the executor may take to finish after the kill, not counting the
+/// time a run may spend collecting its `captureDenials` report. It covers the
+/// run's own bounded cleanup, killing processes (5 s), with time to spare.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(15);
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -41,7 +41,13 @@ static SPAWNING: Mutex<bool> = Mutex::new(false);
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
 static KILLED: AtomicBool = AtomicBool::new(false);
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
-static RUN: Mutex<Option<Arc<RunMarker>>> = Mutex::new(None);
+static RUN: Mutex<Option<Run>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct Run {
+    marker: Arc<RunMarker>,
+    finish_timeout: Duration,
+}
 
 extern "C" fn handle(signal: libc::c_int) {
     let first = RECEIVED
@@ -129,15 +135,18 @@ fn stop_run(mut wake: UnixStream) -> ! {
     if !stuck {
         drop(spawning);
     }
-    let marker = RUN
+    let run = RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     if stuck {
         kill_children();
     }
-    if let Some(marker) = marker {
-        if let Err(error) = marker.kill_members(CLEANUP_TIMEOUT) {
+    let finish_timeout = run
+        .as_ref()
+        .map_or(FINISH_TIMEOUT, |run| run.finish_timeout);
+    if let Some(run) = run {
+        if let Err(error) = run.marker.kill_members(CLEANUP_TIMEOUT) {
             // From another thread: a write to a full stderr pipe would
             // otherwise hold up the exit below.
             let _ = std::thread::Builder::new().spawn(move || {
@@ -149,7 +158,7 @@ fn stop_run(mut wake: UnixStream) -> ! {
         }
     }
     KILLED.store(true, Ordering::SeqCst);
-    if !stuck && wake.set_read_timeout(Some(FINISH_TIMEOUT)).is_ok() {
+    if !stuck && wake.set_read_timeout(Some(finish_timeout)).is_ok() {
         // Returns on a second stop signal or the timeout. If the executor
         // finishes first, it exits with the same code.
         let _ = wake.read_exact(&mut [0u8]);
@@ -259,13 +268,17 @@ fn spawning() -> MutexGuard<'static, bool> {
 
 /// Lets a stop signal kill the run's processes instead of just exiting. Hold
 /// the result until the workload has started. Returns `None` if a stop
-/// signal already arrived, so the workload must not start.
-pub(super) fn begin_launch(marker: &Arc<RunMarker>) -> Option<Launch> {
+/// signal already arrived, so the workload must not start. `collection_wait` is
+/// how long the run may take to collect its denials after the workload ends.
+pub(super) fn begin_launch(marker: &Arc<RunMarker>, collection_wait: Duration) -> Option<Launch> {
     if !INSTALLED.load(Ordering::SeqCst) {
         return Some(Launch { active: false });
     }
     *RUN.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(marker));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Run {
+        marker: Arc::clone(marker),
+        finish_timeout: FINISH_TIMEOUT + collection_wait,
+    });
     let launch = Launch { active: true };
     *spawning() = true;
     LAUNCHING.store(true, Ordering::SeqCst);

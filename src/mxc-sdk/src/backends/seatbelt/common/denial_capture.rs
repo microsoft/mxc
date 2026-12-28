@@ -42,7 +42,7 @@ const MARKER_TIMEOUT: Duration = Duration::from_secs(5);
 const SHOW_TIMEOUT: Duration = Duration::from_secs(20);
 // On CI hosts the closing marker has taken up to 51 seconds to reach the log
 // store.
-const MAX_COLLECTION_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const MAX_COLLECTION_WAIT: Duration = Duration::from_secs(60);
 // When a terminal user is told that collection is taking longer than usual.
 const SLOW_NOTE_AFTER: Duration = Duration::from_secs(5);
 // Widens the `log show` window so it still covers the ready marker.
@@ -548,7 +548,11 @@ impl LogProcess {
     fn show(tag: &str, window_secs: u64, trace: Option<File>) -> Result<Self, String> {
         let args = show_command(tag, window_secs);
         let mut command = Command::new(&args[0]);
-        command.args(&args[1..]).stdin(Stdio::null());
+        // In its own process group, a Ctrl-C at the terminal does not kill it.
+        command
+            .args(&args[1..])
+            .stdin(Stdio::null())
+            .process_group(0);
         Self::spawn("show", command, tag, trace, None)
     }
 
@@ -1333,6 +1337,24 @@ mod tests {
             Some("MXC: read some or all denials from the live log instead."),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn a_ctrl_c_at_the_terminal_does_not_reach_log_show() {
+        // Ctrl-C signals the terminal's foreground group, which MXC is in.
+        let tag = "mxc-capture-showgroup";
+        let directory = fake_log(
+            tag,
+            STORED_STREAM,
+            "/bin/ps -o pgid= -p $$ >group && cat ready.ndjson report.ndjson done.ndjson",
+        );
+        let collector = DenialCollector::start(tag, None, false).unwrap();
+        assert!(collector.finish().unwrap().drained());
+
+        let group = std::fs::read_to_string(directory.path().join("group")).unwrap();
+        let group: libc::pid_t = group.trim().parse().unwrap();
+        // SAFETY: `getpgrp` has no preconditions.
+        assert_ne!(group, unsafe { libc::getpgrp() });
     }
 
     fn process_exits(pid: libc::pid_t) -> bool {

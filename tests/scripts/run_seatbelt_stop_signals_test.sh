@@ -91,10 +91,12 @@ EOF
 # its window: the stand-in shell forwards SIGHUP to the job and exits, and the
 # terminal then hangs up the job too. A "-BLOCKED" suffix starts mxc-exec-mac
 # with the stop signals blocked, as some launchers do. A "-HELD" suffix pauses
-# the --audit log collector first, so stopping waits on it until its timeout.
+# both --audit log readers, so stopping waits on them. INT-HELD resumes them
+# after HOLD_SECONDS.
 cat >"$TESTDIR/stop_signals.py" <<'EOF'
 import os, pty, select, signal, subprocess, sys, tempfile, termios, time
 
+HOLD_SECONDS = 18
 flags = sys.argv.pop(1).split("-")
 stop = flags[0]
 blocked = "BLOCKED" in flags
@@ -183,26 +185,56 @@ def children(parent):
     out = subprocess.run(["/usr/bin/pgrep", "-P", str(parent)], capture_output=True, text=True).stdout
     return [int(p) for p in out.split()]
 
+def command_of(pid):
+    return subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)],
+                          capture_output=True, text=True).stdout
+
 # Stops the `log stream` process that mxc-exec-mac starts for --audit.
 def pause_log_stream(job):
     for collector in children(job):
         for p in children(collector):
-            command = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(p)],
-                                     capture_output=True, text=True).stdout
-            if command.startswith("/usr/bin/log stream"):
+            if command_of(p).startswith("/usr/bin/log stream"):
                 os.kill(p, signal.SIGSTOP)
                 return p
     return None
 
+# Stops each `log show` mxc-exec-mac starts in the next second. It starts none
+# while macOS is not saving kernel log messages.
+def pause_log_show(job):
+    paused = []
+    until = time.monotonic() + 1
+    while time.monotonic() < until:
+        for p in children(job):
+            if p not in paused and command_of(p).startswith("/usr/bin/log show"):
+                try:
+                    os.kill(p, signal.SIGSTOP)
+                    paused.append(p)
+                except OSError:
+                    pass
+        pump(0.01)
+    return paused
+
+shows = []
 deadline = time.monotonic() + 30
 while b"SEATBELT_LIFETIME_READY" not in buf and is_open and time.monotonic() < deadline:
     pump(0.1)
 if b"SEATBELT_LIFETIME_READY" in buf:
     job = int(buf.split(b"JOB=")[1].split()[0])
     if held:
-        print(f"HELD={pause_log_stream(job) or 'none'}")
+        stream = pause_log_stream(job)
+        print(f"HELD={stream or 'none'}")
     if stop.startswith("INT"):
         os.write(fd, b"\x03")
+        if held:
+            shows = pause_log_show(job)
+        if held and stop == "INT":
+            wait_for_exit(HOLD_SECONDS)
+            print(f"ALIVE_AFTER_HOLD={0 if done else 1}")
+            for p in [stream, *shows]:
+                try:
+                    os.kill(p, signal.SIGCONT)
+                except (OSError, TypeError):
+                    pass
         if stop == "INT2":
             wait_for_exit(1)
             print(f"ALIVE_AFTER_FIRST={0 if done else 1}")
@@ -224,6 +256,9 @@ if b"SEATBELT_LIFETIME_READY" in buf:
 
 wait_for_exit(15)
 pump(0.2)
+for p in shows:
+    if command_of(p).startswith("/usr/bin/log show"):
+        os.kill(p, signal.SIGKILL)
 
 text = buf.decode(errors="replace").replace("\r", "")
 sys.stdout.write(text)
@@ -328,8 +363,21 @@ else
 fi
 rm -f "$REPORT" "${REPORT%.json}.verbose.json"
 
-# With the log collector paused, the first Ctrl-C leaves mxc-exec-mac waiting
-# about 5s for it. A second Ctrl-C must exit at once, without the report.
+# A slow log must not cost the report: only a second Ctrl-C cuts the wait for it
+# short.
+NAME="Ctrl-C with --audit, slow log"
+expect_stop_ends_run "$NAME" INT-HELD 130 seatbelt_stop_signals.json int-slow --audit
+if grep -q "^HELD=[0-9]" <<<"$OUT" && grep -qx "ALIVE_AFTER_HOLD=1" <<<"$OUT" &&
+    POINTER="$(grep -m1 '^{"type":"captureDenials"' <<<"$OUT")"; then
+    REPORT="$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1])["outputPath"])' "$POINTER")"
+    rm -f "$REPORT" "${REPORT%.json}.verbose.json"
+    pass "[capture] $NAME: the report was still written"
+else
+    fail_soft "[capture] $NAME: the report was not written" "$OUT"
+fi
+
+# With the log readers paused, the first Ctrl-C leaves mxc-exec-mac waiting
+# for them. A second Ctrl-C must exit at once, without the report.
 NAME="Ctrl-C pressed twice with --audit"
 expect_stop_ends_run "$NAME" INT2-HELD 130 seatbelt_stop_signals.json int-twice --audit
 if grep -q "^HELD=[0-9]" <<<"$OUT" && grep -qx "ALIVE_AFTER_FIRST=1" <<<"$OUT"; then
@@ -582,7 +630,7 @@ else:
         if b"SEATBELT_LIFETIME_READY" in open(output_path, "rb").read():
             break
         time.sleep(0.1)
-    stop(p, 30)
+    stop(p, 90)
     for report in glob.glob(os.path.join(tempfile.gettempdir(), f"mxc_denials_{p.pid}_*")):
         os.remove(report)
 EOF
@@ -639,7 +687,8 @@ else
 fi
 
 # The run's processes are killed at once, but mxc-exec-mac cannot finish, so
-# it exits after about 15s.
+# it exits after about 75s: 15s, plus the 60s an --audit run may spend
+# collecting denials.
 NAME="SIGTERM while finishing is held"
 echo "STOP_SIGNALS_SECRET" >"$TESTDIR.secret"
 stop_while_held finish finish-held-audit --audit
@@ -649,7 +698,7 @@ if grep -qx "MXC_EXIT=143" <<<"$OUT"; then
 else
     fail_soft "[lifetime] $NAME: mxc-exec-mac did not exit with code 143" "$(grep "^MXC_EXIT=" <<<"$OUT")"
 fi
-expect_stop_took "$NAME" 14 20
+expect_stop_took "$NAME" 74 80
 expect_gone "$NAME: main process" MAIN
 expect_gone "$NAME: background job" BACKGROUND
 expect_gone "$NAME: child in its own process group" PGROUP
