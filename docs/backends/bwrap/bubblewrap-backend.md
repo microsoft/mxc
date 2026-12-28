@@ -482,14 +482,16 @@ does not have the symlink. Listing `/dev` or a device node does not make host
 devices usable, because `bwrap` binds them with `nodev`.
 
 An entry for a path below `/dev` or `/proc` applies to the sandbox's own copy,
-with or without a grant of `/`. An entry in any of the three lists that has no
+with or without a grant of `/`. A grant puts the host's file or directory there,
+so a grant of `/proc/1`, or of a file or directory in it, shows the host's first
+process and not the sandbox's. An entry in any of the three lists that has no
 place there is rejected before the sandbox starts, and the error names its real
 path, after symlinks are resolved:
 
 | Entry | Result |
 |-------|--------|
 | `/proc`, or a path in it that is not about a process, such as `/proc/sys` | Applied if the host has the path, and rejected if not |
-| `/proc/<pid>` or a path in it, `/proc/self`, `/proc/mounts` and `/proc/net` included | Rejected, because the host's processes are not in the sandbox. `/proc/1` is accepted, where it covers the sandbox's own first process |
+| `/proc/<pid>` or a path in it, `/proc/self`, `/proc/mounts` and `/proc/net` included | Rejected, because the host's processes are not in the sandbox. `/proc/1` is accepted: a deny masks the sandbox's own first process, and a grant shows the host's |
 | `/dev`, or an existing path in it such as `/dev/shm` | Applied |
 | `/dev/pts/<n>` | Rejected, because the host's terminals are not in the sandbox |
 | `/dev/ptmx` | Rejected with `bwrap` 0.12 and later, which does not mount on a symlink. To deny it, list `/dev/pts/ptmx` |

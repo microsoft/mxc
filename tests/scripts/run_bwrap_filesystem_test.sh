@@ -148,8 +148,11 @@ expect_success() {
 }
 
 DEV_NULL_CHECK="cat $VISIBLE; echo discarded > /dev/null && echo DEV_NULL_WRITABLE"
-expect_success "a readonlyPaths entry of / keeps /dev/null writable" \
-    '"readonlyPaths":["/"]' "$DEV_NULL_CHECK" VISIBLE_ORIGINAL DEV_NULL_WRITABLE
+# In the host's /proc, process 1 is in another PID namespace than the workload.
+PROC_CHECK='[ $(readlink /proc/1/ns/pid) = $(readlink /proc/self/ns/pid) ] && echo PROC_PRIVATE'
+expect_success "a readonlyPaths entry of / keeps /dev/null writable and /proc private" \
+    '"readonlyPaths":["/"]' "$DEV_NULL_CHECK; $PROC_CHECK" \
+    VISIBLE_ORIGINAL DEV_NULL_WRITABLE PROC_PRIVATE
 
 # MXC refuses a writable grant of / to a user who cannot write there, so this
 # case runs in a temporary root that the user owns. The host's / is not changed.
@@ -165,9 +168,9 @@ for path in /usr /bin /sbin /lib /lib64 /etc; do
     fi
 done
 EXECUTOR+=(/lxc-exec)
-expect_success "a readwritePaths entry of / keeps /dev/null writable" \
-    '"readwritePaths":["/"]' "$DEV_NULL_CHECK; echo ROOT_WRITTEN > /written.txt" \
-    VISIBLE_ORIGINAL DEV_NULL_WRITABLE
+expect_success "a readwritePaths entry of / keeps /dev/null writable and /proc private" \
+    '"readwritePaths":["/"]' "$DEV_NULL_CHECK; echo ROOT_WRITTEN > /written.txt; $PROC_CHECK" \
+    VISIBLE_ORIGINAL DEV_NULL_WRITABLE PROC_PRIVATE
 if ! grep -q ROOT_WRITTEN "$DISPOSABLE_ROOT/written.txt"; then
     echo "FAIL: a readwritePaths entry of / must write to the granted root."
     exit 1
