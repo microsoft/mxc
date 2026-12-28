@@ -214,7 +214,7 @@ fn main() {
         assert!(env::var("MXC_FFI_DIR").unwrap_or_default().is_empty());
         assert!(args.contains(&"--test".to_owned()));
         assert!(!args.iter().any(|arg| arg.starts_with("--test-reporter")));
-        println!("✔ V1.Dev NVX JSON lifecycle capture, live streams and overflow recovery (1ms)");
+        println!("✔ V1.Dev NVX JSON lifecycle capture, live streams and large output (1ms)");
         println!("ℹ pass 1\nℹ fail 0\nℹ skipped {}", if mode == "managed-node-skipped" { 1 } else { 0 });
         return;
     }
@@ -291,10 +291,10 @@ fn main() {
         return;
     }
     if mode != "missing-facade" {
-        println!("VM_EXECUTED facade sequential stdout/stderr/exit/env/cwd/timeout/capture-limit/cleanup");
+        println!("VM_EXECUTED facade sequential stdout/stderr/exit/env/cwd/timeout/large-output/cleanup");
     }
     if mode != "missing-sdk-json" {
-        println!("VM_EXECUTED SDK JSON binary capture timeout limit and cleanup");
+        println!("VM_EXECUTED SDK JSON binary capture timeout large output and cleanup");
     }
     if mode != "missing-sdk-lifecycle" {
         println!("VM_EXECUTED SDK JSON lifecycle clone start state reuse live-owner rejection and adoption");
@@ -324,7 +324,7 @@ fn main() {
         println!("VM_EXECUTED JSON selected-image filesystem read/write/deny and cleanup{suffix}");
     }
     if mode != "missing-executor" {
-        println!("VM_EXECUTED executor sequential stdout/stderr/exit/timeout/capture-limit/cleanup");
+        println!("VM_EXECUTED executor sequential stdout/stderr/exit/timeout/large-output/cleanup");
     }
     if mode != "missing-configs" {
         println!("VM_EXECUTED executor configs all seven fixtures");

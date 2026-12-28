@@ -217,9 +217,7 @@ mod windows_x64 {
     use super::*;
 
     const BUNDLE_ENV: &str = "ACI_EDGE_SANDBOXES_AGENT_ARTIFACTS_DIR";
-    const CAPTURE_LIMIT: usize = 64 * 1024 * 1024;
-    const CAPTURE_ERROR: &str =
-        "NVX signed bundled agent: combined stdout/stderr capture limit of 67108864 bytes exceeded";
+    const LARGE_OUTPUT_HALF: usize = 32 * 1024 * 1024;
 
     #[test]
     fn native_validation_rejects_requests_without_booting_a_vm() {
@@ -542,18 +540,17 @@ mod windows_x64 {
         );
     }
 
-    fn capture_boundary_request(stderr_bytes: usize) -> Value {
-        // Finite output bounds host memory and run time even if the capture guard regresses.
+    fn large_capture_request(stderr_bytes: usize) -> Value {
         let mut request = process_only_request(&format!(
             "head -c {} /dev/zero && head -c {stderr_bytes} /dev/zero >&2",
-            CAPTURE_LIMIT / 2
+            LARGE_OUTPUT_HALF
         ));
-        request["process"]["timeout"] = json!(0);
+        request["process"]["timeout"] = json!(120000);
         request
     }
 
-    fn assert_capture_boundary(stdout: &[u8], stderr: &[u8], stderr_bytes: usize) {
-        assert_eq!(stdout.len(), CAPTURE_LIMIT / 2);
+    fn assert_large_capture(stdout: &[u8], stderr: &[u8], stderr_bytes: usize) {
+        assert_eq!(stdout.len(), LARGE_OUTPUT_HALF);
         assert_eq!(stderr.len(), stderr_bytes);
         assert!(stdout.iter().chain(stderr).all(|&byte| byte == 0));
     }
@@ -729,16 +726,16 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
         assert_eq!(result.stderr, b"partial-err");
         assert_no_run_state(std::process::id());
 
-        let error = dev::run_json(
-            &capture_boundary_request(CAPTURE_LIMIT / 2 + 1).to_string(),
+        let result = dev::run_json(
+            &large_capture_request(LARGE_OUTPUT_HALF + 1).to_string(),
             options,
         )
-        .unwrap_err();
-        assert_eq!(error.code, ErrorCode::BackendError);
-        assert_eq!(error.message, CAPTURE_ERROR);
+        .unwrap();
+        assert_eq!(result.outcome, WaitResult::Exited(0));
+        assert_large_capture(&result.stdout, &result.stderr, LARGE_OUTPUT_HALF + 1);
         assert_no_run_state(std::process::id());
         exercise_streaming_capture();
-        println!("VM_EXECUTED SDK JSON binary capture timeout limit and cleanup");
+        println!("VM_EXECUTED SDK JSON binary capture timeout large output and cleanup");
     }
 
     fn exercise_streaming_capture() {
@@ -912,6 +909,12 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
         assert_eq!(output.outcome, WaitResult::Exited(0));
         assert_eq!(output.stdout, b"container-reused");
         assert!(output.stderr.is_empty());
+        if !fallback && !hold_owner {
+            exec["process"] = large_capture_request(LARGE_OUTPUT_HALF + 1)["process"].clone();
+            let output = dev::run_in_container_json(&exec.to_string(), options).unwrap();
+            assert_eq!(output.outcome, WaitResult::Exited(0));
+            assert_large_capture(&output.stdout, &output.stderr, LARGE_OUTPUT_HALF + 1);
+        }
         if let Some((template, binding)) = &binding {
             assert_eq!(
                 assert_clone_binding(&root, &container.id, template),
@@ -1288,23 +1291,16 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
         assert_eq!(result.outcome, WaitResult::Exited(0));
         assert_eq!(result.stdout, b"after-timeout");
 
-        for stderr_bytes in [CAPTURE_LIMIT / 2 - 1, CAPTURE_LIMIT / 2] {
-            let result = facade_run(capture_boundary_request(stderr_bytes));
-            assert_eq!(result.outcome, WaitResult::Exited(0));
-            assert_capture_boundary(&result.stdout, &result.stderr, stderr_bytes);
-        }
-        let error = mxc_sdk::__ffi::run_json(
-            &capture_boundary_request(CAPTURE_LIMIT / 2 + 1).to_string(),
-            true,
-        )
-        .unwrap_err();
-        assert_eq!(error.code, ErrorCode::BackendError);
-        assert_eq!(error.message, CAPTURE_ERROR);
-        assert_no_run_state(std::process::id());
-        let result = facade_run(process_only_request("printf after-overflow"));
+        let result = facade_run(large_capture_request(LARGE_OUTPUT_HALF + 1));
         assert_eq!(result.outcome, WaitResult::Exited(0));
-        assert_eq!(result.stdout, b"after-overflow");
-        println!("VM_EXECUTED facade sequential stdout/stderr/exit/env/cwd/timeout/capture-limit/cleanup");
+        assert_large_capture(&result.stdout, &result.stderr, LARGE_OUTPUT_HALF + 1);
+        assert_no_run_state(std::process::id());
+        let result = facade_run(process_only_request("printf after-large-output"));
+        assert_eq!(result.outcome, WaitResult::Exited(0));
+        assert_eq!(result.stdout, b"after-large-output");
+        println!(
+            "VM_EXECUTED facade sequential stdout/stderr/exit/env/cwd/timeout/large-output/cleanup"
+        );
     }
 
     #[test]
@@ -1762,26 +1758,13 @@ print("NVX_JSON_IMAGE_AND_POLICY_OK", end="")
         let output = executor_output(&process_only_request("printf after-timeout"), false);
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(output.stdout, b"after-timeout");
-        for stderr_bytes in [CAPTURE_LIMIT / 2 - 1, CAPTURE_LIMIT / 2] {
-            let output = executor_output(&capture_boundary_request(stderr_bytes), false);
-            assert_eq!(output.status.code(), Some(0));
-            assert_capture_boundary(&output.stdout, &output.stderr, stderr_bytes);
-        }
-        let output = executor_output(&capture_boundary_request(CAPTURE_LIMIT / 2 + 1), false);
-        assert_eq!(output.status.code(), Some(-1));
-        assert!(
-            output.stdout.is_empty(),
-            "overflow must not relay partial output"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(CAPTURE_ERROR), "{stderr}");
-        assert!(!stderr.contains("NVX workload timed out"), "{stderr}");
-        let output = executor_output(&process_only_request("printf after-overflow"), false);
+        let output = executor_output(&large_capture_request(LARGE_OUTPUT_HALF + 1), false);
         assert_eq!(output.status.code(), Some(0));
-        assert_eq!(output.stdout, b"after-overflow");
-        println!(
-            "VM_EXECUTED executor sequential stdout/stderr/exit/timeout/capture-limit/cleanup"
-        );
+        assert_large_capture(&output.stdout, &output.stderr, LARGE_OUTPUT_HALF + 1);
+        let output = executor_output(&process_only_request("printf after-large-output"), false);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(output.stdout, b"after-large-output");
+        println!("VM_EXECUTED executor sequential stdout/stderr/exit/timeout/large-output/cleanup");
     }
 
     #[test]
