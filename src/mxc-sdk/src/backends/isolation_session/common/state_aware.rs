@@ -29,11 +29,13 @@ use super::manager::{self, log_sandbox_torn_down, TeardownOutcome};
 use super::policy::{
     reject_unhonorable_environment, validate_post_provision_policy, validate_provision_policy,
 };
-use super::process::WAIT_FOR_EXIT_TIMEOUT;
 use super::process_options::{build_process_options, with_service_timeout_grace};
 use super::sandbox::spawn_existing_session_pty;
 use super::sandbox_id::{self, SandboxIdPayload};
 use super::{use_new_implementation, IsolationSessionRunner};
+
+// Caller-facing timeout result, independent of Windows wait return values.
+const RELAYED_TIMEOUT_EXIT_CODE: i32 = -1;
 
 /// Provision-phase metadata surfaced to the caller: the OS-assigned agent
 /// account name, the agent user's SID, and the shared ephemeral workspace
@@ -387,7 +389,7 @@ impl StatefulSandboxBackend for IsolationSessionRunner {
 fn relayed_exit_code(outcome: ExecOutcome) -> i32 {
     match outcome {
         ExecOutcome::Exited(exit_code) => exit_code,
-        ExecOutcome::TimedOut => WAIT_FOR_EXIT_TIMEOUT,
+        ExecOutcome::TimedOut => RELAYED_TIMEOUT_EXIT_CODE,
     }
 }
 
