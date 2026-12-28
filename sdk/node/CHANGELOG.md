@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Importing the SDK on Windows no longer runs `whoami`, so a different
+  `whoami` earlier in `PATH` (such as Git for Windows' `usr\bin`) no longer
+  prints errors to the host's stderr. With `MXC_DIAG_CONSOLE` enabled, the SDK
+  runs `%SystemRoot%\System32\whoami.exe` rather than the first `whoami` on
+  `PATH`.
+
 - ProcessContainer rejects filesystem policy paths that are not fully qualified
   Windows paths, including relative denies that could leave files accessible
   through broader grants. This applies to all supported contracts and SDK V1,
@@ -67,6 +73,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Reading a process's `warnings` or output metadata no longer corrupts the
   native heap and crashes Node when the native side returns a value.
+
+- On macOS, `getPlatformSupport()` retries after the native probe fails
+  instead of reporting Seatbelt as unsupported for the rest of the process.
+
+### Security
+
+- `MXC_FFI_DIR` must be a fully qualified path; any other value fails native
+  library loading. Any other `MXC_BIN_DIR` is ignored. On Windows, root-relative
+  (`\dir`) and drive-relative (`C:dir`) paths are not fully qualified.
 
 Entries below describe historical release APIs, not the current V1 surface.
 

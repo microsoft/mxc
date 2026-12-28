@@ -50,7 +50,7 @@ const SANDBOX_FILTER_GLOBAL_NAME: libc::c_int = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct AuditToken {
+pub(super) struct AuditToken {
     val: [u32; 8],
 }
 
@@ -58,6 +58,16 @@ impl AuditToken {
     fn identity(&self) -> (u32, u32) {
         (self.val[5], self.val[7])
     }
+
+    pub(super) fn pid(&self) -> libc::pid_t {
+        self.val[5] as libc::pid_t
+    }
+}
+
+pub(super) struct ProcessIdentity {
+    pub(super) token: AuditToken,
+    pub(super) unique_id: u64,
+    pub(super) parent_unique_id: u64,
 }
 
 #[repr(C)]
@@ -167,7 +177,7 @@ impl RunMarker {
                     continue;
                 }
                 let (token, unique_id) = match process_identity(pid) {
-                    Ok(Some(identity)) => identity,
+                    Ok(Some(identity)) => (identity.token, identity.unique_id),
                     Ok(None) => continue,
                     Err(error) => {
                         first_error.get_or_insert(error);
@@ -219,12 +229,16 @@ fn newest_unique_id() -> std::io::Result<u64> {
     Ok(list_all_pids()?
         .into_iter()
         .filter_map(|pid| process_identity(pid).ok().flatten())
-        .map(|(_, unique_id)| unique_id)
+        .map(|identity| identity.unique_id)
         .max()
         .unwrap_or(0))
 }
 
-fn signal(mut token: AuditToken, signal: libc::c_int, first_error: &mut Option<std::io::Error>) {
+pub(super) fn signal(
+    mut token: AuditToken,
+    signal: libc::c_int,
+    first_error: &mut Option<std::io::Error>,
+) {
     // SAFETY: libproc checks the token's pid version when it looks up the
     // process, so a reused pid is never signalled.
     let error = unsafe { proc_signal_with_audittoken(&mut token, signal) };
@@ -233,8 +247,9 @@ fn signal(mut token: AuditToken, signal: libc::c_int, first_error: &mut Option<s
     }
 }
 
-/// The process's audit token and its never-reused unique ID.
-fn process_identity(pid: libc::pid_t) -> std::io::Result<Option<(AuditToken, u64)>> {
+/// The process's audit token and the never-reused unique IDs of it and its
+/// parent.
+pub(super) fn process_identity(pid: libc::pid_t) -> std::io::Result<Option<ProcessIdentity>> {
     let mut info = ProcUniqueIdentifierInfo::default();
     let size = libc::c_int::try_from(std::mem::size_of_val(&info))
         .map_err(|_| std::io::Error::other("macOS process identity is too large"))?;
@@ -264,7 +279,11 @@ fn process_identity(pid: libc::pid_t) -> std::io::Result<Option<(AuditToken, u64
     let mut token = AuditToken { val: [0; 8] };
     token.val[5] = pid as u32;
     token.val[7] = info.id_version as u32;
-    Ok(Some((token, info.unique_id)))
+    Ok(Some(ProcessIdentity {
+        token,
+        unique_id: info.unique_id,
+        parent_unique_id: info.parent_unique_id,
+    }))
 }
 
 fn list_all_pids() -> std::io::Result<Vec<libc::pid_t>> {
@@ -327,7 +346,7 @@ mod tests {
         process_identity(child.id() as libc::pid_t)
             .unwrap()
             .expect("process is running")
-            .0
+            .token
     }
 
     fn wait_until_sandboxed(child: &Child) {

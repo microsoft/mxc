@@ -50,6 +50,7 @@ use crate::bwrap_common::{
 };
 
 const DNS_PORT: u16 = 53;
+const MAX_BWRAP_ARGUMENTS: usize = 9_000;
 
 // SDK v2: Rejected -> rejected (policy_validation), Lookup -> failed(LaunchFailed).
 // See docs/development/plans/sdk-v2-error-codes.md.
@@ -699,6 +700,7 @@ impl BubblewrapScriptRunner {
             &resolver_args,
             &mounts,
             private_tmp,
+            logger,
             |mount_args| {
                 let plan = bwrap_command::plan_grant_links(mount_args, aliased_grants);
                 unavailable_links = plan.unavailable;
@@ -714,6 +716,7 @@ impl BubblewrapScriptRunner {
             ));
         }
 
+        let args_before = args.len();
         if let Some(identity) = root_identity {
             identity.configure_args(&mut args);
             if proxy_network.is_none() {
@@ -740,6 +743,20 @@ impl BubblewrapScriptRunner {
                 return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
             }
         };
+        let _ = writeln!(
+            logger,
+            "Added {} Startup arguments",
+            args.len() - args_before
+        );
+        if args.len() > MAX_BWRAP_ARGUMENTS {
+            stop_proxy_network(&mut proxy_network, logger);
+
+            // SDK v2: rejected (policy_validation). See docs/development/plans/sdk-v2-error-codes.md.
+            return Err(ScriptResponse::error(&format!(
+                "Bubblewrap: argument count {} exceeds maximum of {MAX_BWRAP_ARGUMENTS}.",
+                args.len()
+            )));
+        }
         let _ = writeln!(
             logger,
             "Bubblewrap: spawning bwrap with {} args",

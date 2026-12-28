@@ -256,18 +256,20 @@ pub trait SandboxProcess: Send {
     fn id(&self) -> u32;
 
     /// Request termination of the sandboxed process **and its descendants**
-    /// (a process-tree kill). On Unix the child leads its own process group
-    /// and this signals the whole group (an immediate `SIGKILL`, no graceful
-    /// `SIGTERM` first); on Windows it terminates the job
-    /// object the child is assigned to. Reaping happens in
-    /// [`wait`](SandboxProcess::wait).
+    /// (a process-tree kill) where supported. Backends that own a Unix process
+    /// group send `SIGKILL` to the group without sending `SIGTERM` first; those
+    /// that own a Windows job terminate the job. In an existing IsolationSession,
+    /// `kill()` targets only MXC's `cmd.exe` wrapper. The requested command and
+    /// its children may continue running after the wrapper exits.
+    /// Reaping happens in [`wait`](SandboxProcess::wait).
     fn kill(&mut self) -> std::io::Result<()>;
 
     /// Request termination because the execution deadline elapsed.
     ///
     /// The default uses the same process-tree termination primitive as
-    /// [`kill`](SandboxProcess::kill). Wrappers may override this to preserve
-    /// timeout-specific reporting while delegating the actual termination.
+    /// [`kill`](SandboxProcess::kill), with the same backend limits.
+    /// Wrappers may override this to preserve timeout-specific reporting while
+    /// delegating the actual termination.
     /// Once requested, a later successful terminal observation is reported as
     /// timed out; callers must invoke this only after the deadline elapsed.
     fn kill_for_timeout(&mut self) -> std::io::Result<()> {
@@ -279,17 +281,15 @@ pub trait SandboxProcess: Send {
     ///
     /// Any stdout/stderr the caller did not `take_*` is drained and discarded
     /// while waiting so the child can never block on a full pipe. If the
-    /// timeout elapses, the workload is terminated and
-    /// [`ErrorKind::TimedOut`](std::io::ErrorKind::TimedOut) is returned.
+    /// timeout elapses, [`ErrorKind::TimedOut`](std::io::ErrorKind::TimedOut)
+    /// is returned.
     ///
-    /// **How far that termination reaches is the implementation's to state.**
-    /// The process-spawning implementations kill the whole tree — the child
-    /// leads its own process group on Unix and is assigned a job object on
-    /// Windows. An implementation whose only primitive is the foreground
-    /// process (the state-aware exec adapter, over a backend with no tree API)
-    /// confirms that process and leaves descendants to whatever owns the
-    /// sandbox's lifetime. Do not read `TimedOut` as a tree kill without
-    /// checking the backend.
+    /// How far termination reaches depends on the backend. Backends that own a
+    /// Unix process group or Windows job can kill the whole group or job. For
+    /// create-and-run IsolationSession, MXC attempts to stop the session it
+    /// created; in an existing IsolationSession, MXC targets only its `cmd.exe`
+    /// wrapper, so the requested command and its children may continue
+    /// running. Do not read `TimedOut` as a tree kill without checking the backend.
     ///
     /// Implementors must drain the not-taken stdout and stderr **concurrently**
     /// (not one then the other) — see the type-level pipe-deadlock contract.
@@ -299,7 +299,9 @@ pub trait SandboxProcess: Send {
     /// [`take_stdout`](SandboxProcess::take_stdout), on demand, **without**
     /// killing the child — for abandoning a stream a backgrounded descendant is
     /// holding open past the foreground command's exit (a plain
-    /// [`kill`](SandboxProcess::kill) would also take that descendant down).
+    /// [`kill`](SandboxProcess::kill) would also take that descendant down
+    /// on backends that kill the tree, but not necessarily in an existing
+    /// IsolationSession).
     ///
     /// Intended for a stream the caller has **taken** and is reading:
     /// [`close`](StreamCloser::close) abandons that read, and may be called

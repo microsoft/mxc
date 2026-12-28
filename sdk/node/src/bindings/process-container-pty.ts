@@ -30,6 +30,20 @@ const defaultDependencies: ProcessContainerPtyDependencies = {
 
 let dependencies = defaultDependencies;
 
+// Read by `wxc-exec --config-env`. Process environments, unlike command lines,
+// are not captured by process-creation auditing.
+const REQUEST_ENV_VAR = 'MXC_CONFIG_BASE64';
+
+function executorEnvironment(requestJson: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    // Windows environment names are case-insensitive.
+    if (name.toUpperCase() !== REQUEST_ENV_VAR) env[name] = value;
+  }
+  env[REQUEST_ENV_VAR] = Buffer.from(requestJson, 'utf8').toString('base64');
+  return env;
+}
+
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
@@ -154,10 +168,7 @@ async function spawnWithWxcExecutablePty(
     });
   }
 
-  const args = [
-    '--config-base64',
-    Buffer.from(requestJson, 'utf8').toString('base64'),
-  ];
+  const args = ['--config-env'];
   if (experimental) {
     args.push('--experimental');
   }
@@ -170,7 +181,7 @@ async function spawnWithWxcExecutablePty(
       cols: columns,
       rows,
       cwd: process.cwd(),
-      env: process.env,
+      env: executorEnvironment(requestJson),
       useConpty: true,
     });
     return createNodePtyProcess(pty);

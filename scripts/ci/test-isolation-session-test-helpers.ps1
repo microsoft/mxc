@@ -25,8 +25,7 @@ try {
     $main = (New-Item -ItemType Directory -Path (Join-Path $scratch 'main')).FullName
     foreach ($name in @(
         'run_isolation_session_tests.ps1',
-        'run_isolation_session_state_aware_tests.ps1',
-        'run_isolation_session_resize_smoke.ps1'
+        'run_isolation_session_state_aware_tests.ps1'
     )) {
         Copy-Item -LiteralPath (Join-Path $repoRoot "tests\scripts\$name") -Destination $main
     }

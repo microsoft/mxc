@@ -28,14 +28,10 @@ production configs and the dev schema when working on experimental features:
 "$schema": "./schemas/dev/mxc-config.schema.1.1.0-alpha.json"
 ```
 
-The development contract accepts experimental W365 provision settings
-`w365Agents.provision.poolId`, optional `userType` (`"Local"`, `"HumanUser"`, or `"Agentic"`) and
-optional `userObjectId`. Service configuration is environment-only; later
-lifecycle phases reject `w365Agents`. The
-[W365 backend guide](backends/w365agents/w365agents-backend.md) describes
-native checkout/readiness/execution/release, unavailable execution modes, cleanup identities
-and experimental Dev SDK JSON access. Acceptance by the development
-schema alone does not authorize execution or establish live-service compatibility.
+The development contract makes `w365Agents.provision.poolId` optional; omit it
+to discover assigned W365 pools. See the
+[W365 backend guide](backends/w365agents/w365agents-backend.md) for runtime
+requirements and lifecycle behavior.
 
 ### "MXC request JSON"
 
@@ -231,7 +227,9 @@ Every complete request that carries a process requires a non-empty
 that field when the command is supplied after `--`; `wxc-exec.exe` inserts or
 replaces `process.commandLine` before schema and typed request validation. That
 entry-point transform does not make the unmodified template a complete request
-that can be executed independently.
+that can be executed independently. See
+[`wxc-exec` command arguments](#wxc-exec-command-arguments) for how those
+arguments are quoted.
 
 ### Full Schema
 
@@ -433,6 +431,40 @@ subject to this removal. Do not add the workaround quotes for these
 operations; they can break otherwise valid commands. Ordinary execution
 through `wxc-exec` can still be affected even when attached to a console.
 
+### `wxc-exec` Command Arguments
+
+When you put a command after `--`, `wxc-exec.exe` joins the arguments with
+spaces to build `process.commandLine`, quoting each argument for the backend
+that runs it:
+
+- WSLC and MicroVM run the command with `/bin/sh -c`. Arguments that need
+  quoting are wrapped in single quotes, so the shell treats them as literal
+  text.
+- Other Windows backends wrap arguments that contain spaces or quotes in
+  double quotes. IsolationSession, Windows Sandbox, and W365Agents also quote
+  arguments that contain `cmd` operators such as `&` and `|`. W365Agents
+  starts the command without `cmd.exe`.
+
+IsolationSession and Windows Sandbox run the result with `cmd.exe /c`, and
+quoting does not stop `cmd` from interpreting some text. These effects can
+change any argument in the command, not only the one that contains the
+character:
+
+- `%NAME%` expands, even inside quotes; `!NAME!` expands when delayed
+  expansion is enabled.
+- An embedded `"` (written as `\"`) ends `cmd`'s quoted text, so `&`, `|`,
+  `<`, `>`, or `^` later in the command, including in later arguments, act as
+  shell syntax.
+- When the command starts with a quote, `cmd` can remove its first and last
+  quotes (see [above](#isolationsession-command-line-quoting)), which can
+  expose those operators in any quoted argument.
+
+Escaping a value for `cmd` first does not help: `wxc-exec.exe` quotes the
+escaped value again, so `a^&b` reaches the program as `a^&b`. On these
+backends, check values you don't control, such as user-supplied file names,
+against a strict allowlist (for example letters, digits, spaces, and
+`-_.:\/`) before passing them after `--`.
+
 ### Working Directory
 
 `process.cwd` is optional. When it is set, it is passed to the backend
@@ -462,6 +494,14 @@ Windows drive path, which is mapped under `/mnt/<drive>` (for example
 container is created. WSL Container execution in an existing container (`exec`) takes an absolute
 in-container path instead. See
 [`docs/backends/wslc/wsl-container-getting-started.md`](backends/wslc/wsl-container-getting-started.md).
+
+### Process timeout
+
+`process.timeout` is milliseconds, and what `0` means depends on the backend.
+
+For ProcessContainer, the value bounds the wait for the command to finish. It does not bound the later teardown wait, and it does not confirm that every descendant has exited. Sentinel values and the Node and .NET handle rules are in [ProcessContainer process termination](backends/process-container/process-termination.md).
+
+WSL Container and LXC also treat `0` as no timeout. W365 Agents sends `0` to the service, and the service picks a finite default (normally 300,000 ms). See [W365 Agents](backends/w365agents/w365agents-backend.md).
 
 ### Environment
 

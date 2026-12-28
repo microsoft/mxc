@@ -3,7 +3,7 @@
 
 import { describe, it, before, after, afterEach } from 'node:test';
 import assert from 'node:assert';
-import { ChildProcess } from 'child_process';
+import { ChildProcess, execFileSync } from 'child_process';
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import os from 'os';
@@ -87,9 +87,12 @@ describe(`Windows Process Container (schema ${schemaVersion})`, {
   }
 
   it('public spawnWithPty supports interactive ProcessContainer I/O', { skip: sandboxSkipReason }, async () => {
+    const secret = `PTY_SECRET_${process.pid}_${Date.now()}`;
     const terminal = await sdk.spawnWithPty({
       containment: { type: 'processcontainer' },
       command: 'cmd.exe',
+      environment: { MXC_PTY_SECRET: secret },
+      inheritDefaultEnvironment: true,
       timeoutMs: 30000,
     });
     try {
@@ -99,12 +102,27 @@ describe(`Windows Process Container (schema ${schemaVersion})`, {
         for await (const chunk of terminal.output) text += chunk.toString();
         return text;
       })();
-      terminal.input.write('echo PUBLIC_PTY_OK\r\nexit /b 13\r\n');
+      const executorCommandLine = execFileSync('powershell.exe', [
+        '-NoProfile', '-Command',
+        `(Get-CimInstance Win32_Process -Filter "ProcessId=${terminal.id}").CommandLine`,
+      ], { encoding: 'utf8' }).trim();
+      assert.match(executorCommandLine, /wxc-exec(\.exe)?"?\s+--config-env(\s+--experimental)?$/i);
+      assert.ok(!executorCommandLine.includes('--config-base64'), executorCommandLine);
+      assert.ok(!executorCommandLine.includes(secret), executorCommandLine);
+      // Carets keep the echoed input from matching the expected output.
+      terminal.input.write(
+        'echo PUBLIC_PTY_%MXC_PTY_SECRET:~0,4%\r\n'
+        + 'if defined MXC_CONFIG_BASE64 (echo REQUEST_LE^AKED) else (echo REQUEST_NOT_INHER^ITED)\r\n'
+        + 'exit /b 13\r\n',
+      );
 
       const result = await terminal.wait();
-      assert.strictEqual(result.exitCode, 13);
+      const text = await output;
+      assert.strictEqual(result.exitCode, 13, text);
       assert.strictEqual(result.timedOut, false);
-      assert.ok((await output).includes('PUBLIC_PTY_OK'));
+      assert.ok(text.includes('PUBLIC_PTY_PTY_'), text);
+      assert.ok(text.includes('REQUEST_NOT_INHERITED'), text);
+      assert.ok(!text.includes('REQUEST_LEAKED'), text);
     } finally {
       terminal.dispose();
     }

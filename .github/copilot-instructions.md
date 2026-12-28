@@ -58,7 +58,7 @@ build and CI entry points.
 ### Targeted validation
 
 The .NET SDK, behavioral tests, and Native AOT smoke test target `net8.0` and
-`net10.0`; samples and the console driver target `net10.0`. The root
+`net10.0`; samples target `net10.0`. The root
 `global.json` selects a stable .NET 10 SDK and the Microsoft.Testing.Platform
 test runner. Windows test bundles explicitly publish `net10.0`; the Azure
 two-branch template falls back to `net8.0` for older checkouts.

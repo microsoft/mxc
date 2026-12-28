@@ -344,7 +344,8 @@ mod tests {
         // `cargo test` typically runs with stdio as pipes, not a real console.
         // Construction must not panic and Drop must run cleanly even when
         // `GetConsoleMode` fails on the non-console handles. The `active`
-        // path is exercised by manual smoke testing on a real console.
+        // path is exercised by the console tests in
+        // `src/mxc-sdk/tests/wxc_e2e_tests_e2e_isolation_session_console.rs`.
         let _restorer = ConsoleModeRestorer::install_raw_vt();
         // Drop happens at end of scope.
     }

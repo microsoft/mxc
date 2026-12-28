@@ -14,6 +14,8 @@
 //! - [`capture_analysis`] parses `captureDenials` log reports; platform-agnostic
 //!   so it is unit-tested everywhere.
 //! - `run_marker` finds every process in a run for cleanup (macOS only).
+//! - `stop_signals` makes Ctrl-C, SIGTERM and SIGHUP stop the whole run in
+//!   `mxc-exec-mac` (macOS only).
 //! - `seatbelt_runner` is gated to `target_os = "macos"` since it calls
 //!   `sandbox_init()`.
 
@@ -31,3 +33,5 @@ pub(crate) mod profile_preparation;
 mod run_marker;
 #[cfg(target_os = "macos")]
 pub mod seatbelt_runner;
+#[cfg(target_os = "macos")]
+pub mod stop_signals;

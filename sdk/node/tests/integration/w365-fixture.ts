@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, RequestListener } from 'node:http';
 import { createServer, get } from 'node:https';
 import { tmpdir } from 'node:os';
@@ -18,7 +18,7 @@ const session = '22222222-2222-2222-2222-222222222222';
 const id = `w365:${pool}:${session}`;
 const provision = JSON.stringify({
   version: '1.1.0-alpha', phase: 'provision', containment: 'w365_agents',
-  w365Agents: { provision: { poolId: pool } },
+  w365Agents: { provision: { poolId: pool, userObjectId: session } },
 });
 const request = (phase: string, sandboxId = id) => JSON.stringify({
   version: '1.1.0-alpha', phase, sandboxId,
@@ -27,20 +27,24 @@ const request = (phase: string, sandboxId = id) => JSON.stringify({
 
 // Run explicitly with a separately built test-support library, never the shipping DLL.
 it('W365 Dev JSON preserves lifecycle recovery, readiness and captured/live execution',
-  { timeout: 90000 }, async () => {
+  { timeout: 120000 }, async () => {
     assert.ok(process.env.MXC_FFI_DIR, 'MXC_FFI_DIR must select a test-support library');
     const directory = mkdtempSync(join(tmpdir(), 'mxc-w365-'));
     const certificate = join(directory, 'certificate.pem');
     const key = join(directory, 'key.pem');
     const config = join(directory, 'openssl.cnf');
-    const keys = ['W365A_CONTROLPLANE_URL', 'W365A_CP_TOKEN',
+    const keys = ['W365A_CP_TOKEN',
       'W365A_DP_SUFFIX', 'W365A_DP_TOKEN',
+      'W365A_GRAPH_TOKEN', 'W365A_GRAPH_ENVIRONMENT',
+      'MXC_W365_TEST_STATE_ROOT', 'MXC_W365_TEST_GRAPH_LOCALHOST',
+      'MXC_W365_TEST_STATE_WRITE_FAIL', 'MXC_W365_TEST_STATE_DELETE_FAIL',
+      'MXC_W365_TEST_SELECTION_BUDGET_MS',
       'MXC_W365_TEST_CA', 'MXC_W365_TEST_PORT'] as const;
     const environment = keys.map(name => [name, process.env[name]] as const);
     const stackSize = koffi.config().async_stack_size;
     const library = koffi.load(process.platform === 'win32' ? 'kernel32.dll'
       : process.platform === 'darwin' ? 'libSystem.B.dylib' : 'libc.so.6');
-    const replies: { status: number; body: string }[] = [];
+    const replies: { status: number; body: string; retryAfter?: string }[] = [];
     type ExecPeer = { start: Record<string, unknown>;
       readFrame: () => Promise<{ kind: number; payload: Buffer }>;
       send: (kind: number, payload: Buffer) => void };
@@ -49,6 +53,7 @@ it('W365 Dev JSON preserves lifecycle recovery, readiness and captured/live exec
     const requests: { method: string | undefined; url: string | undefined;
       authorization: string | undefined; userType: string | string[] | undefined;
       clientRequestId: string | string[] | undefined }[] = [];
+    let graphCalls = 0;
     const servers: ReturnType<typeof createServer>[] = [];
     const closeServers = async () => {
       await Promise.all(servers.splice(0).map(async server => {
@@ -59,10 +64,13 @@ it('W365 Dev JSON preserves lifecycle recovery, readiness and captured/live exec
         }
       }));
     };
-    const reply = (status: number, body: object | undefined = undefined) =>
-      replies.push({ status, body: body === undefined ? '' : JSON.stringify(body) });
+    const reply = (status: number, body: object | undefined = undefined, retryAfter?: string) =>
+      replies.push({ status, body: body === undefined ? '' : JSON.stringify(body), retryAfter });
     const options = { experimental: true };
     try {
+      delete process.env.MXC_W365_TEST_STATE_WRITE_FAIL;
+      delete process.env.MXC_W365_TEST_STATE_DELETE_FAIL;
+      delete process.env.MXC_W365_TEST_SELECTION_BUDGET_MS;
       const getProcessId = library.func(process.platform === 'win32'
         ? 'uint32_t GetCurrentProcessId()' : 'int getpid()');
       const pid = await new Promise<number>((resolve, reject) =>
@@ -108,6 +116,17 @@ it('W365 Dev JSON preserves lifecycle recovery, readiness and captured/live exec
           response.end(incoming.socket.localAddress);
           return;
         }
+        if (incoming.url === '/beta/me/cloudPcPools'
+          || incoming.url === `/beta/deviceManagement/virtualEndpoint/cloudPcPools/${pool}`) {
+          graphCalls++;
+          assert.equal(incoming.headers.authorization, 'Bearer synthetic-graph-token');
+          response.writeHead(200, { Connection: 'close' });
+          response.end(incoming.url === '/beta/me/cloudPcPools'
+            ? JSON.stringify({ value: [{ id: pool }] })
+            : JSON.stringify({ id: pool, poolUrl: `https://localhost/api/pools/${pool}/sessions`,
+              sessionUsage: { availableSessionsCount: 1 } }));
+          return;
+        }
         requests.push({
           method: incoming.method, url: incoming.url,
           authorization: incoming.headers.authorization,
@@ -119,6 +138,7 @@ it('W365 Dev JSON preserves lifecycle recovery, readiness and captured/live exec
         response.writeHead(next.status, {
           'Content-Length': Buffer.byteLength(next.body), Connection: 'close',
           'x-ms-request-id': 'fixture-request',
+          ...(next.retryAfter ? { 'Retry-After': next.retryAfter } : {}),
         });
         response.end(next.body);
       };
@@ -217,10 +237,13 @@ it('W365 Dev JSON preserves lifecycle recovery, readiness and captured/live exec
           probe.on('error', reject);
         });
       }
-      process.env.W365A_CONTROLPLANE_URL = 'localhost';
       process.env.W365A_CP_TOKEN = 'fixture-token';
       process.env.W365A_DP_SUFFIX = 'localhost';
       process.env.W365A_DP_TOKEN = 'synthetic-data-plane-token';
+      process.env.W365A_GRAPH_TOKEN = 'synthetic-graph-token';
+      process.env.W365A_GRAPH_ENVIRONMENT = 'public';
+      process.env.MXC_W365_TEST_GRAPH_LOCALHOST = '1';
+      process.env.MXC_W365_TEST_STATE_ROOT = directory;
       process.env.MXC_W365_TEST_CA = certificate;
       process.env.MXC_W365_TEST_PORT = String(port);
       await assert.rejects(provisionContainerJson(provision),
@@ -246,16 +269,57 @@ it('W365 Dev JSON preserves lifecycle recovery, readiness and captured/live exec
         });
       }
       assert.equal(requests.length, 0, 'validation must not call the service');
+      for (const userType of ['Local', 'HumanUser', 'Agentic']) {
+        for (const userObjectId of [undefined, '00000000-0000-0000-0000-000000000000']) {
+          await assert.rejects(provisionContainerJson(JSON.stringify({
+            version: '1.1.0-alpha', phase: 'provision', containment: 'w365_agents',
+            w365Agents: { provision: { poolId: pool, userType, userObjectId } },
+          }), options));
+        }
+      }
+      await assert.rejects(provisionContainerJson(
+        provision.replace(pool, '00000000-0000-0000-0000-000000000000'), options));
+      for (const token of [undefined, '', 'invalid token']) {
+        if (token === undefined) delete process.env.W365A_GRAPH_TOKEN;
+        else process.env.W365A_GRAPH_TOKEN = token;
+        await assert.rejects(provisionContainerJson(provision, options));
+      }
+      process.env.W365A_GRAPH_TOKEN = 'synthetic-graph-token';
+      process.env.W365A_GRAPH_ENVIRONMENT = 'unsupported';
+      await assert.rejects(provisionContainerJson(provision, options));
+      process.env.W365A_GRAPH_ENVIRONMENT = 'public';
+      assert.equal(graphCalls, 0, 'invalid local configuration must fail before Graph');
+      assert.equal(requests.length, 0);
 
-      reply(200, { sessionId: session, status: 'Succeeded' });
-      const value = JSON.parse(await provisionContainerJson(provision, options));
+      reply(429, {}, '17');
+      await assert.rejects(provisionContainerJson(provision, options), (error: unknown) => {
+        assert.ok(error instanceof MxcError);
+        assert.match(error.message, /retryAfter=17/);
+        return true;
+      });
+      assert.equal(requests.length, 1, 'throttle response must not trigger another checkout');
+      requests.length = 0;
+      reply(200, { sessionId: session, status: 'Succeeded',
+        computerUrl: `https://localhost/computers/${session}?api-version=1.0` });
+      const value = JSON.parse(await provisionContainerJson(
+        provision.replace(`"poolId":"${pool}",`, ''), options));
       assert.equal(value.result.sandboxId, id);
+      const record = join(directory, 'Microsoft', 'MXC', 'w365', pool, session, 'connection.json');
+      const routing = JSON.parse(readFileSync(record, 'utf8'));
+      assert.equal(routing.version, 2);
+      assert.equal(routing.controlPlaneUrl, `https://localhost/api/pools/${pool}/sessions`);
+      assert.equal(routing.computerUrl, `https://localhost/computers/${session}?api-version=1.0`);
       for (const phase of ['stop', 'deprovision']) {
         reply(204);
         const call = phase === 'stop' ? stopContainerJson : deprovisionContainerJson;
         const value = JSON.parse(await call(request(phase), options));
         assert.equal(value.result.metadata.releaseRequested, true);
+        assert.equal(existsSync(record), phase === 'stop');
       }
+      const afterRemoval = requests.length;
+      await assert.rejects(startContainerJson(request('start'), options));
+      await assert.rejects(deprovisionContainerJson(request('deprovision'), options));
+      assert.equal(requests.length, afterRemoval, 'retired routing must fail without a service request');
       for (const knownId of [true, false]) {
         reply(500, {
           sessionId: knownId ? session : 'invalid',
@@ -289,6 +353,9 @@ it('W365 Dev JSON preserves lifecycle recovery, readiness and captured/live exec
       assert.equal(requests[5].url, `/api/sessions/${session}?api-version=2.0`);
       assert.equal(requests[5].authorization, 'Bearer renewed-fixture-token');
 
+      reply(200, { sessionId: session, status: 'Succeeded',
+        computerUrl: `https://localhost/computers/${session}?api-version=1.0` });
+      await provisionContainerJson(provision, options);
       reply(200, { status: 'Live' });
       reply(200, { status: 'Ready' });
       const ready = JSON.parse(await startContainerJson(request('start'), options));
@@ -415,13 +482,13 @@ it('W365 Dev JSON preserves lifecycle recovery, readiness and captured/live exec
         } finally {
           finish();
         }
-        assert.equal(requests.length, 14);
+        assert.equal(requests.length, 15);
       } else {
-        assert.equal(requests.length, 8);
+        assert.equal(requests.length, 9);
       }
       assert.deepEqual(fixtureErrors, []);
       assert.equal(executions.length, 0);
-      for (const sent of requests.slice(6)) {
+      for (const sent of requests.slice(7)) {
         assert.equal(sent.method, 'GET');
         assert.ok(sent.url?.startsWith(`/computers/${session}/`));
       }

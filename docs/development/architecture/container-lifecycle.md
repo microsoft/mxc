@@ -902,11 +902,12 @@ Cross-backend exec fields (`commandLine`, `cwd`,
 `env`, `timeout`) flow through the top-level `process` block. The typed SDK requires
 `commandLine`. The executor CLI supplies operation and existing sandbox identity through
 `--operation` and `--container-id`; it can complete an `exec` template from arguments
-after `--` by setting `process.commandLine` before parsing. Trailing commands are
-rejected for every non-exec operation. The Node SDK receives owned response data and
-native process streams through `mxc_ffi`. Responses unwrap any `result` envelope at the
-SDK boundary so the caller sees a plain `ProvisionResult` / `StartResult` /
-`ExecResult` / `StopResult` / `DeprovisionResult`.
+after `--` by setting `process.commandLine` before parsing (see
+[`wxc-exec` command arguments](../../schema.md#wxc-exec-command-arguments)).
+Trailing commands are rejected for every non-exec operation. The Node SDK receives owned
+response data and native process streams through `mxc_ffi`. Responses unwrap any
+`result` envelope at the SDK boundary so the caller sees a plain `ProvisionResult` /
+`StartResult` / `ExecResult` / `StopResult` / `DeprovisionResult`.
 
 ## 8. Error model
 

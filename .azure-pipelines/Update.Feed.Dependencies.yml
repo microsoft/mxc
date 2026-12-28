@@ -7,7 +7,7 @@
 parameters:
   - name: prNumber
     displayName: GitHub PR number to seed from
-    type: string
+    type: number
 
 trigger: none
 pr: none
@@ -19,17 +19,14 @@ jobs:
       vmImage: ubuntu-latest
     steps:
       - checkout: self
-        persistCredentials: true
 
       # Overlay only the lockfile from the PR head onto the trusted checkout. cargo is never
       # run and only Cargo.lock (data) is read, so no PR code executes. Review the PR's
       # Cargo.lock first.
-      - script: |
-          set -euo pipefail
-          git fetch origin "pull/${{ parameters.prNumber }}/head"
-          git checkout FETCH_HEAD -- src/Cargo.lock
-          echo "Overlaid Cargo.lock from PR #${{ parameters.prNumber }}"
+      - script: bash .azure-pipelines/scripts/overlay_pr_lockfile.sh
         displayName: Overlay Cargo.lock from PR
+        env:
+          PR_NUMBER: ${{ parameters.prNumber }}
 
       - script: python3 .azure-pipelines/scripts/seed_feed.py
         displayName: Seed the MxcDependencies feed from Cargo.lock

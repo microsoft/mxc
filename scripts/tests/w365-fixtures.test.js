@@ -16,8 +16,13 @@ const commonCases = [
   "loopback_tls_fixture_serves_both_address_families",
   "lifecycle_contract_and_recovery_fixture",
   "transport_deadlines_fixture",
+  "lifecycle_fresh_sdk_process_fixture",
+  "routing::selection_deadline_fixture",
+  "routing::routing_retirement_fixture",
+  "routing::service_url_fixture",
   "readiness_contract_fixture",
   "execution::native_execution_streams_fixture",
+  "execution::data_plane_credentials_fixture",
   "execution::native_execution_backpressure_fixture",
   "execution::native_execution_failure_and_disposal_fixture",
   "execution::execution_upgrade_validation_fixture",
@@ -170,6 +175,7 @@ for (const target of [
     const result = runFixture(target);
     assert.equal(result.status, 0, result.output);
     assert.match(result.output, /MOCK_BUILD .*--example w365_execution/);
+    assert.match(result.output, /MOCK_BUILD .*--example w365_lifecycle_fixture/);
     assert.equal((result.output.match(/MOCK_EXECUTED/g) || []).length, 1);
     assert.equal(/MOCK_BUILD .* -p wxc /.test(result.output), target.endsWith("-windows-msvc"));
   });
@@ -294,6 +300,14 @@ test("the workspace consumer requires both its fixture DLL and PDB before the NV
   }
 });
 
+// Parse rather than run the example, so editing this document cannot run code in CI.
+function literalCommandWords(example) {
+  const words = example.replace(/`\r?\n/g, " ").trim().split(/[ \t]+/);
+  const unsafe = words.find(word => !/^[\w./=-]+$/.test(word));
+  assert.equal(unsafe, undefined, `expected one command of plain words: ${example}`);
+  return words;
+}
+
 test("the validation runbook dispatches the canonical workflow with a supported plan", () => {
   const document = readFileSync(join(root, "docs", "development", "build-and-test",
     "ci-validation-infrastructure.md"), "utf8");
@@ -302,14 +316,11 @@ test("the validation runbook dispatches the canonical workflow with a supported 
   assert.ok(section);
   const example = section[1].match(/```powershell\r?\n([\s\S]*?)```/);
   assert.ok(example, "dispatch the existing workflow rather than copying its job graph");
-  const result = spawnSync("pwsh", ["-NoLogo", "-NoProfile", "-Command", `
-$ErrorActionPreference = 'Stop'
-function gh { ConvertTo-Json -Compress -InputObject @($args) }
-${example[1]}
-`], { encoding: "utf8", timeout: 30_000 });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  const args = JSON.parse(result.stdout);
+  for (const ignored of ["gh workflow run X.yml # --ref b", 'gh workflow run X.yml --ref ""']) {
+    assert.throws(() => literalCommandWords(ignored));
+  }
+  const [program, ...args] = literalCommandWords(example[1]);
+  assert.equal(program, "gh");
   assert.deepEqual(args.slice(0, 3), ["workflow", "run", "Validation.Tests.Scheduled.yml"]);
   const value = flag => {
     const index = args.indexOf(flag);

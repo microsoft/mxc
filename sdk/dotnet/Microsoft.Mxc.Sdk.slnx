@@ -10,7 +10,6 @@
   <Project Path="../../samples/run-with-io-stdio-streaming/dotnet/Mxc.Sample.RunWithIoStdioStreaming.csproj" />
   <Project Path="../../samples/run-with-telemetry/dotnet/Mxc.Sample.RunWithTelemetry.csproj" />
   <Project Path="Microsoft.Mxc.Sdk.AotSmokeTest/Microsoft.Mxc.Sdk.AotSmokeTest.csproj" />
-  <Project Path="Microsoft.Mxc.Sdk.ConsoleDriver/Microsoft.Mxc.Sdk.ConsoleDriver.csproj" />
   <Project Path="Microsoft.Mxc.Sdk.Tests/Microsoft.Mxc.Sdk.Tests.csproj" />
   <Project Path="Microsoft.Mxc.Sdk/Microsoft.Mxc.Sdk.csproj" />
 </Solution>

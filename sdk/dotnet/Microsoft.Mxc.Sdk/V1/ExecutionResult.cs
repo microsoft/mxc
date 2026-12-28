@@ -7,15 +7,19 @@ using Microsoft.Mxc.Sdk.V1;
 namespace Microsoft.Mxc.Sdk.V1;
 
 /// <summary>
-/// The result of running a container workload to completion via
-/// <see cref="MxcContainer.Run(ContainerRequest)"/>.
+/// The result of running a command to completion with <see cref="MxcContainer.Run"/>
+/// or <see cref="MxcLifecycle.RunInContainer"/>.
 /// </summary>
 public sealed class ExecutionResult
 {
     /// <summary>The process exit code (valid when <see cref="TimedOut"/> is false).</summary>
     public int ExitCode { get; init; }
 
-    /// <summary>True if the run hit its <see cref="ContainerRequest.TimeoutMs"/> and was killed.</summary>
+    /// <summary>
+    /// True when MXC reports a timeout. In an existing IsolationSession, termination
+    /// targets only MXC's <c>cmd.exe</c> wrapper. The requested command and its
+    /// children may continue running after the wrapper exits.
+    /// </summary>
     public bool TimedOut { get; init; }
 
     /// <summary>Everything the contained process wrote to stdout.</summary>

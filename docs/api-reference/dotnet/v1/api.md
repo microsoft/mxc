@@ -362,7 +362,6 @@ public static IReadOnlyList<AvailableBackend> GetAvailableBackends();
 ## `Microsoft.Mxc.Sdk.V1.MxcPlatform` — GetPlatformSupport
 
 Probe whether the public SDK can launch containers on this host and which backends it can launch.
-The returned [`PlatformSupport`](types.md#microsoftmxcsdkv1platformsupport) includes diagnostics for unavailable Linux backends.
 
 On Windows, ProcessContainer requires native PSEC support. Other supported
 backends are detected independently; the host is unsupported when none are available.
