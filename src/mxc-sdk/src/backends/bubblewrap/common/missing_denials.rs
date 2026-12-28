@@ -77,6 +77,10 @@ pub(crate) fn prepare(
     version: BwrapVersion,
     bwrap_is_setuid: bool,
 ) -> Result<Option<TempDir>, FilesystemPolicyError> {
+    if !mounts.iter().any(|mount| mount.intent == FsIntent::Denied) {
+        return Ok(None);
+    }
+
     let mut probe = FilesystemProbe::default();
     let baseline = baseline_mounts(BASELINE_RO_BIND_PATHS, baseline_links, &mut probe)?;
     let mut overlays = BTreeMap::<(String, String), Vec<PathBuf>>::new();
