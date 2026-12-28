@@ -1,0 +1,15 @@
+{
+  "$schema": "../../schemas/stable/mxc-config.schema.1.0.0.json",
+  "version": "1.0.0",
+  "containerId": "wslc-tar-without-image",
+  "containment": "wslc",
+  "process": {
+    "commandLine": "echo 'FAIL: unnamed tar payload ran'"
+  },
+  "network": {
+    "egress": { "default": "deny" }
+  },
+  "wslc": {
+    "imageTarPath": "C:\\images\\does-not-exist.tar"
+  }
+}

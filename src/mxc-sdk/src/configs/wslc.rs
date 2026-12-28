@@ -27,6 +27,11 @@ pub struct WslcConfig {
     /// tar is skipped entirely, so supplying an updated tar under a name that
     /// is already present runs the stale cached content. Use a new `image` name
     /// (or clear the store) to pick up changed tar contents.
+    ///
+    /// This struct's `image` is never absent; it defaults to `alpine:latest`.
+    /// A JSON or lifecycle request that omits the name and sets a tar is
+    /// rejected instead of using that default. A rootfs tar is imported under
+    /// `image`. A `docker save` archive keeps its own tags.
     pub image_tar_path: Option<String>,
     /// vCPUs for the session. `None` lets the host decide.
     pub cpu_count: Option<u32>,

@@ -76,10 +76,19 @@ public sealed class WslcProvisionRequest : ProvisionRequest
     /// </summary>
     public NetworkPolicy? Network { get; set; }
 
-    /// <summary>Container image reference, such as <c>alpine:latest</c>.</summary>
+    /// <summary>
+    /// Container image reference, such as <c>alpine:latest</c>.
+    /// Null together with a non-empty <see cref="ImageTarPath"/> is rejected.
+    /// A rootfs tar is imported under this name only when the name is not
+    /// already cached. A cached name skips the tar. A docker save archive
+    /// keeps its own tags.
+    /// </summary>
     public string? Image { get; set; }
 
-    /// <summary>Optional local image archive to import instead of pulling.</summary>
+    /// <summary>
+    /// Optional local image archive. Imported when <see cref="Image"/> is not
+    /// cached. Requires <see cref="Image"/>. A cached name skips the archive.
+    /// </summary>
     public string? ImageTarPath { get; set; }
 }
 

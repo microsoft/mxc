@@ -423,4 +423,43 @@ describe('SDK v1 shared conformance fixtures', () => {
       },
     }));
   });
+
+  it('omits a default image when the caller set only a tar', () => {
+    const prepared = prepareContainerRequest({
+      command: 'echo hi',
+      containment: {
+        type: 'wslc',
+        config: { imageTarPath: 'C:\\images\\custom.tar' },
+      },
+    });
+    assert.strictEqual(prepared.wslc?.image, undefined);
+    assert.strictEqual(prepared.wslc?.imageTarPath, 'C:\\images\\custom.tar');
+  });
+
+  it('keeps an explicit alpine image together with a tar', () => {
+    const prepared = prepareContainerRequest({
+      command: 'echo hi',
+      containment: {
+        type: 'wslc',
+        config: {
+          image: 'alpine:latest',
+          imageTarPath: 'C:\\images\\custom.tar',
+        },
+      },
+    });
+    assert.strictEqual(prepared.wslc?.image, 'alpine:latest');
+    assert.strictEqual(prepared.wslc?.imageTarPath, 'C:\\images\\custom.tar');
+  });
+
+  it('defaults the image when no tar is set', () => {
+    const prepared = prepareOneShotRequest({
+      version: '1.0.0',
+      containment: 'wslc',
+      process: { commandLine: 'echo hi' },
+      wslc: { gpu: true },
+    });
+    assert.strictEqual(prepared.wslc?.image, 'alpine:latest');
+    assert.strictEqual(prepared.wslc?.gpu, true);
+    assert.strictEqual(prepared.wslc?.imageTarPath, undefined);
+  });
 });

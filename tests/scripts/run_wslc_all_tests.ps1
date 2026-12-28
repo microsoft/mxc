@@ -34,6 +34,8 @@
 # Notes:
 #   - wslc_custom_registry.json requires network access to mcr.microsoft.com
 #   - Tar import tests are skipped if the tar files are not present
+#   - wslc_tar_without_image_rejected.json does not need a tar file. It is
+#     rejected before the path is opened.
 
 param(
     [switch]$Debug,
@@ -125,6 +127,7 @@ function Run-WslcTest {
         [string]$OutputMatches = "",
         [System.Collections.IDictionary]$Probes = $null,
         [switch]$ForceDebug,
+        [switch]$AllowMissingTar,
         [hashtable]$EnvVars = $null,
         [string]$As = "",
         [scriptblock]$PostExitCheck = $null
@@ -140,7 +143,7 @@ function Run-WslcTest {
     # Skip if the config references a tar file that doesn't exist locally
     $configJson = Get-Content $configPath -Raw | ConvertFrom-Json
     $tarPath = $configJson.wslc.imageTarPath
-    if ($tarPath -and -not (Test-Path $tarPath)) {
+    if ($tarPath -and -not $AllowMissingTar -and -not (Test-Path $tarPath)) {
         Write-Host "  $ConfigFile ... " -NoNewline
         Write-Host "SKIP (tar not found: $tarPath)" -ForegroundColor Yellow
         return @{ Name = $(if ($As) { $As } else { $ConfigFile }); Pass = $true; Skipped = $true; Reason = "Tar file not found: $tarPath" }
@@ -859,6 +862,13 @@ $null = $results.Add((Run-WslcTest "wslc_target_os_windows_rejected.json" `
     -ExpectedExit 1 `
     -OutputContains "wslc.targetOs" `
     -OutputNotContains "unsupported target OS payload ran"))
+
+Write-Host "`n--- Image tar tests ---" -ForegroundColor Cyan
+$null = $results.Add((Run-WslcTest "wslc_tar_without_image_rejected.json" `
+    -AllowMissingTar `
+    -ExpectedExit 1 `
+    -OutputContains "wslc.imageTarPath", "docker export" `
+    -OutputNotContains "unnamed tar payload ran"))
 
 Write-Host "`n--- Lifecycle Tests ---" -ForegroundColor Cyan
 # `destroyOnExit: true` is a smoke test only: WSLC's session teardown reaps

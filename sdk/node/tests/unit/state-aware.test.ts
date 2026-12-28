@@ -1047,6 +1047,19 @@ describe('wslc state-aware lifecycle', () => {
     });
   });
 
+  it('leaves an omitted image absent when a tar is set', () => {
+    const env = buildStateAwareEnvelope({
+      phase: 'provision',
+      backendKey: 'wslc',
+      containment: 'wslc',
+      config: { imageTarPath: 'C:\\images\\custom.tar' },
+    });
+    const wire = JSON.parse(JSON.stringify(env));
+    assert.deepStrictEqual(wire.wslc, {
+      provision: { imageTarPath: 'C:\\images\\custom.tar' },
+    });
+  });
+
   it('omits the WSLC section when provision carries no backend-specific field', () => {
     const env = buildStateAwareEnvelope({
       phase: 'provision',
