@@ -1,0 +1,16 @@
+{
+  "version": "1.1.0-alpha",
+  "containment": "wslc",
+  "process": {
+    "commandLine": "echo invalid address"
+  },
+  "wslc": {
+    "portMappings": [
+      {
+        "windowsPort": 8080,
+        "containerPort": 80,
+        "windowsAddress": "192.168.1.10:80"
+      }
+    ]
+  }
+}

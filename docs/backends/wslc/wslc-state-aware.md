@@ -161,15 +161,19 @@ sandboxes have no network at all.
 - **WSL version.** Creating the network needs WSL 3.0.5 or later. On an older
   runtime, a bridged provision fails with `backend_unavailable`.
 
-- **Mapped ports are reachable inside the session.** WSLC publishes each mapped
-  container port on every address of the session VM, on a VM port it chooses,
-  separate from `windowsPort`. Another container in the session can connect to
-  that VM port through a VM address and reach the mapped container. Container
-  ports that aren't mapped stay unreachable. Sandboxes in other sessions can't
-  reach the VM port, so a session of its own keeps other sandboxes off a mapped
-  service's VM port; see [Sessions](#sessions). It doesn't protect the
-  `windowsPort`: bridged sandboxes, and proxied ones with
-  `hostLoopback: "allow"`, reach that on Windows `127.0.0.1` from any session.
+- **Other sandboxes can reach mapped ports.** Each mapping is exposed in two
+  places. Container ports that aren't mapped stay unreachable.
+
+  - **A port on the session VM.** WSLC picks this port, separate from
+    `windowsPort`, and publishes it on every VM address. Only containers in the
+    same session can reach it, so giving a service its own session keeps other
+    sandboxes off it; see [Sessions](#sessions).
+
+  - **`windowsPort` on Windows.** Sandboxes in any session can reach this, so a
+    separate session doesn't protect it. On `127.0.0.1`, it is open to bridged
+    sandboxes and to proxied ones with `hostLoopback: "allow"`. On a LAN address
+    or `0.0.0.0`, it is open to any sandbox whose egress allows that address; see
+    [Windows address](wsl-container-getting-started.md#windows-address).
 
 ### Built-in proxy
 
@@ -956,13 +960,12 @@ configuration rather than routing. Exercise these fixtures **through the harness
 - **A sandbox's policy identity does not cover its session's sizing.** See
   [the section above](#a-sandboxs-policy-identity-does-not-cover-its-sessions-sizing).
 
-- **Mapped ports are reachable from other containers in the session.** Each
-  sandbox has its own networks, but WSLC publishes mapped ports on every
-  address of the session VM, and a proxied sandbox whose egress allows VM
-  addresses reaches them through its proxy. Give a mapped service that other
-  sandboxes must not reach a session of its own. That keeps them off its VM
-  ports, but not off its `windowsPort`, which any sandbox with host loopback
-  reaches (see the next item). See [Bridged networking](#bridged-networking).
+- **A separate session protects only a mapped service's VM port.** Containers in
+  the same session can reach that port even though each sandbox has its own
+  networks, including through the built-in proxy if egress allows VM addresses.
+  Sandboxes in any session can reach the `windowsPort` through host loopback, or
+  through a LAN or `0.0.0.0` mapping their egress allows. See
+  [Bridged networking](#bridged-networking).
 
 - **Host loopback covers every Windows loopback port.** A bridged sandbox, or a
   proxied one with `hostLoopback: "allow"`, reaches every TCP service on

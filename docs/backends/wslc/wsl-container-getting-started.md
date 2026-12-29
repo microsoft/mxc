@@ -433,6 +433,7 @@ literal available in schema `1.1.0-alpha`:
 - Rejected: other `127.0.0.0/8`, multicast, broadcast, and IPv6 other than `::1`
 - Entries with the same `windowsPort` and `windowsAddress` are rejected.
 - The address picks where the port is exposed, not which clients may connect. The workload never sees the client's address.
+- Sandboxes in any WSLC session can reach a LAN or `0.0.0.0` mapping if their egress allows that Windows address, even with `hostLoopback: "deny"`. Behind the built-in proxy, an egress `deny` entry for the address blocks it.
 - WSLC's shared COM Surrogate (`dllhost.exe`) owns the listener. Other
   machines need a Windows Firewall rule, and Windows may prompt for "COM
   Surrogate" on the first non-loopback listen. MXC doesn't add rules. A rule limited to the port and profile:

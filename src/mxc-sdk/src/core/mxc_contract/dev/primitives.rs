@@ -283,10 +283,13 @@ impl schemars::JsonSchema for IpLiteral {
 
     fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
         let mut schema = <String as schemars::JsonSchema>::json_schema(generator).into_object();
-        schema
-            .string
-            .get_or_insert_with(Default::default)
-            .min_length = Some(1);
+        let string = schema.string.get_or_insert_with(Default::default);
+        string.max_length = Some(45);
+        // Deserialization also rejects the malformed literals this allows.
+        string.pattern = Some(
+            r"^(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)$"
+                .to_owned(),
+        );
         schema.into()
     }
 }

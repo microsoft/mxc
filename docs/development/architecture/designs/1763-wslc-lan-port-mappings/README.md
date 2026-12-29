@@ -5,7 +5,7 @@
 - **Status:** Accepted
 - **Issue:** [#1763](https://github.com/microsoft/mxc/issues/1763)
 - **Contributor:** `@theelliotm`
-- **Implementation PRs:** Not started.
+- **Implementation PRs:** [#2051](https://github.com/microsoft/mxc/pull/2051).
 
 WSLC port mappings listen only on Windows `127.0.0.1`. This design adds an
 optional `windowsAddress` to each mapping so a container can be reached on a

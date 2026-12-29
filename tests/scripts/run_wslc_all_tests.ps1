@@ -837,7 +837,9 @@ function New-WslcTempConfig([string]$Name, [string]$CommandLine, $Network, [obje
     $TempConfigs.Add($path)
     $path
 }
-$Serve = 'serve() { echo "MAPPED_$1" | timeout 120 nc -l -p "$1" > /tmp/r; echo "RECEIVED_$2=$(cat /tmp/r)"; }'
+# A listener that receives nothing ends the workload, so a failed endpoint
+# doesn't wait out the listeners after it.
+$Serve = 'serve() { echo "MAPPED_$1" | timeout 120 nc -l -p "$1" > /tmp/r; echo "RECEIVED_$2=$(cat /tmp/r)"; [ -s /tmp/r ] || exit 1; }'
 $ProxyProbe = 'hp=${HTTPS_PROXY#http://}' + "`n" +
     'p() { printf ''CONNECT %s HTTP/1.1\r\n\r\n'' "$1" | nc -w 10 "${hp%:*}" "${hp##*:}" | head -n1 | cut -d'' '' -f2; }'
 $BridgedNetwork = [ordered]@{ egress = @{ default = "allow" }; ingress = [ordered]@{ default = "allow"; hostLoopback = "allow" } }
