@@ -149,7 +149,8 @@ expect_success() {
 
 DEV_NULL_CHECK="cat $VISIBLE; echo discarded > /dev/null && echo DEV_NULL_WRITABLE"
 # In the host's /proc, process 1 is in another PID namespace than the workload.
-PROC_CHECK='[ $(readlink /proc/1/ns/pid) = $(readlink /proc/self/ns/pid) ] && echo PROC_PRIVATE'
+# The quotes are escaped for the JSON string in run_policy.
+PROC_CHECK='init=$(readlink /proc/1/ns/pid) && self=$(readlink /proc/self/ns/pid) && [ -n \"$init\" ] && [ \"$init\" = \"$self\" ] && echo PROC_PRIVATE'
 expect_success "a readonlyPaths entry of / keeps /dev/null writable and /proc private" \
     '"readonlyPaths":["/"]' "$DEV_NULL_CHECK; $PROC_CHECK" \
     VISIBLE_ORIGINAL DEV_NULL_WRITABLE PROC_PRIVATE
