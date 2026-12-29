@@ -1,0 +1,35 @@
+name: Copilot authentication check
+
+on:
+  push:
+    branches:
+      - test/copilot-auth-check-20261229
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.repository == 'microsoft/mxc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      copilot-requests: write
+    steps:
+      - name: Install current Copilot CLI
+        run: npm install -g @github/copilot
+
+      - name: Verify model access
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          copilot --version
+          response="$(copilot -s \
+            --disable-builtin-mcps \
+            --no-custom-instructions \
+            -p "Reply exactly COPILOT_AUTH_OK. Do not use tools.")"
+          printf '%s\n' "$response"
+          if [[ "$response" != 'COPILOT_AUTH_OK' ]]; then
+            echo '::error::Copilot did not return the expected authentication-check response.'
+            exit 1
+          fi
