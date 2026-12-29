@@ -375,21 +375,24 @@ impl CaptureAnalyzer {
     }
 
     /// Adds the denials in `other` that this analyzer lacks and returns how
-    /// many it lacked. Verbose groups only `other` has are added too, unless
+    /// many were added. Verbose groups only `other` has are added too, unless
     /// this summary already dropped groups, which could be among them.
     pub(crate) fn add_missing(&mut self, other: &CaptureAnalyzer) -> usize {
-        let mut missing = 0;
+        let mut added = 0;
         for denial in &other.denials {
             let key = (denial.resource.clone(), denial.access_type);
             if self.seen.contains(&key) {
                 continue;
             }
-            missing += 1;
             if self.has_room() {
                 self.seen.insert(key);
                 self.denials.push(denial.clone());
+                added += 1;
             }
         }
+        self.denied_resources_truncated |= other.denied_resources_truncated;
+        self.recorder.summary.actionable_limit_reached |=
+            other.recorder.summary.actionable_limit_reached;
         if self.recorder.summary.overflow_occurrences == 0 {
             for group in &other.recorder.summary.signatures {
                 let listed = self
@@ -403,7 +406,7 @@ impl CaptureAnalyzer {
                 }
             }
         }
-        missing
+        added
     }
 
     /// False, with the results marked truncated, once the denial list is full.
@@ -687,10 +690,19 @@ mod tests {
         let mut stored = analyzer(0..MAX_UNIQUE_DENIALS - 1);
         let streamed = analyzer(1..MAX_UNIQUE_DENIALS + 1);
 
-        assert_eq!(stored.add_missing(&streamed), 2);
+        assert_eq!(stored.add_missing(&streamed), 1, "only one fits");
 
         let analysis = stored.finish(false);
         assert_eq!(analysis.denials.len(), MAX_UNIQUE_DENIALS);
         assert!(analysis.denied_resources_truncated);
+
+        let mut full = analyzer(0..MAX_UNIQUE_DENIALS);
+        let overflowed = analyzer(0..MAX_UNIQUE_DENIALS + 1);
+
+        assert_eq!(full.add_missing(&overflowed), 0);
+
+        let analysis = full.finish(false);
+        assert!(analysis.denied_resources_truncated);
+        assert!(analysis.network_verbose_logging.actionable_limit_reached);
     }
 }

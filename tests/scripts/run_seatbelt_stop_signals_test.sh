@@ -92,7 +92,8 @@ EOF
 # terminal then hangs up the job too. A "-BLOCKED" suffix starts mxc-exec-mac
 # with the stop signals blocked, as some launchers do. A "-HELD" suffix pauses
 # both --audit log readers, so stopping waits on them. INT-HELD resumes them
-# after HOLD_SECONDS.
+# after HOLD_SECONDS. INTKILL-HELD kills mxc-exec-mac with SIGKILL instead of
+# pressing Ctrl-C again.
 cat >"$TESTDIR/stop_signals.py" <<'EOF'
 import os, pty, select, signal, subprocess, sys, tempfile, termios, time
 
@@ -104,6 +105,7 @@ held = "HELD" in flags
 # Once the terminal is closed, mxc-exec-mac's exit code is reported here.
 exit_file = os.path.join(tempfile.gettempdir(), f"mxc-stop-signals-exit-{os.getpid()}")
 group_r, group_w = os.pipe()
+joined_r, joined_w = os.pipe()
 
 # macOS kills a paused process group once no parent is left in its session,
 # which would hide a `log show` that mxc-exec-mac left running. This process
@@ -111,21 +113,26 @@ group_r, group_w = os.pipe()
 def start_group_keeper():
     keeper = os.fork()
     if keeper == 0:
-        os.setpgid(0, int(os.read(group_r, 32)))
+        group = os.read(group_r, 32)
+        os.setpgid(0, int(group))
+        os.write(joined_w, group)
         while True:
             signal.pause()
     return keeper
 
 # Whether `log show` is still running up to a second after mxc-exec-mac exited.
 def report_log_show(keeper):
-    group = os.getpgid(keeper)
-    if group != os.getpgrp():
-        find = ["/usr/bin/pgrep", "-g", str(group), "-f", "^/usr/bin/log show"]
+    if select.select([joined_r], [], [], 0)[0]:
+        group = os.read(joined_r, 32).decode()
+        find = ["/usr/bin/pgrep", "-g", group, "-f", "^/usr/bin/log show"]
         deadline = time.monotonic() + 1
         while (left := subprocess.run(find, capture_output=True).stdout) and time.monotonic() < deadline:
             time.sleep(0.05)
         print(f"\nLOG_SHOW_LEFT={1 if left else 0}", flush=True)
-    os.kill(keeper, signal.SIGKILL)
+    try:
+        os.kill(keeper, signal.SIGKILL)
+    except OSError:
+        pass
 
 pid, fd = pty.fork()
 if pid == 0:
@@ -137,7 +144,7 @@ if pid == 0:
     attrs = termios.tcgetattr(0)
     attrs[3] |= termios.NOFLSH
     termios.tcsetattr(0, termios.TCSANOW, attrs)
-    keeper = start_group_keeper() if held and stop == "INT2" else None
+    keeper = start_group_keeper() if held and stop in ("INT2", "INTKILL") else None
     ready_r, ready_w = os.pipe()
     job = os.fork()
     if job == 0:
@@ -262,13 +269,16 @@ if b"SEATBELT_LIFETIME_READY" in buf:
                     os.kill(p, signal.SIGCONT)
                 except (OSError, TypeError):
                     pass
-        if stop == "INT2":
+        if stop in ("INT2", "INTKILL"):
             if shows:
                 os.write(group_w, str(shows[-1]).encode())
             wait_for_exit(1)
             print(f"ALIVE_AFTER_FIRST={0 if done else 1}")
             if not done:
-                os.write(fd, b"\x03")
+                if stop == "INT2":
+                    os.write(fd, b"\x03")
+                else:
+                    os.kill(job, signal.SIGKILL)
                 second = time.monotonic()
                 wait_for_exit(15)
                 if done:
@@ -283,7 +293,8 @@ if b"SEATBELT_LIFETIME_READY" in buf:
     else:
         os.kill(job, getattr(signal, "SIG" + stop))
 
-wait_for_exit(15)
+# After one stop signal, an --audit run may take 75s to finish.
+wait_for_exit(80 if "--audit" in sys.argv and stop in ("INT", "TERM", "HUP") else 15)
 pump(0.2)
 for p in shows:
     if command_of(p).startswith("/usr/bin/log show"):
@@ -330,8 +341,8 @@ expect_gone() {
 }
 
 # Stops a run with STOP (INT means pressing Ctrl-C and INT2 pressing it twice,
-# 1s apart; TERM or HUP are sent to mxc-exec-mac alone; CLOSE, -BLOCKED and
-# -HELD are described above stop_signals.py) and checks that the run left
+# 1s apart; TERM or HUP are sent to mxc-exec-mac alone; CLOSE, INTKILL,
+# -BLOCKED and -HELD are described above stop_signals.py) and checks that the run left
 # nothing behind. Any further arguments go to mxc-exec-mac.
 expect_stop_ends_run() {
     local name="$1" stop="$2" code="$3" config="$4" tag="$5"
@@ -405,6 +416,15 @@ else
     fail_soft "[capture] $NAME: the report was not written" "$OUT"
 fi
 
+# The `log show` paused by a -HELD stop must be gone once mxc-exec-mac is.
+expect_log_show_killed() {
+    case "$(sed -n 's/^LOG_SHOW_LEFT=//p' <<<"$OUT")" in
+    0) pass "[lifetime] $1: log show was killed too" ;;
+    1) fail_soft "[lifetime] $1: log show was left running" ;;
+    *) echo "NOTE: $1: mxc-exec-mac did not start log show, so stopping it was not checked." ;;
+    esac
+}
+
 # With the log readers paused, the first Ctrl-C leaves mxc-exec-mac waiting
 # for them. A second Ctrl-C must exit at once, without the report.
 NAME="Ctrl-C pressed twice with --audit"
@@ -422,11 +442,7 @@ else
     fail_soft "[lifetime] $NAME: mxc-exec-mac did not exit within 2s of the second Ctrl-C" \
         "SECOND_TO_EXIT=${SECOND:-none}"
 fi
-case "$(sed -n 's/^LOG_SHOW_LEFT=//p' <<<"$OUT")" in
-0) pass "[lifetime] $NAME: log show was killed too" ;;
-1) fail_soft "[lifetime] $NAME: log show was left running" ;;
-*) echo "NOTE: $NAME: mxc-exec-mac did not start log show, so stopping it was not checked." ;;
-esac
+expect_log_show_killed "$NAME"
 if POINTER="$(grep -m1 '^{"type":"captureDenials"' <<<"$OUT")"; then
     REPORT="$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1])["outputPath"])' "$POINTER")"
     rm -f "$REPORT" "${REPORT%.json}.verbose.json"
@@ -434,6 +450,11 @@ if POINTER="$(grep -m1 '^{"type":"captureDenials"' <<<"$OUT")"; then
 else
     pass "[capture] $NAME: the report was skipped"
 fi
+
+# Nothing in mxc-exec-mac can run after SIGKILL, so log show must stop by itself.
+NAME="mxc-exec-mac killed while reading the saved log"
+expect_stop_ends_run "$NAME" INTKILL-HELD 137 seatbelt_stop_signals.json int-killed --audit
+expect_log_show_killed "$NAME"
 
 # Stops mxc-exec-mac with SIGTERM before it starts the workload. "pending"
 # starts it with SIGTERM already pending but blocked, so the signal arrives as

@@ -511,10 +511,10 @@ adds a warning; the report and verbose file are not affected.
 
 - Very large bursts of logging, such as hundreds of thousands of denials in a
   minute, can make the system stop saving kernel log entries. MXC then builds
-  the report from the denials it received live during the run, marks it
-  truncated, and prints a warning. Live entries can be dropped when many
-  processes are denied at once. To restore saving, restart the Mac or run
-  `sudo killall logd`.
+  the report from the denials it received live during the run and any saved
+  before that, marks it truncated, and prints a warning. Live entries can be
+  dropped when many processes are denied at once. To restore saving, restart
+  the Mac or run `sudo killall logd`.
 
 ## Process environment
 

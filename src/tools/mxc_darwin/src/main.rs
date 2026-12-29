@@ -231,9 +231,13 @@ fn run_seatbelt(request: &ExecutionRequest, logger: &mut Logger) -> ! {
         .as_ref()
         .and_then(|metadata| metadata.capture_denials.as_ref())
     {
+        use std::io::Write as _;
         // Workloads inherit stderr and may leave the last line unterminated.
+        // Stderr may also be closed, which must not change the exit code.
         match serde_json::to_string(pointer) {
-            Ok(line) => eprintln!("\n{line}"),
+            Ok(line) => {
+                let _ = writeln!(std::io::stderr(), "\n{line}");
+            }
             Err(error) => eprintln!("failed to serialize captureDenials output pointer: {error}"),
         }
     }

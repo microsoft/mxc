@@ -164,7 +164,7 @@ fn stop_run(mut wake: UnixStream) -> ! {
             // finishes first, it exits with the same code.
             let _ = wake.read_exact(&mut [0u8]);
         }
-        // `log show` may still be running, and nothing else stops it.
+        // `log show` may still be running.
         kill_children();
     }
     // SAFETY: `_exit` skips flushing other threads' buffered output on purpose.

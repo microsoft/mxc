@@ -310,8 +310,8 @@ fn spawn_exec(
     command.env("PWD", cwd);
 
     // Fail closed: never run a capture request unless reports reach the log.
-    if let Some(plan) = capture_plan.as_ref().filter(|plan| plan.allow_mode) {
-        logger.warning_line(&allow_mode_warning(&plan.output_path));
+    if capture_plan.as_ref().is_some_and(|plan| plan.allow_mode) {
+        logger.warning_line(ALLOW_MODE_WARNING);
     }
     let capture = capture_plan
         .map(|plan| plan.start(logger.progress_notes_enabled()))
@@ -556,15 +556,9 @@ fn plan_denial_capture(
 
 const TRACE_SUFFIX: &str = "seatbelt.log";
 
-fn allow_mode_warning(output_path: &Path) -> String {
-    format!(
-        "Seatbelt captureDenials mode 'allow' ran the workload without enforcing \
-         default-denied operations, including blocks from settings the config leaves out \
-         (such as keychainAccess or ui.clipboard); the denials report {} lists what would \
-         have been blocked",
-        output_path.display()
-    )
-}
+const ALLOW_MODE_WARNING: &str = "Seatbelt captureDenials mode 'allow' ran the workload without enforcing \
+     default-denied operations. The denials report lists what would \
+     have been blocked.";
 
 const GUI_ACCESS_WARNING: &str = "Seatbelt guiAccess is deprecated: it allows all Mach lookups \
      and registrations, IOKit user clients, and POSIX shared memory, plus write access to \
@@ -2192,7 +2186,7 @@ os.close(fd)
             .expect("capture pointer");
         assert!(logger
             .warnings()
-            .contains(&allow_mode_warning(Path::new(&pointer.output_path))));
+            .contains(&ALLOW_MODE_WARNING.to_string()));
         let document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&pointer.output_path).unwrap()).unwrap();
         assert_eq!(document["summary"]["exitCode"], 3);

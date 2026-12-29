@@ -448,8 +448,8 @@ done
 # --- stalled live log ----------------------------------------------------------
 
 # The live log is paused before the after-gate read, so only the saved log
-# can list that read. The saved log can itself drop a report without any sign,
-# so a run that MXC didn't warn about gets a few attempts to list it.
+# can list that read. The saved log can itself miss a report, so it gets a few
+# attempts to list it.
 SAVED_LOG_LISTED=0
 for attempt in 1 2 3; do
     render_sentinel "drain$attempt" "$TESTDIR/out/drain.json"
@@ -461,24 +461,26 @@ for attempt in 1 2 3; do
     expect_ok "a run whose live log stalls still completes" "CAPTURE_SENTINEL_BLOCKED"
     read_pointer "a run whose live log stalls writes a report"
     expect_collector_gone "the stalled live log was stopped" "$COLLECTOR"
-    if [ "$INCOMPLETE" = 1 ]; then
-        pass "a possibly incomplete report from a stalled live log is marked truncated"
-        SAVED_LOG_LISTED=skipped
+    if [ "$LIVE_LOG" = 1 ]; then
+        SAVED_LOG_LISTED=unsaved
         break
     fi
-    [ "$(pointer_field deniedResourcesTruncated)" = False ] ||
-        fail "a stalled live log marked the report truncated" "$OUT"
-    pass "a stalled live log doesn't mark the report truncated"
+    if [ "$INCOMPLETE" = 0 ]; then
+        [ "$(pointer_field deniedResourcesTruncated)" = False ] ||
+            fail "a stalled live log marked the report truncated" "$OUT"
+        pass "a stalled live log doesn't mark the report truncated"
+    fi
     if listed file "$TESTDIR/ungranted/drain$attempt-after.txt" read; then
         SAVED_LOG_LISTED=1
         break
     fi
     echo "NOTE: attempt $attempt: the saved log did not list the read made while the live log was paused."
 done
-[ "$SAVED_LOG_LISTED" != 0 ] ||
-    fail "the saved log never listed a read the stalled live log missed" "$(cat "$REPORT")"
-[ "$SAVED_LOG_LISTED" = skipped ] ||
-    pass "the saved log lists a read the stalled live log missed"
+case "$SAVED_LOG_LISTED" in
+1) pass "the saved log lists a read the stalled live log missed" ;;
+unsaved) echo "NOT CHECKED: macOS is not saving kernel log messages, so the saved log could not be tested." ;;
+*) fail "the saved log never listed a read the stalled live log missed" "$(cat "$REPORT")" ;;
+esac
 
 # --- mxc-exec-mac killed mid-run -----------------------------------------------
 
