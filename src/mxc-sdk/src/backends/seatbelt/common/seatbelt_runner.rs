@@ -556,7 +556,8 @@ fn plan_denial_capture(
 
 const TRACE_SUFFIX: &str = "seatbelt.log";
 
-const ALLOW_MODE_WARNING: &str = "Seatbelt captureDenials mode 'allow' ran the workload without enforcing \
+const ALLOW_MODE_WARNING: &str =
+    "Seatbelt captureDenials mode 'allow' ran the workload without enforcing \
      default-denied operations. The denials report lists what would \
      have been blocked.";
 
@@ -2184,9 +2185,7 @@ os.close(fd)
             .output_metadata()
             .and_then(|metadata| metadata.capture_denials.as_ref())
             .expect("capture pointer");
-        assert!(logger
-            .warnings()
-            .contains(&ALLOW_MODE_WARNING.to_string()));
+        assert!(logger.warnings().contains(&ALLOW_MODE_WARNING.to_string()));
         let document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&pointer.output_path).unwrap()).unwrap();
         assert_eq!(document["summary"]["exitCode"], 3);
