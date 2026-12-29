@@ -71,6 +71,9 @@ pub(crate) struct CollectedEvents {
     done: bool,
     /// `log show` was killed at its deadline and may have missed reports.
     timed_out: bool,
+    /// The last `log show` lacked denials that an earlier one listed, so it
+    /// may have missed others too.
+    missed_by_last_read: bool,
     /// When macOS stopped saving kernel log messages (Unix seconds). The
     /// reports then come from `log stream` and may be incomplete.
     pub(crate) kernel_log_quarantined: Option<u64>,
@@ -86,19 +89,26 @@ pub(crate) struct CollectedEvents {
 impl CollectedEvents {
     /// False when a marker was missing or `log show` timed out, so some
     /// reports may be too.
-    pub(crate) fn drained(&self) -> bool {
+    fn drained(&self) -> bool {
         self.ready && self.done && !self.timed_out
     }
 
-    /// Adds the reports in `other` that these lack.
-    fn add_reports(&mut self, other: &CollectedEvents) {
-        self.analyzer.add_missing(&other.analyzer);
+    /// False when some of the run's reports may be missing from the log store
+    /// reads.
+    pub(crate) fn complete(&self) -> bool {
+        self.drained() && !self.missed_by_last_read
+    }
+
+    /// Adds the reports in `other` that these lack and returns how many
+    /// denials were added.
+    fn add_reports(&mut self, other: &CollectedEvents) -> usize {
         self.lines_skipped |= other.lines_skipped;
+        self.analyzer.add_missing(&other.analyzer)
     }
 
     pub(crate) fn into_analysis(self) -> CaptureAnalysis {
         let missing = self.lines_skipped
-            || !self.drained()
+            || !self.complete()
             || self.kernel_log_quarantined.is_some()
             || self.missed_by_log_store > 0;
         self.analyzer.finish(missing)
@@ -186,9 +196,11 @@ impl DenialCollector {
     /// reports only the stream received before its closing marker. Once macOS
     /// is found to have stopped saving kernel log messages, waits for the
     /// stream instead of retrying.
-    pub(crate) fn finish(self) -> Result<CollectedEvents, String> {
+    pub(crate) fn finish(mut self) -> Result<CollectedEvents, String> {
         let mut notes = WaitNotes::new(self.progress_notes, timeout(MAX_COLLECTION_WAIT));
-        let result = self.collect(&mut notes);
+        let result = self
+            .collect(&mut notes)
+            .map_err(|error| self.trace_stream(error));
         if notes.slow {
             match &result {
                 Ok(collected)
@@ -197,11 +209,9 @@ impl DenialCollector {
                 {
                     notes.say("MXC: read some or all denials from the live log instead.")
                 }
-                Ok(collected) if collected.drained() => notes.say("MXC: all denials collected."),
-                Ok(_) => notes.say(
-                    "MXC: stopped waiting; the denials report may be missing the run's latest \
-                     denials.",
-                ),
+                Ok(collected) if collected.complete() => notes.say("MXC: all denials collected."),
+                Ok(_) => notes
+                    .say("MXC: stopped waiting; the denials report may be missing some denials."),
                 Err(_) => {}
             }
         }
@@ -209,7 +219,18 @@ impl DenialCollector {
         result
     }
 
-    fn collect(mut self, notes: &mut WaitNotes) -> Result<CollectedEvents, String> {
+    /// Copies the stream's output to the trace after collection failed with
+    /// `error`, so the trace is not left empty.
+    fn trace_stream(&mut self, error: String) -> String {
+        match self.read_stream().trace_error {
+            Some(trace_error) => {
+                format!("{error}; could not copy the live log to the trace: {trace_error}")
+            }
+            None => error,
+        }
+    }
+
+    fn collect(&mut self, notes: &mut WaitNotes) -> Result<CollectedEvents, String> {
         self.emit_done(notes)?;
         if let Some(since) = self.quarantined_at_start {
             return self.collect_from_stream(since, notes);
@@ -228,7 +249,7 @@ impl DenialCollector {
             });
             let (mut collected, stderr) = log.stop();
             // A read that stalled may have found less than an earlier one.
-            collected.add_reports(&earlier);
+            collected.missed_by_last_read = collected.add_reports(&earlier) > 0;
             let failure = match status {
                 Ok(Some(status)) if status.success() => None,
                 Ok(Some(status)) => Some(with_log_stderr(
@@ -289,7 +310,7 @@ impl DenialCollector {
     /// Waits for the closing marker to reach the stream, logging it again in
     /// case macOS dropped it, and returns what the stream read.
     fn collect_from_stream(
-        mut self,
+        &mut self,
         quarantined: u64,
         notes: &mut WaitNotes,
     ) -> Result<CollectedEvents, String> {
@@ -328,11 +349,11 @@ impl DenialCollector {
 
     /// Adds to `stored` the denials the stream received but the log store
     /// lacks. The trace keeps only the log store's lines.
-    fn add_streamed_reports(mut self, mut stored: CollectedEvents) -> CollectedEvents {
+    fn add_streamed_reports(&mut self, mut stored: CollectedEvents) -> CollectedEvents {
         // The log store's closing marker ends the wait, so the stream gets no
         // extra time.
         let streamed = self.take_streamed();
-        stored.missed_by_log_store = stored.analyzer.add_missing(&streamed.analyzer);
+        stored.missed_by_log_store = stored.add_reports(&streamed);
         stored
     }
 }
@@ -1166,6 +1187,59 @@ mod tests {
 
         assert!(!collected.drained());
         assert_eq!(resources(collected), ["/secret"]);
+    }
+
+    #[test]
+    fn a_retry_that_lacks_earlier_denials_is_not_complete() {
+        let tag = "mxc-capture-showlost";
+        let collected = finish_with_show(
+            tag,
+            "if [ -e tried ]; then cat ready.ndjson done.ndjson; \
+             else touch tried; cat ready.ndjson report.ndjson; fi",
+        )
+        .unwrap();
+
+        assert!(collected.drained());
+        assert!(!collected.complete());
+        assert_eq!(collected.missed_by_log_store, 0);
+        let analysis = collected.into_analysis();
+        assert!(analysis.denied_resources_truncated, "may be incomplete");
+        assert_eq!(analysis.denials.len(), 1);
+    }
+
+    #[test]
+    fn a_line_skipped_by_the_stream_marks_the_report_truncated() {
+        let tag = "mxc-capture-streamskip";
+        let _directory = fake_log(
+            tag,
+            "cat ready.ndjson; head -c 140000 /dev/zero | tr '\\0' a; echo; \
+             cat report.ndjson done.ndjson; exec /bin/sleep 60",
+            "/bin/sleep 0.3; cat ready.ndjson report.ndjson done.ndjson",
+        );
+
+        let collected = DenialCollector::start(tag, None, false)
+            .unwrap()
+            .finish()
+            .unwrap();
+
+        assert!(collected.drained());
+        assert!(collected.into_analysis().denied_resources_truncated);
+    }
+
+    #[test]
+    fn a_failed_log_show_leaves_the_stream_in_the_trace() {
+        let tag = "mxc-capture-showfailtrace";
+        let _directory = fake_log(tag, STORED_STREAM, "/bin/sleep 0.3; exit 1");
+        let trace = tempfile::tempfile().unwrap();
+
+        let collector = DenialCollector::start(tag, Some(trace.try_clone().unwrap()), false);
+        let error = collector.unwrap().finish().err().expect("log show fails");
+
+        assert!(!error.contains("could not copy"), "{error}");
+        let mut traced = String::new();
+        (&trace).rewind().unwrap();
+        (&trace).read_to_string(&mut traced).unwrap();
+        assert!(traced.contains("/secret"), "{traced}");
     }
 
     #[test]

@@ -707,7 +707,7 @@ impl SeatbeltSandboxProcess {
                     collected.missed_by_log_store
                 ));
             }
-            if !collected.drained() {
+            if !collected.complete() {
                 self.capture_warnings.push(format!(
                     "Seatbelt captureDenials could not confirm that all sandbox log events were \
                      received; the denials report {} may be incomplete",
@@ -2470,6 +2470,15 @@ os.close(fd)
                 "saved log stalled",
                 STORED_STREAM,
                 "cat ready.ndjson report.ndjson done.ndjson; exec /bin/sleep 60",
+                false,
+                vec!["/secret"],
+                Some("could not confirm that all sandbox log events were received"),
+            ),
+            (
+                "saved log lost a denial between reads",
+                STORED_STREAM,
+                "if [ -e tried ]; then cat ready.ndjson done.ndjson; \
+                 else touch tried; cat ready.ndjson report.ndjson; fi",
                 false,
                 vec!["/secret"],
                 Some("could not confirm that all sandbox log events were received"),

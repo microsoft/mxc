@@ -657,7 +657,7 @@ get fixed or wired.
 | IsolationSession | ✅ Good | Runs the one-shot, state-aware and console suites, isolated lifecycle ETW capture, the Rust SDK in-process and helper tests, the C# end-to-end tests, the Node SDK suite and the COM apartment probe. Fails when the host cannot run isolation sessions, when a suite executes nothing, or when the run changes the set of local accounts. |
 | Windows Sandbox | ⛔ Blocked | Images don't support `Containers-DisposableClientVM` opt. feature |
 | MicroVM | Experimental | Windows 25H2 x64 nightly; see [MicroVM validation](#microvm-validation). |
-| Seatbelt | ✅ Good | Failures are genuine MXC bugs. |
+| Seatbelt | ✅ Good | Failures are genuine MXC bugs. If macOS has stopped saving kernel logs on the runner, the saved-log check in `run_seatbelt_capture_denials_test.sh` is not run and the job shows a warning. |
 
 ### MicroVM validation
 

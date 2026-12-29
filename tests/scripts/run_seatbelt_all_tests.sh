@@ -6,7 +6,9 @@
 # able to execute it, so an absent binary, missing python3 or unreachable
 # network anchor means the environment is misconfigured -- not that the test is
 # inapplicable. Reporting that as "skipped" is how a gate goes green having
-# verified nothing, so exit 77 is treated as a failure here.
+# verified nothing, so exit 77 is treated as a failure here. The one exception
+# is the saved-log check in run_seatbelt_capture_denials_test.sh, which only
+# warns when macOS is not saving kernel logs on a GitHub runner.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

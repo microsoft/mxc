@@ -478,7 +478,15 @@ for attempt in 1 2 3; do
 done
 case "$SAVED_LOG_LISTED" in
 1) pass "the saved log lists a read the stalled live log missed" ;;
-unsaved) echo "NOT CHECKED: macOS is not saving kernel log messages, so the saved log could not be tested." ;;
+unsaved)
+    # MXC can't control the log on GitHub's machines, so this only warns there.
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        echo "::warning title=Seatbelt check not run::NOT CHECKED: macOS is not saving kernel log messages, so the saved log could not be tested."
+    else
+        fail_soft "the saved log could not be tested because macOS is not saving kernel log messages" \
+            "Run 'sudo killall logd' to restore saving, then run this test again."
+    fi
+    ;;
 *) fail "the saved log never listed a read the stalled live log missed" "$(cat "$REPORT")" ;;
 esac
 
