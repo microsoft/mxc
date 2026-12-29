@@ -166,17 +166,18 @@ file writes through SDK `run`, `spawn`, and `spawn_with_pty`.
 
 ### Bubblewrap terminal cleanup
 
-The Linux build runs the shared namespace-exit regressions through
+The Linux build runs the public wait and polling regressions through
 `streaming_bubblewrap` in strict mode on x64 and ARM64. Scheduled validation
-runs them from the staged `mxc-filesystem-probe-tests` library binary, after
-the existing filesystem, unprivileged CLI and root lanes. Its ignored
-entrypoints under `backend_modules::bubblewrap::common::identity::tests` are:
+runs these and a post-release pipe setup failure from the staged
+`mxc-filesystem-probe-tests` library binary, after the existing filesystem,
+unprivileged CLI and root lanes. Its ignored entrypoints are:
 
 | Entrypoint | Required behavior |
 |------------|-------------------|
 | `unprivileged_sdk_wait_retires_the_namespace` | Public wait reports kill, launcher crash and timeout only after namespace exit, and dropping a live handle waits for it, through pipes and PTY. Exit polling still reports the launcher's status before then, and polling a PTY from another thread during that wait returns at once. |
 | `unprivileged_sdk_host_policy_preserves_spawn` | Fatal caller-only `fchmod` and `pidfd_open` policies preserve execution; after exit polling reports an exit, wait needs no new descriptors or socketpair. Inherited launches preserve closed and restored stdin. |
 | `unprivileged_sdk_confirmation_failure_remains_an_error` | Failed exit observation remains a cleanup error, including after timeout and on repeated wait and exit polling, through pipes and PTY. |
+| `unprivileged_sdk_spawn_confirms_exit_after_pipe_setup_failure` | If wrapping stdout fails after release, public spawn reports both the wrapping error and any namespace confirmation failure. |
 
 These scenarios need an unprivileged caller, working Bubblewrap, `/proc`,
 and permission to trace the fixture's own descendants and install seccomp
@@ -185,10 +186,12 @@ required. Missing prerequisites, including a root caller, fail strict validation
 ordinary local runs may skip root callers or unavailable Bubblewrap/ptrace support.
 
 The retirement test holds a descendant at its ptrace exit event, while it
-still owns a FIFO writer. Neither terminal wait nor dropping a live handle may
-return until the test releases that exit, while exit polling already reports
-the launcher's status; the FIFO must report EOF immediately when they return.
-A repeated wait must return the same result.
+still owns a FIFO writer. When the test releases it within the confirmation
+budget, wait and handle drop must not return early, while polling already
+reports the launcher's status. The FIFO must report EOF after cleanup.
+When the test holds the descendant past the five-second budget, both wait
+and subsequent polling must report the same cleanup error, whether the
+workload was killed explicitly or timed out.
 The backend retains the process-status file opened for startup's capability
 check rather than reopening a numeric PID path. Linux finishes namespace
 descendant cleanup before publishing init's zombie state; the retained proc

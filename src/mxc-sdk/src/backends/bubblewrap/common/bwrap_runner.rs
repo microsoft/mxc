@@ -918,23 +918,31 @@ impl BubblewrapScriptRunner {
         // descendant is holding open (see `SandboxProcess::stdout_closer`)
         // without killing the child. On failure, tear down the per-run network
         // state we already set up before returning the error.
-        let (stdout, stdout_canceller, stderr, stderr_canceller) =
-            match (wrap_pipe(stdout), wrap_pipe(stderr)) {
-                (Ok((out, out_canceller)), Ok((err, err_canceller))) => {
-                    (out, out_canceller, err, err_canceller)
-                }
-                (out_result, err_result) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(retirement);
+        #[cfg(test)]
+        let stdout = match tests::REPLACE_STDOUT.take() {
+            Some(replace) => stdout.map(|pipe| replace(child.id(), pipe)),
+            None => stdout,
+        };
+        let ((stdout, stdout_canceller), (stderr, stderr_canceller)) =
+            match wrap_pipe(stdout).and_then(|out| wrap_pipe(stderr).map(|err| (out, err))) {
+                Ok(streams) => streams,
+                Err(error) => {
+                    let mut error = format!("Bubblewrap: failed to wrap stdio pipes: {error}");
+                    if let Err(cause) = group_kill(&mut child) {
+                        error.push_str(&format!("; failed to terminate Bubblewrap: {cause}"));
+                    }
+                    if let Err(cause) = child.wait() {
+                        error.push_str(&format!("; failed to reap Bubblewrap: {cause}"));
+                    }
+                    if let Some(handle) = retirement {
+                        if let Err(cause) = handle.confirm() {
+                            error.push_str(&format!("; {cause}"));
+                        }
+                    }
                     stop_proxy_network(&mut proxy_network, logger);
-                    let error = out_result.err().or(err_result.err());
                     return Err(ScriptResponse::failed(
                         FailurePhase::PostLaunchFailed,
-                        &format!(
-                            "Bubblewrap: failed to wrap stdio pipes: {}",
-                            error.map_or_else(|| "unknown error".to_string(), |e| e.to_string()),
-                        ),
+                        &error,
                     ));
                 }
             };
@@ -1380,13 +1388,18 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             Some(NamespaceRetirement::ProcessStatus(_))
         );
         if let Err(error) = self.run_teardown() {
+            if unprivileged {
+                // Keep the workload context on later waits and polls, even after a timeout.
+                let error = match result {
+                    Ok(_) => error,
+                    Err(previous) => format!("{previous}; {error}"),
+                };
+                self.inner.termination_error = Some(error.clone());
+                return Err(std::io::Error::other(error));
+            }
             self.inner.termination_error = Some(error.clone());
             return Err(match result {
                 Ok(_) => std::io::Error::other(error),
-                // An unconfirmed namespace exit is a cleanup failure, not a timeout.
-                Err(previous) if unprivileged => {
-                    std::io::Error::other(format!("{previous}; {error}"))
-                }
                 Err(previous) => {
                     std::io::Error::new(previous.kind(), format!("{previous}; {error}"))
                 }
@@ -1750,6 +1763,86 @@ fn host_link_target(path: &str) -> std::io::Result<Option<PathBuf>> {
 mod tests {
     use super::*;
     use crate::mxc_common::models::{ProxyAddress, ProxyConfig};
+    use std::cell::Cell;
+    use std::io::{self, Read};
+
+    type ReplaceStdout = Box<dyn FnOnce(u32, ChildStdout) -> ChildStdout>;
+    thread_local! {
+        pub(super) static REPLACE_STDOUT: Cell<Option<ReplaceStdout>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    #[ignore = "requires unprivileged Bubblewrap; scheduled validation runs in strict mode"]
+    fn unprivileged_sdk_spawn_confirms_exit_after_pipe_setup_failure() {
+        use crate::bwrap_common::identity::lifecycle;
+        use crate::v1::spawn;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+
+        if !lifecycle::unprivileged_bwrap_available() {
+            return;
+        }
+        let directory = tempfile::tempdir_in("/tmp").expect("fixture directory");
+        let fifo = directory.path().join("descendant.fifo");
+        let _reader = lifecycle::open_fifo_reader(&fifo);
+        let command = format!(
+            "(exec 3>'{}'; printf R; exec sleep 30) & wait",
+            fifo.display()
+        );
+        let (at_wrap, entered) = mpsc::channel();
+        let (inject, gate) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                REPLACE_STDOUT.set(Some(Box::new(move |launcher, mut stdout| {
+                    let mut ready = [0];
+                    stdout.read_exact(&mut ready).expect("workload readiness");
+                    assert_eq!(ready, *b"R");
+                    at_wrap.send(launcher).expect("post-release wrap");
+                    gate.recv_timeout(Duration::from_secs(10))
+                        .expect("fault gate");
+                    // Linux refuses to set O_NONBLOCK on an O_PATH descriptor.
+                    let path_only = std::fs::File::options()
+                        .read(true)
+                        .custom_flags(libc::O_PATH)
+                        .open("/dev/null")
+                        .expect("path-only fixture descriptor");
+                    ChildStdout::from(OwnedFd::from(path_only))
+                })));
+                let error = spawn(
+                    lifecycle::bwrap_request(&command, 30_000),
+                    Default::default(),
+                )
+                .err()
+                .expect("injected wrapping failure");
+                finished.send(error.message).expect("report spawn error");
+            });
+            let launcher = entered
+                .recv_timeout(Duration::from_secs(10))
+                .expect("wrapping reached");
+            let descendant = lifecycle::descendant_with_fifo(launcher, &fifo);
+            assert_ne!(descendant, 0, "find this launch's descendant");
+            let trace = lifecycle::TracedExit::attach(descendant);
+            inject.send(()).expect("fail wrapping");
+            if let Some(trace) = trace {
+                trace.await_exit_stop();
+                let error = result
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("cleanup bound");
+                trace.release();
+                let wrapping = io::Error::from_raw_os_error(libc::EBADF);
+                assert!(
+                    error.contains(&format!("failed to wrap stdio pipes: {wrapping}")),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("namespace init did not exit within"),
+                    "{error}"
+                );
+            }
+        });
+    }
 
     fn base_request() -> ExecutionRequest {
         ExecutionRequest {

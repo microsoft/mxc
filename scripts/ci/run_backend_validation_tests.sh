@@ -117,10 +117,11 @@ case "$backend" in
             exit 2
         fi
         lifecycle_status=0
-        for case in unprivileged_sdk_wait_retires_the_namespace \
-            unprivileged_sdk_host_policy_preserves_spawn \
-            unprivileged_sdk_confirmation_failure_remains_an_error; do
-            test_name="backend_modules::bubblewrap::common::identity::tests::$case"
+        for case in identity::tests::unprivileged_sdk_wait_retires_the_namespace \
+            identity::tests::unprivileged_sdk_host_policy_preserves_spawn \
+            identity::tests::unprivileged_sdk_confirmation_failure_remains_an_error \
+            bwrap_runner::tests::unprivileged_sdk_spawn_confirms_exit_after_pipe_setup_failure; do
+            test_name="backend_modules::bubblewrap::common::$case"
             executable="$binary_directory/mxc-filesystem-probe-tests"
             if ! "$executable" --list --ignored --exact "$test_name" | grep -Fx "$test_name: test"; then
                 echo "Missing Bubblewrap SDK lifecycle test: $test_name" >&2

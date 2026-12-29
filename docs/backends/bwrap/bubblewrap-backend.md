@@ -200,9 +200,13 @@ call wait after it reports an exit to complete that cleanup.
 Exit confirmation uses `/proc`, which startup already requires to check the
 sandbox's capabilities. It needs no helper process, thread or library, and
 wait allocates no new resources for it. Each unprivileged sandbox keeps one
-status descriptor above standard I/O until its exit is confirmed. The namespace
-must finish exiting within five seconds after the launcher; otherwise wait
-reports a cleanup error, even if the workload timed out.
+status descriptor above standard I/O until exit confirmation finishes. Once
+terminal wait has finished draining output and starts confirming namespace exit,
+it waits up to five seconds. The budget does not start when the launcher exits.
+If confirmation times out, wait reports a cleanup error, even if the workload
+also timed out. If pipe setup fails after the workload is released, spawn
+terminates the launcher and confirms namespace exit before returning the setup
+error; the error also reports any cleanup failure.
 Wait reads that descriptor on the calling thread. A seccomp policy that kills,
 suspends or alters `read` or `lseek` there affects confirmation; install such a
 policy only after wait returns.

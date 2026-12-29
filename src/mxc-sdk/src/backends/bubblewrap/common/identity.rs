@@ -778,7 +778,7 @@ fn wait_for_namespace_exit(mut file: File) -> Result<(), String> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(format!(
-                "Bubblewrap: namespace init did not exit within {PROBE_TIMEOUT:?} after its launcher"
+                "Bubblewrap: namespace init did not exit within {PROBE_TIMEOUT:?} of starting exit confirmation"
             ));
         }
         std::thread::sleep(remaining.min(Duration::from_millis(5)));
@@ -1085,18 +1085,18 @@ unsafe fn send_reply(socket: libc::c_int, status: [i32; 2], file: Option<libc::c
 }
 
 #[cfg(test)]
+pub(super) mod lifecycle {
+    use crate as mxc_sdk;
+
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/bubblewrap_lifecycle.rs"
+    ));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    mod lifecycle {
-        use crate as mxc_sdk;
-
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/bubblewrap_lifecycle.rs"
-        ));
-    }
-
     use crate::bwrap_common::bwrap_runner::BubblewrapScriptRunner;
     use crate::mxc_common::logger::{Logger, Mode};
     use crate::mxc_common::models::ExecutionRequest;

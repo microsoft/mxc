@@ -5,7 +5,7 @@ use mxc_sdk::v1::{
     spawn, spawn_with_pty, ContainerRequest, FilesystemPolicy, MxcProcess, MxcPtyProcess,
     WaitResult,
 };
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::process::Command;
@@ -27,7 +27,7 @@ fn strict() -> bool {
     std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0")
 }
 
-fn unprivileged_bwrap_available() -> bool {
+pub(crate) fn unprivileged_bwrap_available() -> bool {
     if nix::unistd::geteuid().is_root() {
         assert!(!strict(), "strict mode: an unprivileged caller is required");
         println!("SKIPPED: an unprivileged caller is required");
@@ -55,13 +55,15 @@ enum Process {
 }
 
 impl Process {
-    fn spawn(request: ContainerRequest, pty: bool) -> Self {
+    fn spawn(request: ContainerRequest, pty: bool) -> (Self, Box<dyn Write + Send>) {
         if pty {
             let process = spawn_with_pty(request, Default::default()).expect("PTY spawn");
-            drop(process.take_writer().expect("PTY input"));
-            Self::Pty(Arc::new(process))
+            let writer = process.take_writer().expect("PTY input");
+            (Self::Pty(Arc::new(process)), writer)
         } else {
-            Self::Pipes(spawn(request, Default::default()).expect("pipe spawn"))
+            let mut process = spawn(request, Default::default()).expect("pipe spawn");
+            let writer = process.take_stdin().expect("pipe input");
+            (Self::Pipes(process), writer)
         }
     }
 
@@ -101,7 +103,19 @@ impl Process {
     }
 }
 
-fn descendant_with_fifo(pid: u32, fifo: &Path) -> u32 {
+pub(crate) fn open_fifo_reader(fifo: &Path) -> std::fs::File {
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    nix::unistd::mkfifo(fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("FIFO");
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo)
+        .expect("FIFO reader")
+}
+
+pub(crate) fn descendant_with_fifo(pid: u32, fifo: &Path) -> u32 {
     if std::fs::read_link(format!("/proc/{pid}/fd/3")).is_ok_and(|path| path == fifo) {
         return pid;
     }
@@ -116,13 +130,13 @@ fn descendant_with_fifo(pid: u32, fifo: &Path) -> u32 {
     0
 }
 
-struct TracedExit {
+pub(crate) struct TracedExit {
     pid: libc::pid_t,
     released: bool,
 }
 
 impl TracedExit {
-    fn attach(pid: u32) -> Option<Self> {
+    pub(crate) fn attach(pid: u32) -> Option<Self> {
         let pid: libc::pid_t = pid.try_into().expect("tracee PID");
         // SAFETY: this is the fixture's descendant; EXITKILL also protects failed assertions.
         let attached = unsafe {
@@ -147,7 +161,7 @@ impl TracedExit {
         }
     }
 
-    fn await_exit_stop(&self) {
+    pub(crate) fn await_exit_stop(&self) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut status = 0;
@@ -176,7 +190,7 @@ impl TracedExit {
         }
     }
 
-    fn release(mut self) {
+    pub(crate) fn release(mut self) {
         // SAFETY: this thread owns the tracee, stopped at its exit event.
         assert_eq!(
             unsafe { libc::ptrace(libc::PTRACE_CONT, self.pid, 0, 0) },
@@ -215,10 +229,7 @@ impl Drop for TracedExit {
 
 pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
     use nix::sys::signal::{kill, Signal};
-    use nix::sys::stat::Mode;
-    use nix::unistd::{mkfifo, Pid};
-    use std::fs::OpenOptions;
-    use std::os::unix::fs::OpenOptionsExt;
+    use nix::unistd::Pid;
     use std::sync::mpsc;
 
     if !unprivileged_bwrap_available() {
@@ -227,33 +238,29 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
     let Some(mode) = isolated_cases(
         test_name,
         "MXC_BWRAP_NAMESPACE_WAIT_FIXTURE",
-        &["wait", "poll", "drop"],
+        &["wait", "poll", "drop", "deadline"],
     ) else {
         return;
     };
-    let actions: &[&str] = if mode == "drop" {
-        &["drop"]
-    } else {
-        &["kill", "crash", "timeout"]
+    let actions: &[&str] = match mode.as_str() {
+        "drop" => &["drop"],
+        "deadline" => &["kill", "timeout"],
+        _ => &["kill", "crash", "timeout"],
     };
     for pty in [false, true] {
         for &action in actions {
             let directory = tempfile::tempdir_in("/tmp").expect("fixture directory");
             let fifo = directory.path().join("descendant.fifo");
-            mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("FIFO");
-            let mut fifo_reader = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&fifo)
-                .expect("FIFO reader");
+            let mut fifo_reader = open_fifo_reader(&fifo);
             let command = format!(
                 "(exec 3>'{}'; printf R; exec sleep 30) & wait",
                 fifo.display()
             );
-            let mut process = Process::spawn(
+            let (mut process, input) = Process::spawn(
                 bwrap_request(&command, if action == "timeout" { 500 } else { 10_000 }),
                 pty,
             );
+            drop(input);
             let mut ready = [0];
             process.reader().read_exact(&mut ready).expect("readiness");
             if let Process::Pipes(process) = &mut process {
@@ -331,8 +338,10 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                     };
                     polled.send(status).expect("report polled status");
                 }
+                let started = Instant::now();
+                let outcome = process.wait();
                 finished
-                    .send(process.wait())
+                    .send((outcome, started.elapsed()))
                     .expect("report terminal result");
                 process
             });
@@ -342,6 +351,24 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 ErrorKind::WouldBlock,
                 "the exit-stopped descendant must still hold the FIFO"
             );
+            if mode == "deadline" {
+                let (outcome, elapsed) = result
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("cleanup deadline");
+                assert!(
+                    elapsed >= Duration::from_secs(5),
+                    "early cleanup deadline: {elapsed:?}"
+                );
+                let mut process = worker.join().expect("waiting worker");
+                assert_persistent_cleanup_error(
+                    &mut process,
+                    outcome,
+                    "namespace init did not exit within",
+                );
+                trace.release();
+                assert_eq!(fifo_reader.read(&mut ready).expect("FIFO after release"), 0);
+                continue;
+            }
             let polled = poll.then(|| {
                 reported
                     .recv_timeout(Duration::from_secs(5))
@@ -361,13 +388,12 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 status
             });
             trace.release();
-            let outcome = early
-                .unwrap_or_else(|_| {
-                    result
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("wait bound")
-                })
-                .expect("terminal wait");
+            let (outcome, _) = early.unwrap_or_else(|_| {
+                result
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("wait bound")
+            });
+            let outcome = outcome.expect("terminal wait");
             let mut process = worker.join().expect("worker");
             assert!(
                 !returned_early,
@@ -584,22 +610,27 @@ pub fn assert_confirmation_failure_remains_an_error(test_name: &str) {
         return;
     };
     let timeout = case.ends_with("timeout");
-    let mut process = Process::spawn(
+    let _unrelated = std::fs::File::open("/proc/self/status").expect("unrelated status descriptor");
+    let (mut process, mut input) = Process::spawn(
         bwrap_request(
-            if timeout { "sleep 30" } else { "exit 42" },
+            if timeout {
+                "sleep 30"
+            } else {
+                "read -r ready; exit 42"
+            },
             if timeout { 100 } else { 10_000 },
         ),
         case.starts_with("pty-"),
     );
+    let launcher = process.id();
+    let children = std::fs::read_to_string(format!("/proc/{launcher}/task/{launcher}/children"))
+        .expect("live launcher's namespace init");
+    let init: u32 = children.trim().parse().expect("one namespace init child");
+    let status_path = std::path::PathBuf::from(format!("/proc/{init}/status"));
     let descriptors: Vec<RawFd> = std::fs::read_dir("/proc/self/fd")
         .expect("descriptor directory")
         .map(|entry| entry.expect("descriptor entry").path())
-        .filter(|path| {
-            std::fs::read_link(path).is_ok_and(|target| {
-                target.starts_with("/proc")
-                    && target.file_name().is_some_and(|name| name == "status")
-            })
-        })
+        .filter(|path| std::fs::read_link(path).is_ok_and(|target| target == status_path))
         .map(|path| {
             path.file_name()
                 .unwrap()
@@ -609,31 +640,43 @@ pub fn assert_confirmation_failure_remains_an_error(test_name: &str) {
                 .expect("descriptor number")
         })
         .collect();
-    assert_eq!(
-        descriptors.len(),
-        1,
-        "one retained namespace status descriptor"
-    );
+    let [status_fd] = descriptors.as_slice() else {
+        panic!("expected one retained descriptor for {status_path:?}, found {descriptors:?}")
+    };
     filter_syscall(
         libc::SYS_read,
-        Some(descriptors[0]),
+        Some(*status_fd),
         libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
         libc::SECCOMP_FILTER_FLAG_TSYNC,
     );
-    let error = process.wait().expect_err("confirmation must fail");
+    if !timeout {
+        input.write_all(b"go\n").expect("release fixture workload");
+    }
+    drop(input);
+    let outcome = process.wait();
+    assert_persistent_cleanup_error(
+        &mut process,
+        outcome,
+        "could not confirm namespace init exit",
+    );
+}
+
+fn assert_persistent_cleanup_error(
+    process: &mut Process,
+    outcome: io::Result<WaitResult>,
+    message: &str,
+) {
+    let error = outcome.expect_err("confirmation must fail");
     assert_eq!(error.kind(), ErrorKind::Other);
-    assert!(error
-        .to_string()
-        .contains("could not confirm namespace init exit"));
+    assert!(error.to_string().contains(message), "{error}");
     let repeated = process
         .wait()
         .expect_err("confirmation failure must persist");
     assert_eq!(repeated.kind(), ErrorKind::Other);
-    assert!(repeated
-        .to_string()
-        .contains("could not confirm namespace init exit"));
+    assert_eq!(repeated.to_string(), error.to_string());
     let polled = process
         .try_wait()
         .expect_err("exit polling must report the failure");
+    assert_eq!(polled.kind(), ErrorKind::Other);
     assert_eq!(polled.to_string(), repeated.to_string());
 }
