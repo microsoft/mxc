@@ -158,10 +158,14 @@ fn stop_run(mut wake: UnixStream) -> ! {
         }
     }
     KILLED.store(true, Ordering::SeqCst);
-    if !stuck && wake.set_read_timeout(Some(finish_timeout)).is_ok() {
-        // Returns on a second stop signal or the timeout. If the executor
-        // finishes first, it exits with the same code.
-        let _ = wake.read_exact(&mut [0u8]);
+    if !stuck {
+        if wake.set_read_timeout(Some(finish_timeout)).is_ok() {
+            // Returns on a second stop signal or the timeout. If the executor
+            // finishes first, it exits with the same code.
+            let _ = wake.read_exact(&mut [0u8]);
+        }
+        // `log show` may still be running, and nothing else stops it.
+        kill_children();
     }
     // SAFETY: `_exit` skips flushing other threads' buffered output on purpose.
     unsafe { libc::_exit(128 + RECEIVED.load(Ordering::SeqCst)) }
@@ -170,8 +174,8 @@ fn stop_run(mut wake: UnixStream) -> ! {
 /// SIGKILLs this process's children and everything they started. A launch
 /// stuck before `exec` has a child that `sandbox_init` has not marked yet, so
 /// `kill_members` cannot find it, and it would start the workload after the
-/// executor exits. The `captureDenials` log collector's `log stream` is
-/// killed this way too.
+/// executor exits. The `captureDenials` log collector's `log stream` and
+/// `log show` are killed this way too.
 fn kill_children() {
     // SAFETY: `getpid` has no preconditions.
     if let Ok(Some(executor)) = process_identity(unsafe { libc::getpid() }) {

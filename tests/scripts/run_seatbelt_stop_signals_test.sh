@@ -103,6 +103,30 @@ blocked = "BLOCKED" in flags
 held = "HELD" in flags
 # Once the terminal is closed, mxc-exec-mac's exit code is reported here.
 exit_file = os.path.join(tempfile.gettempdir(), f"mxc-stop-signals-exit-{os.getpid()}")
+group_r, group_w = os.pipe()
+
+# macOS kills a paused process group once no parent is left in its session,
+# which would hide a `log show` that mxc-exec-mac left running. This process
+# joins the group to prevent that.
+def start_group_keeper():
+    keeper = os.fork()
+    if keeper == 0:
+        os.setpgid(0, int(os.read(group_r, 32)))
+        while True:
+            signal.pause()
+    return keeper
+
+# Whether `log show` is still running up to a second after mxc-exec-mac exited.
+def report_log_show(keeper):
+    group = os.getpgid(keeper)
+    if group != os.getpgrp():
+        find = ["/usr/bin/pgrep", "-g", str(group), "-f", "^/usr/bin/log show"]
+        deadline = time.monotonic() + 1
+        while (left := subprocess.run(find, capture_output=True).stdout) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        print(f"\nLOG_SHOW_LEFT={1 if left else 0}", flush=True)
+    os.kill(keeper, signal.SIGKILL)
+
 pid, fd = pty.fork()
 if pid == 0:
     # Session leader standing in for the user's shell. It must outlive the job,
@@ -113,6 +137,7 @@ if pid == 0:
     attrs = termios.tcgetattr(0)
     attrs[3] |= termios.NOFLSH
     termios.tcsetattr(0, termios.TCSANOW, attrs)
+    keeper = start_group_keeper() if held and stop == "INT2" else None
     ready_r, ready_w = os.pipe()
     job = os.fork()
     if job == 0:
@@ -151,6 +176,8 @@ if pid == 0:
     code = os.waitstatus_to_exitcode(status)
     # A shell reports death by signal N as 128+N.
     print(f"\nMXC_EXIT={128 - code if code < 0 else code}", flush=True)
+    if keeper:
+        report_log_show(keeper)
     os._exit(0)
 
 buf = b""
@@ -236,6 +263,8 @@ if b"SEATBELT_LIFETIME_READY" in buf:
                 except (OSError, TypeError):
                     pass
         if stop == "INT2":
+            if shows:
+                os.write(group_w, str(shows[-1]).encode())
             wait_for_exit(1)
             print(f"ALIVE_AFTER_FIRST={0 if done else 1}")
             if not done:
@@ -393,6 +422,11 @@ else
     fail_soft "[lifetime] $NAME: mxc-exec-mac did not exit within 2s of the second Ctrl-C" \
         "SECOND_TO_EXIT=${SECOND:-none}"
 fi
+case "$(sed -n 's/^LOG_SHOW_LEFT=//p' <<<"$OUT")" in
+0) pass "[lifetime] $NAME: log show was killed too" ;;
+1) fail_soft "[lifetime] $NAME: log show was left running" ;;
+*) echo "NOTE: $NAME: mxc-exec-mac did not start log show, so stopping it was not checked." ;;
+esac
 if POINTER="$(grep -m1 '^{"type":"captureDenials"' <<<"$OUT")"; then
     REPORT="$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1])["outputPath"])' "$POINTER")"
     rm -f "$REPORT" "${REPORT%.json}.verbose.json"
