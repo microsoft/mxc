@@ -74,8 +74,7 @@ try {
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $copilotHome 'settings.json') -Encoding UTF8
     $env:COPILOT_HOME = $copilotHome
     $env:COPILOT_CACHE_HOME = Join-Path $scratch 'cache'
-    $env:GH_TOKEN = $null
-    $env:COPILOT_GITHUB_TOKEN = $null
+    Remove-Item Env:\GH_TOKEN, Env:\COPILOT_GITHUB_TOKEN -ErrorAction SilentlyContinue
     $env:MXC_POC_SECRET_SENTINEL = [guid]::NewGuid().ToString('N')
     $sessionId = [guid]::NewGuid().ToString()
     $arguments = @(
@@ -140,7 +139,13 @@ finally {
     }
     $summary | ConvertTo-Json -Depth 5 |
         Set-Content -LiteralPath (Join-Path $output 'result.json') -Encoding UTF8
-    foreach ($name in $environmentNames) { [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name]) }
+    foreach ($name in $environmentNames) {
+        if ($null -eq $savedEnvironment[$name]) {
+            Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $savedEnvironment[$name])
+        }
+    }
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 $global:LASTEXITCODE = 0

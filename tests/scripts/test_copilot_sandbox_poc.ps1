@@ -93,6 +93,14 @@ function Invoke-PocStub {
 
 try {
     $env:GITHUB_TOKEN = 'controlled-fixture-token-not-a-credential'
+    $env:MXC_COPILOT_POC_TEST_MODE = 'success'
+    $existingHome = Join-Path $scratch 'existing-home'
+    $env:COPILOT_HOME = $existingHome
+    & $runner -CopilotExecutable Invoke-PocStub -OutputDirectory (Join-Path $scratch 'preserved-home')
+    if ($env:COPILOT_HOME -cne $existingHome) { throw 'An existing Copilot home was not restored.' }
+    Write-Host 'PASS: existing COPILOT_HOME is preserved'
+    $passed++
+    Remove-Item Env:\COPILOT_HOME
     foreach ($case in @(
         @{ Mode = 'success'; Error = $null },
         @{ Mode = 'text-only'; Error = '*exactly one powershell execution*' },
@@ -119,7 +127,7 @@ try {
             $result = Get-Content -LiteralPath (Join-Path $output 'result.json') -Raw | ConvertFrom-Json
             if ($result.status -ne 'passed') { throw 'The valid evidence was rejected.' }
         }
-        if ($env:COPILOT_HOME -ne $savedHome -or
+        if ((Test-Path Env:\COPILOT_HOME) -or
             $env:GITHUB_TOKEN -ne 'controlled-fixture-token-not-a-credential') {
             throw 'The runner did not restore its environment.'
         }
@@ -145,8 +153,23 @@ try {
     Write-Host "Passed $passed Copilot POC scenarios."
 }
 finally {
-    foreach ($name in $credentialNames) { [Environment]::SetEnvironmentVariable($name, $savedCredentials[$name]) }
-    $env:MXC_COPILOT_POC_TEST_MODE = $savedMode
+    foreach ($name in $credentialNames) {
+        if ($null -eq $savedCredentials[$name]) {
+            Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $savedCredentials[$name])
+        }
+    }
+    foreach ($entry in @(
+        @{ Name = 'COPILOT_HOME'; Value = $savedHome },
+        @{ Name = 'MXC_COPILOT_POC_TEST_MODE'; Value = $savedMode }
+    )) {
+        if ($null -eq $entry.Value) {
+            Remove-Item -LiteralPath "Env:\$($entry.Name)" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($entry.Name, $entry.Value)
+        }
+    }
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
 $global:LASTEXITCODE = 0
