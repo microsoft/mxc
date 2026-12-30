@@ -90,3 +90,5 @@ pub(crate) mod filesystem_symlink;
 /// Crate-wide lock and guards for tests that mutate process environment.
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) mod test_env;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test_seccomp;

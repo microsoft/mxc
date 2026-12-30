@@ -982,6 +982,7 @@ mod tests {
     use crate::mxc_common::logger::{Logger, Mode};
     use crate::mxc_common::models::ExecutionRequest;
     use crate::mxc_common::sandbox_process::{SandboxBackend, StdioMode};
+    use crate::mxc_common::test_seccomp::deny_syscall;
 
     const PASSWD: &str = "root:x:0:0::/root:/bin/sh\nuser:x:1000:1000::/home/user:/bin/sh\n";
     const GROUP: &str = "root:x:0:\nuser:x:1000:\n";
@@ -1249,7 +1250,7 @@ mod tests {
                  end with it"
             );
             if let Ok(syscall) = std::env::var(DENIED_SYSCALL) {
-                deny_syscall(syscall.parse().unwrap());
+                deny_syscall(syscall.parse().unwrap(), nix::errno::Errno::EPERM).unwrap();
             }
             return false;
         }
@@ -1282,46 +1283,6 @@ mod tests {
             .unwrap();
         assert_one_test_passed(output);
         true
-    }
-
-    fn deny_syscall(syscall: libc::c_long) {
-        let instruction = |code: u32, jf: u8, k: u32| libc::sock_filter {
-            code: code as u16,
-            jt: 0,
-            jf,
-            k,
-        };
-
-        // Load the syscall number, then fail that syscall with EPERM and allow every other.
-        let program = [
-            instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
-            instruction(
-                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-                1,
-                syscall as u32,
-            ),
-            instruction(
-                libc::BPF_RET | libc::BPF_K,
-                0,
-                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-            ),
-            instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
-        ];
-        let filter = libc::sock_fprog {
-            len: program.len() as u16,
-            filter: program.as_ptr().cast_mut(),
-        };
-
-        // SAFETY: the filter and the program it points to outlive the call, which copies them.
-        let installed = unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                libc::SECCOMP_SET_MODE_FILTER,
-                libc::SECCOMP_FILTER_FLAG_TSYNC,
-                &filter as *const libc::sock_fprog,
-            )
-        };
-        assert_eq!(installed, 0, "{}", io::Error::last_os_error());
     }
 
     fn live_processes_owned_by(uid: u32) -> Vec<String> {

@@ -270,6 +270,10 @@ impl StartNetwork {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "lxc_file_descriptors_spec.rs"]
+mod file_descriptors_spec;
+
 #[cfg(test)]
 mod tests {
     use super::*;
