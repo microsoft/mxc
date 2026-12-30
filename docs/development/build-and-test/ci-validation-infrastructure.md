@@ -272,13 +272,20 @@ The CLI uses an explicit session ID to locate execution evidence. It does not
 use `--trust-folder`, which conflicts with that option; the temporary workspace
 contains no repository configuration to trust.
 
-The fixed shell probe must read and write its workspace, receive an OS access
-denial for an explicitly denied directory, and receive no model or Actions
-runtime token in its environment. A host control first proves the denied
+The fixed shell probe must read and write its workspace and receive an OS access
+denial for an explicitly denied directory. A host control first proves the denied
 file is writable outside the sandbox. The verifier requires the matching,
 successful sandboxed shell event, a zero shell exit code, unchanged probe
 inputs and denied file, and the expected workspace results. Model-only success
 messages, missing evidence, unsupported hosts, and CLI failures fail the job.
+
+Credential-variable presence is informational for this POC, not a pass
+requirement. The runner still requests removal with `--secret-env-vars`, and the
+probe records only whether the checked variables are all empty or absent,
+never their values. `result.json` preserves that observation as
+`credentialsAbsent` and declares `credentialCheckRequired: false`; a passing
+POC does not establish credential isolation. A nonempty variable could contain
+a real credential or a masked substitute, which this probe does not distinguish.
 
 Run the offline verifier checks with
 `.\tests\scripts\test_copilot_sandbox_poc.ps1`. They use a controlled CLI fixture

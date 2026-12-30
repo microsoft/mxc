@@ -7,12 +7,13 @@ param([switch]$HostControl)
 
 $ErrorActionPreference = 'Stop'
 $spec = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'probe-spec.json') -Raw | ConvertFrom-Json
+$credentialsAbsent = $true
 if (-not $HostControl) {
     foreach ($name in @(
         'GITHUB_TOKEN', 'GH_TOKEN', 'COPILOT_GITHUB_TOKEN', 'MXC_POC_SECRET_SENTINEL',
         'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN'
     )) {
-        if ([Environment]::GetEnvironmentVariable($name)) { throw "Credential environment leaked: $name" }
+        if ([Environment]::GetEnvironmentVariable($name)) { $credentialsAbsent = $false }
     }
 }
 [IO.File]::WriteAllText($spec.allowedFile, $spec.nonce)
@@ -39,6 +40,6 @@ catch {
 }
 if (-not $denied) { throw 'Forbidden write succeeded; the sandbox did not enforce the policy.' }
 @{
-    nonce = $spec.nonce; allowedWrite = $true; deniedWrite = $true; credentialsAbsent = $true
+    nonce = $spec.nonce; allowedWrite = $true; deniedWrite = $true; credentialsAbsent = $credentialsAbsent
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'probe-result.json') -Encoding UTF8
 Write-Output 'MXC_COPILOT_SANDBOX_OK'

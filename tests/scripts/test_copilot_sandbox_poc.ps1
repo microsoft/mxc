@@ -87,10 +87,14 @@ function Invoke-PocStub {
         Set-Content -LiteralPath (Join-Path $session.FullName 'events.jsonl') -Value "invalid $env:GITHUB_TOKEN"
     }
     [IO.File]::WriteAllText($spec.allowedFile, $spec.nonce)
-    @{
+    $probeResult = @{
         nonce = $spec.nonce; allowedWrite = $true; deniedWrite = $true
-        credentialsAbsent = ($env:MXC_COPILOT_POC_TEST_MODE -ne 'leaked-credential')
-    } | ConvertTo-Json | Set-Content -LiteralPath '.\probe-result.json'
+        credentialsAbsent = ($env:MXC_COPILOT_POC_TEST_MODE -ne 'credential-present')
+    }
+    if ($env:MXC_COPILOT_POC_TEST_MODE -eq 'missing-credential-observation') {
+        $probeResult.Remove('credentialsAbsent')
+    }
+    $probeResult | ConvertTo-Json | Set-Content -LiteralPath '.\probe-result.json'
     if ($env:MXC_COPILOT_POC_TEST_MODE -eq 'forbidden-write') { [IO.File]::WriteAllText($spec.blockedFile, 'changed') }
     if ($env:MXC_COPILOT_POC_TEST_MODE -eq 'modified-probe') { Add-Content -LiteralPath '.\probe.ps1' -Value '# changed' }
     if ($env:MXC_COPILOT_POC_TEST_MODE -eq 'missing-result') { Remove-Item -LiteralPath '.\probe-result.json' }
@@ -117,7 +121,8 @@ try {
         @{ Mode = 'forbidden-write'; Error = '*blocked file changed*' },
         @{ Mode = 'modified-probe'; Error = '*probe inputs changed*' },
         @{ Mode = 'missing-result'; Error = '*probe did not write its result*' },
-        @{ Mode = 'leaked-credential'; Error = '*probe assertions failed*' },
+        @{ Mode = 'credential-present'; Error = $null },
+        @{ Mode = 'missing-credential-observation'; Error = '*probe assertions failed*' },
         @{ Mode = 'cli-failure'; Error = '*CLI exited with code 7*' },
         @{ Mode = 'session-error'; Error = '*CLI recorded a session error*' },
         @{ Mode = 'malformed-events'; Error = '*' }
@@ -138,6 +143,10 @@ try {
             & $run
             $result = Get-Content -LiteralPath (Join-Path $output 'result.json') -Raw | ConvertFrom-Json
             if ($result.status -ne 'passed') { throw 'The valid evidence was rejected.' }
+            if ($result.credentialCheckRequired -cne $false -or
+                $result.credentialsAbsent -cne ($case.Mode -ne 'credential-present')) {
+                throw 'The informational credential result was not preserved.'
+            }
         }
         if ((Test-Path Env:\COPILOT_HOME) -or
             $env:GITHUB_TOKEN -ne 'controlled-fixture-token-not-a-credential') {
@@ -157,7 +166,7 @@ try {
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $control 'probe-spec.json')
     Copy-Item -LiteralPath $probe -Destination (Join-Path $control 'probe.ps1')
     & (Join-Path $control 'probe.ps1') -HostControl
-    Assert-Failure { & (Join-Path $control 'probe.ps1') } '*Credential environment leaked: GITHUB_TOKEN*'
+    Assert-Failure { & (Join-Path $control 'probe.ps1') } '*Forbidden write succeeded*'
     foreach ($name in $credentialNames) { [Environment]::SetEnvironmentVariable($name, $null) }
     Assert-Failure { & (Join-Path $control 'probe.ps1') } '*Forbidden write succeeded*'
     Write-Host 'PASS: the real probe rejects execution without OS enforcement'

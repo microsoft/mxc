@@ -22,7 +22,7 @@ $summary = [ordered]@{
     status = 'failed'; cliVersion = $null; windowsVersion = [Environment]::OSVersion.Version.ToString()
     mxcVersion = 'Embedded in the published CLI; not independently resolved.'
     hostControlPassed = $false; sandboxed = $false; allowedWrite = $false; deniedWrite = $false
-    credentialsAbsent = $false
+    credentialsAbsent = $null; credentialCheckRequired = $false
 }
 $stderr = Join-Path $scratch 'stderr.txt'
 
@@ -132,14 +132,17 @@ try {
     if (-not (Test-Path -LiteralPath $resultFile -PathType Leaf)) { throw 'The probe did not write its result.' }
     $result = Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json
     if ($result.nonce -cne $nonce -or $result.allowedWrite -cne $true -or
-        $result.deniedWrite -cne $true -or $result.credentialsAbsent -cne $true -or
+        $result.deniedWrite -cne $true -or $result.credentialsAbsent -isnot [bool] -or
         [IO.File]::ReadAllText($allowedFile) -cne $nonce) { throw 'The probe assertions failed.' }
     $summary.status = 'passed'
     $summary.sandboxed = $true
     $summary.allowedWrite = $true
     $summary.deniedWrite = $true
-    $summary.credentialsAbsent = $true
-    Write-Host 'PASS: Copilot executed the fixed probe with OS-enforced denial and no child model credential.'
+    $summary.credentialsAbsent = $result.credentialsAbsent
+    if (-not $result.credentialsAbsent) {
+        Write-Warning 'Credential variables were present in the child; credential isolation is not a POC pass requirement.'
+    }
+    Write-Host 'PASS: Copilot executed the fixed probe with OS-enforced filesystem denial.'
 }
 catch {
     $summary.failure = Protect-PocDiagnostic $_.Exception.Message
