@@ -41,6 +41,8 @@ fn preparation_returns_empty_observation_requests_unchanged_on_every_backend() {
         r#"{"version":"1.0.0","containment":"bubblewrap","process":{"commandLine":"must-not-run"}}"#,
         r#"{"version":"1.0.0","containment":"seatbelt","process":{"commandLine":"must-not-run"}}"#,
         r#"{ "version":"1.0.0", "process":{"commandLine":"must-not-run"} }"#,
+        // WSLC rejects the repeated windowsPort at creation.
+        r#"{"version":"1.0.0","containment":"wslc","process":{"commandLine":"must-not-run"},"wslc":{"image":"alpine:latest","portMappings":[{"windowsPort":8080,"containerPort":80},{"windowsPort":8080,"containerPort":81}]}}"#,
     ] {
         let prepared = prepare_policy_json(json, &failures, false).unwrap();
         assert_eq!(prepared.request_json, json);

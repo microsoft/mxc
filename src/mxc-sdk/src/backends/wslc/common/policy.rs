@@ -1408,12 +1408,17 @@ mod tests {
     #[test]
     fn port_mapping_messages_name_the_caller_supplied_field_path() {
         for field_path in ["wslc.portMappings", "wslc.provision.portMappings"] {
-            let zero = validate_port_mappings(field_path, &[port_mapping(0, 80)]).unwrap_err();
-            assert!(
-                zero.to_string()
-                    .ends_with(&format!("{field_path}[0]: 'windowsPort' must be > 0")),
-                "{zero}"
-            );
+            for (mapping, name) in [
+                (port_mapping(0, 80), "windowsPort"),
+                (port_mapping(8080, 0), "containerPort"),
+            ] {
+                let zero = validate_port_mappings(field_path, &[mapping]).unwrap_err();
+                assert!(
+                    zero.to_string()
+                        .ends_with(&format!("{field_path}[0]: '{name}' must be > 0")),
+                    "{zero}"
+                );
+            }
 
             let duplicate =
                 validate_port_mappings(field_path, &[port_mapping(80, 8080), port_mapping(80, 81)])
