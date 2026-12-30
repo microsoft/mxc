@@ -31,6 +31,7 @@ intended code. Move them together in the next major SDK version.
 | LXC: tooling missing, streaming off Linux | `backend_error` | `backend_unavailable` |
 | Seatbelt: refusals (`rejected_response`) | `backend_error` | `policy_validation` |
 | WSLC: policy-path host faults | `policy_validation` | `backend_error` |
+| WSLC: overlapping port mappings | `malformed_request` | `policy_validation` |
 | IsolationSession one-shot: lifecycle refusals, `IsolationSessionError` conversion | `backend_error` | `policy_validation` / `backend_unavailable` |
 | IsolationSession one-shot: `validate` and launch failures always use phases `Rejected` and `LaunchFailed` | as forced | the phase from the underlying error |
 | IsolationSession relayed exec timeout | exit code `-1` | `backend_error` "script timed out" |

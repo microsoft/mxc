@@ -519,6 +519,8 @@ impl ScriptRunner for WSLContainerRunner {
     /// session-name conversion can truncate it and before a dry-run can
     /// report success.
     fn validate_runner(&self, request: &ExecutionRequest) -> Result<(), ScriptResponse> {
+        policy::validate_port_mappings("wslc.portMappings", &self.config.port_mappings)
+            .map_err(|err| ScriptResponse::rejected(&err.message).with_error(err))?;
         reject_embedded_nul_container_id(&request.container_id)?;
         self.validate_target_os()?;
         reject_unsupported_lifecycle(request)?;
@@ -2636,6 +2638,34 @@ mod tests {
             runner.network_mode(&request).unwrap(),
             policy::NetworkMode::Proxied(_)
         ));
+    }
+
+    #[test]
+    fn one_shot_reports_overlapping_port_mappings_as_malformed() {
+        let source = r#"{"version":"1.0.0","containment":"wslc","process":{"commandLine":"echo"},"wslc":{"portMappings":[{"windowsPort":8080,"containerPort":80},{"windowsPort":8080,"containerPort":81}]}}"#;
+        let request = crate::mxc_common::config_parser::load_mxc_request_from_json(
+            source,
+            &mut Logger::new(Mode::Buffer),
+        )
+        .unwrap();
+        let crate::mxc_common::state_aware_request::MxcRequest::OneShot(request) = request else {
+            panic!("expected a create-and-run request");
+        };
+        let runner = WSLContainerRunner::new(request.wslc.as_ref().unwrap());
+
+        let error = runner
+            .validate_runner(&request)
+            .unwrap_err()
+            .into_mxc_error();
+        assert_eq!(
+            error.code,
+            crate::mxc_common::mxc_error::MxcErrorCode::MalformedRequest
+        );
+        assert_eq!(
+            error.message,
+            "Configuration parse error: wslc.portMappings[1]: windowsPort 8080 on 127.0.0.1 \
+             overlaps wslc.portMappings[0] on 127.0.0.1"
+        );
     }
 
     #[test]

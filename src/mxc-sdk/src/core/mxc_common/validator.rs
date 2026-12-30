@@ -1,11 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::mxc_common::error::WxcError;
-use crate::mxc_common::models::{ExecutionRequest, NetworkAction, PortMapping, ScriptResponse};
+use crate::mxc_common::models::{ExecutionRequest, NetworkAction, ScriptResponse};
 use crate::mxc_common::mxc_error::MxcError;
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
 
 /// Declares which optional network policy features a backend enforces.
 ///
@@ -187,64 +184,6 @@ pub fn validate_exec_common(request: &ExecutionRequest) -> Result<(), MxcError> 
     Ok(())
 }
 
-/// Reject WSLC port mappings the WSLC runtime cannot apply, and mappings
-/// that overlap on a Windows port and address.
-///
-/// The exact JSON contract rejects a zero port and a non-TCP protocol
-/// structurally, but a caller building the runtime config directly hands over
-/// a plain `u16` and `String`, so the checks have to live here too. The daemon
-/// wire format carries no protocol and the worker rebuilds every mapping as
-/// TCP, so accepting anything else here would silently apply a different
-/// mapping than the caller asked for.
-pub fn validate_port_mappings(field_path: &str, mappings: &[PortMapping]) -> Result<(), WxcError> {
-    for (index, mapping) in mappings.iter().enumerate() {
-        for (name, port) in [
-            ("windowsPort", mapping.windows_port),
-            ("containerPort", mapping.container_port),
-        ] {
-            if port == 0 {
-                return Err(WxcError::ConfigParse(format!(
-                    "{field_path}[{index}]: '{name}' must be > 0"
-                )));
-            }
-        }
-        if mapping.protocol != "tcp" {
-            return Err(WxcError::ConfigParse(format!(
-                "{field_path}[{index}]: 'protocol' must be 'tcp', got '{}'",
-                mapping.protocol
-            )));
-        }
-    }
-
-    // `0.0.0.0` covers every IPv4 address.
-    let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-    let mut by_address: HashMap<(u16, IpAddr), usize> = HashMap::new();
-    let mut first_ipv4: HashMap<u16, usize> = HashMap::new();
-    for (later, mapping) in mappings.iter().enumerate() {
-        let port = mapping.windows_port;
-        let address = mapping.effective_windows_address();
-        let overlapping = if address == any {
-            first_ipv4.get(&port)
-        } else {
-            by_address
-                .get(&(port, address))
-                .or_else(|| by_address.get(&(port, any)).filter(|_| address.is_ipv4()))
-        };
-        if let Some(&earlier) = overlapping {
-            let other_address = mappings[earlier].effective_windows_address();
-            return Err(WxcError::ConfigParse(format!(
-                "{field_path}[{later}]: windowsPort {port} on {address} overlaps \
-                 {field_path}[{earlier}] on {other_address}"
-            )));
-        }
-        by_address.insert((port, address), later);
-        if address.is_ipv4() {
-            first_ipv4.entry(port).or_insert(later);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,151 +200,6 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_common(&req).is_err());
-    }
-
-    fn port_mapping(windows_port: u16, container_port: u16) -> PortMapping {
-        PortMapping {
-            windows_port,
-            container_port,
-            protocol: "tcp".to_string(),
-            windows_address: None,
-        }
-    }
-
-    fn port_mapping_on(address: &str, windows_port: u16, container_port: u16) -> PortMapping {
-        PortMapping {
-            windows_address: Some(address.parse().unwrap()),
-            ..port_mapping(windows_port, container_port)
-        }
-    }
-
-    #[test]
-    fn port_mapping_messages_name_the_caller_supplied_field_path() {
-        for field_path in ["wslc.portMappings", "wslc.provision.portMappings"] {
-            let zero = validate_port_mappings(field_path, &[port_mapping(0, 80)]).unwrap_err();
-            assert!(
-                zero.to_string()
-                    .ends_with(&format!("{field_path}[0]: 'windowsPort' must be > 0")),
-                "{zero}"
-            );
-
-            let duplicate =
-                validate_port_mappings(field_path, &[port_mapping(80, 8080), port_mapping(80, 81)])
-                    .unwrap_err();
-            assert!(
-                duplicate.to_string().ends_with(&format!(
-                    "{field_path}[1]: windowsPort 80 on 127.0.0.1 overlaps {field_path}[0] on \
-                     127.0.0.1"
-                )),
-                "{duplicate}"
-            );
-        }
-    }
-
-    #[test]
-    fn mappings_overlap_on_the_same_address_or_under_ipv4_any() {
-        for (first, second) in [
-            (None, Some("127.0.0.1")),
-            (None, Some("::ffff:127.0.0.1")),
-            (Some("192.168.1.5"), Some("192.168.1.5")),
-            (Some("0.0.0.0"), None),
-            (Some("192.168.1.5"), Some("0.0.0.0")),
-            (Some("::1"), Some("::1")),
-        ] {
-            let mapping = |address: Option<&str>, container_port| match address {
-                Some(address) => port_mapping_on(address, 8080, container_port),
-                None => port_mapping(8080, container_port),
-            };
-            let error = validate_port_mappings(
-                "wslc.portMappings",
-                &[mapping(first, 80), mapping(second, 81)],
-            )
-            .expect_err("overlapping mappings must be rejected");
-            assert!(error.to_string().contains("overlaps"), "{error}");
-        }
-    }
-
-    #[test]
-    fn an_overlap_names_the_first_overlapping_mapping() {
-        let mappings = [
-            port_mapping_on("0.0.0.0", 9090, 80),
-            port_mapping_on("::1", 8080, 81),
-            port_mapping_on("192.168.1.5", 8080, 82),
-            port_mapping_on("192.168.1.6", 8080, 83),
-            port_mapping_on("0.0.0.0", 8080, 84),
-        ];
-        let error = validate_port_mappings("wslc.portMappings", &mappings).unwrap_err();
-        assert!(
-            error.to_string().ends_with(
-                "wslc.portMappings[4]: windowsPort 8080 on 0.0.0.0 overlaps \
-                 wslc.portMappings[2] on 192.168.1.5"
-            ),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn mappings_on_distinct_addresses_may_share_a_windows_port() {
-        let mappings = [
-            port_mapping(8080, 80),
-            port_mapping_on("192.168.1.5", 8080, 81),
-            port_mapping_on("::1", 8080, 80),
-        ];
-        assert!(validate_port_mappings("wslc.portMappings", &mappings).is_ok());
-        let any_and_ipv6_loopback = [
-            port_mapping_on("0.0.0.0", 8080, 80),
-            port_mapping_on("::1", 8080, 81),
-        ];
-        assert!(validate_port_mappings("wslc.portMappings", &any_and_ipv6_loopback).is_ok());
-    }
-
-    #[test]
-    fn a_zero_port_outranks_an_earlier_duplicate() {
-        // Both surfaces share this helper, so changing the order would reword a
-        // user-facing rejection on each of them.
-        let mappings = [
-            port_mapping(8080, 80),
-            port_mapping(8080, 81),
-            port_mapping(0, 82),
-        ];
-        let error = validate_port_mappings("wslc.portMappings", &mappings).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .ends_with("wslc.portMappings[2]: 'windowsPort' must be > 0"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn distinct_host_ports_and_an_empty_list_are_accepted() {
-        assert!(validate_port_mappings("wslc.portMappings", &[]).is_ok());
-        assert!(validate_port_mappings(
-            "wslc.portMappings",
-            &[port_mapping(8080, 80), port_mapping(8081, 80)]
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn a_protocol_the_daemon_cannot_carry_is_rejected() {
-        // The daemon wire format drops the protocol and the worker rebuilds
-        // every mapping as TCP, so anything else would be applied as something
-        // the caller did not ask for.
-        for protocol in ["udp", "UDP", "Tcp", "sctp", ""] {
-            let mapping = PortMapping {
-                windows_port: 8080,
-                container_port: 80,
-                protocol: protocol.to_string(),
-                windows_address: None,
-            };
-            let error = validate_port_mappings("wslc.portMappings", &[mapping])
-                .expect_err("only 'tcp' is applicable");
-            assert!(
-                error.to_string().contains("'protocol' must be 'tcp'"),
-                "{error}"
-            );
-        }
     }
 
     #[test]

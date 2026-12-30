@@ -42,7 +42,7 @@ use crate::wslc_common::daemon_protocol::{
     ProvisionSessionConfig as DaemonProvisionSessionConfig, StartConfig, StopConfig, VolumeMount,
 };
 use crate::wslc_common::policy::{
-    exec_proxy_url, validate_exec_policy, validate_post_provision_policy,
+    exec_proxy_url, validate_exec_policy, validate_port_mappings, validate_post_provision_policy,
     validate_provision_policy, NetworkMode,
 };
 use crate::wslc_common::process_env::EnvScope;
@@ -221,6 +221,10 @@ impl StatefulSandboxBackend for WslcStateAwareRunner {
         request: &ExecutionRequest,
         config: Option<&WslcProvisionConfig>,
     ) -> Result<(), MxcError> {
+        let port_mappings = config
+            .and_then(|config| config.port_mappings.as_deref())
+            .unwrap_or_default();
+        validate_port_mappings("wslc.provision.portMappings", port_mappings)?;
         if let Some(session_id) = config.and_then(|config| config.session_id.as_deref()) {
             validate_wslc_session_id(session_id)?;
         }
@@ -229,9 +233,6 @@ impl StatefulSandboxBackend for WslcStateAwareRunner {
             crate::wslc_common::policy::network_policy_support(),
         )?;
         validate_provision_policy(request)?;
-        let port_mappings = config
-            .and_then(|config| config.port_mappings.as_deref())
-            .unwrap_or_default();
         crate::wslc_common::policy::network_mode(request, port_mappings).map(drop)
     }
 
@@ -1528,6 +1529,32 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn validate_provision_reports_overlapping_port_mappings_as_malformed() {
+        let mapping = |container_port| crate::mxc_common::models::PortMapping {
+            windows_port: 8080,
+            container_port,
+            protocol: "tcp".to_string(),
+            windows_address: None,
+        };
+        let config = WslcProvisionConfig {
+            port_mappings: Some(vec![mapping(80), mapping(81)]),
+            ..Default::default()
+        };
+        let error = WslcStateAwareRunner::new()
+            .validate_provision(&ExecutionRequest::default(), Some(&config))
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            crate::mxc_common::mxc_error::MxcErrorCode::MalformedRequest
+        );
+        assert_eq!(
+            error.message,
+            "Configuration parse error: wslc.provision.portMappings[1]: windowsPort 8080 on \
+             127.0.0.1 overlaps wslc.provision.portMappings[0] on 127.0.0.1"
+        );
     }
 
     /// An egress allow entry the built-in proxy can't carry is refused before

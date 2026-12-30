@@ -1732,7 +1732,7 @@ fn normalize_common_request_ir(
             // Only TCP is representable in the wire model (TransportProtocol is
             // tcp-only); a `udp` value is rejected at deserialize. The WSLC SDK
             // runtime returns E_NOTIMPL for UDP.
-            let converted: Vec<PortMapping> = mappings
+            config.port_mappings = mappings
                 .into_iter()
                 .map(|m| PortMapping {
                     windows_port: m.windows_port,
@@ -1741,8 +1741,6 @@ fn normalize_common_request_ir(
                     windows_address: m.windows_address,
                 })
                 .collect();
-            crate::mxc_common::validator::validate_port_mappings("wslc.portMappings", &converted)?;
-            config.port_mappings = converted;
         }
         Some(config)
     } else {

@@ -158,9 +158,8 @@ flowchart LR
 ```
 
 - **Changed components:**
-  - Contract and adapters: carry the address string.
-  - `mxc_common` validator: parses the IP and checks overlap.
-  - WSLC policy: address rules and the ingress gate.
+  - Contract and adapters: parse and carry the IP address.
+  - WSLC policy: overlap, address rules and the ingress gate.
   - SDK mapping setup: owns one address per mapping until container create.
   - Daemon protocol and policy identity: carry the address.
 
@@ -233,8 +232,8 @@ the LAN-unreachable check.
 | One `windowsPort` and `containerPort` on `127.0.0.1` and the host address, bridged and proxied | Payload received through both | Extend Built-in Proxy Tests |
 | `::1`, and `0.0.0.0` with `::1` on one port, bridged and proxied | Payload received through each address | Extend Built-in Proxy Tests |
 | Host address, `0.0.0.0` or `::ffff:` host address with `ingress.default: deny` or omitted | `policy_validation` error; no container created | New rejection configs; `provision` rejection in `run_wslc_state_aware_tests.ps1` |
-| `127.0.0.2`, `224.0.0.1`, `255.255.255.255`, `::`, `2001:db8::1`, hostname | Rejected before creation | Rejection configs and parser/validator unit tests |
-| Overlap: `0.0.0.0` and omitted address on one port; same address twice, including an `::ffff:` spelling | Rejected; same port on two non-wildcard addresses, or `0.0.0.0` and `::1`, accepted | Validator unit tests; update the existing duplicate rejection config |
+| `127.0.0.2`, `224.0.0.1`, `255.255.255.255`, `::`, `2001:db8::1`, hostname | Rejected before creation | Rejection configs, contract tests and WSLC policy unit tests |
+| Overlap: `0.0.0.0` and omitted address on one port; same address twice, including an `::ffff:` spelling | Rejected; same port on two non-wildcard addresses, or `0.0.0.0` and `::1`, accepted | WSLC policy unit tests; update the existing duplicate rejection config |
 | Valid address on no interface (`192.0.2.1`), proxied | WSLC error naming the mapping; no controller, workload or networks remain; next run succeeds | Extend Built-in Proxy Tests |
 | Same, bridged lifecycle | `start` fails naming the mapping; deprovision succeeds | Extend `run_wslc_state_aware_tests.ps1` |
 | Lifecycle provision on host IPv4, exec a server, deprovision, re-provision the same address and port | Reached during the sandbox; the port is reusable afterward | Extend `run_wslc_state_aware_tests.ps1` |
