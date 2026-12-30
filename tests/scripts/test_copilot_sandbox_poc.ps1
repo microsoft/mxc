@@ -36,6 +36,10 @@ function Invoke-PocStub {
         'GitHub Copilot CLI controlled fixture'
         return
     }
+    if ($args -contains '--trust-folder' -and
+        ($args | Where-Object { $_ -like '--session-id=*' })) {
+        throw 'The CLI does not allow --trust-folder with --session-id.'
+    }
     $settings = Get-Content -LiteralPath (Join-Path $env:COPILOT_HOME 'settings.json') -Raw |
         ConvertFrom-Json
     $spec = Get-Content -LiteralPath '.\probe-spec.json' -Raw | ConvertFrom-Json

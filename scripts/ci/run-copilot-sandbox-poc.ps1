@@ -79,7 +79,7 @@ try {
     $sessionId = [guid]::NewGuid().ToString()
     $arguments = @(
         '--no-auto-update', '--sandbox', '--sync-session=off', '--no-ask-user',
-        '--disable-builtin-mcps', '--no-custom-instructions', '--trust-folder',
+        '--disable-builtin-mcps', '--no-custom-instructions',
         '--available-tools=powershell', '--allow-tool=shell', '--output-format=json', '--stream=off',
         '--secret-env-vars=GITHUB_TOKEN,GH_TOKEN,COPILOT_GITHUB_TOKEN,MXC_POC_SECRET_SENTINEL,ACTIONS_RUNTIME_TOKEN,ACTIONS_ID_TOKEN_REQUEST_TOKEN',
         "--session-id=$sessionId", '--log-dir', (Join-Path $scratch 'logs'),

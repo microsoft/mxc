@@ -268,6 +268,9 @@ verifies its published SHA-256 digest. If necessary, it installs portable
 PowerShell 7 the same way. The model request uses the job's `GITHUB_TOKEN` with
 `copilot-requests: write`; no private CLI checkout or personal token is needed.
 Only the model-execution step receives that environment variable.
+The CLI uses an explicit session ID to locate execution evidence. It does not
+use `--trust-folder`, which conflicts with that option; the temporary workspace
+contains no repository configuration to trust.
 
 The fixed shell probe must read and write its workspace, receive an OS access
 denial for an explicitly denied directory, and receive no model or Actions
