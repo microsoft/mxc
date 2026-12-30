@@ -78,6 +78,9 @@ function Invoke-PocStub {
     if ($env:MXC_COPILOT_POC_TEST_MODE -eq 'session-error') {
         $events += @{ type = 'session.error'; data = @{ message = 'controlled failure' } }
     }
+    if ($env:MXC_COPILOT_POC_TEST_MODE -eq 'failed-tool') {
+        $events[1].data.error = @{ message = "controlled tool failure $env:GITHUB_TOKEN" }
+    }
     $events | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 8 -Compress } |
         Set-Content -LiteralPath (Join-Path $session.FullName 'events.jsonl')
     if ($env:MXC_COPILOT_POC_TEST_MODE -eq 'malformed-events') {
@@ -126,6 +129,11 @@ try {
             Assert-Failure $run $case.Error
             $result = Get-Content -LiteralPath (Join-Path $output 'result.json') -Raw | ConvertFrom-Json
             if ($result.status -ne 'failed') { throw 'A rejected run left a passing result.' }
+            if ($case.Mode -eq 'failed-tool' -and
+                ($result.toolSuccess -cne $false -or
+                -not $result.toolFailure.Contains('controlled tool failure [REDACTED]'))) {
+                throw 'The failed tool diagnostic was not retained and redacted.'
+            }
         } else {
             & $run
             $result = Get-Content -LiteralPath (Join-Path $output 'result.json') -Raw | ConvertFrom-Json

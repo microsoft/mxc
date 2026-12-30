@@ -105,11 +105,24 @@ try {
     $completions = @($events | Where-Object {
         $_.type -eq 'tool.execution_complete' -and $_.data.toolCallId -eq $starts[0].data.toolCallId
     })
+    $summary.toolCompletionCount = $completions.Count
+    if ($completions.Count -eq 1) {
+        $completion = $completions[0].data
+        $summary.toolSuccess = ($completion.success -ceq $true)
+        $summary.toolSandboxed = ($completion.sandboxed -ceq $true)
+        $summary.shellExitCode = $completion.shellExecution.exitCode
+        $summary.probeMarkerPresent = ($completion.result.content -match '\bMXC_COPILOT_SANDBOX_OK\b')
+    }
     if ($completions.Count -ne 1 -or $completions[0].data.success -cne $true -or
         $completions[0].data.sandboxed -cne $true -or
         $null -eq $completions[0].data.shellExecution -or
         $completions[0].data.shellExecution.exitCode -cne 0 -or
         $completions[0].data.result.content -notmatch '\bMXC_COPILOT_SANDBOX_OK\b') {
+        if ($completions.Count -eq 1) {
+            $diagnostic = Protect-PocDiagnostic (
+                @($completion.error.message, $completion.result.content) -join "`n")
+            $summary.toolFailure = $diagnostic.Substring(0, [Math]::Min(2000, $diagnostic.Length))
+        }
         throw 'The probe did not finish successfully inside the sandbox.'
     }
     if ((Get-FileHash -LiteralPath $probe).Hash -cne $hashes[0] -or

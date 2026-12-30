@@ -286,6 +286,8 @@ and do not establish native sandbox or model availability. CI artifacts contain
 the resolved public CLI release, sanitised result, and redacted stderr, not
 full session history or the CLI binaries. The MXC version is whatever that
 published CLI embeds; the POC does not independently identify or replace it.
+Failed tool checks include completion flags, the shell exit code, and a bounded,
+redacted tool diagnostic in `result.json`.
 
 ## Backend status
 
