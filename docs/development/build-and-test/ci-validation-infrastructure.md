@@ -256,6 +256,34 @@ four WSLC jobs would start at 0, 30, 60, and 90 seconds.
 
 Avoid long delays since idle runners might be harvested.
 
+## Published Copilot Windows sandbox POC
+
+`copilot-sandbox-poc.yml` is a separate, branch-only experiment. It runs only
+on pushes to `test/copilot-e2e-poc-20261229` in `microsoft/mxc`, using the
+existing ProcessContainer x64 prerelease pool. It does not change the scheduled
+matrix or test the current MXC checkout.
+
+The job downloads the latest stable public Copilot CLI Windows archive and
+verifies its published SHA-256 digest. If necessary, it installs portable
+PowerShell 7 the same way. The model request uses the job's `GITHUB_TOKEN` with
+`copilot-requests: write`; no private CLI checkout or personal token is needed.
+Only the model-execution step receives that environment variable.
+
+The fixed shell probe must read and write its workspace, receive an OS access
+denial for an explicitly denied directory, and receive no model or Actions
+runtime token in its environment. A host control first proves the denied
+file is writable outside the sandbox. The verifier requires the matching,
+successful sandboxed shell event, a zero shell exit code, unchanged probe
+inputs and denied file, and the expected workspace results. Model-only success
+messages, missing evidence, unsupported hosts, and CLI failures fail the job.
+
+Run the offline verifier checks with
+`.\tests\scripts\test_copilot_sandbox_poc.ps1`. They use a controlled CLI fixture
+and do not establish native sandbox or model availability. CI artifacts contain
+the resolved public CLI release, sanitised result, and redacted stderr, not
+full session history or the CLI binaries. The MXC version is whatever that
+published CLI embeds; the POC does not independently identify or replace it.
+
 ## Backend status
 
 Snapshot of what the matrix actually proves today. Update this table as backends

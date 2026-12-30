@@ -1,0 +1,72 @@
+name: Copilot sandbox POC
+
+on:
+  push:
+    branches:
+      - test/copilot-e2e-poc-20261229
+
+permissions: {}
+
+concurrency:
+  group: copilot-sandbox-poc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.repository == 'microsoft/mxc' && github.ref == 'refs/heads/test/copilot-e2e-poc-20261229'
+    runs-on: [1es-mxc-windows-prerelease-t1-x64]
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      copilot-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install published CLI and PowerShell
+        id: tools
+        timeout-minutes: 10
+        shell: powershell
+        run: |
+          & .\scripts\ci\install-copilot-poc-tools.ps1 `
+            -ToolDirectory (Join-Path $env:RUNNER_TEMP "copilot-poc-tools-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")
+
+      - name: Check POC failure handling without model access
+        shell: pwsh
+        run: .\tests\scripts\test_copilot_sandbox_poc.ps1
+
+      - name: Exercise Copilot ProcessContainer execution
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COPILOT_POC_EXECUTABLE: ${{ steps.tools.outputs.executable }}
+        run: |
+          & .\scripts\ci\run-copilot-sandbox-poc.ps1 `
+            -CopilotExecutable $env:COPILOT_POC_EXECUTABLE `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP "copilot-poc-results-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT")
+
+      - name: Publish sanitised result
+        if: always()
+        shell: powershell
+        run: |
+          $result = Join-Path $env:RUNNER_TEMP "copilot-poc-results-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT\result.json"
+          if (Test-Path -LiteralPath $result) {
+            Get-Content -LiteralPath $result
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Published Copilot Windows sandbox POC'
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '```json'
+            Get-Content -LiteralPath $result | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '```'
+          }
+
+      - name: Upload sanitised diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: copilot-sandbox-poc-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/copilot-poc-results-${{ github.run_id }}-${{ github.run_attempt }}
+            ${{ runner.temp }}/copilot-poc-tools-${{ github.run_id }}-${{ github.run_attempt }}/release.json
+          if-no-files-found: ignore
+          retention-days: 7
