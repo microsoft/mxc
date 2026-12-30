@@ -243,6 +243,7 @@ fn overlays_are_emitted_before_child_grants_and_deny_masks() {
         &[],
         &mounts,
         true,
+        &mut String::new(),
         |_| Vec::new(),
     );
     let overlay = args.iter().position(|arg| arg == "--ro-overlay").unwrap();

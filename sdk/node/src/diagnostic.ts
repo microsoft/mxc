@@ -12,49 +12,49 @@
  * Enabled by environment variable `MXC_DIAG_CONSOLE=1`.
  */
 
-import { execSync } from 'child_process';
+import { execFile } from 'child_process';
 import * as net from 'net';
 import * as os from 'os';
+import * as path from 'path';
 
 /**
- * Compute the per-user pipe name (includes current user's SID).
- * Falls back to the base name if the SID cannot be determined.
+ * Look up the per-user pipe name (includes current user's SID) without
+ * blocking the caller, and pass it to `callback`. Aborting `signal` stops
+ * the lookup. Falls back to the base name if the SID cannot be determined.
  *
- * Windows-only — the diagnostic console only runs on Windows. On other
- * platforms this returns the base name (which is never used because
- * `ensurePipe` short-circuits below) without spawning `whoami`. The
- * `whoami /user /fo csv /nh` invocation uses Windows-only flags that
- * cause GNU/BSD `whoami` to print "usage: whoami" on stderr — visible
- * to any caller that inherits our stdio (e.g. mxc-exec-mac under a pty).
+ * Windows-only. Runs when the first diagnostic message is sent.
  */
-function getDiagnosticPipeName(): string {
+function getDiagnosticPipeName(signal: AbortSignal, callback: (pipeName: string) => void): void {
     const baseName = '\\\\.\\pipe\\mxc-diagnostics';
-    if (os.platform() !== 'win32') {
-        return baseName;
-    }
     try {
-        const output = execSync('whoami /user /fo csv /nh', {
-            encoding: 'utf8',
-            timeout: 3000,
-            windowsHide: true,
-        }).trim();
-        // Output is like: "DOMAIN\\user","S-1-5-21-..."
-        const match = output.match(/"(S-[\d-]+)"/);
-        if (match) {
-            return `${baseName}-${match[1]}`;
-        }
+        // Absolute path and no shell: a `whoami` earlier in PATH (e.g. Git
+        // for Windows' usr\bin) must not run instead.
+        const lookup = execFile(
+            path.join(process.env['SystemRoot'] || 'C:\\Windows', 'System32', 'whoami.exe'),
+            ['/user', '/fo', 'csv', '/nh'],
+            { encoding: 'utf8', windowsHide: true, signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]) },
+            (error, stdout) => {
+                // Output is like: "DOMAIN\\user","S-1-5-21-..."
+                const match = error ? null : stdout.match(/"(S-[\d-]+)"/);
+                callback(match ? `${baseName}-${match[1]}` : baseName);
+            },
+        );
+        // Don't let the lookup keep the process alive.
+        lookup.unref();
+        (lookup.stdout as net.Socket | null)?.unref();
+        (lookup.stderr as net.Socket | null)?.unref();
     } catch {
         // Best-effort: fall back to base name without SID.
+        callback(baseName);
     }
-    return baseName;
 }
-
-const PIPE_NAME = getDiagnosticPipeName();
 
 /** Cached pipe connection (lazy, best-effort). */
 let pipeSocket: net.Socket | null = null;
 let pipeConnected = false;
 let pipeAttempted = false;
+/** Aborted by diagClose(): stops a pending pipe name lookup and any later connection. */
+const pipeClose = new AbortController();
 let diagnosticEnabled: boolean | null = null;
 
 /**
@@ -78,7 +78,7 @@ function ensurePipe(): net.Socket | null {
     if (pipeConnected && pipeSocket) {
         return pipeSocket;
     }
-    if (pipeAttempted) {
+    if (pipeAttempted || pipeClose.signal.aborted) {
         return null;
     }
 
@@ -89,9 +89,22 @@ function ensurePipe(): net.Socket | null {
     }
 
     pipeAttempted = true;
+    // Messages sent before the lookup finishes and the pipe connects are
+    // dropped, which is acceptable for best-effort diagnostics.
+    getDiagnosticPipeName(pipeClose.signal, (pipeName) => {
+        if (!pipeClose.signal.aborted) {
+            connectPipe(pipeName);
+        }
+    });
+    return null;
+}
 
+/**
+ * Start connecting to the console's pipe (best-effort).
+ */
+function connectPipe(pipeName: string): void {
     try {
-        const socket = net.createConnection(PIPE_NAME);
+        const socket = net.createConnection(pipeName);
         // Track connection state.
         socket.on('connect', () => {
             pipeConnected = true;
@@ -108,11 +121,8 @@ function ensurePipe(): net.Socket | null {
         socket.unref();
 
         pipeSocket = socket;
-        // Connection is in-flight; the 'connect' handler sets pipeConnected.
-        // First message may be dropped, which is acceptable for best-effort diagnostics.
-        return null;
     } catch {
-        return null;
+        // Ignore.
     }
 }
 
@@ -147,8 +157,10 @@ export function diagLog(message: string): void {
 
 /**
  * Close the diagnostic pipe connection. Called during cleanup.
+ * Later messages are dropped, and a pending pipe name lookup is stopped.
  */
 export function diagClose(): void {
+    pipeClose.abort();
     if (pipeSocket) {
         try {
             pipeSocket.destroy();

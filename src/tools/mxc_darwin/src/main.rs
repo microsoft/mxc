@@ -25,6 +25,8 @@ use std::time::Instant;
 
 #[cfg(target_os = "macos")]
 use mxc_sdk::mxc_common::script_runner::handle_dry_run_exit;
+#[cfg(target_os = "macos")]
+use mxc_sdk::seatbelt_common::stop_signals;
 
 #[derive(Parser)]
 #[command(name = "mxc-exec-mac", about = "macOS sandbox executor for MXC")]
@@ -97,6 +99,16 @@ fn display_script_results(response: &ScriptResponse, logger: &mut Logger) {
 
 fn main() {
     let cli = Cli::parse();
+
+    // Before loading the config, which can block (for example on a FIFO).
+    #[cfg(target_os = "macos")]
+    if !cli.dry_run {
+        if let Err(error) = stop_signals::stop_run_on_signal() {
+            emit_mxc_error_exit(&MxcError::backend_error(format!(
+                "failed to set up stop signal handling: {error}"
+            )));
+        }
+    }
 
     // Determine config input.
     let (config_data, is_base64) = if let Some(ref b64) = cli.config_base64 {
@@ -231,6 +243,9 @@ fn run_seatbelt(request: &ExecutionRequest, logger: &mut Logger) -> ! {
     // with lxc-exec / wxc-exec (issue #564).
     mxc_sdk::mxc_common::script_runner::emit_backend_error_envelope(&response);
 
+    if let Some(code) = stop_signals::exit_code() {
+        std::process::exit(code);
+    }
     std::process::exit(response.exit_code);
 }
 
