@@ -505,11 +505,12 @@ adds a warning; the report and verbose file are not affected.
   After heavy logging the log can stay slow; to fix this, restart the Mac or
   run `sudo killall logd`.
 
-- The account must be allowed to run `log stream` and `log show`. MXC checks
-  `log stream` before the workload starts but runs `log show` only after it
-  exits. If account or device-management policy blocks `log show`, the
-  workload still runs, but MXC returns an error and writes no report. With
-  `retainEtl`, the `.seatbelt.log` then holds the entries MXC received live.
+- The account must be allowed to run `log stream`, which MXC checks before the
+  workload starts. A complete report also needs `log show`, which MXC runs
+  after the workload exits. If `log show` fails, for example because account or
+  device-management policy blocks it, MXC builds the report from the denials
+  it received live and any it had already read, marks it truncated, and prints
+  a warning with the reason.
 
 - Very large bursts of logging, such as hundreds of thousands of denials in a
   minute, can make the system stop saving kernel log entries. MXC then builds

@@ -42,7 +42,7 @@ trap cleanup_capture EXIT
 mkdir -p "$TESTDIR/ungranted" "$TESTDIR/denied" "$TESTDIR/out" "$TESTDIR/gate"
 echo "CAPTURE_SECRET_CONTENT" >"$TESTDIR/ungranted/secret.txt"
 echo "CAPTURE_DENIED_CONTENT" >"$TESTDIR/denied/secret.txt"
-for name in overlap_a overlap_b drain1 drain2 drain3 killed watchdog; do
+for name in overlap_a overlap_b drain1 drain2 drain3 showfail1 showfail2 showfail3 killed watchdog; do
     echo "CAPTURE_SENTINEL_CONTENT" >"$TESTDIR/ungranted/$name.txt"
     echo "CAPTURE_SENTINEL_CONTENT" >"$TESTDIR/ungranted/$name-after.txt"
 done
@@ -134,7 +134,7 @@ read_pointer() {
     QUARANTINED_SINCE="$now"
     QUARANTINE_CHECK=$checked
     INCOMPLETE=$LIVE_LOG
-    grep -q 'missing from the macOS log store\|could not confirm that all sandbox log events' <<<"$OUT" &&
+    grep -q 'missing from the macOS log store\|could not confirm that all sandbox log events\|could not read the saved macOS log' <<<"$OUT" &&
         INCOMPLETE=1
     if [ "$INCOMPLETE" = 1 ]; then
         [ "$(pointer_field deniedResourcesTruncated)" = True ] ||
@@ -488,6 +488,40 @@ unsaved)
     fi
     ;;
 *) fail "the saved log never listed a read the stalled live log missed" "$(cat "$REPORT")" ;;
+esac
+
+# --- log show fails -------------------------------------------------------------
+
+# Killing `log show` makes it fail, so only the live log can list the read. The
+# live log can itself drop a report, so it gets a few attempts to list it.
+LIVE_LOG_LISTED=0
+for attempt in 1 2 3; do
+    render_sentinel "showfail$attempt" "$TESTDIR/out/showfail.json"
+    start_background "$SENTINEL_CONFIG" "$TESTDIR/showfail.out"
+    wait_for_collector "the run whose log show fails starts" "$BG_PID" "showfail$attempt" "$TESTDIR/showfail.out"
+    open_gate "showfail$attempt"
+    while kill -0 "$BG_PID" 2>/dev/null; do
+        pkill -KILL -P "$BG_PID" -f '^/usr/bin/log show' 2>/dev/null
+        sleep 0.02
+    done
+    finish_background "$BG_PID" "$TESTDIR/showfail.out"
+    expect_ok "a run whose log show fails still completes" "CAPTURE_SENTINEL_BLOCKED"
+    read_pointer "a run whose log show fails writes a report"
+    if [ "$LIVE_LOG" = 1 ]; then
+        LIVE_LOG_LISTED=unsaved
+        break
+    fi
+    expect_marker "MXC warns that log show failed" "could not read the saved macOS log"
+    if listed file "$TESTDIR/ungranted/showfail$attempt-after.txt" read; then
+        LIVE_LOG_LISTED=1
+        break
+    fi
+    echo "NOTE: attempt $attempt: the live log did not list the read."
+done
+case "$LIVE_LOG_LISTED" in
+1) pass "the live log lists the read when log show fails" ;;
+unsaved) echo "NOTE: MXC did not run log show because macOS is not saving kernel log messages." ;;
+*) fail "the live log never listed the read when log show failed" "$(cat "$REPORT")" ;;
 esac
 
 # --- mxc-exec-mac killed mid-run -----------------------------------------------

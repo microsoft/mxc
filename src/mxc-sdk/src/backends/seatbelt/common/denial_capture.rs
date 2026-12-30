@@ -7,9 +7,10 @@
 //! deny reaches the log, then keeps reading the run's reports. After the
 //! workload exits, a second marker is logged and `log show` reads the run's
 //! reports from the log store; that result is complete only when both markers
-//! are found. If macOS stopped saving kernel log messages (see
-//! [`kernel_log_quarantine`]), the report comes from the stream, which can
-//! silently drop reports under heavy load, plus any reports saved before that.
+//! are found. If `log show` fails or macOS stopped saving kernel log messages
+//! (see [`kernel_log_quarantine`]), the report comes from the stream, which can
+//! silently drop reports under heavy load, plus any reports already read from
+//! the log store.
 
 use std::ffi::CString;
 use std::fs::File;
@@ -77,6 +78,9 @@ pub(crate) struct CollectedEvents {
     /// When macOS stopped saving kernel log messages (Unix seconds). The
     /// reports then come from `log stream` and may be incomplete.
     pub(crate) kernel_log_quarantined: Option<u64>,
+    /// Why `log show` failed. The reports then come from `log stream` and may
+    /// be incomplete.
+    pub(crate) log_show_error: Option<String>,
     /// How many different denials `log stream` received that the log store
     /// lacked. They are added to the results, which may still be incomplete.
     pub(crate) missed_by_log_store: usize,
@@ -110,6 +114,7 @@ impl CollectedEvents {
         let missing = self.lines_skipped
             || !self.complete()
             || self.kernel_log_quarantined.is_some()
+            || self.log_show_error.is_some()
             || self.missed_by_log_store > 0;
         self.analyzer.finish(missing)
     }
@@ -172,7 +177,7 @@ impl DenialCollector {
             .transpose()
             .map_err(|e| format!("could not open temporary file: {e}"))?;
         let (sender, markers) = mpsc::channel();
-        let stream = LogProcess::stream(tag, stream_copy, sender)?;
+        let mut stream = LogProcess::stream(tag, stream_copy, sender)?;
         if let Err(error) = confirm_logging(tag, &markers) {
             return Err(with_log_stderr(error, &stream.stop().1));
         }
@@ -193,9 +198,9 @@ impl DenialCollector {
 
     /// Logs the closing marker and reads the run's reports with `log show`,
     /// retrying while a marker is missing from the log store, then adds any
-    /// reports only the stream received before its closing marker. Once macOS
-    /// is found to have stopped saving kernel log messages, waits for the
-    /// stream instead of retrying.
+    /// reports only the stream received before its closing marker. Once
+    /// `log show` fails or macOS is found to have stopped saving kernel log
+    /// messages, waits for the stream instead of retrying.
     pub(crate) fn finish(mut self) -> Result<CollectedEvents, String> {
         let mut notes = WaitNotes::new(self.progress_notes, timeout(MAX_COLLECTION_WAIT));
         let result = self
@@ -205,6 +210,7 @@ impl DenialCollector {
             match &result {
                 Ok(collected)
                     if collected.kernel_log_quarantined.is_some()
+                        || collected.log_show_error.is_some()
                         || collected.missed_by_log_store > 0 =>
                 {
                     notes.say("MXC: read some or all denials from the live log instead.")
@@ -233,7 +239,9 @@ impl DenialCollector {
     fn collect(&mut self, notes: &mut WaitNotes) -> Result<CollectedEvents, String> {
         self.emit_done(notes)?;
         if let Some(since) = self.quarantined_at_start {
-            return self.collect_from_stream(since, notes);
+            let mut streamed = self.collect_from_stream(notes)?;
+            streamed.kernel_log_quarantined = Some(since);
+            return Ok(streamed);
         }
         let mut retry = RETRY;
         let mut earlier = CollectedEvents::default();
@@ -267,12 +275,18 @@ impl DenialCollector {
             }
             // Missing reports will not be saved later.
             if let Some(since) = kernel_log_quarantine() {
-                let mut streamed = self.collect_from_stream(since, notes)?;
+                let mut streamed = self.collect_from_stream(notes)?;
+                streamed.kernel_log_quarantined = Some(since);
                 streamed.add_reports(&collected);
                 return Ok(streamed);
             }
             if let Some(failure) = failure {
-                return Err(failure);
+                let mut streamed = self
+                    .collect_from_stream(notes)
+                    .map_err(|error| format!("{failure}; {error}"))?;
+                streamed.log_show_error = Some(failure);
+                streamed.add_reports(&collected);
+                return Ok(streamed);
             }
             let remaining = notes.deadline.saturating_duration_since(Instant::now());
             // After a timeout, a retry would likely be just as slow.
@@ -309,11 +323,7 @@ impl DenialCollector {
 
     /// Waits for the closing marker to reach the stream, logging it again in
     /// case macOS dropped it, and returns what the stream read.
-    fn collect_from_stream(
-        &mut self,
-        quarantined: u64,
-        notes: &mut WaitNotes,
-    ) -> Result<CollectedEvents, String> {
+    fn collect_from_stream(&mut self, notes: &mut WaitNotes) -> Result<CollectedEvents, String> {
         let mut retry = RETRY;
         loop {
             self.wait_for_marker(notes.deadline.min(Instant::now() + retry), notes);
@@ -323,14 +333,13 @@ impl DenialCollector {
             retry = (retry * 2).min(MAX_RETRY);
             self.emit_done(notes)?;
         }
-        let mut collected = self.read_stream();
+        let collected = self.read_stream();
         if let Some(stderr) = &self.stream_exited {
             return Err(with_log_stderr(
                 format!("'{LOG_TOOL} stream' exited unexpectedly"),
                 stderr,
             ));
         }
-        collected.kernel_log_quarantined = Some(quarantined);
         Ok(collected)
     }
 
@@ -395,7 +404,7 @@ impl DenialCollector {
 
     /// `exited` means the stream ended its output by itself.
     fn stop_stream(&mut self, exited: bool) {
-        if let Some(stream) = self.stream.take() {
+        if let Some(mut stream) = self.stream.take() {
             let (streamed, stderr) = stream.stop();
             if exited && !streamed.done {
                 self.stream_exited = Some(stderr);
@@ -595,7 +604,7 @@ fn confirm_logging(tag: &str, markers: &Receiver<CaptureMarker>) -> Result<(), S
 
 /// A running `log` command whose output is parsed on a background thread.
 /// Leads its own process group, which its watchdog kills once `child`'s stdin
-/// closes. Killed when dropped.
+/// closes. Stopped when dropped.
 struct LogProcess {
     child: Child,
     /// `child` is the watchdog shell, with `log` as its child.
@@ -690,8 +699,9 @@ impl LogProcess {
         let _ = self.child.wait();
     }
 
-    /// Kills and reaps `log`, returning what it printed.
-    fn stop(mut self) -> (CollectedEvents, String) {
+    /// Kills and reaps `log` and waits for its reader threads, returning what
+    /// it printed.
+    fn stop(&mut self) -> (CollectedEvents, String) {
         self.kill();
         let collected = self.output.take().and_then(|output| output.join().ok());
         let stderr = self.stderr.take().and_then(|stderr| stderr.join().ok());
@@ -701,8 +711,9 @@ impl LogProcess {
 
 impl Drop for LogProcess {
     fn drop(&mut self) {
+        // The caller may unload this library next, so no thread may outlive this.
         if self.output.is_some() {
-            self.kill();
+            self.stop();
         }
     }
 }
@@ -1227,13 +1238,18 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_log_show_leaves_the_stream_in_the_trace() {
-        let tag = "mxc-capture-showfailtrace";
-        let _directory = fake_log(tag, STORED_STREAM, "/bin/sleep 0.3; exit 1");
+    fn a_failed_capture_leaves_the_stream_in_the_trace() {
+        let tag = "mxc-capture-failtrace";
+        let _directory = fake_log(tag, STORED_STREAM, "exit 1");
         let trace = tempfile::tempfile().unwrap();
 
         let collector = DenialCollector::start(tag, Some(trace.try_clone().unwrap()), false);
-        let error = collector.unwrap().finish().err().expect("log show fails");
+        std::thread::sleep(Duration::from_millis(300));
+        test_tools::set(test_tools::TestTools {
+            replace_marker: Some(vec!["/nonexistent".to_string()]),
+            ..test_tools::get()
+        });
+        let error = collector.unwrap().finish().err().expect("marker fails");
 
         assert!(!error.contains("could not copy"), "{error}");
         let mut traced = String::new();
@@ -1314,13 +1330,39 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_or_stalled_log_show_is_not_trusted() {
+    fn a_failed_log_show_falls_back_to_the_stream() {
         let tag = "mxc-capture-showfail";
-        let error = finish_with_show(tag, "echo 'log: not permitted' >&2; exit 1")
-            .err()
-            .expect("log show fails");
-        assert!(error.contains("log: not permitted"), "{error}");
+        for (show, expected) in [
+            ("echo 'log: not permitted' >&2; exit 1", &["/streamed"][..]),
+            // The second read fails after the first found a denial.
+            (
+                "if [ -e tried ]; then echo 'log: not permitted' >&2; exit 1; \
+                 else touch tried; cat ready.ndjson report.ndjson; fi",
+                &["/streamed", "/secret"],
+            ),
+        ] {
+            let _directory = fake_log(tag, FULL_STREAM, show);
+            let trace = tempfile::tempfile().unwrap();
 
+            let collector = DenialCollector::start(tag, Some(trace.try_clone().unwrap()), false);
+            let collected = collector.unwrap().finish().unwrap();
+
+            let error = collected.log_show_error.as_deref().unwrap();
+            assert!(error.contains("log: not permitted"), "{error}");
+            let mut traced = String::new();
+            (&trace).rewind().unwrap();
+            (&trace).read_to_string(&mut traced).unwrap();
+            assert!(traced.contains("/streamed"), "{traced}");
+            let analysis = collected.into_analysis();
+            assert!(analysis.denied_resources_truncated, "may be incomplete");
+            let resources: Vec<_> = analysis.denials.into_iter().map(|d| d.resource).collect();
+            assert_eq!(resources, expected, "{show}");
+        }
+    }
+
+    #[test]
+    fn a_stalled_log_show_is_not_trusted() {
+        let tag = "mxc-capture-showstalled";
         let started = Instant::now();
         let stalled = finish_with_show(
             tag,
@@ -1427,23 +1469,32 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_that_exits_early_fails_a_quarantined_capture() {
+    fn a_capture_fails_when_neither_log_can_be_read() {
         let tag = "mxc-capture-streamexit";
-        let _directory = fake_log(
-            tag,
-            "cat ready.ndjson streamed.ndjson; echo 'log: stream ended' >&2",
-            "exit 1",
-        );
-        quarantine_kernel_log();
+        for quarantined in [true, false] {
+            let _directory = fake_log(
+                tag,
+                "cat ready.ndjson streamed.ndjson; echo 'log: stream ended' >&2",
+                "echo 'log: not permitted' >&2; exit 1",
+            );
+            if quarantined {
+                quarantine_kernel_log();
+            }
 
-        let error = DenialCollector::start(tag, None, false)
-            .unwrap()
-            .finish()
-            .err()
-            .expect("the only source failed");
+            let error = DenialCollector::start(tag, None, false)
+                .unwrap()
+                .finish()
+                .err()
+                .expect("both sources failed");
 
-        assert!(error.contains("exited unexpectedly"), "{error}");
-        assert!(error.contains("log: stream ended"), "{error}");
+            assert!(error.contains("exited unexpectedly"), "{error}");
+            assert!(error.contains("log: stream ended"), "{error}");
+            assert_eq!(
+                error.contains("log: not permitted"),
+                !quarantined,
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -1566,6 +1617,26 @@ mod tests {
             unsafe { libc::kill(leftover, libc::SIGKILL) };
         }
         assert!(gone, "the watchdog left its process group running");
+    }
+
+    #[test]
+    fn dropping_a_log_process_waits_for_its_reader() {
+        let tag = "mxc-capture-dropjoin";
+        let _directory = fake_log(tag, "exec /usr/bin/yes \"$(cat report.ndjson)\"", "exit 1");
+        // Nothing reads the other end of the trace, so the reader gets stuck
+        // writing to it.
+        let (unread, trace) = std::os::unix::net::UnixStream::pair().unwrap();
+        let trace = File::from(std::os::fd::OwnedFd::from(trace));
+        let stream = LogProcess::stream(tag, Some(trace), mpsc::channel().0).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+
+        let dropping = std::thread::spawn(move || drop(stream));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!dropping.is_finished(), "the reader outlived its process");
+
+        // Closing it makes the write fail, which frees the reader.
+        drop(unread);
+        dropping.join().unwrap();
     }
 
     #[test]

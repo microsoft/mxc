@@ -698,6 +698,11 @@ impl SeatbeltSandboxProcess {
                  incomplete. To restore saving, restart the Mac or run 'sudo killall logd'",
                 time_since(since)
             ));
+        } else if let Some(error) = &collected.log_show_error {
+            self.capture_warnings.push(format!(
+                "MXC could not read the saved macOS log, so the denials report contains the \
+                 denials received live during the run and may be incomplete: {error}"
+            ));
         } else {
             if collected.missed_by_log_store > 0 {
                 self.capture_warnings.push(format!(
@@ -2465,6 +2470,14 @@ os.close(fd)
                 true,
                 vec!["/streamed"],
                 Some("macOS stopped saving kernel logs"),
+            ),
+            (
+                "saved log unreadable",
+                FULL_STREAM,
+                "echo 'log: not permitted' >&2; exit 1",
+                false,
+                vec!["/streamed"],
+                Some("may be incomplete: '/usr/bin/log show' failed with exit status: 1: log: not permitted"),
             ),
             (
                 "saved log stalled",
