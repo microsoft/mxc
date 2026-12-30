@@ -21,6 +21,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::mxc_common::file_descriptors::set_cloexec;
 use crate::mxc_common::sandbox_process::StreamCloser;
 
 /// Cancellation state shared between an [`InterruptibleReader`] and the
@@ -245,20 +246,6 @@ fn new_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         set_cloexec(write.as_raw_fd())?;
         Ok((read, write))
     }
-}
-
-/// Add `FD_CLOEXEC` to `fd`'s descriptor flags so it doesn't leak across `exec`.
-fn set_cloexec(fd: RawFd) -> io::Result<()> {
-    // SAFETY: `fd` is a valid open fd; `fcntl` with these commands only reads
-    // and writes its descriptor flags.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -6,6 +6,57 @@ mod lxc_container;
 
 pub use lxc_container::LxcContainer;
 
+#[cfg(target_os = "linux")]
+pub(super) fn lxc_tool(tool: &str) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = std::process::Command::new(tool);
+
+    // SAFETY: the child uses only async-signal-safe calls and stack storage.
+    unsafe { command.pre_exec(close_nonstandard_fds_on_exec) };
+    command
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn lxc_tool(tool: &str) -> std::process::Command {
+    std::process::Command::new(tool)
+}
+
+#[cfg(target_os = "linux")]
+fn close_nonstandard_fds_on_exec() -> std::io::Result<()> {
+    use crate::mxc_common::file_descriptors::{for_each_open_fd, set_cloexec, FdState};
+
+    const FIRST_FD: i32 = libc::STDERR_FILENO + 1;
+
+    // SAFETY: defer closing until exec succeeds; Rust still needs its pipe to report exec errors.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            FIRST_FD as u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+
+    let error = std::io::Error::last_os_error();
+
+    // Older kernels lack close_range (ENOSYS) or reject its close-on-exec flag (EINVAL).
+    if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+        return Err(error);
+    }
+
+    for_each_open_fd(|fd| {
+        if fd >= FIRST_FD {
+            set_cloexec(fd)?;
+        }
+        Ok(FdState::Open)
+    })?;
+    Ok(())
+}
+
 const MANAGED_MOUNTS_BEGIN: &str = "# BEGIN MXC managed mounts (rewritten every run)";
 const MANAGED_MOUNTS_END: &str = "# END MXC managed mounts";
 

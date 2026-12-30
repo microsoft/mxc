@@ -35,7 +35,7 @@ use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 use crate::lxc_common::availability::LxcTooling;
 use crate::lxc_common::filesystem_mounts;
 use crate::lxc_common::loopback_relay::LoopbackRelay;
-use crate::lxc_common::lxc_bindings::{LxcContainer, StartNetwork};
+use crate::lxc_common::lxc_bindings::{lxc_tool, LxcContainer, StartNetwork};
 use crate::lxc_common::network_ingress::IngressManager;
 use crate::lxc_common::network_iptables::{
     needs_network, plan_network, EgressHookPoint, NetworkIptablesManager,
@@ -245,7 +245,7 @@ impl LxcScriptRunner {
         let _ = writeln!(logger, "Waiting for container network to initialize...");
 
         while start.elapsed() < timeout {
-            let output = std::process::Command::new("lxc-info")
+            let output = lxc_tool("lxc-info")
                 .arg("-n")
                 .arg(container_name)
                 .arg("-iH")

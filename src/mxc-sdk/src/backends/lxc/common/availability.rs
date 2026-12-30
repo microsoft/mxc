@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use std::io::ErrorKind;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -54,7 +54,7 @@ pub fn lxc_tooling_for_execution() -> LxcTooling {
 }
 
 fn probe_lxc_ls() -> LxcLsOutcome {
-    let child = Command::new("lxc-ls")
+    let child = super::lxc_bindings::lxc_tool("lxc-ls")
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

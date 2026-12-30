@@ -72,7 +72,9 @@ pub mod string_util;
 #[cfg(target_os = "windows")]
 pub mod system_dir;
 
-// Unix-specific modules (shared by the Seatbelt and Bubblewrap backends).
+// Unix-specific modules.
+#[cfg(unix)]
+pub(crate) mod file_descriptors;
 #[cfg(unix)]
 pub mod interruptible_reader;
 

@@ -31,7 +31,7 @@ impl LxcContainer {
     }
 
     fn lxc_command(&self, tool: &str) -> std::process::Command {
-        let mut cmd = std::process::Command::new(tool);
+        let mut cmd = super::lxc_tool(tool);
         cmd.arg("-P").arg(&self.lxc_path).arg("-n").arg(&self.name);
         cmd
     }

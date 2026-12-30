@@ -440,10 +440,11 @@ container in private storage and verify cleanup. The blocked-call hook is test-o
 for local commands and watchdog behavior.
 
 LXC also runs prebuilt Rust regressions for startup cancellation, cleanup after
-failed startup, long-running workloads, existing static networking,
-cancellation during address acquisition, and delivery of SIGHUP, SIGINT and
-SIGTERM to SDK streaming workloads whose host blocks them.  Each named
-regression must be discoverable, and missing prerequisites fail the job.
+failed startup, long-running workloads, existing static networking, and
+cancellation during address acquisition.  The streaming cases check that
+workloads do not inherit the caller's extra file descriptors and that they
+receive SIGHUP, SIGINT, and SIGTERM even when the host blocks those signals.
+Each named regression must be discoverable, and missing prerequisites fail the job.
 
 Reservation activation coverage delays DHCP confirmation past three probes,
 requires eventual workload execution, and rejects persistent address or lease
@@ -652,7 +653,7 @@ get fixed or wired.
 |---------|--------|-------|
 | ProcessContainer | ✅ Good | Requires native PSEC; verifies public SDK streaming, filesystem policy and aliases, CLI contract boundaries, DOS/NT final paths, egress/loopback/proxy rules, the functional UI matrix, HANDLES, and global atoms. Unsupported host capabilities must reject requests. Privilege removal uses a host-token control. Application workload tests remain manual-only. |
 | Bubblewrap | ✅ Good | The scheduled CLI suite checks controlling-terminal isolation with private PTY fixtures, including redirected stdio. Private resolver fixtures check host IPC isolation, descriptor-backed snapshots, symlink layouts, filesystem-policy precedence, and nonregular-file rejection. The Linux build explicitly runs the resolver safety unit tests. It also checks SDK pipes under a controlling terminal, cancellation without parent-death protection, and private-PTY input/output and resizing. These checks do not require enabling legacy TIOCSTI. The scheduled CLI suite and the Linux build check that workloads cannot create user namespaces in isolated, firewall, and proxy modes, while threads and child processes still start. The proxy, firewall, and version-gate suites also run with host tools missing from `PATH`, so tool discovery and launch must find them in the standard system directories. |
-| LXC | ✅ Good | Some networking tests fail on distros other than Ubuntu 24.04; seems to be an issue with MXC. The in-process streaming handle is covered at PR time by `lxc-e2e.yml` instead, because this matrix runs prebuilt binaries. |
+| LXC | ✅ Good | Some networking tests fail on distros other than Ubuntu 24.04; seems to be an issue with MXC.  The matrix runs the descriptor and signal cases from the prebuilt streaming suite.  `lxc-e2e.yml` runs the full suite on PRs. |
 | WSLC | ✅ Good | Might have to retry hung jobs - this is an issue with overzealous agent reclaiming. |
 | IsolationSession | ✅ Good | Runs the one-shot, state-aware and console suites, isolated lifecycle ETW capture, the Rust SDK in-process and helper tests, the C# end-to-end tests, the Node SDK suite and the COM apartment probe. Fails when the host cannot run isolation sessions, when a suite executes nothing, or when the run changes the set of local accounts. |
 | Windows Sandbox | ⛔ Blocked | Images don't support `Containers-DisposableClientVM` opt. feature |

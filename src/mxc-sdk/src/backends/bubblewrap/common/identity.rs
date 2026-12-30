@@ -4,7 +4,6 @@
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, IoSliceMut, Read};
-use std::mem::offset_of;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -19,6 +18,7 @@ use nix::sys::signal::{kill, pthread_sigmask, SigSet, SigmaskHow, Signal};
 use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags};
 use nix::unistd::{geteuid, getuid, Pid};
 
+use crate::mxc_common::file_descriptors::{for_each_open_fd, FdState};
 use crate::mxc_common::filesystem_object::FilesystemPolicyError;
 use crate::mxc_common::filesystem_probe::FilesystemProbe;
 use crate::mxc_common::models::ContainerPolicy;
@@ -755,77 +755,15 @@ unsafe fn close_child_descriptors(keep: i32) -> Result<(), i32> {
     }
 }
 
-// Kernels before 5.9 lack close_range, so close what /proc/self/fd lists rather
-// than every number up to the descriptor limit.
 unsafe fn close_listed_descriptors(keep: i32) -> Result<(), i32> {
-    #[repr(C, align(8))]
-    struct Listing([u8; 1024]);
-
-    let directory = libc::open(
-        c"/proc/self/fd".as_ptr(),
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-    );
-    if directory < 0 {
-        return Err(*libc::__errno_location());
-    }
-    let mut listing = Listing([0; 1024]);
-    let result = 'listing: loop {
-        let length = libc::syscall(
-            libc::SYS_getdents64,
-            directory,
-            listing.0.as_mut_ptr(),
-            listing.0.len(),
-        );
-        if length <= 0 {
-            break if length == 0 {
-                Ok(())
-            } else {
-                Err(*libc::__errno_location())
-            };
+    for_each_open_fd(|fd| {
+        if fd == keep {
+            return Ok(FdState::Open);
         }
-        let mut closed = false;
-        let mut offset = 0;
-        while offset < length as usize {
-            let record = listing.0.as_ptr().add(offset);
-            let size = usize::from(
-                record
-                    .add(offset_of!(libc::dirent64, d_reclen))
-                    .cast::<u16>()
-                    .read_unaligned(),
-            );
-            if size == 0 {
-                break 'listing Err(libc::EIO);
-            }
-            if let Some(fd) = descriptor_number(record.add(offset_of!(libc::dirent64, d_name))) {
-                if fd != keep && fd != directory {
-                    libc::close(fd);
-                    closed = true;
-                }
-            }
-            offset += size;
-        }
-
-        // Closing descriptors changes the listing, so read it again from the start.
-        if closed && libc::lseek(directory, 0, libc::SEEK_SET) != 0 {
-            break Err(*libc::__errno_location());
-        }
-    };
-    libc::close(directory);
-    result
-}
-
-unsafe fn descriptor_number(mut name: *const u8) -> Option<i32> {
-    if !(*name).is_ascii_digit() {
-        return None;
-    }
-    let mut number = 0_i32;
-    while (*name).is_ascii_digit() {
-        number = number
-            .checked_mul(10)?
-            .checked_add(i32::from(*name - b'0'))?;
-        name = name.add(1);
-    }
-    (*name == 0).then_some(number)
+        libc::close(fd);
+        Ok(FdState::Closed)
+    })
+    .map_err(|error| error as i32)
 }
 
 unsafe fn arm_parent_death(parent: libc::pid_t) -> Result<(), i32> {
