@@ -167,8 +167,18 @@ start_background() {
     BACKGROUND_PIDS="$BACKGROUND_PIDS $BG_PID"
 }
 
+# Long enough for the longest workload timeout (120 s) and MXC's wait for the
+# saved log (up to 60 s).
 finish_background() {
-    local pid="$1" output="$2"
+    local pid="$1" output="$2" deadline=$((SECONDS + 200))
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            # The live log may have lost the watchdog that would stop it.
+            kill -KILL "$pid" "$COLLECTOR" 2>/dev/null
+            fail "mxc-exec-mac did not exit within 200 s" "$(cat "$output")"
+        fi
+        sleep 0.1
+    done
     RC=0
     wait "$pid" 2>/dev/null || RC=$?
     BACKGROUND_PIDS="${BACKGROUND_PIDS/ $pid/}"
@@ -309,6 +319,32 @@ expect_marker "allow mode warns that the policy was not enforced" "ran the workl
 read_pointer "allow mode writes a report"
 expect_listed "allow mode still lists the read" file "$SECRET" read
 expect_listed "allow mode lists the explicitly denied read" file "$TESTDIR/denied/secret.txt" read
+
+# --- closed stderr -----------------------------------------------------------
+
+# Allow mode always prints a warning, and a timeout also prints an error.
+for scenario in "exit 7" "sleep 30"; do
+    config="$(render seatbelt_capture_denials_allow.json TESTDIR "$TESTDIR" OUTPUT "$TESTDIR/out/closed.json")"
+    edit_config "$config" "config['process'].update(commandLine='$scenario', timeout=2000)"
+    run_config "$config"
+    expect_marker "'$scenario' prints a warning" '{"warning":'
+    [ "$scenario" = "exit 7" ] || expect_marker "'$scenario' prints an error" '{"error":'
+    rm -f "$TESTDIR/out/closed."*
+    "$MXC_EXEC_MAC" "$config" 2>&1 >/dev/null | :
+    closed_rc=${PIPESTATUS[0]}
+    [ "$closed_rc" = "$RC" ] || fail "closing stderr changed the exit code of '$scenario' from $RC to $closed_rc"
+    ls "$TESTDIR/out/closed."*.verbose.json >/dev/null 2>&1 || fail "'$scenario' wrote no report with stderr closed"
+    pass "'$scenario' keeps its exit code and report with stderr closed"
+done
+
+# A rejected request exits quickly, so wait for the pipe's reader to go first.
+config="$(render seatbelt_capture_denials_v1_0.json TESTDIR "$TESTDIR" OUTPUT unused)"
+run_config "$config"
+expect_marker "a rejected request prints an error" '{"error":'
+{ sleep 1; exec "$MXC_EXEC_MAC" "$config"; } 2>&1 >/dev/null | :
+closed_rc=${PIPESTATUS[0]}
+[ "$closed_rc" = "$RC" ] || fail "closing stderr changed the exit code of a rejected request from $RC to $closed_rc"
+pass "a rejected request keeps its exit code with stderr closed"
 
 # --- repeated captures with an extensionless outputPath ----------------------
 
@@ -503,7 +539,7 @@ for attempt in 1 2 3; do
     while kill -0 "$BG_PID" 2>/dev/null; do
         pkill -KILL -P "$BG_PID" -f '^/usr/bin/log show' 2>/dev/null
         sleep 0.02
-    done
+    done &
     finish_background "$BG_PID" "$TESTDIR/showfail.out"
     expect_ok "a run whose log show fails still completes" "CAPTURE_SENTINEL_BLOCKED"
     read_pointer "a run whose log show fails writes a report"
@@ -544,15 +580,6 @@ start_background "$SENTINEL_CONFIG" "$TESTDIR/watchdog.out"
 wait_for_collector "the watchdog run starts" "$BG_PID" watchdog "$TESTDIR/watchdog.out"
 kill -KILL "$WATCHDOG"
 open_gate watchdog
-# MXC can wait up to 60 s for the saved log.
-for _ in $(seq 1 900); do
-    kill -0 "$BG_PID" 2>/dev/null || break
-    sleep 0.1
-done
-if kill -0 "$BG_PID" 2>/dev/null; then
-    kill -KILL "$COLLECTOR" 2>/dev/null
-    fail "mxc-exec-mac hung after its live log lost its watchdog shell" "$(cat "$TESTDIR/watchdog.out")"
-fi
 finish_background "$BG_PID" "$TESTDIR/watchdog.out"
 expect_ok "a run whose watchdog shell was killed completes" "CAPTURE_SENTINEL_BLOCKED"
 read_pointer "a run whose watchdog shell was killed writes a report"

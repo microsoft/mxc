@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::io::Write;
+
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::models::{ExecutionRequest, ScriptResponse};
 use crate::mxc_common::mxc_error::MxcError;
@@ -162,7 +164,8 @@ pub fn handle_dry_run_exit(response: &ScriptResponse, logger: &mut Logger) -> ! 
 /// because the workload's stderr may not end in a newline.
 pub fn emit_backend_error_envelope(response: &ScriptResponse) {
     if let Some(line) = backend_error_envelope_line(response) {
-        eprintln!("\n{line}");
+        // A closed stderr must not change the exit code.
+        let _ = writeln!(std::io::stderr(), "\n{line}");
     }
 }
 
@@ -219,7 +222,8 @@ fn warning_envelope_lines(warnings: &[String]) -> Vec<String> {
 pub fn emit_warning_envelopes(warnings: &[String]) {
     let lines = warning_envelope_lines(warnings);
     if !lines.is_empty() {
-        eprintln!("\n{}", lines.join("\n"));
+        // A closed stderr must not change the exit code.
+        let _ = writeln!(std::io::stderr(), "\n{}", lines.join("\n"));
     }
 }
 
@@ -230,7 +234,12 @@ pub fn emit_warning_envelopes(warnings: &[String]) {
 /// bare line and exits 1, which a caller cannot tell from a typed policy
 /// rejection.
 pub fn emit_mxc_error_exit(error: &MxcError) -> ! {
-    eprintln!("{}", console_error_envelope(error.to_envelope()));
+    // A closed stderr must not change the exit code.
+    let _ = writeln!(
+        std::io::stderr(),
+        "{}",
+        console_error_envelope(error.to_envelope())
+    );
     std::process::exit(error.code.exit_code());
 }
 
