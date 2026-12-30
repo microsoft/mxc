@@ -426,6 +426,19 @@ This containment correction does not change request JSON or add SDK fields.
 See [Bubblewrap root callers](../../backends/bwrap/bubblewrap-backend.md#root-callers)
 for prerequisites and ownership semantics.
 
+### Servicing exception: Bubblewrap `/dev` and `/proc` with a grant of `/`
+
+A `readonlyPaths` or `readwritePaths` entry of `/` no longer replaces the
+sandbox's own `/dev` and `/proc` with the host's, which made writes to
+`/dev/null` fail. The workload no longer sees the host's processes, and callers
+that need a host directory such as `/dev/shm` must list it as its own entry.
+Some entries that worked with a grant of `/`, such as a deny of a host process's
+`/proc/<pid>/environ`, are now rejected before launch. See
+[Filesystem Policy](../../backends/bwrap/bubblewrap-backend.md#filesystem-policy).
+
+This exception applies within V1 and does not require a new versioned API
+surface.
+
 ### Security-servicing exception: WSLc lifecycle bridged networking
 
 Bridged WSLc container lifecycle sandboxes in one session shared WSLC's
