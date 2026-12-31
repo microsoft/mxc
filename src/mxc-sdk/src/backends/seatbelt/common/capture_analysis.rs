@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Parses tagged Seatbelt reports from `log stream --style ndjson` output and
-//! turns them into `captureDenials` results. Platform-agnostic so the parsing
-//! is unit-tested on every host.
+//! Parses tagged Seatbelt reports from `log stream` or `log show` ndjson
+//! output and turns them into `captureDenials` results. Platform-agnostic so
+//! the parsing is unit-tested on every host.
 
 use std::collections::HashSet;
 
@@ -68,7 +68,7 @@ struct NdjsonEvent {
     timestamp: Option<String>,
 }
 
-/// Classifies one `log stream` output line for the run tagged `tag`.
+/// Classifies one `log` ndjson output line for the run tagged `tag`.
 pub(crate) fn parse_stream_line(line: &str, tag: &str) -> StreamLine {
     let Ok(event) = serde_json::from_str::<NdjsonEvent>(line.trim_end()) else {
         return StreamLine::Ignored;
@@ -361,12 +361,7 @@ impl CaptureAnalyzer {
             Some((resource_type, access_type)),
         );
         self.recorder.record(signature, report.occurrences);
-        if self.seen.contains(&(resource.clone(), access_type)) {
-            return;
-        }
-        if self.denials.len() >= MAX_UNIQUE_DENIALS {
-            self.denied_resources_truncated = true;
-            self.recorder.summary.actionable_limit_reached = true;
+        if self.seen.contains(&(resource.clone(), access_type)) || !self.has_room() {
             return;
         }
         self.seen.insert((resource.clone(), access_type));
@@ -377,6 +372,51 @@ impl CaptureAnalyzer {
             pid: report.pid,
             filetime: filetime_from_log_timestamp(event.timestamp.as_deref()),
         });
+    }
+
+    /// Adds the denials in `other` that this analyzer lacks and returns how
+    /// many were added. Verbose groups only `other` has are added too, unless
+    /// this summary already dropped groups, which could be among them.
+    pub(crate) fn add_missing(&mut self, other: &CaptureAnalyzer) -> usize {
+        let mut added = 0;
+        for denial in &other.denials {
+            let key = (denial.resource.clone(), denial.access_type);
+            if self.seen.contains(&key) {
+                continue;
+            }
+            if self.has_room() {
+                self.seen.insert(key);
+                self.denials.push(denial.clone());
+                added += 1;
+            }
+        }
+        self.denied_resources_truncated |= other.denied_resources_truncated;
+        self.recorder.summary.actionable_limit_reached |=
+            other.recorder.summary.actionable_limit_reached;
+        if self.recorder.summary.overflow_occurrences == 0 {
+            for group in &other.recorder.summary.signatures {
+                let listed = self
+                    .recorder
+                    .summary
+                    .signatures
+                    .binary_search_by(|own| own.signature.cmp(&group.signature))
+                    .is_ok();
+                if !listed {
+                    self.recorder.record(group.signature.clone(), group.count);
+                }
+            }
+        }
+        added
+    }
+
+    /// False, with the results marked truncated, once the denial list is full.
+    fn has_room(&mut self) -> bool {
+        if self.denials.len() < MAX_UNIQUE_DENIALS {
+            return true;
+        }
+        self.denied_resources_truncated = true;
+        self.recorder.summary.actionable_limit_reached = true;
+        false
     }
 
     /// `events_missing` means some reports never reached `add`, so the
@@ -634,5 +674,35 @@ mod tests {
         assert!(analysis.denied_resources_truncated);
         assert!(analysis.network_verbose_logging.actionable_limit_reached);
         assert!(!analysis.network_verbose_logging.processed_events_truncated);
+    }
+
+    #[test]
+    fn added_denials_stay_within_the_bound() {
+        let analyzer = |paths: std::ops::Range<usize>| {
+            let mut analyzer = CaptureAnalyzer::default();
+            for i in paths {
+                analyzer.add(&event(&format!(
+                    "Sandbox: a(1) deny(1) file-read-data /f{i}"
+                )));
+            }
+            analyzer
+        };
+        let mut stored = analyzer(0..MAX_UNIQUE_DENIALS - 1);
+        let streamed = analyzer(1..MAX_UNIQUE_DENIALS + 1);
+
+        assert_eq!(stored.add_missing(&streamed), 1, "only one fits");
+
+        let analysis = stored.finish(false);
+        assert_eq!(analysis.denials.len(), MAX_UNIQUE_DENIALS);
+        assert!(analysis.denied_resources_truncated);
+
+        let mut full = analyzer(0..MAX_UNIQUE_DENIALS);
+        let overflowed = analyzer(0..MAX_UNIQUE_DENIALS + 1);
+
+        assert_eq!(full.add_missing(&overflowed), 0);
+
+        let analysis = full.finish(false);
+        assert!(analysis.denied_resources_truncated);
+        assert!(analysis.network_verbose_logging.actionable_limit_reached);
     }
 }

@@ -432,7 +432,7 @@ the V1.Dev JSON API for [Rust](../../api-reference/rust/v1/dev.md),
 |---|---|---|
 | `mode` | `"block"` | `"block"`: blocked accesses stay blocked and are recorded. `"allow"`: accesses the policy would block by default are allowed and recorded, and MXC prints a warning. This includes a written `egress` or `ingress` `default: "deny"` and custom list defaults. Settings left out of the config, such as `keychainAccess` or `ui.clipboard`, also don't block. Still enforced: `deniedPaths`, `ingress.hostLoopback: "deny"`, `nestedPty`, customMach/IoKit/POSIX `deny` entries, `customPosixShm` list levels, and explicit `keychainAccess` and `ui` settings.|
 | `outputPath` | a temp file | Absolute path, or one starting with `~/`. The parent directory must exist. |
-| `retainEtl` | `false` | Keeps the raw `log stream` output next to the report as `.seatbelt.log`, readable only by you. The pointer line's `etlPath` names it. The field shares its name with Windows; the file isn't an ETL. |
+| `retainEtl` | `false` | Keeps the raw log entries next to the report as `.seatbelt.log`, readable only by you. The pointer line's `etlPath` names it. The field shares its name with Windows; the file isn't an ETL. |
 
 MXC adds a per-run ID to the file name (`denials.json` becomes
 `denials.<pid>_<id>.json`). Names without an extension get `.json` first.
@@ -469,7 +469,7 @@ file.
 
 **Limits**
 
-MXC counts repeated denials as they arrive instead of storing each one, so a
+MXC counts repeated denials instead of storing each one, so a
 workload that hits the same denial many times doesn't push other denials out
 of the report. The report lists at most 10,000 different denials, and the
 verbose file at most 4,096 groups; extra groups are only counted. MXC skips
@@ -493,9 +493,31 @@ adds a warning; the report and verbose file are not affected.
   marked truncated. macOS limits each report to about 1 KB. The access is
   still blocked in `block` mode and allowed in `allow` mode.
 
-- MXC reads the reports with `log stream`. If it can't collect every report
-  before the workload exits, the verbose file sets `processedEventsTruncated`
-  to `true`. Accounts that can't run `log stream` haven't been tested.
+- A denials report isn't guaranteed to be complete. The system log can drop
+  reports without any sign, usually at the start of a workload. When MXC
+  finds that denials may be missing, it marks the report truncated and prints
+  a warning.
+
+- MXC reads the denials after the workload exits, which usually adds about a
+  second. Runs that last for hours take longer to read. If the newest denials
+  are slow to appear in the log, MXC waits up to 60 seconds in total, or 20
+  seconds for a single read of the log, and then marks the report truncated.
+  After heavy logging the log can stay slow; to fix this, restart the Mac or
+  run `sudo killall logd`.
+
+- The account must be allowed to run `log stream`, which MXC checks before the
+  workload starts. A complete report also needs `log show`, which MXC runs
+  after the workload exits. If `log show` fails, for example because account or
+  device-management policy blocks it, MXC builds the report from the denials
+  it received live and any it had already read, marks it truncated, and prints
+  a warning with the reason.
+
+- Very large bursts of logging, such as hundreds of thousands of denials in a
+  minute, can make the system stop saving kernel log entries. MXC then builds
+  the report from the denials it received live during the run and any saved
+  before that, marks it truncated, and prints a warning. Live entries can be
+  dropped when many processes are denied at once. To restore saving, restart
+  the Mac or run `sudo killall logd`.
 
 ## Process environment
 
@@ -689,8 +711,8 @@ signal number (130, 143 or 129). This also works when the program that started
 `mxc-exec-mac` blocked these signals.
 
 With `captureDenials` or `--audit`, it still writes the denials report before
-exiting, which can take a few seconds. Press Ctrl-C again to exit without the
-report.
+exiting. This usually takes a few seconds, but can take up to about a minute if
+the log is slow. Press Ctrl-C again to exit without the report.
 
 ### How MXC finds the run's processes
 

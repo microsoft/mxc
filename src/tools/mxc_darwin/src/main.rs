@@ -10,6 +10,7 @@
 //! use still requires macOS.
 
 use std::fmt::Write;
+use std::io::Write as _;
 
 use clap::Parser;
 use mxc_sdk::mxc_common::config_parser::load_one_shot_request;
@@ -128,6 +129,7 @@ fn main() {
     } else {
         Mode::Buffer
     });
+    logger.enable_progress_notes();
 
     if let Some(ref log_path) = cli.log_file {
         if let Err(e) = logger.enable_file_sink(std::path::Path::new(log_path)) {
@@ -138,7 +140,8 @@ fn main() {
     let mut request = match load_one_shot_request(&config_data, &mut logger, is_base64) {
         Ok(r) => r,
         Err(error) => {
-            eprint!("{}", logger.get_buffer());
+            // A closed stderr must not change the exit code.
+            let _ = write!(std::io::stderr(), "{}", logger.get_buffer());
             emit_mxc_error_exit(&error.to_mxc_error());
         }
     };
@@ -198,7 +201,8 @@ fn run_seatbelt(request: &ExecutionRequest, logger: &mut Logger) -> ! {
         Ok(response) => response,
         Err(e) => {
             emit_warning_envelopes(logger.warnings());
-            eprint!("{}", logger.get_buffer());
+            // A closed stderr must not change the exit code.
+            let _ = write!(std::io::stderr(), "{}", logger.get_buffer());
             emit_mxc_error_exit(&e.into_mxc_error());
         }
     };
@@ -231,8 +235,11 @@ fn run_seatbelt(request: &ExecutionRequest, logger: &mut Logger) -> ! {
         .and_then(|metadata| metadata.capture_denials.as_ref())
     {
         // Workloads inherit stderr and may leave the last line unterminated.
+        // Stderr may also be closed, which must not change the exit code.
         match serde_json::to_string(pointer) {
-            Ok(line) => eprintln!("\n{line}"),
+            Ok(line) => {
+                let _ = writeln!(std::io::stderr(), "\n{line}");
+            }
             Err(error) => eprintln!("failed to serialize captureDenials output pointer: {error}"),
         }
     }

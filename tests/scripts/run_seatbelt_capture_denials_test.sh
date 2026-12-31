@@ -42,22 +42,106 @@ trap cleanup_capture EXIT
 mkdir -p "$TESTDIR/ungranted" "$TESTDIR/denied" "$TESTDIR/out" "$TESTDIR/gate"
 echo "CAPTURE_SECRET_CONTENT" >"$TESTDIR/ungranted/secret.txt"
 echo "CAPTURE_DENIED_CONTENT" >"$TESTDIR/denied/secret.txt"
-for name in overlap_a overlap_b drain killed watchdog; do
+for name in overlap_a overlap_b drain1 drain2 drain3 showfail1 showfail2 showfail3 killed watchdog; do
     echo "CAPTURE_SENTINEL_CONTENT" >"$TESTDIR/ungranted/$name.txt"
     echo "CAPTURE_SENTINEL_CONTENT" >"$TESTDIR/ungranted/$name-after.txt"
 done
 chmod -R a+rX "$TESTDIR"
 SECRET="$TESTDIR/ungranted/secret.txt"
 
-# Report path from the pointer line mxc-exec-mac prints on stderr.
+# After a burst of logging, logd can stop saving the kernel's log messages
+# (including every Seatbelt report) until logd restarts. Prints the Unix time
+# of the newest such quarantine since logd started, or nothing. Exits 2 if
+# this can't be checked. The statistics files' format is undocumented.
+kernel_log_quarantine() {
+    /usr/bin/python3 - <<'EOF'
+import json, subprocess, sys, time
+try:
+    pid = subprocess.check_output(["pgrep", "-U", "root", "-x", "logd"], text=True).split()[0]
+    started = subprocess.check_output(["ps", "-o", "lstart=", "-p", pid], text=True).strip()
+    started = time.mktime(time.strptime(started, "%a %b %d %H:%M:%S %Y"))
+    times = []
+    read = 0
+    # logd rotates .0 into .1 at about 5 MiB, so .1 is missing until then.
+    for n in (1, 0):
+        try:
+            f = open(f"/private/var/db/diagnostics/logdata.statistics.{n}.jsonl", errors="replace")
+        except FileNotFoundError:
+            continue
+        read += 1
+        with f:
+            for line in f:
+                if '"logd quarantine"' not in line:
+                    continue
+                record = json.loads(line)
+                if record.get("client") == "/kernel" and record.get("unixTime", 0) >= started:
+                    times.append(record["unixTime"])
+    if not read:
+        raise FileNotFoundError("no logd statistics file found")
+except Exception as e:
+    print(e, file=sys.stderr)
+    sys.exit(2)
+if times:
+    print(max(times))
+EOF
+}
+
+QUARANTINED_SINCE="$(kernel_log_quarantine)"
+QUARANTINE_CHECK=$?
+case $QUARANTINE_CHECK in
+0)
+    if [ -n "$QUARANTINED_SINCE" ]; then
+        echo "NOTE: macOS stopped saving kernel log messages at $(date -r "$QUARANTINED_SINCE")." \
+            "Reports are expected to come from the live log and be marked possibly incomplete." \
+            "Run 'sudo killall logd' to restore saving."
+    else
+        echo "NOTE: macOS is saving kernel log messages normally."
+    fi
+    ;;
+*) echo "NOTE: could not check whether macOS is saving kernel log messages." ;;
+esac
+
+# Report path from the pointer line mxc-exec-mac prints on stderr. LIVE_LOG is
+# 1 when MXC read the run's denials from the live log, which the test confirms
+# against its own quarantine check. INCOMPLETE is 1 when MXC warned that the
+# report may be incomplete for any log reason; checks that need a complete
+# report then only check that it's marked truncated.
 REPORT=""
 POINTER=""
+LIVE_LOG=0
+INCOMPLETE=0
 read_pointer() {
-    local label="$1"
+    local label="$1" now checked
     POINTER="$(grep -m1 '^{"type":"captureDenials"' <<<"$OUT")" ||
         fail "$label (no captureDenials pointer line)" "$OUT"
     REPORT="$(pointer_field outputPath)" || fail "$label (unreadable pointer line)" "$OUT"
     [ -f "$REPORT" ] || fail "$label (report $REPORT was not written)" "$OUT"
+
+    LIVE_LOG=0
+    grep -q 'denials captured live from the macOS log buffer' <<<"$OUT" && LIVE_LOG=1
+    now="$(kernel_log_quarantine 2>/dev/null)"
+    checked=$?
+    # Only checks that succeeded say anything about the quarantine.
+    if [ "$QUARANTINE_CHECK" = 0 ] && [ -n "$QUARANTINED_SINCE" ]; then
+        [ "$LIVE_LOG" = 1 ] ||
+            fail "$label (macOS stopped saving kernel log messages, but MXC didn't read the live log)" "$OUT"
+    elif [ "$QUARANTINE_CHECK" = 0 ] && [ "$checked" = 0 ] && [ -z "$now" ]; then
+        [ "$LIVE_LOG" = 0 ] ||
+            fail "$label (MXC read the live log, but macOS is saving kernel log messages)" "$OUT"
+    fi
+    # A quarantine that started during this run may begin after MXC already
+    # read the whole run from the saved log, so either result is valid.
+    QUARANTINED_SINCE="$now"
+    QUARANTINE_CHECK=$checked
+    INCOMPLETE=$LIVE_LOG
+    grep -q 'missing from the macOS log store\|could not confirm that all sandbox log events\|could not read the saved macOS log' <<<"$OUT" &&
+        INCOMPLETE=1
+    if [ "$INCOMPLETE" = 1 ]; then
+        [ "$(pointer_field deniedResourcesTruncated)" = True ] ||
+            fail "$label (MXC warned that the report may be incomplete, but it is not marked truncated)" "$OUT"
+        [ "$LIVE_LOG" = 1 ] ||
+            echo "NOTE: $label: the macOS log store missed or delayed reports, so the report may be incomplete."
+    fi
     pass "$label"
 }
 
@@ -83,8 +167,18 @@ start_background() {
     BACKGROUND_PIDS="$BACKGROUND_PIDS $BG_PID"
 }
 
+# Long enough for the longest workload timeout (120 s) and MXC's wait for the
+# saved log (up to 60 s).
 finish_background() {
-    local pid="$1" output="$2"
+    local pid="$1" output="$2" deadline=$((SECONDS + 200))
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            # The live log may have lost the watchdog that would stop it.
+            kill -KILL "$pid" "$COLLECTOR" 2>/dev/null
+            fail "mxc-exec-mac did not exit within 200 s" "$(cat "$output")"
+        fi
+        sleep 0.1
+    done
     RC=0
     wait "$pid" 2>/dev/null || RC=$?
     BACKGROUND_PIDS="${BACKGROUND_PIDS/ $pid/}"
@@ -96,7 +190,7 @@ open_gate() {
     for name in "$@"; do touch "$TESTDIR/gate/$name"; done
 }
 
-# Wait until background run MXC has a ready collector and its sentinel
+# Wait until background run MXC has a ready live log and its sentinel
 # workload NAME is running. Sets COLLECTOR to the `log stream` PID,
 # WATCHDOG to its parent shell's PID, and WORKLOAD to the workload shell's PID.
 COLLECTOR=""
@@ -111,11 +205,14 @@ wait_for_collector() {
             WATCHDOG="$shell"
         done
         WORKLOAD="$(pgrep -P "$mxc" -f "ungranted/$name")"
-        [ -n "$COLLECTOR" ] && [ -n "$WORKLOAD" ] && return
+        if [ -n "$COLLECTOR" ] && [ -n "$WORKLOAD" ]; then
+            pass "$label"
+            return
+        fi
         kill -0 "$mxc" 2>/dev/null || fail "$label (mxc-exec-mac exited early)" "$(cat "$output")"
         sleep 0.1
     done
-    fail "$label (no running collector and workload after 15s)" "$(cat "$output")"
+    fail "$label (no running live log and workload after 15s)" "$(cat "$output")"
 }
 
 # `log stream` can take a moment to see its closed pipe after a kill.
@@ -130,10 +227,9 @@ expect_collector_gone() {
     fail "$label (log stream $pid is still running)"
 }
 
-# Assert the report lists RESOURCE with the given type and access.
-expect_listed() {
-    local label="$1" type="$2" resource="$3" access="$4"
-    /usr/bin/python3 - "$REPORT" "$type" "$resource" "$access" <<'EOF' ||
+# Whether the report lists RESOURCE with the given type and access.
+listed() {
+    /usr/bin/python3 - "$REPORT" "$@" <<'EOF'
 import json, sys
 path, rtype, resource, access = sys.argv[1:]
 doc = json.load(open(path))
@@ -141,6 +237,12 @@ sys.exit(0 if any(
     d["resourceType"] == rtype and d["resource"] == resource and d["accessType"] == access
     for d in doc["denials"]) else 1)
 EOF
+}
+
+# Assert the report lists RESOURCE with the given type and access.
+expect_listed() {
+    local label="$1" type="$2" resource="$3" access="$4"
+    listed "$type" "$resource" "$access" ||
         fail "$label (no $type/$access entry for $resource)" "$(cat "$REPORT")"
     pass "$label"
 }
@@ -151,6 +253,7 @@ run_config "$(render seatbelt_capture_denials_block.json TESTDIR "$TESTDIR" OUTP
 expect_ok "block mode still enforces the policy" "CAPTURE_READ_BLOCKED"
 expect_absent "block mode does not leak the file" "CAPTURE_SECRET_CONTENT"
 expect_marker "block mode preserves unterminated workload stderr" "CAPTURE_STDERR_UNTERMINATED"
+expect_marker "mxc-exec-mac says it is collecting denials" "MXC: collecting sandbox denials"
 read_pointer "block mode separates the report pointer from unterminated stderr"
 expect_listed "block mode lists the denied read" file "$SECRET" read
 
@@ -189,7 +292,7 @@ run_config "$config"
 expect_ok "a custom name containing a newline still launches with capture" "CAPTURE_READ_BLOCKED"
 read_pointer "the multi-line custom name run writes a report"
 
-# --- retainEtl keeps the raw log stream ---------------------------------------
+# --- retainEtl keeps the raw log output ---------------------------------------
 
 config="$(render seatbelt_capture_denials_block.json TESTDIR "$TESTDIR" OUTPUT "$TESTDIR/out/denials.json")"
 edit_config "$config" 'config["seatbelt"]["captureDenials"]["retainEtl"] = True'
@@ -216,6 +319,32 @@ expect_marker "allow mode warns that the policy was not enforced" "ran the workl
 read_pointer "allow mode writes a report"
 expect_listed "allow mode still lists the read" file "$SECRET" read
 expect_listed "allow mode lists the explicitly denied read" file "$TESTDIR/denied/secret.txt" read
+
+# --- closed stderr -----------------------------------------------------------
+
+# Allow mode always prints a warning, and a timeout also prints an error.
+for scenario in "exit 7" "sleep 30"; do
+    config="$(render seatbelt_capture_denials_allow.json TESTDIR "$TESTDIR" OUTPUT "$TESTDIR/out/closed.json")"
+    edit_config "$config" "config['process'].update(commandLine='$scenario', timeout=2000)"
+    run_config "$config"
+    expect_marker "'$scenario' prints a warning" '{"warning":'
+    [ "$scenario" = "exit 7" ] || expect_marker "'$scenario' prints an error" '{"error":'
+    rm -f "$TESTDIR/out/closed."*
+    "$MXC_EXEC_MAC" "$config" 2>&1 >/dev/null | :
+    closed_rc=${PIPESTATUS[0]}
+    [ "$closed_rc" = "$RC" ] || fail "closing stderr changed the exit code of '$scenario' from $RC to $closed_rc"
+    ls "$TESTDIR/out/closed."*.verbose.json >/dev/null 2>&1 || fail "'$scenario' wrote no report with stderr closed"
+    pass "'$scenario' keeps its exit code and report with stderr closed"
+done
+
+# A rejected request exits quickly, so wait for the pipe's reader to go first.
+config="$(render seatbelt_capture_denials_v1_0.json TESTDIR "$TESTDIR" OUTPUT unused)"
+run_config "$config"
+expect_marker "a rejected request prints an error" '{"error":'
+{ sleep 1; exec "$MXC_EXEC_MAC" "$config"; } 2>&1 >/dev/null | :
+closed_rc=${PIPESTATUS[0]}
+[ "$closed_rc" = "$RC" ] || fail "closing stderr changed the exit code of a rejected request from $RC to $closed_rc"
+pass "a rejected request keeps its exit code with stderr closed"
 
 # --- repeated captures with an extensionless outputPath ----------------------
 
@@ -352,12 +481,121 @@ EOF
     pass "$scenario loopback capture reports denied connections, not explicit grants"
 done
 
+# --- stalled live log ----------------------------------------------------------
+
+# The live log is paused before the after-gate read, so only the saved log
+# can list that read. The saved log can itself miss a report, so it gets a few
+# attempts to list it.
+SAVED_LOG_LISTED=0
+for attempt in 1 2 3; do
+    render_sentinel "drain$attempt" "$TESTDIR/out/drain.json"
+    start_background "$SENTINEL_CONFIG" "$TESTDIR/drain.out"
+    wait_for_collector "the stalled live log run starts" "$BG_PID" "drain$attempt" "$TESTDIR/drain.out"
+    kill -STOP "$COLLECTOR"
+    open_gate "drain$attempt"
+    finish_background "$BG_PID" "$TESTDIR/drain.out"
+    expect_ok "a run whose live log stalls still completes" "CAPTURE_SENTINEL_BLOCKED"
+    read_pointer "a run whose live log stalls writes a report"
+    expect_collector_gone "the stalled live log was stopped" "$COLLECTOR"
+    if [ "$LIVE_LOG" = 1 ]; then
+        SAVED_LOG_LISTED=unsaved
+        break
+    fi
+    if [ "$INCOMPLETE" = 0 ]; then
+        [ "$(pointer_field deniedResourcesTruncated)" = False ] ||
+            fail "a stalled live log marked the report truncated" "$OUT"
+        pass "a stalled live log doesn't mark the report truncated"
+    fi
+    if listed file "$TESTDIR/ungranted/drain$attempt-after.txt" read; then
+        SAVED_LOG_LISTED=1
+        break
+    fi
+    echo "NOTE: attempt $attempt: the saved log did not list the read made while the live log was paused."
+done
+case "$SAVED_LOG_LISTED" in
+1) pass "the saved log lists a read the stalled live log missed" ;;
+unsaved)
+    # MXC can't control the log on GitHub's machines, so this only warns there.
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        echo "::warning title=Seatbelt check not run::NOT CHECKED: macOS is not saving kernel log messages, so the saved log could not be tested."
+    else
+        fail_soft "the saved log could not be tested because macOS is not saving kernel log messages" \
+            "Run 'sudo killall logd' to restore saving, then run this test again."
+    fi
+    ;;
+*) fail "the saved log never listed a read the stalled live log missed" "$(cat "$REPORT")" ;;
+esac
+
+# --- log show fails -------------------------------------------------------------
+
+# Killing `log show` makes it fail, so only the live log can list the read. The
+# live log can itself drop a report, so it gets a few attempts to list it.
+LIVE_LOG_LISTED=0
+for attempt in 1 2 3; do
+    render_sentinel "showfail$attempt" "$TESTDIR/out/showfail.json"
+    start_background "$SENTINEL_CONFIG" "$TESTDIR/showfail.out"
+    wait_for_collector "the run whose log show fails starts" "$BG_PID" "showfail$attempt" "$TESTDIR/showfail.out"
+    open_gate "showfail$attempt"
+    while kill -0 "$BG_PID" 2>/dev/null; do
+        pkill -KILL -P "$BG_PID" -f '^/usr/bin/log show' 2>/dev/null
+        sleep 0.02
+    done &
+    finish_background "$BG_PID" "$TESTDIR/showfail.out"
+    expect_ok "a run whose log show fails still completes" "CAPTURE_SENTINEL_BLOCKED"
+    read_pointer "a run whose log show fails writes a report"
+    if [ "$LIVE_LOG" = 1 ]; then
+        LIVE_LOG_LISTED=unsaved
+        break
+    fi
+    expect_marker "MXC warns that log show failed" "could not read the saved macOS log"
+    if listed file "$TESTDIR/ungranted/showfail$attempt-after.txt" read; then
+        LIVE_LOG_LISTED=1
+        break
+    fi
+    echo "NOTE: attempt $attempt: the live log did not list the read."
+done
+case "$LIVE_LOG_LISTED" in
+1) pass "the live log lists the read when log show fails" ;;
+unsaved) echo "NOTE: MXC did not run log show because macOS is not saving kernel log messages." ;;
+*) fail "the live log never listed the read when log show failed" "$(cat "$REPORT")" ;;
+esac
+
+# --- mxc-exec-mac killed mid-run -----------------------------------------------
+
+render_sentinel killed "$TESTDIR/out/killed.json"
+start_background "$SENTINEL_CONFIG" "$TESTDIR/killed.out"
+wait_for_collector "the run to kill starts" "$BG_PID" killed "$TESTDIR/killed.out"
+# The workload outlives a killed MXC; clean it up here.
+kill -KILL "$BG_PID"
+finish_background "$BG_PID" "$TESTDIR/killed.out"
+expect_collector_gone "killing mxc-exec-mac stops its live log" "$COLLECTOR"
+kill_workload "$WORKLOAD"
+
+# --- live log's watchdog shell killed mid-run ----------------------------------
+
+# `log stream` keeps running without its parent shell. MXC must still stop it
+# rather than wait forever for its output to close.
+render_sentinel watchdog "$TESTDIR/out/watchdog.json"
+start_background "$SENTINEL_CONFIG" "$TESTDIR/watchdog.out"
+wait_for_collector "the watchdog run starts" "$BG_PID" watchdog "$TESTDIR/watchdog.out"
+kill -KILL "$WATCHDOG"
+open_gate watchdog
+finish_background "$BG_PID" "$TESTDIR/watchdog.out"
+expect_ok "a run whose watchdog shell was killed completes" "CAPTURE_SENTINEL_BLOCKED"
+read_pointer "a run whose watchdog shell was killed writes a report"
+if [ "$INCOMPLETE" = 0 ]; then
+    [ "$(pointer_field deniedResourcesTruncated)" = False ] ||
+        fail "a run whose watchdog shell was killed is marked truncated" "$OUT"
+    expect_listed "the report lists the read made after the watchdog died" \
+        file "$TESTDIR/ungranted/watchdog-after.txt" read
+fi
+expect_collector_gone "the orphaned live log was stopped" "$COLLECTOR"
+
 # --- repeated denials ---------------------------------------------------------
 
 # 11,000 denials of ~1 KB paths (10 files read 1,100 times each), then one new
-# denial. Repeats are counted as they arrive, so even more repeats than the
-# 10,000-denial limit may not push out the late denial or mark the report
-# truncated.
+# denial. Repeats are counted, so even more repeats than the 10,000-denial
+# limit may not push out the late denial or mark the report truncated.
 LONGDIR="$TESTDIR/ungranted/$(/usr/bin/python3 -c 'print("/".join(["d" * 200] * 4))')"
 mkdir -p "$LONGDIR"
 for name in f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 late; do echo x >"$LONGDIR/$name"; done
@@ -365,24 +603,30 @@ chmod -R a+rX "$TESTDIR/ungranted"
 run_config "$(render seatbelt_capture_denials_repeats.json LONGDIR "$LONGDIR" OUTPUT "$TESTDIR/out/repeats.json")"
 expect_ok "a run with heavy repeated denials completes" "CAPTURE_REPEAT_LOOP_DONE"
 read_pointer "a run with heavy repeated denials writes a report"
-[ "$(pointer_field deniedResourcesTruncated)" = False ] ||
-    fail "repeated denials marked the report truncated" "$POINTER"
-pass "repeated denials don't mark the report truncated"
-expect_listed "a repeated denial is listed" file "$LONGDIR/f9" read
-expect_listed "a denial after heavy repeats is still listed" file "$LONGDIR/late" read
-/usr/bin/python3 - "${REPORT%.json}.verbose.json" <<'EOF' || fail "repeated denials were not all counted" "$(head -c 2000 "${REPORT%.json}.verbose.json")"
+# Either log can drop denials under heavy load, so a report MXC warned about
+# is only checked for being marked possibly incomplete.
+if [ "$INCOMPLETE" = 1 ]; then
+    pass "a possibly incomplete heavy repeated-denial report is marked truncated"
+else
+    [ "$(pointer_field deniedResourcesTruncated)" = False ] ||
+        fail "repeated denials marked the report truncated" "$OUT"
+    pass "repeated denials don't mark the report truncated"
+    expect_listed "a repeated denial is listed" file "$LONGDIR/f9" read
+    expect_listed "a denial after heavy repeats is still listed" file "$LONGDIR/late" read
+    /usr/bin/python3 - "${REPORT%.json}.verbose.json" <<'EOF' || fail "repeated denials were not all counted" "$(head -c 2000 "${REPORT%.json}.verbose.json")"
 import json, sys
 summary = json.load(open(sys.argv[1]))["summary"]
 assert not summary["processedEventsTruncated"], summary
 assert summary["totalOccurrences"] > 10000, summary
 EOF
-pass "repeated denials are counted past the 10,000-denial limit"
+    pass "repeated denials are counted past the 10,000-denial limit"
+fi
 rm -f "$REPORT" "${REPORT%.json}.verbose.json"
 
 # --- different-denial limit ---------------------------------------------------
 
-# 15,000 different denials; the margin covers reports `log stream` drops under
-# load. The report keeps the first 10,000, and the run still finishes cleanly.
+# 15,000 different denials. The report keeps at most 10,000, and the run
+# still finishes cleanly.
 MANYDIR="$TESTDIR/ungranted/many"
 mkdir -p "$MANYDIR"
 /usr/bin/python3 - "$MANYDIR" <<'EOF' || fail "could not create the limit test files"
@@ -391,7 +635,7 @@ for i in range(15000):
     open(os.path.join(sys.argv[1], str(i)), "w").close()
 EOF
 chmod -R a+rX "$MANYDIR"
-# The workload waits for open_gate many, so this run's collector can be found.
+# The workload waits for open_gate many, so this run's live log can be found.
 start_background "$(render seatbelt_capture_denials_unique_limit.json TESTDIR "$TESTDIR" \
     MANYDIR "$MANYDIR" COUNT 15000 OUTPUT "$TESTDIR/out/limit.json")" "$TESTDIR/limit.out"
 wait_for_collector "the different-denial limit run starts" "$BG_PID" many "$TESTDIR/limit.out"
@@ -400,22 +644,31 @@ finish_background "$BG_PID" "$TESTDIR/limit.out"
 expect_ok "a run past the different-denial limit completes" "CAPTURE_UNIQUE_LOOP_DONE"
 read_pointer "a run past the different-denial limit writes a report"
 [ "$(pointer_field deniedResourcesTruncated)" = True ] ||
-    fail "a report at the different-denial limit is not marked truncated" "$POINTER"
+    fail "a report at the different-denial limit is not marked truncated" "$OUT"
 pass "a report at the different-denial limit is marked truncated"
-/usr/bin/python3 - "$REPORT" "${REPORT%.json}.verbose.json" <<'EOF' || fail "the different-denial limit was not applied" "$POINTER"
+/usr/bin/python3 - "$REPORT" <<'EOF' || fail "the report has more than 10,000 different denials" "$POINTER"
+import json, sys
+assert len(json.load(open(sys.argv[1]))["denials"]) <= 10000
+EOF
+pass "the report has at most 10,000 different denials"
+# Either log can drop denials under heavy load, so only a report MXC didn't
+# warn about must reach the limit.
+if [ "$INCOMPLETE" = 0 ]; then
+    /usr/bin/python3 - "$REPORT" "${REPORT%.json}.verbose.json" <<'EOF' || fail "the different-denial limit was not reached" "$POINTER"
 import json, sys
 report, verbose = (json.load(open(path)) for path in sys.argv[1:])
 assert len(report["denials"]) == 10000, len(report["denials"])
 assert verbose["summary"]["actionableLimitReached"], verbose["summary"]
 EOF
-pass "the report stops at 10,000 different denials"
-expect_collector_gone "a run past the different-denial limit stops its log stream" "$COLLECTOR"
+    pass "the report stops at 10,000 different denials"
+fi
+expect_collector_gone "a run past the different-denial limit stops its live log" "$COLLECTOR"
 rm -rf "$MANYDIR" "$REPORT" "${REPORT%.json}.verbose.json"
 
 # --- overlapping runs with the same outputPath ---------------------------------
 
-# Each run reads its after-gate file once both collectors are running, so
-# a collector not filtered to its own run would list the other run's reads.
+# Each run reads its after-gate file while the other run is running, so a
+# capture not filtered to its own run would list the other run's reads.
 render_sentinel overlap_a "$TESTDIR/out/overlap.json"
 CONFIG_A="$SENTINEL_CONFIG"
 render_sentinel overlap_b "$TESTDIR/out/overlap.json"
@@ -445,65 +698,8 @@ expect_listed "overlapping run B lists its own read" file "$TESTDIR/ungranted/ov
 ! grep -qF "ungranted/overlap_b" "$REPORT_A" || fail "run A's report lists run B's read" "$(cat "$REPORT_A")"
 ! grep -qF "ungranted/overlap_a" "$REPORT_B" || fail "run B's report lists run A's read" "$(cat "$REPORT_B")"
 pass "each overlapping report excludes the other run's read"
-expect_collector_gone "overlapping run A's log stream stopped" "$COLLECTOR_A"
-expect_collector_gone "overlapping run B's log stream stopped" "$COLLECTOR_B"
-
-# --- incomplete drain ----------------------------------------------------------
-
-# A stopped `log stream` never shows the end marker, so MXC cannot confirm
-# that it received every event.
-render_sentinel drain "$TESTDIR/out/drain.json"
-start_background "$SENTINEL_CONFIG" "$TESTDIR/drain.out"
-wait_for_collector "the drain run starts" "$BG_PID" drain "$TESTDIR/drain.out"
-kill -STOP "$COLLECTOR"
-open_gate drain
-finish_background "$BG_PID" "$TESTDIR/drain.out"
-expect_ok "a run whose log stream stalls still completes" "CAPTURE_SENTINEL_BLOCKED"
-expect_marker "the CLI warns that the report may be incomplete" \
-    '{"warning":{"message":"Seatbelt captureDenials could not confirm that all sandbox log events were received'
-read_pointer "a stalled log stream still produces a report"
-[ "$(pointer_field deniedResourcesTruncated)" = True ] ||
-    fail "an undrained report is not marked truncated" "$POINTER"
-pass "an undrained report is marked truncated"
-expect_collector_gone "the stalled log stream was stopped" "$COLLECTOR"
-
-# --- mxc-exec-mac killed mid-run -----------------------------------------------
-
-render_sentinel killed "$TESTDIR/out/killed.json"
-start_background "$SENTINEL_CONFIG" "$TESTDIR/killed.out"
-wait_for_collector "the run to kill starts" "$BG_PID" killed "$TESTDIR/killed.out"
-# The workload outlives a killed MXC; clean it up here.
-kill -KILL "$BG_PID"
-finish_background "$BG_PID" "$TESTDIR/killed.out"
-expect_collector_gone "killing mxc-exec-mac stops its log stream" "$COLLECTOR"
-kill_workload "$WORKLOAD"
-
-# --- collector's watchdog shell killed mid-run ---------------------------------
-
-# `log stream` keeps running without its parent shell. MXC must still stop it
-# rather than wait forever for its output to close.
-render_sentinel watchdog "$TESTDIR/out/watchdog.json"
-start_background "$SENTINEL_CONFIG" "$TESTDIR/watchdog.out"
-wait_for_collector "the watchdog run starts" "$BG_PID" watchdog "$TESTDIR/watchdog.out"
-kill -KILL "$WATCHDOG"
-open_gate watchdog
-for _ in $(seq 1 300); do
-    kill -0 "$BG_PID" 2>/dev/null || break
-    sleep 0.1
-done
-if kill -0 "$BG_PID" 2>/dev/null; then
-    kill -KILL "$COLLECTOR" 2>/dev/null
-    fail "mxc-exec-mac hung after its log stream lost its watchdog shell" "$(cat "$TESTDIR/watchdog.out")"
-fi
-finish_background "$BG_PID" "$TESTDIR/watchdog.out"
-expect_ok "a run whose watchdog shell was killed completes" "CAPTURE_SENTINEL_BLOCKED"
-! grep -qF "could not confirm that all sandbox log events" <<<"$OUT" ||
-    fail "a run whose watchdog shell was killed did not drain its log stream" "$OUT"
-read_pointer "a run whose watchdog shell was killed writes a report"
-[ "$(pointer_field deniedResourcesTruncated)" = False ] ||
-    fail "a run whose watchdog shell was killed is marked truncated" "$POINTER"
-expect_listed "the report lists the read made after the watchdog died" file "$TESTDIR/ungranted/watchdog-after.txt" read
-expect_collector_gone "the orphaned log stream was stopped" "$COLLECTOR"
+expect_collector_gone "overlapping run A's live log stopped" "$COLLECTOR_A"
+expect_collector_gone "overlapping run B's live log stopped" "$COLLECTOR_B"
 
 # --- UI denials under guiAccess ---------------------------------------------
 
