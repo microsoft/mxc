@@ -244,7 +244,7 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
     };
     let actions: &[&str] = match mode.as_str() {
         "drop" => &["drop"],
-        "deadline" => &["kill", "timeout"],
+        "deadline" => &["exit", "kill", "timeout"],
         _ => &["kill", "crash", "timeout"],
     };
     for pty in [false, true] {
@@ -252,15 +252,19 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
             let directory = tempfile::tempdir_in("/tmp").expect("fixture directory");
             let fifo = directory.path().join("descendant.fifo");
             let mut fifo_reader = open_fifo_reader(&fifo);
+            let finish = if action == "exit" {
+                "read -r ready; exit 0"
+            } else {
+                "wait"
+            };
             let command = format!(
-                "(exec 3>'{}'; printf R; exec sleep 30) & wait",
+                "(exec 3>'{}'; printf R; exec sleep 30) & {finish}",
                 fifo.display()
             );
-            let (mut process, input) = Process::spawn(
+            let (mut process, mut input) = Process::spawn(
                 bwrap_request(&command, if action == "timeout" { 500 } else { 10_000 }),
                 pty,
             );
-            drop(input);
             let mut ready = [0];
             process.reader().read_exact(&mut ready).expect("readiness");
             if let Process::Pipes(process) = &mut process {
@@ -274,6 +278,10 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                 process.wait().expect("wait for unsupported fixture");
                 return;
             };
+            if action == "exit" {
+                input.write_all(b"go\n").expect("release command to exit");
+            }
+            drop(input);
             match action {
                 "kill" => process.kill().expect("public kill"),
                 "crash" => kill(
@@ -281,7 +289,7 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                     Signal::SIGKILL,
                 )
                 .expect("kill this fixture's launcher"),
-                "timeout" => {}
+                "exit" | "timeout" => {}
                 "drop" => {
                     // Dropping a live handle kills the sandbox and must wait for its namespace.
                     let (dropped, finished) = mpsc::channel();
@@ -360,11 +368,14 @@ pub fn assert_namespace_retired_after_kill_or_launcher_crash(test_name: &str) {
                     "early cleanup deadline: {elapsed:?}"
                 );
                 let mut process = worker.join().expect("waiting worker");
-                assert_persistent_cleanup_error(
+                let error = assert_persistent_cleanup_error(
                     &mut process,
                     outcome,
                     "namespace init did not exit within",
                 );
+                if action == "exit" {
+                    assert!(error.contains("exit code 0"), "{error}");
+                }
                 trace.release();
                 assert_eq!(fifo_reader.read(&mut ready).expect("FIFO after release"), 0);
                 continue;
@@ -654,29 +665,37 @@ pub fn assert_confirmation_failure_remains_an_error(test_name: &str) {
     }
     drop(input);
     let outcome = process.wait();
-    assert_persistent_cleanup_error(
+    let error = assert_persistent_cleanup_error(
         &mut process,
         outcome,
         "could not confirm namespace init exit",
     );
+    let context = if timeout {
+        "script timed out"
+    } else {
+        "exit code 42"
+    };
+    assert!(error.contains(context), "{error}");
 }
 
 fn assert_persistent_cleanup_error(
     process: &mut Process,
     outcome: io::Result<WaitResult>,
-    message: &str,
-) {
+    expected: &str,
+) -> String {
     let error = outcome.expect_err("confirmation must fail");
     assert_eq!(error.kind(), ErrorKind::Other);
-    assert!(error.to_string().contains(message), "{error}");
+    let message = error.to_string();
+    assert!(message.contains(expected), "{message}");
     let repeated = process
         .wait()
         .expect_err("confirmation failure must persist");
     assert_eq!(repeated.kind(), ErrorKind::Other);
-    assert_eq!(repeated.to_string(), error.to_string());
+    assert_eq!(repeated.to_string(), message);
     let polled = process
         .try_wait()
         .expect_err("exit polling must report the failure");
     assert_eq!(polled.kind(), ErrorKind::Other);
-    assert_eq!(polled.to_string(), repeated.to_string());
+    assert_eq!(polled.to_string(), message);
+    message
 }

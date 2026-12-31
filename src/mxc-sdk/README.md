@@ -64,6 +64,15 @@ For live processes, use `try_wait_detailed`, `wait_detailed`, or
 and message-only rendering for compatibility. A terminal wait failure is
 replayed by later waits and does not disable kill or drop cleanup.
 
+With unprivileged Bubblewrap, `wait()` can spend up to five additional seconds
+after draining output to confirm that the sandbox's PID namespace has exited.
+If confirmation fails after the command returned an exit code, the error includes
+that code. Dropping a pipe or PTY process handle without waiting also performs
+this check and can block for the same five seconds, but cannot return the error.
+Both operations read process status on the calling thread; the
+[Bubblewrap guide](../../docs/backends/bwrap/bubblewrap-backend.md#unprivileged-process-cleanup) describes
+the host policy requirement.
+
 Creation takes `RunOptions`, `SpawnOptions`, `SpawnWithPtyOptions`, or
 `SpawnExtendedOptions` after the request. `SpawnWithPtyOptions.size`
 carries initial dimensions and defaults to 24 rows by 80 columns.

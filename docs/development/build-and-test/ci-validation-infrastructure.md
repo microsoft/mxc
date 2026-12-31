@@ -190,8 +190,9 @@ still owns a FIFO writer. When the test releases it within the confirmation
 budget, wait and handle drop must not return early, while polling already
 reports the launcher's status. The FIFO must report EOF after cleanup.
 When the test holds the descendant past the five-second budget, both wait
-and subsequent polling must report the same cleanup error, whether the
-workload was killed explicitly or timed out.
+and subsequent polling must report the same cleanup error. The cases cover a
+command that exited normally, an explicit kill, and a timeout. The normal
+exit's code and the timeout remain distinguishable in the errors.
 The backend retains the process-status file opened for startup's capability
 check rather than reopening a numeric PID path. Linux finishes namespace
 descendant cleanup before publishing init's zombie state; the retained proc

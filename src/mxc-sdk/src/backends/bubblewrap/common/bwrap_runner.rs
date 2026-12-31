@@ -1391,6 +1391,7 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             if unprivileged {
                 // Keep the workload context on later waits and polls, even after a timeout.
                 let error = match result {
+                    Ok(code) if code >= 0 => format!("{error}; workload exit code {code}"),
                     Ok(_) => error,
                     Err(previous) => format!("{previous}; {error}"),
                 };

@@ -191,25 +191,32 @@ callers, processes the workload leaves running in the background stop when the
 workload exits. On kernels before 5.3, which lack `pidfd_open`, root launches
 fail before the workload starts.
 
+### Unprivileged process cleanup
+
 Unprivileged callers keep their existing UID/GID behavior and do not require
 subordinate allocations. Terminal wait also waits for the sandbox's PID
 namespace to finish exiting, including when the Bubblewrap launcher is killed
 or crashes. Exit polling still reports the launcher's status without waiting;
 call wait after it reports an exit to complete that cleanup.
 
-Exit confirmation uses `/proc`, which startup already requires to check the
-sandbox's capabilities. It needs no helper process, thread or library, and
-wait allocates no new resources for it. Each unprivileged sandbox keeps one
-status descriptor above standard I/O until exit confirmation finishes. Once
-terminal wait has finished draining output and starts confirming namespace exit,
-it waits up to five seconds. The budget does not start when the launcher exits.
-If confirmation times out, wait reports a cleanup error, even if the workload
-also timed out. If pipe setup fails after the workload is released, spawn
+Exit confirmation reuses the `/proc` status descriptor that startup opens
+above standard I/O to check the sandbox's capabilities. It does not start a
+helper or open another descriptor.
+`wait()` checks it after draining output. Dropping a handle without waiting
+also checks it after stopping and reaping the launcher. Both can spend up to
+five seconds confirming namespace exit; the budget starts when confirmation
+begins, not when the launcher exits. If confirmation fails, `wait()` reports
+a cleanup error with the workload's exit code if known, or its timeout if it
+timed out. Dropping the handle cannot report a cleanup error.
+
+Both operations read the descriptor on the calling thread. Blocking `read`
+or `lseek` there can prevent confirmation. A seccomp policy that suspends a syscall
+can hold cleanup past the deadline; one that kills the process can terminate
+the caller. An earlier exit reported by `try_wait()` does not complete cleanup.
+
+If pipe setup fails after the workload is released, spawn
 terminates the launcher and confirms namespace exit before returning the setup
 error; the error also reports any cleanup failure.
-Wait reads that descriptor on the calling thread. A seccomp policy that kills,
-suspends or alters `read` or `lseek` there affects confirmation; install such a
-policy only after wait returns.
 If the calling process itself dies, Bubblewrap's parent-death cleanup still
 applies, but no terminal wait result can be returned.
 

@@ -354,6 +354,13 @@ after process admission. The existing methods retain their `std::io::Error`
 contracts and render the same message text. A cached terminal failure is
 replayed on later waits and does not prove that the process exited.
 
+On unprivileged Bubblewrap, `wait()` and dropping a handle without waiting can
+each spend up to five seconds confirming namespace exit. This budget starts at
+confirmation, not at command exit. If confirmation fails, `wait()` returns an
+error that includes the command's exit code if known. Drop cannot return an
+error. See the [Bubblewrap guide](../../../backends/bwrap/bubblewrap-backend.md#unprivileged-process-cleanup)
+for the calling thread's process-status read requirement.
+
 
 ## `mxc_sdk::v1::MxcPtyProcess`
 
@@ -365,6 +372,8 @@ requested command and its children may continue running.
 
 While `wait()` finishes the process's cleanup after observing its exit or
 timeout, `try_wait()` reports that result without waiting for the cleanup.
+The same [Bubblewrap wait and drop behavior](#mxc_sdkv1mxcprocess) applies to
+PTY handles.
 
 ```rust
 pub struct MxcPtyProcess {
