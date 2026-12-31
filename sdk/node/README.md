@@ -23,6 +23,17 @@ Node.js 24 or later is required. On Windows, native stdio transfer requires
 Node.js 24.21.0 or later within the Node.js 24 release line, or Node.js 26.8.0
 or later.
 
+## Electron apps
+
+Windows can't run or load files inside `app.asar`. Configure your packager to unpack
+these folders in full, not only their `.exe` and `.dll` files:
+
+- `node_modules/@microsoft/mxc-sdk/bin`
+- `node_modules/koffi` and `node_modules/@koromix`
+- `node_modules/@microsoft/mxc-sdk-nvx-runtime-win32-x64`, if you use MicroVM
+
+The SDK then finds them under `app.asar.unpacked` without `MXC_BIN_DIR`.
+
 ## MicroVM JSON requests
 
 On Windows x64 with Windows Hypervisor Platform enabled, install the optional

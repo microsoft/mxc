@@ -43,21 +43,24 @@ describe('mxc_ffi library resolution', () => {
   it('looks beside an Electron archive for the packaged library', () => {
     delete process.env.MXC_FFI_DIR;
 
-    for (const archive of ['app.asar', 'app.asar.unpacked']) {
+    for (const [archive, unpacked] of [
+      ['app.asar', 'app.asar.unpacked'],
+      ['app.ASAR', 'app.ASAR.unpacked'],
+      ['app.asar.unpacked', 'app.asar.unpacked'],
+    ]) {
       assert.strictEqual(
-        _mxcFfiCandidates(path.join('resources', archive, 'sdk'), 'win32', 'x64')[0],
-        path.join('resources', 'app.asar.unpacked', 'sdk', 'bin', 'x64', 'mxc_ffi.dll'),
+        _mxcFfiCandidates(path.join('resources', archive, 'sdk'), 'win32', 'x64', true)[0],
+        path.join('resources', unpacked, 'sdk', 'bin', 'x64', 'mxc_ffi.dll'),
       );
     }
   });
 
-  it('still looks inside a real directory named like an Electron archive', () => {
+  it('uses only its own files in a directory named like an Electron archive', () => {
     delete process.env.MXC_FFI_DIR;
 
-    assert.strictEqual(
-      _mxcFfiCandidates(path.join('workspace.asar', 'sdk'), 'win32', 'x64')[1],
-      path.join('workspace.asar', 'sdk', 'bin', 'x64', 'mxc_ffi.dll'),
-    );
+    const candidates = _mxcFfiCandidates(path.join('workspace.asar', 'sdk'), 'win32', 'x64', false);
+    assert.strictEqual(candidates[0], path.join('workspace.asar', 'sdk', 'bin', 'x64', 'mxc_ffi.dll'));
+    assert.ok(!candidates.some((candidate) => candidate.includes('.asar.unpacked')));
   });
 
   it('prefers the explicit native library location', () => {
@@ -190,7 +193,7 @@ describe('NVX optional runtime bootstrap', () => {
       _bootstrapNvxRuntimeForTest({
         register: (_backend, dir) => { registered.push(dir); return 0; },
         freeError: () => {},
-      }, deps, packageRoot);
+      }, deps, packageRoot, true);
       assert.deepStrictEqual(registered, [path.join(present, 'aci-edge-sandboxes')]);
     }
   });

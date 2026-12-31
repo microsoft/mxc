@@ -63,12 +63,15 @@ export function isFullyQualifiedPath(value: string, platform: NodeJS.Platform = 
   return /^[a-zA-Z]:\\$/.test(root) || /^\\\\[^\\]+\\[^\\]+\\?$/.test(root);
 }
 
+const runsInElectron = process.versions.electron !== undefined;
+
 /**
  * @internal Electron resolves modules to paths inside `app.asar`, but the OS can only
- * load or run the copies that packagers place under `app.asar.unpacked`.
+ * load or run the copies that packagers place under `app.asar.unpacked`. Elsewhere,
+ * `*.asar` is an ordinary directory name.
  */
-export function unpackedAsarPath(value: string): string {
-  return value.replace(/\.asar(?=[\\/])/g, '.asar.unpacked');
+export function unpackedAsarPath(value: string, inElectron = runsInElectron): string {
+  return inElectron ? value.replace(/\.asar(?=[\\/])/gi, '$&.unpacked') : value;
 }
 
 /** @internal Candidate paths are exported for deterministic unit tests. */
@@ -76,6 +79,7 @@ export function _mxcFfiCandidates(
   packageRoot = getPackageRoot(),
   platform = os.platform(),
   arch = os.arch(),
+  inElectron = runsInElectron,
 ): string[] {
   const file = libraryName(platform);
   const sdkArch = arch === 'arm64' ? 'arm64' : 'x64';
@@ -83,7 +87,7 @@ export function _mxcFfiCandidates(
   const bundled = path.join(packageRoot, 'bin', sdkArch, file);
   // Keep the original path too: a real directory can also be named `*.asar`.
   const candidates = [
-    ...new Set([unpackedAsarPath(bundled), bundled]),
+    ...new Set([unpackedAsarPath(bundled, inElectron), bundled]),
     path.join(targetDir, targetTriple(platform, arch), 'release', file),
     path.join(targetDir, targetTriple(platform, arch), 'debug', file),
     path.join(targetDir, 'release', file),
@@ -140,6 +144,7 @@ export function _bootstrapNvxRuntimeForTest(
   native: RuntimeNative,
   dependencies: RuntimeDependencies = runtimeDependencies,
   packageRoot = getPackageRoot(),
+  inElectron = runsInElectron,
 ): void {
   let runtimeManifest: string;
   try {
@@ -164,7 +169,7 @@ export function _bootstrapNvxRuntimeForTest(
     }
     const bundled = path.join(path.dirname(runtimeManifest), 'aci-edge-sandboxes');
     try {
-      directory = dependencies.realpath(unpackedAsarPath(bundled));
+      directory = dependencies.realpath(unpackedAsarPath(bundled, inElectron));
     } catch {
       directory = dependencies.realpath(bundled);
     }
