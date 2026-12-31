@@ -17,7 +17,7 @@ import {
 } from './types.js';
 import { diagLog } from '../diagnostic.js';
 import { readAvailableBackendsJson } from '../bindings/probe.js';
-import { isFullyQualifiedPath } from '../native-library.js';
+import { isFullyQualifiedPath, unpackedAsarPath } from '../native-library.js';
 import { MxcError } from './errors.js';
 
 const discoveryBackends: readonly ContainmentBackend[] = [
@@ -1097,7 +1097,7 @@ export function findWxcExecutable(): string | null {
 
   const possiblePaths = [
     // Bundled in the SDK package (e.g. when installed via npm)
-    path.join(pkgRoot, 'bin', getSdkArch(), 'wxc-exec.exe'),
+    path.join(unpackedAsarPath(pkgRoot), 'bin', getSdkArch(), 'wxc-exec.exe'),
     // Architecture-specific release build output (monorepo dev)
     path.join(targetDir, targetTriple, 'release', 'wxc-exec.exe'),
     // Architecture-specific debug build output (monorepo dev)
@@ -1137,8 +1137,9 @@ export function _setWxcExecutableVerifier(
  */
 function verifyExecutable(execPath: string): boolean {
   try {
-    // Paths inside Electron's app.asar exist to fs but can't be executed
-    if (execPath.includes('.asar')) {
+    // Paths inside Electron's app.asar exist to fs but can't be executed.
+    // Files under app.asar.unpacked are real and can be.
+    if (/\.asar(?:[\\/]|$)/.test(execPath)) {
       return false;
     }
     if (!fs.existsSync(execPath) || !fs.statSync(execPath).isFile()) {
@@ -1184,7 +1185,7 @@ export function findLxcExecutable(): string | null {
 
   const possiblePaths = [
     // Bundled in the SDK package
-    path.join(pkgRoot, 'bin', getSdkArch(), 'lxc-exec'),
+    path.join(unpackedAsarPath(pkgRoot), 'bin', getSdkArch(), 'lxc-exec'),
     // Architecture-specific release build
     path.join(targetDir, targetTriple, 'release', 'lxc-exec'),
     // Architecture-specific debug build

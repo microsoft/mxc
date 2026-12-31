@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The SDK finds its executables and native library under Electron's
+  `app.asar.unpacked`, including through `MXC_BIN_DIR`. Only paths inside an
+  `.asar` archive are refused.
+
 - Importing the SDK on Windows no longer runs `whoami`, so a different
   `whoami` earlier in `PATH` (such as Git for Windows' `usr\bin`) no longer
   prints errors to the host's stderr. With `MXC_DIAG_CONSOLE` enabled, the SDK

@@ -40,6 +40,29 @@ describe('mxc_ffi library resolution', () => {
     );
   });
 
+  it('looks beside an Electron archive for the packaged library', () => {
+    delete process.env.MXC_FFI_DIR;
+
+    for (const [archive, unpacked] of [
+      ['app.asar', 'app.asar.unpacked'],
+      ['app.ASAR', 'app.ASAR.unpacked'],
+      ['app.asar.unpacked', 'app.asar.unpacked'],
+    ]) {
+      assert.strictEqual(
+        _mxcFfiCandidates(path.join('resources', archive, 'sdk'), 'win32', 'x64', true)[0],
+        path.join('resources', unpacked, 'sdk', 'bin', 'x64', 'mxc_ffi.dll'),
+      );
+    }
+  });
+
+  it('uses only its own files in a directory named like an Electron archive', () => {
+    delete process.env.MXC_FFI_DIR;
+
+    const candidates = _mxcFfiCandidates(path.join('workspace.asar', 'sdk'), 'win32', 'x64', false);
+    assert.strictEqual(candidates[0], path.join('workspace.asar', 'sdk', 'bin', 'x64', 'mxc_ffi.dll'));
+    assert.ok(!candidates.some((candidate) => candidate.includes('.asar.unpacked')));
+  });
+
   it('prefers the explicit native library location', () => {
     process.env.MXC_FFI_DIR = path.resolve('custom', 'ffi');
 
@@ -155,6 +178,24 @@ describe('NVX optional runtime bootstrap', () => {
     deps.realpath = () => path.resolve('other-runtime');
     assert.throws(() => _bootstrapNvxRuntimeForTest(native, deps, packageRoot), /registration failed/);
     assert.strictEqual(freed, 1);
+  });
+  it('registers the unpacked runtime directory of an Electron archive', () => {
+    const packed = path.resolve('app.asar', 'runtime');
+    const unpacked = path.resolve('app.asar.unpacked', 'runtime');
+    for (const present of [unpacked, packed]) {
+      const registered: string[] = [];
+      const deps = dependencies();
+      deps.resolve = () => path.join(packed, 'package.json');
+      deps.realpath = (name) => {
+        if (path.dirname(name) !== present) throw new Error('ENOENT');
+        return name;
+      };
+      _bootstrapNvxRuntimeForTest({
+        register: (_backend, dir) => { registered.push(dir); return 0; },
+        freeError: () => {},
+      }, deps, packageRoot, true);
+      assert.deepStrictEqual(registered, [path.join(present, 'aci-edge-sandboxes')]);
+    }
   });
   it('rejects version mismatches, malformed manifests and missing directories', () => {
     const native = { register: () => assert.fail('unexpected registration'), freeError: () => {} };

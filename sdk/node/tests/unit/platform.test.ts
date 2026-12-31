@@ -764,6 +764,23 @@ describe('findWxcExecutable failure modes', () => {
     assert.ok(resolved && path.isAbsolute(resolved) && !resolved.startsWith(override), `got: ${resolved}`);
   });
 
+  for (const [directory, accepted] of [['app.asar.unpacked', true], ['app.asar', false]] as const) {
+    it(`${accepted ? 'accepts' : 'refuses'} an executable under ${directory}`, () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mxc-sdk-unit-asar-'));
+      try {
+        const binDir = path.join(root, directory, 'bin');
+        const executable = path.join(binDir, os.arch() === 'arm64' ? 'arm64' : 'x64', 'wxc-exec.exe');
+        fs.mkdirSync(path.dirname(executable), { recursive: true });
+        fs.writeFileSync(executable, '', { mode: 0o755 });
+        process.env.MXC_BIN_DIR = binDir;
+
+        assert.strictEqual(findWxcExecutable() === executable, accepted);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
   it('does not cache a failed executable lookup', () => {
     process.env.MXC_BIN_DIR = path.join(
       os.tmpdir(),
