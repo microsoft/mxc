@@ -94,7 +94,10 @@ for %%T in (x86_64-pc-windows-msvc aarch64-pc-windows-msvc) do (
     if "%%T"=="%BUILD_ARCH%" set "COPY_WSLC_RUNTIME=1"
     if exist "!BIN_DIR!\wxc-exec.exe" (
         if not exist "sdk\node\bin\!SDK_ARCH!" mkdir "sdk\node\bin\!SDK_ARCH!"
-        if exist "sdk\node\bin\!SDK_ARCH!\plm.exe" del /Q "sdk\node\bin\!SDK_ARCH!\plm.exe"
+        :: Remove binaries from earlier builds. The WSLC files are handled below.
+        for %%F in ("sdk\node\bin\!SDK_ARCH!\*.exe" "sdk\node\bin\!SDK_ARCH!\*.dll") do (
+            if /i not "%%~nxF"=="wxc-wslc-daemon.exe" if /i not "%%~nxF"=="wslcsdk.dll" del /Q "%%F"
+        )
         copy /Y "!BIN_DIR!\wxc-exec.exe" "sdk\node\bin\!SDK_ARCH!\" >nul
         echo   Copied !SDK_ARCH!\wxc-exec.exe
         if exist "!BIN_DIR!\wxc-windows-sandbox-guest.exe" (
