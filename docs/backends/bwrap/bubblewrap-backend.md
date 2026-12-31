@@ -209,10 +209,13 @@ begins, not when the launcher exits. If confirmation fails, `wait()` reports
 a cleanup error with the workload's exit code if known, or its timeout if it
 timed out. Dropping the handle cannot report a cleanup error.
 
-Both operations read the descriptor on the calling thread. Blocking `read`
-or `lseek` there can prevent confirmation. A seccomp policy that suspends a syscall
-can hold cleanup past the deadline; one that kills the process can terminate
-the caller. An earlier exit reported by `try_wait()` does not complete cleanup.
+Both operations read the descriptor on the calling thread. Install a host
+policy that restricts `read` or `lseek` only after `wait()` returns or, if you
+drop the handle without waiting, after the drop completes. This applies to
+every affected handle; an exit reported by `try_wait()` does not complete cleanup.
+A policy that kills the process on either syscall can terminate the caller.
+The five-second deadline cannot interrupt a suspended syscall, so cleanup can
+remain blocked beyond it.
 
 If pipe setup fails after the workload is released, spawn
 terminates the launcher and confirms namespace exit before returning the setup

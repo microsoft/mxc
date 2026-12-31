@@ -69,9 +69,8 @@ after draining output to confirm that the sandbox's PID namespace has exited.
 If confirmation fails after the command returned an exit code, the error includes
 that code. Dropping a pipe or PTY process handle without waiting also performs
 this check and can block for the same five seconds, but cannot return the error.
-Both operations read process status on the calling thread; the
-[Bubblewrap guide](../../docs/backends/bwrap/bubblewrap-backend.md#unprivileged-process-cleanup) describes
-the host policy requirement.
+For host policy requirements during cleanup, see the
+[Bubblewrap guide](https://github.com/microsoft/mxc/blob/main/docs/backends/bwrap/bubblewrap-backend.md#unprivileged-process-cleanup).
 
 Creation takes `RunOptions`, `SpawnOptions`, `SpawnWithPtyOptions`, or
 `SpawnExtendedOptions` after the request. `SpawnWithPtyOptions.size`
