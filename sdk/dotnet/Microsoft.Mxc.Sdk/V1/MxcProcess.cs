@@ -762,8 +762,16 @@ public class MxcProcess : IMxcProcess
         using var outCloser = outStream is null ? null : StandardOutputCloser;
         using var errCloser = errStream is null ? null : StandardErrorCloser;
 
+        // Each read blocks until its pipe closes. On a busy thread pool, a queued
+        // read might not start until a timeout has already closed its stream.
         Task<byte[]> ReadAll(Stream? s) =>
-            s is null ? Task.FromResult(Array.Empty<byte>()) : ReadToEndAsync(s, cancellationToken);
+            s is null
+                ? Task.FromResult(Array.Empty<byte>())
+                : Task.Factory.StartNew(
+                    () => ReadToEnd(s),
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
 
         var stdoutTask = ReadAll(outStream);
         var stderrTask = ReadAll(errStream);
@@ -872,10 +880,10 @@ public class MxcProcess : IMxcProcess
         }
     }
 
-    private static async Task<byte[]> ReadToEndAsync(Stream s, CancellationToken ct)
+    private static byte[] ReadToEnd(Stream s)
     {
         using var ms = new MemoryStream();
-        await s.CopyToAsync(ms, ct).ConfigureAwait(false);
+        s.CopyTo(ms);
         return ms.ToArray();
     }
 
