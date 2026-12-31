@@ -926,6 +926,11 @@ denial capture verify enforcement when advertised and fail-closed rejection
 otherwise. Deterministic Rust tests also force each unsupported-capability
 decision through selection, dispatch, and probing under the shared test lock.
 
+After the smoke, a separate suite runs the .NET and Node versions of the network
+containment and stdio streaming samples and checks their stdout and exit code.
+Each sample has 120 seconds to finish. A failure in this suite does not stop the
+other ProcessContainer tests, or vice versa.
+
 `run_processcontainer_filesystem_matrix_test.ps1` runs last and covers filesystem
 policy combinations: single-file grants, nested and duplicate read-only,
 read-write, denied, and enumerate grants, Unicode/trailing-separator/case/long

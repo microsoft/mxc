@@ -193,15 +193,24 @@ foreach ($project in $nodeSdkRoot, $integrationRoot) {
 
 $dotnetOut = Join-Path $OutputDirectory 'dotnet'
 $publish = @(
-    'publish', (Join-Path $repoRoot 'sdk\dotnet\Microsoft.Mxc.Sdk.Tests\Microsoft.Mxc.Sdk.Tests.csproj'),
     '-c', 'Release', '-f', 'net10.0', '-r', "win-$Architecture", '-p:MxcWithIsolationSession=true', '-p:MxcWithWslc=true',
-    '--self-contained', 'true', '-o', $dotnetOut, '--nologo'
+    '--self-contained', 'true', '--nologo'
 )
 if ($Architecture -eq 'x64') { $publish += '-p:MxcWithMicrovm=true' }
 if ($NuGetSource) {
     $publish += @('--source', $NuGetSource)
 }
-Invoke-Checked 'dotnet publish' { dotnet @publish }
+Invoke-Checked 'dotnet publish' {
+    dotnet publish (Join-Path $repoRoot 'sdk\dotnet\Microsoft.Mxc.Sdk.Tests\Microsoft.Mxc.Sdk.Tests.csproj') @publish -o $dotnetOut
+}
+# The samples share one directory, so the bundle carries one copy of the runtime.
+$dotnetSamplesOut = Join-Path $OutputDirectory 'dotnet-samples'
+foreach ($project in 'run-with-containment-of-network\dotnet\Mxc.Sample.RunWithContainmentOfNetwork.csproj',
+    'run-with-io-stdio-streaming\dotnet\Mxc.Sample.RunWithIoStdioStreaming.csproj') {
+    Invoke-Checked "dotnet publish $project" {
+        dotnet publish (Join-Path $repoRoot "samples\$project") @publish -o $dotnetSamplesOut
+    }
+}
 foreach ($source in $testNativeLibrary, $testWslcDaemon) {
     $destination = Join-Path $dotnetOut (Split-Path -Leaf $source)
     Copy-Item -LiteralPath $source -Destination $destination -Force
@@ -264,6 +273,13 @@ foreach ($name in 'bin', 'dist', 'node_modules', 'package.json', 'LICENSE.md') {
         Copy-Item -LiteralPath $source -Destination $sdkOut -Recurse -Force
     }
 }
+# Compiled below the integration suite, the samples resolve the SDK staged above.
+foreach ($sample in 'run-with-containment-of-network', 'run-with-io-stdio-streaming') {
+    Invoke-Checked "Compiling the Node sample $sample" {
+        node (Join-Path $nodeSdkRoot 'node_modules\typescript\bin\tsc') -p (Join-Path $repoRoot "samples\$sample\node") `
+            --outDir (Join-Path $integrationOut "samples\$sample")
+    }
+}
 $nodeSdkBin = Join-Path $sdkOut "bin\$Architecture"
 foreach ($source in $testNativeLibrary, $testWslcDaemon) {
     $destination = Join-Path $nodeSdkBin (Split-Path -Leaf $source)
@@ -324,6 +340,9 @@ $required = @(
     'dotnet\wxc-wslc-daemon.exe',
     'dotnet\wslcsdk.dll',
     'dotnet\mxc-wslc-gateway.tar',
+    'dotnet-samples\Mxc.Sample.RunWithContainmentOfNetwork.exe',
+    'dotnet-samples\Mxc.Sample.RunWithIoStdioStreaming.exe',
+    'dotnet-samples\mxc_ffi.dll',
     'node\node.exe',
     'node\LICENSE',
     'sdk-integration\package.json',
@@ -335,6 +354,8 @@ $required = @(
     'sdk-integration\dist\wslc-e2e.test.js',
     'sdk-integration\dist\nvx-json.test.js',
     'sdk-integration\dist\packaged-runtime-test.js',
+    'sdk-integration\samples\run-with-containment-of-network\main.js',
+    'sdk-integration\samples\run-with-io-stdio-streaming\main.js',
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\mxc_ffi.dll",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\wxc-ui-probe.exe",
     "sdk-integration\node_modules\@microsoft\mxc-sdk\bin\$Architecture\wxc-wslc-daemon.exe",

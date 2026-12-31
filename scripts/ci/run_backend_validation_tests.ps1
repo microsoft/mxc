@@ -118,6 +118,14 @@ function Invoke-ProcessContainerTests {
         throw "Native ProcessContainer read/write smoke failed: exit=$LASTEXITCODE; output=$output"
     }
     Write-Host $output
+    # Separate suites, so a failure in one cannot hide the other.
+    Invoke-NamedSuites -Backend 'process' -Suites ([ordered]@{
+            'PowerShell samples' = { Invoke-ProcessContainerSampleTests }
+            'Backend'            = { Invoke-ProcessContainerBackendTests | Out-Host }
+        })
+}
+
+function Invoke-ProcessContainerBackendTests {
     Invoke-ProcessContainerStreamingTests
     Invoke-TestScript -Path (Join-Path $testScriptRoot 'run_base_container_network_tests.ps1') `
         -Arguments @{ BinDir = $binaryDirectoryPath }
@@ -131,6 +139,56 @@ function Invoke-ProcessContainerTests {
             BinDir = $binaryDirectoryPath; RequireSymlink = $true
             RequireDeniedPaths = $true; RequireEnumeratePaths = $true
         }
+}
+
+# These samples run PowerShell, which cannot start under the default UI policy.
+function Invoke-ProcessContainerSampleTests {
+    $bundle = Join-Path $binaryDirectoryPath 'windows-sdk-bundle'
+    $node = Join-Path $bundle 'node\node.exe'
+    $samples = @(
+        @{ Name = 'network'; DotNet = 'Mxc.Sample.RunWithContainmentOfNetwork.exe'; Node = 'run-with-containment-of-network'
+            Expected = @('network access blocked by policy') }
+        @{ Name = 'streaming'; DotNet = 'Mxc.Sample.RunWithIoStdioStreaming.exe'; Node = 'run-with-io-stdio-streaming'
+            Expected = @('first', 'second') }
+    )
+    # PowerShell can also fail to start when the host runs in session 0.
+    Write-Host "Host session: $((Get-Process -Id $PID).SessionId)"
+    $failures = @()
+    foreach ($sample in $samples) {
+        $dotnetSample = Join-Path $bundle "dotnet-samples\$($sample.DotNet)"
+        $nodeSample = Join-Path $bundle "sdk-integration\samples\$($sample.Node)\main.js"
+        foreach ($file in $node, $dotnetSample, $nodeSample) { Assert-File -Path $file }
+
+        foreach ($run in @(
+                @{ Language = 'dotnet'; Command = @{ FilePath = $dotnetSample } }
+                @{ Language = 'node'; Command = @{ FilePath = $node; ArgumentList = "`"$nodeSample`"" } })) {
+            $name = "$($run.Language) $($sample.Name) sample"
+            $log = Join-Path $env:TEMP "process-container-$($run.Language)-$($sample.Name)-sample.log"
+            $command = $run.Command
+            $process = Start-Process @command -NoNewWindow -PassThru `
+                -RedirectStandardOutput $log -RedirectStandardError "$log.stderr"
+            $null = $process.Handle # Keeps ExitCode available after the process exits.
+            $exited = $process.WaitForExit(120000)
+            if (-not $exited) {
+                $process.Kill($true)
+                $null = $process.WaitForExit(30000)
+            }
+            Get-Content -LiteralPath $log, "$log.stderr" | Out-Host
+            if (-not $exited) {
+                $failures += "$name did not exit within 120 seconds"
+                continue
+            }
+            if ($process.ExitCode -ne 0) {
+                $failures += '{0} exited {1} (0x{1:X8})' -f $name, $process.ExitCode
+                continue
+            }
+            $lines = @(Get-Content -LiteralPath $log | Where-Object { $_ -cin $sample.Expected })
+            if (($lines -join "`n") -cne ($sample.Expected -join "`n")) {
+                $failures += "$name did not print the expected lines to stdout: $($sample.Expected -join ', ')"
+            }
+        }
+    }
+    if ($failures) { throw ($failures -join '; ') }
 }
 
 # stderr is read apart from stdout: wxc-exec can report host cleanup there

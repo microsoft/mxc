@@ -10,6 +10,9 @@ causes the sample to fail.
 The host's native process-isolation backend must support denying all network access.
 Unsupported policy fails before creating the container.
 
+On Windows, the .NET and Node samples set the UI policy's `disable` to false,
+because PowerShell cannot start in a process container without UI access.
+
 ## Run
 
 From this sample's corresponding language directory:
