@@ -191,9 +191,9 @@ fn kill_descendants(parent: &ProcessIdentity) {
             continue;
         }
         // A stopped child cannot start more processes or reap the ones it has.
-        signal(child.token, libc::SIGSTOP, &mut None);
+        let _ = signal(child.token, libc::SIGSTOP);
         kill_descendants(&child);
-        signal(child.token, libc::SIGKILL, &mut None);
+        let _ = signal(child.token, libc::SIGKILL);
     }
 }
 
