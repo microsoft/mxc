@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `MxcProcess.WaitForExitWithOutputAsync` and captured execution in an existing
+  container keep the output written before a timeout when the thread pool is
+  busy.
+
 - ProcessContainer rejects filesystem policy paths that are not fully qualified
   Windows paths, including relative denies that could leave files accessible
   through broader grants. This applies to all supported contracts and SDK V1,

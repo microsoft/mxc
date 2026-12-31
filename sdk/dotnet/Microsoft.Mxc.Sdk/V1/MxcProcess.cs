@@ -762,8 +762,16 @@ public class MxcProcess : IMxcProcess
         using var outCloser = outStream is null ? null : StandardOutputCloser;
         using var errCloser = errStream is null ? null : StandardErrorCloser;
 
+        // Each read blocks until its pipe closes. On a busy thread pool, a queued
+        // read might not start until a timeout has already closed its stream.
         Task<byte[]> ReadAll(Stream? s) =>
-            s is null ? Task.FromResult(Array.Empty<byte>()) : ReadToEndAsync(s, cancellationToken);
+            s is null
+                ? Task.FromResult(Array.Empty<byte>())
+                : Task.Factory.StartNew(
+                    () => ReadToEnd(s),
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default);
 
         var stdoutTask = ReadAll(outStream);
         var stderrTask = ReadAll(errStream);
@@ -782,8 +790,8 @@ public class MxcProcess : IMxcProcess
                         "timed-out capture could not close its output readers");
                 }
             }
-            var stdout = await stdoutTask.ConfigureAwait(false);
-            var stderr = await stderrTask.ConfigureAwait(false);
+            var stdout = await stdoutTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var stderr = await stderrTask.WaitAsync(cancellationToken).ConfigureAwait(false);
             return (result, stdout, stderr);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -791,12 +799,16 @@ public class MxcProcess : IMxcProcess
             var readsClosed =
                 CloseQuietly(outCloser, outStream is not null) &
                 CloseQuietly(errCloser, errStream is not null);
-            if (!readsClosed)
+            var reads = Task.WhenAll(SwallowAsync(stdoutTask), SwallowAsync(stderrTask));
+            if (readsClosed)
             {
+                await reads.ConfigureAwait(false);
+            }
+            else
+            {
+                // A descendant can hold the output open after the kill, so don't wait for the reads.
                 KillQuietly();
             }
-            await Task.WhenAll(SwallowAsync(stdoutTask), SwallowAsync(stderrTask))
-                .ConfigureAwait(false);
             outStream?.Dispose();
             errStream?.Dispose();
             throw;
@@ -872,10 +884,10 @@ public class MxcProcess : IMxcProcess
         }
     }
 
-    private static async Task<byte[]> ReadToEndAsync(Stream s, CancellationToken ct)
+    private static byte[] ReadToEnd(Stream s)
     {
         using var ms = new MemoryStream();
-        await s.CopyToAsync(ms, ct).ConfigureAwait(false);
+        s.CopyTo(ms);
         return ms.ToArray();
     }
 

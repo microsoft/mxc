@@ -51,6 +51,24 @@ public sealed class MxcProcessCleanupTests
     }
 
     [Fact]
+    public async Task CancellingACaptureAfterTheExitDoesNotWaitForOutputThatStaysOpen()
+    {
+        using var fake = FakeSandbox.Create(exitCode: 4, heldStdout: true);
+        using var cancel = new CancellationTokenSource();
+        var capture = fake.Process.WaitForExitWithOutputAsync(cancel.Token);
+        fake.AssertCleanupStarted();
+        fake.ReleaseWait();
+        Assert.Equal(4, (await fake.Process.WaitAsync(TestContext.Current.CancellationToken)).ExitCode);
+        await Task.Delay(TimeSpan.FromMilliseconds(200), TestContext.Current.CancellationToken);
+        Assert.False(capture.IsCompleted, "the capture returned while its output was still open");
+
+        cancel.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => capture.WaitAsync(Prompt, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
     public async Task ControlDuringCleanupOfAnExitedProcessDoesNotWaitForIt()
     {
         using var fake = FakeSandbox.Create(exitCode: 6);
