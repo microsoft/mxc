@@ -191,8 +191,37 @@ callers, processes the workload leaves running in the background stop when the
 workload exits. On kernels before 5.3, which lack `pidfd_open`, root launches
 fail before the workload starts.
 
+### Unprivileged process cleanup
+
 Unprivileged callers keep their existing UID/GID behavior and do not require
-subordinate allocations.
+subordinate allocations. Terminal wait also waits for the sandbox's PID
+namespace to finish exiting, including when the Bubblewrap launcher is killed
+or crashes. Exit polling still reports the launcher's status without waiting;
+call wait after it reports an exit to complete that cleanup.
+
+Exit confirmation reuses the `/proc` status descriptor that startup opens
+above standard I/O to check the sandbox's capabilities. It does not start a
+helper or open another descriptor.
+`wait()` checks it after draining output. Dropping a handle without waiting
+also checks it after stopping and reaping the launcher. Both can spend up to
+five seconds confirming namespace exit; the budget starts when confirmation
+begins, not when the launcher exits. If confirmation fails, `wait()` reports
+a cleanup error with the workload's exit code if known, or its timeout if it
+timed out. Dropping the handle cannot report a cleanup error.
+
+Both operations read the descriptor on the calling thread. Install a host
+policy that restricts `read` or `lseek` only after `wait()` returns or, if you
+drop the handle without waiting, after the drop completes. This applies to
+every affected handle; an exit reported by `try_wait()` does not complete cleanup.
+A policy that kills the process on either syscall can terminate the caller.
+The five-second deadline cannot interrupt a suspended syscall, so cleanup can
+remain blocked beyond it.
+
+If pipe setup fails after the workload is released, spawn
+terminates the launcher and confirms namespace exit before returning the setup
+error; the error also reports any cleanup failure.
+If the calling process itself dies, Bubblewrap's parent-death cleanup still
+applies, but no terminal wait result can be returned.
 
 ### Host tool lookup
 

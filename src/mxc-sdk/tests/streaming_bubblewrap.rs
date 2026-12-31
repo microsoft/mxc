@@ -16,24 +16,12 @@ mod inherited_stdio_contract;
 mod termination_signals_contract;
 mod unix_pty_contract;
 
-use mxc_sdk::v1::WaitResult;
-use mxc_sdk::v1::{spawn, ContainerRequest, FilesystemPolicy};
-use std::io;
+#[path = "support/bubblewrap_lifecycle.rs"]
+mod lifecycle;
 
-/// Whether `bwrap` is usable. Reuses the backend's own probe so this gate
-/// cannot drift from the real version check.
-fn bwrap_available() -> bool {
-    match mxc_sdk::bwrap_common::bwrap_version::probe_bwrap() {
-        Ok(_) => true,
-        Err(err) => {
-            if std::env::var("MXC_BWRAP_TESTS_REQUIRE_EXECUTION").is_ok_and(|value| value != "0") {
-                panic!("strict mode: {err}");
-            }
-            println!("SKIPPED: {err}");
-            false
-        }
-    }
-}
+use lifecycle::{bwrap_available, bwrap_request};
+use mxc_sdk::v1::{spawn, WaitResult};
+use std::io;
 
 fn bwrap_network_available() -> bool {
     if !bwrap_available() {
@@ -48,21 +36,6 @@ fn bwrap_network_available() -> bool {
             println!("SKIPPED: {error}");
             false
         }
-    }
-}
-
-/// A Bubblewrap streaming request (`/tmp` read-write) with the given command
-/// and timeout (ms; `0` == run until exit).
-fn bwrap_request(command: &str, timeout_ms: u32) -> ContainerRequest {
-    ContainerRequest {
-        filesystem: Some(FilesystemPolicy {
-            readwrite_paths: vec!["/tmp".to_string()],
-            readonly_paths: vec![],
-            denied_paths: vec![],
-            clear_policy_on_exit: None,
-        }),
-        timeout_ms: (timeout_ms != 0).then_some(timeout_ms),
-        ..ContainerRequest::new(command)
     }
 }
 
@@ -837,6 +810,27 @@ fn streaming_bubblewrap_kill_reaps_the_child() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(reaped, "pid {pid} should be reaped, not left as a zombie");
+}
+
+#[test]
+fn streaming_bubblewrap_wait_retires_namespace_after_kill_or_launcher_crash() {
+    lifecycle::assert_namespace_retired_after_kill_or_launcher_crash(
+        "streaming_bubblewrap_wait_retires_namespace_after_kill_or_launcher_crash",
+    );
+}
+
+#[test]
+fn streaming_bubblewrap_host_policy_preserves_unprivileged_spawn() {
+    lifecycle::assert_host_policy_preserves_spawn(
+        "streaming_bubblewrap_host_policy_preserves_unprivileged_spawn",
+    );
+}
+
+#[test]
+fn streaming_bubblewrap_confirmation_failure_after_timeout_remains_an_error() {
+    lifecycle::assert_confirmation_failure_remains_an_error(
+        "streaming_bubblewrap_confirmation_failure_after_timeout_remains_an_error",
+    );
 }
 
 #[test]
