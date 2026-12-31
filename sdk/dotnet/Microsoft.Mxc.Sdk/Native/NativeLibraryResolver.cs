@@ -40,6 +40,10 @@ internal static class NativeLibraryResolver
         {
             NativeLibrary.SetDllImportResolver(typeof(NativeLibraryResolver).Assembly, Resolve);
         }
+        catch (InvalidOperationException)
+        {
+            // The host already registered its own resolver, which stays in use.
+        }
         catch (Exception ex)
         {
             try
