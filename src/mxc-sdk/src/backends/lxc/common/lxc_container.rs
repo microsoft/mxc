@@ -6,6 +6,8 @@ use super::{
     build_attach_args_with_env_control, joined_capture, read_to_end_on_thread, wait_for_drain,
 };
 use super::{resolve_default_lxcpath, StartNetwork, MANAGED_MOUNTS_BEGIN, MANAGED_MOUNTS_END};
+#[cfg(target_os = "linux")]
+use crate::lxc_common::lxc_spawn::{spawn_lxc_tool, LxcSpawnError};
 
 pub struct LxcContainer {
     name: String,
@@ -64,15 +66,21 @@ impl LxcContainer {
         let timeout = crate::lxc_common::signal_cleanup::startup_time_remaining()
             .map(|remaining| remaining.min(std::time::Duration::from_secs(5)))
             .unwrap_or(crate::lxc_common::signal_cleanup::CLEANUP_COMMAND_TIMEOUT);
+        let deadline = std::time::Instant::now() + timeout;
 
         let tool = cmd.get_program().to_string_lossy().into_owned();
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to run {}: {}", tool, e))?;
+        let mut child = spawn_lxc_tool(&mut cmd, deadline, None).map_err(|error| {
+            if matches!(error, LxcSpawnError::TimedOut) {
+                crate::lxc_common::signal_cleanup::record_startup_timeout();
+                format!("{tool} did not finish within {}s", timeout.as_secs())
+            } else {
+                format!("Failed to run {tool}: {error}")
+            }
+        })?;
 
         let (stderr, stderr_canceller) = match wrap_pipe(child.stderr.take()) {
             Ok(pipe) => pipe,
@@ -84,7 +92,10 @@ impl LxcContainer {
         };
         let stderr = read_to_end_on_thread(stderr);
 
-        let outcome = wait_with_timeout(&mut child, Some(timeout));
+        let outcome = wait_with_timeout(
+            &mut child,
+            Some(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
         if outcome.is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -642,8 +653,9 @@ impl LxcContainer {
         timeout: Option<std::time::Duration>,
     ) -> Result<(i32, String, String), String> {
         use crate::mxc_common::termination_signals::TERMINATION_SIGNALS;
-        use crate::mxc_pty::{run_with_pty, PtyOptions, PtyOutcome};
+        use crate::mxc_pty::{run_with_pty_using_spawn, PtyOptions, PtyOutcome, PtySpawnOutcome};
 
+        let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
         let mut cmd = self.lxc_command("lxc-attach");
         cmd.args(build_attach_args_with_env_control(
             env,
@@ -659,7 +671,15 @@ impl LxcContainer {
             ..PtyOptions::default()
         };
 
-        match run_with_pty(cmd, options)? {
+        let outcome = run_with_pty_using_spawn(cmd, options, deadline, |command| match deadline {
+            Some(deadline) => match spawn_lxc_tool(command, deadline, None) {
+                Ok(child) => Ok(PtySpawnOutcome::Spawned(child)),
+                Err(LxcSpawnError::TimedOut) => Ok(PtySpawnOutcome::TimedOut),
+                Err(error) => Err(error.into()),
+            },
+            None => command.spawn().map(PtySpawnOutcome::Spawned),
+        })?;
+        match outcome {
             PtyOutcome::Exited(status) => {
                 Ok((status.code().unwrap_or(-1), String::new(), String::new()))
             }
@@ -699,6 +719,7 @@ impl LxcContainer {
         use crate::mxc_common::sandbox_process::{wait_with_timeout, StreamCloser, WaitError};
         use std::process::Stdio;
 
+        let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
         let mut cmd = self.lxc_command("lxc-attach");
         cmd.args(build_attach_args_with_env_control(
             env,
@@ -712,9 +733,17 @@ impl LxcContainer {
 
         crate::mxc_common::termination_signals::unblock_in_child(&mut cmd);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to run lxc-attach: {}", e))?;
+        let spawned = match deadline {
+            Some(deadline) => spawn_lxc_tool(&mut cmd, deadline, None),
+            None => cmd.spawn().map_err(LxcSpawnError::Spawn),
+        };
+        let mut child = spawned.map_err(|error| match error {
+            LxcSpawnError::TimedOut => {
+                let ms = timeout.map(|duration| duration.as_millis()).unwrap_or(0);
+                format!("lxc-attach timed out after {ms}ms")
+            }
+            error => format!("Failed to run lxc-attach: {error}"),
+        })?;
 
         let wrapped = wrap_pipe(child.stdout.take())
             .and_then(|out| wrap_pipe(child.stderr.take()).map(|err| (out, err)));
@@ -732,7 +761,10 @@ impl LxcContainer {
         let stdout = read_to_end_on_thread(stdout);
         let stderr = read_to_end_on_thread(stderr);
 
-        let outcome = wait_with_timeout(&mut child, timeout);
+        let outcome = wait_with_timeout(
+            &mut child,
+            deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now())),
+        );
         if outcome.is_err() {
             let _ = child.kill();
             let _ = child.wait();
@@ -809,19 +841,18 @@ impl LxcContainer {
     ) -> Result<(std::process::Child, crate::mxc_pty::LivePty), String> {
         use crate::mxc_common::termination_signals::TERMINATION_SIGNALS;
 
+        const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        const READY_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+        let deadline = std::time::Instant::now() + READY_TIMEOUT;
         let mut cmd = self.attach_command(command, working_directory, env, force_clear_env);
         let pty = crate::mxc_pty::LivePty::attach_forwarded(&mut cmd, size, TERMINATION_SIGNALS)
             .map_err(|error| format!("Failed to allocate lxc-attach PTY: {error}"))?;
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_lxc_tool(&mut cmd, deadline, None)
             .map_err(|error| format!("Failed to run lxc-attach: {error}"))?;
 
         // lxc-attach switches the host terminal to noncanonical mode with
         // TCSAFLUSH before starting its forwarding loop. Returning earlier can
         // let callers write input that lxc-attach then discards during setup.
-        const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-        const READY_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-        let deadline = std::time::Instant::now() + READY_TIMEOUT;
         loop {
             match pty.is_canonical_mode() {
                 Ok(false) => break,

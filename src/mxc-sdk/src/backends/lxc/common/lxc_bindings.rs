@@ -8,12 +8,21 @@ pub use lxc_container::LxcContainer;
 
 #[cfg(target_os = "linux")]
 pub(super) fn lxc_tool(tool: &str) -> std::process::Command {
+    use super::lxc_spawn::{lxc_child_setup_key, protect_lxc_child};
     use std::os::unix::process::CommandExt;
 
     let mut command = std::process::Command::new(tool);
+    let key = lxc_child_setup_key();
+    let realtime_min = libc::SIGRTMIN();
+    let realtime_max = libc::SIGRTMAX();
 
-    // SAFETY: the child uses only async-signal-safe calls and stack storage.
-    unsafe { command.pre_exec(close_nonstandard_fds_on_exec) };
+    // SAFETY: child setup uses inherited storage and allocation-free GNU/musl calls.
+    unsafe {
+        command.pre_exec(move || {
+            let key = key.map_err(std::io::Error::from_raw_os_error)?;
+            protect_lxc_child(key, realtime_min, realtime_max)
+        });
+    }
     command
 }
 
@@ -23,7 +32,7 @@ pub(super) fn lxc_tool(tool: &str) -> std::process::Command {
 }
 
 #[cfg(target_os = "linux")]
-fn close_nonstandard_fds_on_exec() -> std::io::Result<()> {
+pub(super) fn close_nonstandard_fds_on_exec() -> std::io::Result<()> {
     use crate::mxc_common::file_descriptors::{for_each_open_fd, set_cloexec, FdState};
 
     const FIRST_FD: i32 = libc::STDERR_FILENO + 1;
