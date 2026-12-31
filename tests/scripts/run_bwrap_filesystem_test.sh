@@ -157,18 +157,29 @@ expect_success "a readonlyPaths entry of / keeps /dev/null writable and /proc pr
 
 # MXC refuses a writable grant of / to a user who cannot write there, so this
 # case runs in a temporary root that the user owns. The host's / is not changed.
+# unshare builds that root, not an outer bwrap: AppArmor on Ubuntu 26.04 takes
+# the capabilities of bwrap's children away, so bwrap cannot start inside bwrap.
+# bwrap cannot start in a plain chroot either, so the root is moved to / first.
 DISPOSABLE_ROOT="$POLICY_DIR/root"
 mkdir "$DISPOSABLE_ROOT"
-EXECUTOR=(bwrap --bind "$DISPOSABLE_ROOT" / --dev-bind /dev /dev --bind /proc /proc
-    --bind "$POLICY_DIR" "$POLICY_DIR" --ro-bind "$LXC_EXEC" /lxc-exec)
-for path in /usr /bin /sbin /lib /lib64 /etc; do
-    if [[ -L "$path" ]]; then
-        EXECUTOR+=(--symlink "$(readlink "$path")" "$path")
-    elif [[ -d "$path" ]]; then
-        EXECUTOR+=(--ro-bind "$path" "$path")
-    fi
-done
-EXECUTOR+=(/lxc-exec)
+cp "$LXC_EXEC" "$DISPOSABLE_ROOT/lxc-exec"
+EXECUTOR=(unshare --user --map-current-user --keep-caps --mount bash -euc '
+    root="$1"
+    mount --bind "$root" "$root"
+    for path in /dev /proc /usr /bin /sbin /lib /lib64 /etc "$2"; do
+        if [[ -L "$path" ]]; then
+            ln -s "$(readlink "$path")" "$root$path"
+        elif [[ -d "$path" ]]; then
+            mkdir -p "$root$path"
+            mount --rbind "$path" "$root$path"
+        fi
+    done
+    shift 2
+    cd "$root"
+    # In util-linux 2.39, mount fails here if it cannot write its mount table.
+    mount --no-mtab --move . /
+    exec unshare --root=. setpriv --inh-caps=-all --ambient-caps=-all -- /lxc-exec "$@"
+' bash "$DISPOSABLE_ROOT" "$POLICY_DIR/work")
 expect_success "a readwritePaths entry of / keeps /dev/null writable and /proc private" \
     '"readwritePaths":["/"]' "$DEV_NULL_CHECK; echo ROOT_WRITTEN > /written.txt; $PROC_CHECK" \
     VISIBLE_ORIGINAL DEV_NULL_WRITABLE PROC_PRIVATE
