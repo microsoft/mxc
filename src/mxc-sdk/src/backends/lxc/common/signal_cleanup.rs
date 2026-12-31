@@ -36,6 +36,8 @@ use nix::{
 #[cfg(target_os = "linux")]
 use crate::lxc_common::lxc_bindings::LxcContainer;
 #[cfg(target_os = "linux")]
+use crate::lxc_common::lxc_spawn::{spawn_lxc_tool, LxcSpawnError};
+#[cfg(target_os = "linux")]
 use crate::lxc_common::network_ingress::IngressManager;
 use crate::lxc_common::network_iptables::CreatedResources;
 #[cfg(target_os = "linux")]
@@ -78,6 +80,8 @@ static DEADLINE_EPOCH: OnceLock<Instant> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static STARTUP_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
+const STARTUP_TIMEOUT_CLAIMED: u64 = u64::MAX;
+#[cfg(target_os = "linux")]
 pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(target_os = "linux")]
@@ -91,12 +95,22 @@ struct StartupTool {
 }
 
 #[cfg(target_os = "linux")]
-struct StartupDeadline;
+struct StartupDeadline(u64);
+
+#[cfg(target_os = "linux")]
+impl StartupDeadline {
+    fn complete(&self) -> bool {
+        matches!(
+            STARTUP_DEADLINE_MS.compare_exchange(self.0, 0, Ordering::AcqRel, Ordering::Acquire,),
+            Ok(_) | Err(0)
+        )
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl Drop for StartupDeadline {
     fn drop(&mut self) {
-        STARTUP_DEADLINE_MS.store(0, Ordering::Release);
+        let _ = self.complete();
     }
 }
 
@@ -128,7 +142,7 @@ pub fn exit_after_signal_cleanup(exit_code: i32) -> ! {
     #[cfg(target_os = "linux")]
     if watchdog_installed() {
         let active = lock_slot();
-        if STARTUP_CANCELLED.load(Ordering::Acquire) {
+        if startup_cancelled() {
             drop(active);
             loop {
                 thread::park();
@@ -141,11 +155,17 @@ pub fn exit_after_signal_cleanup(exit_code: i32) -> ! {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn check_startup_cancellation() -> Result<(), String> {
-    if watchdog_installed() && STARTUP_CANCELLED.load(Ordering::Acquire) {
+    if watchdog_installed() && startup_cancelled() {
         Err("LXC startup was cancelled".to_string())
     } else {
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn startup_cancelled() -> bool {
+    STARTUP_CANCELLED.load(Ordering::Acquire)
+        || STARTUP_DEADLINE_MS.load(Ordering::Acquire) == STARTUP_TIMEOUT_CLAIMED
 }
 
 #[cfg(target_os = "linux")]
@@ -173,7 +193,7 @@ fn elapsed_millis() -> u64 {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn startup_time_remaining() -> Option<Duration> {
-    if !watchdog_installed() || STARTUP_CANCELLED.load(Ordering::Acquire) {
+    if !watchdog_installed() || startup_cancelled() {
         return None;
     }
     let deadline = STARTUP_DEADLINE_MS.load(Ordering::Acquire);
@@ -192,18 +212,23 @@ fn cancel_timed_out_startup(running: Arc<AtomicBool>) {
     while running.load(Ordering::Acquire) {
         let now = elapsed_millis();
         let startup = STARTUP_DEADLINE_MS.load(Ordering::Acquire);
-        if startup != 0 && now >= startup {
-            if let Some(active) = ACTIVE_CONTAINER.get() {
-                if let Ok(_slot) = active.try_lock() {
-                    if STARTUP_DEADLINE_MS.load(Ordering::Acquire) == startup
-                        && !STARTUP_CANCELLED.load(Ordering::Acquire)
-                    {
-                        STARTUP_TIMED_OUT.store(true, Ordering::Release);
-                        STARTUP_CANCELLED.store(true, Ordering::Release);
-                        let _ = kill(getpid(), Signal::SIGTERM);
-                    }
-                }
-            }
+        if startup != 0
+            && startup != STARTUP_TIMEOUT_CLAIMED
+            && now >= startup
+            && STARTUP_DEADLINE_MS
+                .compare_exchange(
+                    startup,
+                    STARTUP_TIMEOUT_CLAIMED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            && STARTUP_CANCELLED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            STARTUP_TIMED_OUT.store(true, Ordering::Release);
+            let _ = kill(getpid(), Signal::SIGTERM);
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -245,6 +270,7 @@ pub(crate) fn run_startup_tool(mut command: Command, timeout: Duration) -> Resul
             .map_err(|error| format!("Failed to run {tool}: {error}"));
     }
 
+    let deadline = Instant::now() + timeout.min(startup_time_remaining().unwrap_or(timeout));
     let stdout = tempfile::tempfile().map_err(|error| error.to_string())?;
     let stderr = tempfile::tempfile().map_err(|error| error.to_string())?;
     command
@@ -252,13 +278,16 @@ pub(crate) fn run_startup_tool(mut command: Command, timeout: Duration) -> Resul
         .stdin(Stdio::null())
         .stdout(stdout.try_clone().map_err(|error| error.to_string())?)
         .stderr(stderr.try_clone().map_err(|error| error.to_string())?);
-    let deadline = Instant::now() + timeout.min(startup_time_remaining().unwrap_or(timeout));
     {
         let mut slot = lock_slot();
         check_startup_cancellation()?;
-        let child = command
-            .spawn()
-            .map_err(|error| format!("Failed to run {tool}: {error}"))?;
+        let child =
+            spawn_lxc_tool(&mut command, deadline, Some(startup_cancelled)).map_err(|error| {
+                if matches!(error, LxcSpawnError::TimedOut) {
+                    record_startup_timeout();
+                }
+                format!("Failed to run {tool}: {error}")
+            })?;
         slot.startup_tool = Some(StartupTool {
             child,
             stdout,
@@ -316,6 +345,7 @@ pub(crate) fn run_startup_tool(mut command: Command, timeout: Duration) -> Resul
 pub(crate) fn run_owned_startup(mut command: Command, readiness: Command) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
 
+    let deadline = Instant::now() + startup_time_remaining().unwrap_or(STARTUP_TIMEOUT);
     let stderr = tempfile::tempfile().map_err(|error| error.to_string())?;
     let (reaper, monitor) = mpsc::channel::<Child>();
     thread::Builder::new()
@@ -338,9 +368,12 @@ pub(crate) fn run_owned_startup(mut command: Command, readiness: Command) -> Res
         let mut slot = lock_slot();
         check_startup_cancellation()?;
         slot.startup_monitor = Some(
-            command
-                .spawn()
-                .map_err(|error| format!("Failed to run lxc-start: {error}"))?,
+            spawn_lxc_tool(&mut command, deadline, Some(startup_cancelled)).map_err(|error| {
+                if matches!(error, LxcSpawnError::TimedOut) {
+                    record_startup_timeout();
+                }
+                format!("Failed to run lxc-start: {error}")
+            })?,
         );
         slot.monitor_reaper = Some(reaper);
     }
@@ -579,11 +612,8 @@ pub(crate) fn with_container_startup<T>(
     let startup = STARTUP_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let deadline = StartupDeadline;
-    STARTUP_DEADLINE_MS.store(
-        elapsed_millis() + STARTUP_TIMEOUT.as_millis() as u64,
-        Ordering::Release,
-    );
+    let deadline = StartupDeadline(elapsed_millis() + STARTUP_TIMEOUT.as_millis() as u64);
+    STARTUP_DEADLINE_MS.store(deadline.0, Ordering::Release);
 
     {
         let mut slot = lock_slot();
@@ -596,7 +626,7 @@ pub(crate) fn with_container_startup<T>(
 
     let mut result = start();
     let mut slot = lock_slot();
-    if check_startup_cancellation().is_ok() {
+    if check_startup_cancellation().is_ok() && (result.is_err() || deadline.complete()) {
         if result.is_ok() {
             if let Some(monitor) = slot.startup_monitor.take() {
                 match slot.monitor_reaper.take() {
@@ -631,7 +661,7 @@ pub(crate) fn with_container_startup<T>(
         } else if let Err(error) = interrupted {
             result = Err(format!("{}; {error}", result.err().unwrap_or_default()));
         }
-        if check_startup_cancellation().is_ok() {
+        if check_startup_cancellation().is_ok() && deadline.complete() {
             drop(deadline);
             return result;
         }
@@ -756,9 +786,9 @@ fn run_watchdog(mask: SigSet) -> ! {
         } else {
             128 + sig as i32
         };
+        STARTUP_CANCELLED.store(true, Ordering::Release);
         let (monitor, tool) = {
             let mut slot = lock_slot();
-            STARTUP_CANCELLED.store(true, Ordering::Release);
             slot.monitor_reaper = None;
             (slot.startup_monitor.take(), slot.startup_tool.take())
         };

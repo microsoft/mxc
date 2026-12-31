@@ -448,6 +448,64 @@ fn streaming_lxc_delivers_stdin_and_closing_it_sends_eof() {
 }
 
 #[test]
+fn streaming_lxc_does_not_inherit_an_extra_descriptor() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+
+    use nix::fcntl::{fcntl, FcntlArg};
+
+    if !lxc_ready() {
+        return;
+    }
+    let _guard = exclusive();
+    let name = container_name("extra-fd");
+    let (reader, _) = std::io::pipe().expect("create probe pipe");
+    let fd = fcntl(reader.as_raw_fd(), FcntlArg::F_DUPFD(100)).expect("duplicate probe pipe");
+
+    // SAFETY: F_DUPFD returned a fresh descriptor with no other owner.
+    let probe = unsafe { std::fs::File::from_raw_fd(fd) };
+    let inode = probe.metadata().expect("probe pipe metadata").ino();
+
+    // Identify the pipe by its inode even if the workload reused its descriptor number.
+    let command = format!(
+        r#"for fd in /proc/$$/fd/*; do
+    [ -L "$fd" ] || continue
+    target=$(readlink "$fd") || exit 1
+    if [ "$fd" = /proc/$$/fd/1 ]; then echo stdout; fi
+    if [ "$target" = 'pipe:[{inode}]' ]; then echo inherited; fi
+done"#
+    );
+    let mut proc = spawn(
+        lxc_request(&command, &name, LIVE_TIMEOUT_MS),
+        Default::default(),
+    )
+    .expect("spawn");
+    assert_eq!(
+        fcntl(probe.as_raw_fd(), FcntlArg::F_GETFD),
+        Ok(0),
+        "spawn must leave the caller's descriptor open and inheritable"
+    );
+    let stdout = proc.take_stdout().expect("stdout available");
+    let out = read_to_end_within(stdout, LIVE_TIMEOUT, "stdout").expect("read stdout");
+    assert_eq!(
+        proc.wait().expect("wait"),
+        WaitResult::Exited(0),
+        "the workload could not inspect its descriptors"
+    );
+    drop(probe);
+    assert_container_released(&name);
+
+    assert!(
+        out.lines().any(|line| line == "stdout"),
+        "the workload did not find its stdout in procfs"
+    );
+    assert!(
+        !out.lines().any(|line| line == "inherited"),
+        "the workload inherited the caller's extra pipe:[{inode}]"
+    );
+}
+
+#[test]
 fn streaming_lxc_wait_reports_the_workloads_exit_code() {
     if !lxc_ready() {
         return;

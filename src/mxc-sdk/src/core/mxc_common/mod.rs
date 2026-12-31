@@ -72,7 +72,9 @@ pub mod string_util;
 #[cfg(target_os = "windows")]
 pub mod system_dir;
 
-// Unix-specific modules (shared by the Seatbelt and Bubblewrap backends).
+// Unix-specific modules.
+#[cfg(unix)]
+pub(crate) mod file_descriptors;
 #[cfg(unix)]
 pub mod interruptible_reader;
 
@@ -88,3 +90,5 @@ pub(crate) mod filesystem_symlink;
 /// Crate-wide lock and guards for tests that mutate process environment.
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) mod test_env;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test_seccomp;

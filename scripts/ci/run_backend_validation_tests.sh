@@ -131,6 +131,7 @@ case "$backend" in
             wxc_e2e_tests_e2e_lxc_static_network:existing_containers_keep_their_static_network_configuration \
             wxc_e2e_tests_e2e_lxc_static_network:address_reservation_retries_activation_without_accepting_mismatches \
             wxc_e2e_tests_e2e_lxc_static_network:ctrl_c_during_address_acquisition_removes_temporary_host_networking \
+            streaming_lxc:streaming_lxc_does_not_inherit_an_extra_descriptor \
             streaming_lxc:streaming_lxc_delivers_termination_signals_despite_host_mask; do
             executable="$release_directory/${regression%%:*}"
             test_name="${regression#*:}"

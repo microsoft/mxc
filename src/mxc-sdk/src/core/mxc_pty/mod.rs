@@ -93,6 +93,13 @@ pub enum PtyOutcome {
     TimedOut,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) enum PtySpawnOutcome {
+    Spawned(std::process::Child),
+    #[cfg(target_os = "linux")]
+    TimedOut,
+}
+
 /// Dimensions of a pseudo-terminal.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PtySize {
@@ -1211,7 +1218,19 @@ fn set_cloexec(fd: std::os::fd::RawFd) -> std::io::Result<()> {
 /// any TUI the inner child renders (e.g. terminal palette query
 /// responses get echoed instead of forwarded as input).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn run_with_pty(mut command: Command, options: PtyOptions) -> Result<PtyOutcome, String> {
+pub fn run_with_pty(command: Command, options: PtyOptions) -> Result<PtyOutcome, String> {
+    run_with_pty_using_spawn(command, options, None, |command| {
+        command.spawn().map(PtySpawnOutcome::Spawned)
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn run_with_pty_using_spawn(
+    mut command: Command,
+    options: PtyOptions,
+    deadline: Option<std::time::Instant>,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<PtySpawnOutcome>,
+) -> Result<PtyOutcome, String> {
     use std::os::unix::io::AsRawFd;
     use std::sync::mpsc;
     use std::thread;
@@ -1246,9 +1265,15 @@ pub fn run_with_pty(mut command: Command, options: PtyOptions) -> Result<PtyOutc
     let terminal = LivePty::attach(&mut command, size, options.unblock_signals)
         .map_err(|error| format!("failed to allocate PTY: {error}"))?;
 
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("failed to spawn child: {}", e))?;
+    let spawn_outcome =
+        spawn(&mut command).map_err(|error| format!("failed to spawn child: {error}"))?;
+    #[cfg(target_os = "linux")]
+    let mut child = match spawn_outcome {
+        PtySpawnOutcome::Spawned(child) => child,
+        PtySpawnOutcome::TimedOut => return Ok(PtyOutcome::TimedOut),
+    };
+    #[cfg(target_os = "macos")]
+    let PtySpawnOutcome::Spawned(mut child) = spawn_outcome;
 
     drop(command);
 
@@ -1300,10 +1325,7 @@ pub fn run_with_pty(mut command: Command, options: PtyOptions) -> Result<PtyOutc
         }
     });
 
-    // The overall timeout starts the moment the child is spawned, not
-    // after the readiness wait completes; otherwise a 5s ready_wait on
-    // a 5s-timeout job would silently double the budget.
-    let deadline = options.timeout.map(|t| Instant::now() + t);
+    let deadline = deadline.or_else(|| options.timeout.map(|timeout| Instant::now() + timeout));
 
     // Cap the readiness wait at whatever's left in the deadline so we
     // don't sleep past it for a child that never prints anything.

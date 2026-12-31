@@ -32,10 +32,10 @@ use crate::mxc_common::sandbox_process::{
 #[cfg(target_os = "linux")]
 use crate::mxc_pty::{LivePty, PtySize as UnixPtySize};
 
-use crate::lxc_common::availability::LxcTooling;
+use crate::lxc_common::availability::LxcLsOutcome;
 use crate::lxc_common::filesystem_mounts;
 use crate::lxc_common::loopback_relay::LoopbackRelay;
-use crate::lxc_common::lxc_bindings::{LxcContainer, StartNetwork};
+use crate::lxc_common::lxc_bindings::{lxc_tool, LxcContainer, StartNetwork};
 use crate::lxc_common::network_ingress::IngressManager;
 use crate::lxc_common::network_iptables::{
     needs_network, plan_network, EgressHookPoint, NetworkIptablesManager,
@@ -240,16 +240,24 @@ impl LxcScriptRunner {
 
     fn wait_for_network(container_name: &str, timeout: Duration, logger: &mut Logger) -> bool {
         let start = Instant::now();
+        let deadline = start + timeout;
         let poll_interval = Duration::from_millis(500);
+        #[cfg(target_os = "linux")]
+        let cancelled = signal_cleanup::watchdog_installed()
+            .then_some(signal_cleanup::startup_cancelled as fn() -> bool);
+        #[cfg(not(target_os = "linux"))]
+        let cancelled: Option<fn() -> bool> = None;
 
         let _ = writeln!(logger, "Waiting for container network to initialize...");
 
-        while start.elapsed() < timeout {
-            let output = std::process::Command::new("lxc-info")
-                .arg("-n")
-                .arg(container_name)
-                .arg("-iH")
-                .output();
+        while Instant::now() < deadline {
+            let mut command = lxc_tool("lxc-info");
+            command.arg("-n").arg(container_name).arg("-iH");
+            #[cfg(target_os = "linux")]
+            let output =
+                super::lxc_spawn::capture_lxc_tool_output(&mut command, deadline, cancelled);
+            #[cfg(not(target_os = "linux"))]
+            let output = command.output();
 
             if let Ok(out) = output {
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -264,7 +272,10 @@ impl LxcScriptRunner {
                 }
             }
 
-            thread::sleep(poll_interval);
+            if cancelled.is_some_and(|cancelled| cancelled()) {
+                return false;
+            }
+            thread::sleep(poll_interval.min(deadline.saturating_duration_since(Instant::now())));
         }
 
         let _ = writeln!(
@@ -463,17 +474,37 @@ impl LxcScriptRunner {
             return Err(ScriptResponse::error(&msg));
         }
 
-        match crate::lxc_common::availability::lxc_tooling_for_execution() {
-            LxcTooling::Available => {}
-            LxcTooling::Unavailable => {
+        match crate::lxc_common::availability::probe_lxc_tooling_for_execution() {
+            LxcLsOutcome::ExitedSuccess => {}
+            LxcLsOutcome::ExitedFailure => {
                 // SDK v2: unavailable (backend_unavailable). See docs/development/plans/sdk-v2-error-codes.md.
                 return Err(ScriptResponse::error(LXC_TOOLING_UNAVAILABLE));
             }
-            LxcTooling::ProbeFailed => {
+            LxcLsOutcome::NotFound(error) => {
+                return Err(ScriptResponse::error(&format!(
+                    "{LXC_TOOLING_UNAVAILABLE}  lxc-ls: {error}"
+                )));
+            }
+            #[cfg(target_os = "linux")]
+            LxcLsOutcome::ProtectionFailed(error) => {
                 return Err(ScriptResponse::failed(
                     FailurePhase::LaunchFailed,
-                    "LXC: probing the LXC tooling (`lxc-ls --version`) timed out or \
-                     could not run; retry once the host is responsive",
+                    &format!(
+                        "LXC: file descriptor protection failed before running \
+                         `lxc-ls --version`: {error}"
+                    ),
+                ));
+            }
+            LxcLsOutcome::SpawnFailed(error) => {
+                return Err(ScriptResponse::failed(
+                    FailurePhase::LaunchFailed,
+                    &format!("LXC: could not run the tooling probe (`lxc-ls --version`): {error}"),
+                ));
+            }
+            LxcLsOutcome::TimedOut => {
+                return Err(ScriptResponse::failed(
+                    FailurePhase::LaunchFailed,
+                    "LXC: probing the LXC tooling (`lxc-ls --version`) timed out",
                 ));
             }
         }

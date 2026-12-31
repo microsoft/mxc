@@ -20,6 +20,10 @@ Creates an LXC container to provide:
 - **Filesystem isolation** via bind mounts with read-only/read-write/denied enforcement
 - **Network isolation** via iptables rules inside the container's own network namespace
 
+MXC passes only the configured standard input, output, and error streams to
+the LXC tools.  If MXC cannot keep other open file descriptors out of the
+container, it stops the launch.
+
 Before running the requested command, MXC checks the container's complete UID
 and GID maps.  It rejects unreadable or empty maps, malformed rows, invalid
 ranges, or any mapping to outside ID 0.  Container root must map to a nonzero
