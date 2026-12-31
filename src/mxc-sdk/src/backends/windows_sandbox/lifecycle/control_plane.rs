@@ -31,8 +31,8 @@ pub const RECORD_SCHEMA_VERSION: u32 = 1;
 /// This makes the check bilateral and daemon-enforced, so it also protects a
 /// client that never reads the record. A client that predates versioning sends no
 /// token and is treated as [`LEGACY_IPC_PROTOCOL_VERSION`].
-/// Version 2 requires the standard-user workload launcher.
-pub const IPC_PROTOCOL_VERSION: u32 = 2;
+/// Version 3 requires the standard-user launcher and controller-only networking.
+pub const IPC_PROTOCOL_VERSION: u32 = 3;
 
 /// IPC wire-protocol version attributed to a *pre-versioning* client — one that
 /// sends `EXEC <nonce>` with no trailing version token. Fixed at the wire format

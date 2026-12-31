@@ -3,6 +3,7 @@
 
 // Windows Sandbox guest agent.
 
+mod controller;
 mod executor;
 mod firewall;
 mod identity;
@@ -42,22 +43,38 @@ fn main() -> Result<()> {
         anyhow::ensure!(args.len() == 2, "expected workload launch data path");
         std::process::exit(process::run_workload(std::path::Path::new(&args[1]))?);
     }
-    anyhow::ensure!(args.is_empty(), "unexpected guest controller arguments");
-    let log = std::fs::File::create(std::path::Path::new(RENDEZVOUS_DIR).join("bootstrap.log"))
+    let private = args.len() == 1 && args[0] == "--controller";
+    anyhow::ensure!(
+        args.is_empty() || private,
+        "unexpected guest controller arguments"
+    );
+    controller::prepare(private)?;
+    let _shutdown = if private { Some(ShutdownGuest) } else { None };
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::path::Path::new(RENDEZVOUS_DIR).join("bootstrap.log"))
         .context("open guest bootstrap diagnostics")?;
     // SAFETY: log remains owned until run has finished and all diagnostics are written.
     unsafe { SetStdHandle(STD_ERROR_HANDLE, HANDLE(log.as_raw_handle())) }
         .context("redirect guest diagnostics")?;
-    let result = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run());
+    let result = if private {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(run())
+    } else {
+        controller::stage()
+    };
     if let Err(error) = &result {
         eprintln!("[guest] startup/execution failed: {error:#}");
         let path = std::path::Path::new(RENDEZVOUS_DIR)
             .join(mxc_sdk::windows_sandbox_common::guest_paths::STARTUP_ERROR);
         if let Err(write_error) = std::fs::write(path, format!("{error:#}")) {
             eprintln!("[guest] publish startup failure: {write_error}");
+        }
+        if !private {
+            drop(ShutdownGuest);
         }
     }
     result
@@ -67,7 +84,6 @@ async fn run() -> Result<()> {
     eprintln!("[guest] starting");
     let identity =
         identity::WorkloadIdentity::initialize().context("initialize workload identity")?;
-    let _shutdown = ShutdownGuest;
 
     // Without the nonce, host connections cannot be authenticated.
     let nonce = mxc_sdk::windows_sandbox_common::auth::read_and_consume_nonce_file(

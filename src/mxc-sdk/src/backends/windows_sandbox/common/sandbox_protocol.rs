@@ -138,8 +138,9 @@ pub const PROTOCOL_MAGIC: [u8; 4] = *b"WSBP";
 /// from an incompatible image and makes mismatches diagnosable. Bump this only
 /// for incompatible changes to framing, preamble semantics, or required control
 /// messages or required security capabilities. A mismatch rejects the connection
-/// before any framed messages run. Version 2 requires standard-user execution.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// before any framed messages run. Version 3 additionally requires effective
+/// firewall verification and private, controller-only management exceptions.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Length in bytes of the fixed control-channel preamble (4 magic + 4 version).
 pub const PREAMBLE_LEN: usize = 8;

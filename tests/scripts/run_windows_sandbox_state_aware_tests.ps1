@@ -255,8 +255,10 @@ function Run-StateAwareTest {
 
 $script:Sid = $null
 $script:Started = $false
+$networkFixture = $null
 
 try {
+    $networkFixture = Start-WindowsSandboxNetworkFixture
     Run-StateAwareTest 'provision mints a wsb: sandbox id' {
         $r = Invoke-StateAware -Request @{ phase = 'provision'; containment = 'windows_sandbox' } -TimeoutSec 60
         Assert-True ($r.ExitCode -eq 0) "provision exit 0 (got $($r.ExitCode))"
@@ -305,6 +307,15 @@ try {
                 $r = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid; process = @{ commandLine = $cmd } } -TimeoutSec 120
                 Assert-True ($r.ExitCode -eq 0) "standard identity exit 0 (got $($r.ExitCode)); stderr=$($r.Stderr)"
                 Assert-True ($r.Stdout -match 'standard-workload-ok') "standard identity and protected controller"
+            } | Out-Null
+
+            Run-StateAwareTest 'network and management exception isolation on the held VM' {
+                $command = Get-WindowsSandboxNetworkCommand -Fixture $networkFixture
+                $r = Invoke-StateAware -Request @{ phase = 'exec'; sandboxId = $script:Sid;
+                    process = @{ commandLine = $command; timeout = 30000 } } -TimeoutSec 90
+                Assert-True ($r.ExitCode -eq 0) "network isolation exit 0 (got $($r.ExitCode)); stderr=$($r.Stderr)"
+                Assert-True ($r.Stdout -match 'workload-network-denied management-exception-protected') `
+                    'host/external egress denied and management exception protected'
             } | Out-Null
 
             Run-StateAwareTest 'powershell exec on held VM prints expected markers' {
@@ -373,6 +384,9 @@ try {
             $daemonRec = Join-Path $env:TEMP 'wxc-wsb\state-aware\daemon.json'
             Assert-True (-not (Test-Path $daemonRec)) "daemon.json is gone after deprovision"
         } | Out-Null
+    }
+    if ($networkFixture) {
+        Complete-WindowsSandboxNetworkFixture -Fixture $networkFixture
     }
 }
 
