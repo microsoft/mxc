@@ -94,9 +94,18 @@ for %%T in (x86_64-pc-windows-msvc aarch64-pc-windows-msvc) do (
     if "%%T"=="%BUILD_ARCH%" set "COPY_WSLC_RUNTIME=1"
     if exist "!BIN_DIR!\wxc-exec.exe" (
         if not exist "sdk\node\bin\!SDK_ARCH!" mkdir "sdk\node\bin\!SDK_ARCH!"
-        :: Remove binaries from earlier builds. The WSLC files are handled below.
-        for %%F in ("sdk\node\bin\!SDK_ARCH!\*.exe" "sdk\node\bin\!SDK_ARCH!\*.dll") do (
-            if /i not "%%~nxF"=="wxc-wslc-daemon.exe" if /i not "%%~nxF"=="wslcsdk.dll" del /Q "%%F"
+        rem Remove binaries from earlier builds, but only for an architecture this run
+        rem built. The WSLC files are handled below.
+        if "!COPY_WSLC_RUNTIME!"=="1" (
+            for %%F in ("sdk\node\bin\!SDK_ARCH!\*.exe" "sdk\node\bin\!SDK_ARCH!\*.dll") do (
+                if /i not "%%~nxF"=="wxc-wslc-daemon.exe" if /i not "%%~nxF"=="wslcsdk.dll" (
+                    del /F /Q "%%F"
+                    if exist "%%F" (
+                        echo ERROR: Could not remove stale binary %%F
+                        goto :error
+                    )
+                )
+            )
         )
         copy /Y "!BIN_DIR!\wxc-exec.exe" "sdk\node\bin\!SDK_ARCH!\" >nul
         echo   Copied !SDK_ARCH!\wxc-exec.exe
@@ -111,6 +120,12 @@ for %%T in (x86_64-pc-windows-msvc aarch64-pc-windows-msvc) do (
         if exist "!BIN_DIR!\wxc-test-proxy.exe" (
             copy /Y "!BIN_DIR!\wxc-test-proxy.exe" "sdk\node\bin\!SDK_ARCH!\" >nul
             echo   Copied !SDK_ARCH!\wxc-test-proxy.exe
+        )
+        for %%B in (mxc-diagnostic-console.exe wxc-ui-probe.exe) do (
+            if exist "!BIN_DIR!\%%B" (
+                copy /Y "!BIN_DIR!\%%B" "sdk\node\bin\!SDK_ARCH!\" >nul
+                echo   Copied !SDK_ARCH!\%%B
+            )
         )
         if exist "!BIN_DIR!\mxc_ffi.dll" (
             copy /Y "!BIN_DIR!\mxc_ffi.dll" "sdk\node\bin\!SDK_ARCH!\" >nul
