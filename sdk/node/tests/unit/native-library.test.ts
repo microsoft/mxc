@@ -40,6 +40,17 @@ describe('mxc_ffi library resolution', () => {
     );
   });
 
+  it('looks beside an Electron archive for the packaged library', () => {
+    delete process.env.MXC_FFI_DIR;
+
+    for (const archive of ['app.asar', 'app.asar.unpacked']) {
+      assert.strictEqual(
+        _mxcFfiCandidates(path.join('resources', archive, 'sdk'), 'win32', 'x64')[0],
+        path.join('resources', 'app.asar.unpacked', 'sdk', 'bin', 'x64', 'mxc_ffi.dll'),
+      );
+    }
+  });
+
   it('prefers the explicit native library location', () => {
     process.env.MXC_FFI_DIR = path.resolve('custom', 'ffi');
 

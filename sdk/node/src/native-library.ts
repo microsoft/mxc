@@ -63,6 +63,14 @@ export function isFullyQualifiedPath(value: string, platform: NodeJS.Platform = 
   return /^[a-zA-Z]:\\$/.test(root) || /^\\\\[^\\]+\\[^\\]+\\?$/.test(root);
 }
 
+/**
+ * @internal Electron resolves modules to paths inside `app.asar`, but the OS can only
+ * load or run the copies that packagers place under `app.asar.unpacked`.
+ */
+export function unpackedAsarPath(value: string): string {
+  return value.replace(/\.asar(?=[\\/])/g, '.asar.unpacked');
+}
+
 /** @internal Candidate paths are exported for deterministic unit tests. */
 export function _mxcFfiCandidates(
   packageRoot = getPackageRoot(),
@@ -73,7 +81,7 @@ export function _mxcFfiCandidates(
   const sdkArch = arch === 'arm64' ? 'arm64' : 'x64';
   const targetDir = path.join(packageRoot, '..', '..', 'src', 'target');
   const candidates = [
-    path.join(packageRoot, 'bin', sdkArch, file),
+    path.join(unpackedAsarPath(packageRoot), 'bin', sdkArch, file),
     path.join(targetDir, targetTriple(platform, arch), 'release', file),
     path.join(targetDir, targetTriple(platform, arch), 'debug', file),
     path.join(targetDir, 'release', file),
