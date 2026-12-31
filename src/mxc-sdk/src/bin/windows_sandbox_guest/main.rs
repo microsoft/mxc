@@ -61,20 +61,51 @@ fn main() -> Result<()> {
     let result = if private {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .build()?
-            .block_on(run())
+            .build()
+            .context("create guest runtime")
+            .and_then(|runtime| runtime.block_on(run()))
     } else {
         controller::stage()
     };
     if let Err(error) = &result {
         eprintln!("[guest] startup/execution failed: {error:#}");
-        let path = std::path::Path::new(RENDEZVOUS_DIR)
-            .join(mxc_sdk::windows_sandbox_common::guest_paths::STARTUP_ERROR);
-        if let Err(write_error) = std::fs::write(path, format!("{error:#}")) {
+        if let Err(write_error) =
+            publish_startup_error(std::path::Path::new(RENDEZVOUS_DIR), &format!("{error:#}"))
+        {
             eprintln!("[guest] publish startup failure: {write_error}");
         }
         if !private {
             drop(ShutdownGuest);
+        }
+    }
+    result
+}
+
+fn publish_startup_error(directory: &std::path::Path, message: &str) -> Result<()> {
+    use std::io::Write;
+    let path = directory.join(mxc_sdk::windows_sandbox_common::guest_paths::STARTUP_ERROR);
+    if path.try_exists()? {
+        return Ok(());
+    }
+    let temporary = directory.join(format!(".startup-error-{}.tmp", uuid::Uuid::new_v4()));
+    let mut length = message.len().min(8192);
+    while !message.is_char_boundary(length) {
+        length -= 1;
+    }
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        file.write_all(&message.as_bytes()[..length])?;
+        drop(file);
+        std::fs::rename(&temporary, path).context("publish complete guest diagnostic")
+    })();
+    if result.is_err() {
+        match std::fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("[guest] remove pending startup diagnostic: {error}"),
         }
     }
     result
@@ -130,4 +161,25 @@ async fn run() -> Result<()> {
         &identity,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_diagnostic_is_complete_bounded_and_preserves_the_original_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let message = "x\u{03bb}".repeat(3000);
+        publish_startup_error(directory.path(), &message).unwrap();
+        let path = directory
+            .path()
+            .join(mxc_sdk::windows_sandbox_common::guest_paths::STARTUP_ERROR);
+        let published = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(published.len(), 8191);
+        assert!(message.starts_with(&published));
+        publish_startup_error(directory.path(), "secondary bootstrap failure").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), published);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 }
