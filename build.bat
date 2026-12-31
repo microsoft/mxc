@@ -92,19 +92,23 @@ for %%T in (x86_64-pc-windows-msvc aarch64-pc-windows-msvc) do (
     set "COPY_WSLC_RUNTIME=0"
     if "%BUILD_ALL%"=="1" set "COPY_WSLC_RUNTIME=1"
     if "%%T"=="%BUILD_ARCH%" set "COPY_WSLC_RUNTIME=1"
-    if exist "!BIN_DIR!\wxc-exec.exe" (
+    if exist "sdk\node\bin\!SDK_ARCH!\plm.exe" (
+        del /F /Q "sdk\node\bin\!SDK_ARCH!\plm.exe"
+        if exist "sdk\node\bin\!SDK_ARCH!\plm.exe" (
+            echo ERROR: Could not remove stale binary sdk\node\bin\!SDK_ARCH!\plm.exe
+            goto :error_root
+        )
+    )
+    rem Only stage an architecture this run built.
+    if "!COPY_WSLC_RUNTIME!"=="1" if exist "!BIN_DIR!\wxc-exec.exe" (
         if not exist "sdk\node\bin\!SDK_ARCH!" mkdir "sdk\node\bin\!SDK_ARCH!"
-        if exist "sdk\node\bin\!SDK_ARCH!\plm.exe" del /F /Q "sdk\node\bin\!SDK_ARCH!\plm.exe"
-        rem Remove other binaries from earlier builds, but only for an architecture this
-        rem run built. The WSLC files are handled below.
-        if "!COPY_WSLC_RUNTIME!"=="1" (
-            for %%F in ("sdk\node\bin\!SDK_ARCH!\*.exe" "sdk\node\bin\!SDK_ARCH!\*.dll") do (
-                if /i not "%%~nxF"=="wxc-wslc-daemon.exe" if /i not "%%~nxF"=="wslcsdk.dll" (
-                    del /F /Q "%%F"
-                    if exist "%%F" (
-                        echo ERROR: Could not remove stale binary %%F
-                        goto :error_root
-                    )
+        rem Remove binaries from earlier builds. The WSLC files are handled below.
+        for %%F in ("sdk\node\bin\!SDK_ARCH!\*.exe" "sdk\node\bin\!SDK_ARCH!\*.dll") do (
+            if /i not "%%~nxF"=="wxc-wslc-daemon.exe" if /i not "%%~nxF"=="wslcsdk.dll" (
+                del /F /Q "%%F"
+                if exist "%%F" (
+                    echo ERROR: Could not remove stale binary %%F
+                    goto :error_root
                 )
             )
         )
