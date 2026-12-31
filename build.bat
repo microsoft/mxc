@@ -92,25 +92,48 @@ for %%T in (x86_64-pc-windows-msvc aarch64-pc-windows-msvc) do (
     set "COPY_WSLC_RUNTIME=0"
     if "%BUILD_ALL%"=="1" set "COPY_WSLC_RUNTIME=1"
     if "%%T"=="%BUILD_ARCH%" set "COPY_WSLC_RUNTIME=1"
-    if exist "!BIN_DIR!\wxc-exec.exe" (
+    if exist "sdk\node\bin\!SDK_ARCH!\plm.exe" (
+        del /F /Q "sdk\node\bin\!SDK_ARCH!\plm.exe"
+        if exist "sdk\node\bin\!SDK_ARCH!\plm.exe" (
+            echo ERROR: Could not remove stale binary sdk\node\bin\!SDK_ARCH!\plm.exe
+            goto :error_root
+        )
+    )
+    rem Only stage an architecture this run built.
+    if "!COPY_WSLC_RUNTIME!"=="1" if exist "!BIN_DIR!\wxc-exec.exe" (
         if not exist "sdk\node\bin\!SDK_ARCH!" mkdir "sdk\node\bin\!SDK_ARCH!"
-        if exist "sdk\node\bin\!SDK_ARCH!\plm.exe" del /Q "sdk\node\bin\!SDK_ARCH!\plm.exe"
-        copy /Y "!BIN_DIR!\wxc-exec.exe" "sdk\node\bin\!SDK_ARCH!\" >nul
+        rem Remove binaries from earlier builds. The WSLC files are handled below.
+        for %%F in ("sdk\node\bin\!SDK_ARCH!\*.exe" "sdk\node\bin\!SDK_ARCH!\*.dll") do (
+            if /i not "%%~nxF"=="wxc-wslc-daemon.exe" if /i not "%%~nxF"=="wslcsdk.dll" (
+                del /F /Q "%%F"
+                if exist "%%F" (
+                    echo ERROR: Could not remove stale binary %%F
+                    goto :error_root
+                )
+            )
+        )
+        copy /Y "!BIN_DIR!\wxc-exec.exe" "sdk\node\bin\!SDK_ARCH!\" >nul || goto :error_root
         echo   Copied !SDK_ARCH!\wxc-exec.exe
         if exist "!BIN_DIR!\wxc-windows-sandbox-guest.exe" (
-            copy /Y "!BIN_DIR!\wxc-windows-sandbox-guest.exe" "sdk\node\bin\!SDK_ARCH!\" >nul
+            copy /Y "!BIN_DIR!\wxc-windows-sandbox-guest.exe" "sdk\node\bin\!SDK_ARCH!\" >nul || goto :error_root
             echo   Copied !SDK_ARCH!\wxc-windows-sandbox-guest.exe
         )
         if exist "!BIN_DIR!\wxc-windows-sandbox-daemon.exe" (
-            copy /Y "!BIN_DIR!\wxc-windows-sandbox-daemon.exe" "sdk\node\bin\!SDK_ARCH!\" >nul
+            copy /Y "!BIN_DIR!\wxc-windows-sandbox-daemon.exe" "sdk\node\bin\!SDK_ARCH!\" >nul || goto :error_root
             echo   Copied !SDK_ARCH!\wxc-windows-sandbox-daemon.exe
         )
         if exist "!BIN_DIR!\wxc-test-proxy.exe" (
-            copy /Y "!BIN_DIR!\wxc-test-proxy.exe" "sdk\node\bin\!SDK_ARCH!\" >nul
+            copy /Y "!BIN_DIR!\wxc-test-proxy.exe" "sdk\node\bin\!SDK_ARCH!\" >nul || goto :error_root
             echo   Copied !SDK_ARCH!\wxc-test-proxy.exe
         )
+        for %%B in (mxc-diagnostic-console.exe wxc-ui-probe.exe wxc-test-driver.exe) do (
+            if exist "!BIN_DIR!\%%B" (
+                copy /Y "!BIN_DIR!\%%B" "sdk\node\bin\!SDK_ARCH!\" >nul || goto :error_root
+                echo   Copied !SDK_ARCH!\%%B
+            )
+        )
         if exist "!BIN_DIR!\mxc_ffi.dll" (
-            copy /Y "!BIN_DIR!\mxc_ffi.dll" "sdk\node\bin\!SDK_ARCH!\" >nul
+            copy /Y "!BIN_DIR!\mxc_ffi.dll" "sdk\node\bin\!SDK_ARCH!\" >nul || goto :error_root
             echo   Copied !SDK_ARCH!\mxc_ffi.dll
         )
         if "%WITH_MICROVM%"=="1" if /i "!SDK_ARCH!"=="x64" (
@@ -130,7 +153,7 @@ for %%T in (x86_64-pc-windows-msvc aarch64-pc-windows-msvc) do (
                         echo ERROR: WSLC-enabled Node runtime is missing !BIN_DIR!\%%B
                         exit /b 1
                     )
-                    copy /Y "!BIN_DIR!\%%B" "sdk\node\bin\!SDK_ARCH!\" >nul
+                    copy /Y "!BIN_DIR!\%%B" "sdk\node\bin\!SDK_ARCH!\" >nul || goto :error_root
                     echo   Copied !SDK_ARCH!\%%B
                 )
             ) else (
