@@ -80,8 +80,10 @@ export function _mxcFfiCandidates(
   const file = libraryName(platform);
   const sdkArch = arch === 'arm64' ? 'arm64' : 'x64';
   const targetDir = path.join(packageRoot, '..', '..', 'src', 'target');
+  const bundled = path.join(packageRoot, 'bin', sdkArch, file);
+  // Keep the original path too: a real directory can also be named `*.asar`.
   const candidates = [
-    path.join(unpackedAsarPath(packageRoot), 'bin', sdkArch, file),
+    ...new Set([unpackedAsarPath(bundled), bundled]),
     path.join(targetDir, targetTriple(platform, arch), 'release', file),
     path.join(targetDir, targetTriple(platform, arch), 'debug', file),
     path.join(targetDir, 'release', file),
@@ -160,7 +162,12 @@ export function _bootstrapNvxRuntimeForTest(
     if (runtime.version !== sdk.version) {
       throw new Error(`runtime version ${runtime.version} does not match SDK version ${sdk.version}`);
     }
-    directory = dependencies.realpath(path.join(path.dirname(runtimeManifest), 'aci-edge-sandboxes'));
+    const bundled = path.join(path.dirname(runtimeManifest), 'aci-edge-sandboxes');
+    try {
+      directory = dependencies.realpath(unpackedAsarPath(bundled));
+    } catch {
+      directory = dependencies.realpath(bundled);
+    }
     if (!dependencies.isDirectory(directory)) throw new Error('aci-edge-sandboxes is not a directory');
   } catch (error) {
     throw new Error(`Invalid @microsoft/mxc-sdk-nvx-runtime-win32-x64 installation: ${error instanceof Error ? error.message : String(error)}`);

@@ -51,6 +51,15 @@ describe('mxc_ffi library resolution', () => {
     }
   });
 
+  it('still looks inside a real directory named like an Electron archive', () => {
+    delete process.env.MXC_FFI_DIR;
+
+    assert.strictEqual(
+      _mxcFfiCandidates(path.join('workspace.asar', 'sdk'), 'win32', 'x64')[1],
+      path.join('workspace.asar', 'sdk', 'bin', 'x64', 'mxc_ffi.dll'),
+    );
+  });
+
   it('prefers the explicit native library location', () => {
     process.env.MXC_FFI_DIR = path.resolve('custom', 'ffi');
 
@@ -166,6 +175,24 @@ describe('NVX optional runtime bootstrap', () => {
     deps.realpath = () => path.resolve('other-runtime');
     assert.throws(() => _bootstrapNvxRuntimeForTest(native, deps, packageRoot), /registration failed/);
     assert.strictEqual(freed, 1);
+  });
+  it('registers the unpacked runtime directory of an Electron archive', () => {
+    const packed = path.resolve('app.asar', 'runtime');
+    const unpacked = path.resolve('app.asar.unpacked', 'runtime');
+    for (const present of [unpacked, packed]) {
+      const registered: string[] = [];
+      const deps = dependencies();
+      deps.resolve = () => path.join(packed, 'package.json');
+      deps.realpath = (name) => {
+        if (path.dirname(name) !== present) throw new Error('ENOENT');
+        return name;
+      };
+      _bootstrapNvxRuntimeForTest({
+        register: (_backend, dir) => { registered.push(dir); return 0; },
+        freeError: () => {},
+      }, deps, packageRoot);
+      assert.deepStrictEqual(registered, [path.join(present, 'aci-edge-sandboxes')]);
+    }
   });
   it('rejects version mismatches, malformed manifests and missing directories', () => {
     const native = { register: () => assert.fail('unexpected registration'), freeError: () => {} };
