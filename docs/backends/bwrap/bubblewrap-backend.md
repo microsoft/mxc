@@ -473,6 +473,19 @@ A stalled probe rejects startup rather than leaving a policy check unenforced.
 | `deniedPaths` (directory or missing path) | `--tmpfs <real path>`, then `--remount-ro <real path>` | Masked with a read-only tmpfs |
 | `deniedPaths` (file) | `--ro-bind /dev/null <real path>` | Masked with `/dev/null` (a tmpfs would turn the file into a directory) |
 
+An entry of `/` in `readwritePaths` or `readonlyPaths` brings in the host's
+`/tmp`, but the sandbox keeps its own `/dev` and `/proc`. To use a host directory
+such as `/dev/shm`, list it too. If `/dev/shm` is a symlink on the host, list its
+target, such as `/run/shm`, and use that path in the workload.
+
+With or without a grant of `/`, MXC rejects these entries before launch, unless
+`/` is denied or a directory above them, such as `/proc`, has its own entry: a
+host process (`/proc/<pid>`, `/proc/self`), a `/proc` path that does not exist, a
+host terminal (`/dev/pts/<n>`), and `/dev/ptmx` with `bwrap` 0.12 and later.
+`/proc/1` is accepted: a deny masks the sandbox's first process, and a grant
+shows the host's. `bwrap` cannot start with an entry for a few files under
+`/proc/sys/net` that exist only in the host's network namespace.
+
 Policy paths containing a `..` segment are rejected before sandbox setup.
 Supply a fully resolved path without `..`. MXC orders mounts from parent
 directories to their children; counting unresolved parent segments could apply

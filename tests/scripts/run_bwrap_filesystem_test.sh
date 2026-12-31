@@ -40,7 +40,9 @@ fi
 
 # Check nested restrictions and reject parent segments through the executor.
 POLICY_DIR=$(mktemp -d /tmp/mxc-bwrap-policy-paths.XXXXXX)
-trap 'rm -rf -- "$POLICY_DIR"' EXIT
+SHM_DIR=
+trap 'rm -rf -- "$POLICY_DIR" ${SHM_DIR:+"$SHM_DIR"}' EXIT
+SHM_DIR=$(mktemp -d "$(readlink -f /dev/shm)/mxc-bwrap-shm.XXXXXX")
 mkdir -p "$POLICY_DIR/work/secret" "$POLICY_DIR/work/a" "$POLICY_DIR/work/b"
 CANARY="$POLICY_DIR/work/secret/canary.txt"
 echo HOST_ORIGINAL > "$CANARY"
@@ -56,14 +58,16 @@ if [[ ! -f "$RESOLVER_TARGET" ]]; then
     exit 1
 fi
 
+EXECUTOR=("$LXC_EXEC")
 run_policy() {
     local filesystem="$1"
-    cat <<EOF | "$LXC_EXEC" --experimental --config /dev/stdin
+    local command="${2:-echo WORKLOAD_STARTED; cat $VISIBLE; cat $CANARY; echo MODIFIED > $CANARY}"
+    cat <<EOF | "${EXECUTOR[@]}" --experimental --config /dev/stdin
 {
   "version": "1.0.0",
   "containment": "bubblewrap",
   "process": {
-    "commandLine": "echo WORKLOAD_STARTED; cat $VISIBLE; cat $CANARY; echo MODIFIED > $CANARY",
+    "commandLine": "$command",
     "timeout": 30000
   },
   "filesystem": {$filesystem}
@@ -127,6 +131,96 @@ for field in readwritePaths readonlyPaths deniedPaths; do
     done
 done
 echo "PASS: parent segments rejected; canonical nested policies preserved."
+
+# Require exit status 0 and every marker, each at the start of a line.
+expect_success() {
+    local description="$1" filesystem="$2" command="$3" marker status=0
+    shift 3
+    OUTPUT=$(run_policy "$filesystem" "$command" 2>&1) || status=$?
+    for marker in "$@"; do
+        if [[ $status -ne 0 ]] || ! grep -q "^$marker" <<< "$OUTPUT"; then
+            echo "FAIL: $description (exit status $status, expected 0 and $marker)."
+            echo "$OUTPUT"
+            exit 1
+        fi
+    done
+    echo "PASS: $description."
+}
+
+DEV_NULL_CHECK="cat $VISIBLE; echo discarded > /dev/null && echo DEV_NULL_WRITABLE"
+# In the host's /proc, process 1 is in another PID namespace than the workload.
+# The quotes are escaped for the JSON string in run_policy.
+PROC_CHECK='init=$(readlink /proc/1/ns/pid) && self=$(readlink /proc/self/ns/pid) && [ -n \"$init\" ] && [ \"$init\" = \"$self\" ] && echo PROC_PRIVATE'
+expect_success "a readonlyPaths entry of / keeps /dev/null writable and /proc private" \
+    '"readonlyPaths":["/"]' "$DEV_NULL_CHECK; $PROC_CHECK" \
+    VISIBLE_ORIGINAL DEV_NULL_WRITABLE PROC_PRIVATE
+
+# MXC refuses a writable grant of / to a user who cannot write there, so this
+# case runs in a temporary root that the user owns. The host's / is not changed.
+# unshare builds that root, not an outer bwrap: AppArmor on Ubuntu 26.04 takes
+# the capabilities of bwrap's children away, so bwrap cannot start inside bwrap.
+# bwrap cannot start in a plain chroot either, so the root is moved to / first.
+DISPOSABLE_ROOT="$POLICY_DIR/root"
+mkdir "$DISPOSABLE_ROOT"
+cp "$LXC_EXEC" "$DISPOSABLE_ROOT/lxc-exec"
+EXECUTOR=(unshare --user --map-current-user --keep-caps --mount bash -euc '
+    root="$1"
+    mount --bind "$root" "$root"
+    for path in /dev /proc /usr /bin /sbin /lib /lib64 /etc "$2"; do
+        if [[ -L "$path" ]]; then
+            ln -s "$(readlink "$path")" "$root$path"
+        elif [[ -d "$path" ]]; then
+            mkdir -p "$root$path"
+            mount --rbind "$path" "$root$path"
+        fi
+    done
+    shift 2
+    cd "$root"
+    # In util-linux 2.39, mount fails here if it cannot write its mount table.
+    mount --no-mtab --move . /
+    exec unshare --root=. setpriv --inh-caps=-all --ambient-caps=-all -- /lxc-exec "$@"
+' bash "$DISPOSABLE_ROOT" "$POLICY_DIR/work")
+expect_success "a readwritePaths entry of / keeps /dev/null writable and /proc private" \
+    '"readwritePaths":["/"]' "$DEV_NULL_CHECK; echo ROOT_WRITTEN > /written.txt; $PROC_CHECK" \
+    VISIBLE_ORIGINAL DEV_NULL_WRITABLE PROC_PRIVATE
+if ! grep -q ROOT_WRITTEN "$DISPOSABLE_ROOT/written.txt"; then
+    echo "FAIL: a readwritePaths entry of / must write to the granted root."
+    exit 1
+fi
+EXECUTOR=("$LXC_EXEC")
+
+# Entries for paths under /dev and /proc still apply on top of a grant of /.
+echo SHM_ORIGINAL > "$SHM_DIR/input"
+expect_success "entries for /dev/shm and /proc apply on top of a grant of /" \
+    "\"readonlyPaths\":[\"/\"],\"readwritePaths\":[\"$SHM_DIR\"],\"deniedPaths\":[\"/proc\"]" \
+    "cat $SHM_DIR/input; echo SHM_MODIFIED > $SHM_DIR/input; [ -e /proc/version ] || echo PROC_MASKED; $DEV_NULL_CHECK" \
+    SHM_ORIGINAL PROC_MASKED DEV_NULL_WRITABLE
+if ! grep -q SHM_MODIFIED "$SHM_DIR/input"; then
+    echo "FAIL: a readwritePaths entry under /dev/shm must reach the host directory."
+    exit 1
+fi
+expect_success "a deniedPaths entry for a file in the private /proc masks it" \
+    '"readonlyPaths":["/"],"deniedPaths":["/proc/version"]' \
+    "grep -q . /proc/version || echo VERSION_MASKED; grep -q . /proc/uptime && echo PROC_VISIBLE" \
+    VERSION_MASKED PROC_VISIBLE
+
+# This script's own process exists on the host and not in the sandbox.
+for filesystem in "\"readonlyPaths\":[\"/\"],\"deniedPaths\":[\"/proc/$$/environ\"]" \
+    "\"readonlyPaths\":[\"/\",\"/proc/$$\"]" "\"deniedPaths\":[\"/proc/$$/environ\"]"; do
+    if OUTPUT=$(run_policy "$filesystem" 2>&1); then
+        echo "FAIL: an entry for a host process was accepted: $filesystem"
+        echo "$OUTPUT"
+        exit 1
+    fi
+    if ! grep -Fq "'/proc/$$" <<< "$OUTPUT" ||
+        ! grep -Fq "names a process of the host" <<< "$OUTPUT" ||
+        grep -q WORKLOAD_STARTED <<< "$OUTPUT"; then
+        echo "FAIL: an entry for a host process must be rejected before the workload runs."
+        echo "$OUTPUT"
+        exit 1
+    fi
+done
+echo "PASS: entries for a host process are rejected."
 
 # Clean up
 sudo rm -rf "$RW_DIR" "$RO_DIR" "$DENIED_DIR"
