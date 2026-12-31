@@ -790,8 +790,8 @@ public class MxcProcess : IMxcProcess
                         "timed-out capture could not close its output readers");
                 }
             }
-            var stdout = await stdoutTask.ConfigureAwait(false);
-            var stderr = await stderrTask.ConfigureAwait(false);
+            var stdout = await stdoutTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var stderr = await stderrTask.WaitAsync(cancellationToken).ConfigureAwait(false);
             return (result, stdout, stderr);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
