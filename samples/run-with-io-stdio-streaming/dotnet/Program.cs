@@ -26,6 +26,8 @@ try
 {
     using var process = await MxcContainer.SpawnAsync(new ContainerRequest(sampleCommand)
     {
+        // PowerShell needs UI access to start in a Windows process container.
+        Ui = OperatingSystem.IsWindows() ? new UiPolicy { Disable = false } : null,
         TimeoutMs = 30_000,
     });
     var stdout = ForwardLinesAsync(process.StandardOutput, Console.Out, "");

@@ -36,6 +36,8 @@ try
                 HostLoopback = NetworkAction.Deny,
             },
         },
+        // PowerShell needs UI access to start in a Windows process container.
+        Ui = OperatingSystem.IsWindows() ? new UiPolicy { Disable = false } : null,
         TimeoutMs = 30_000,
     };
     var result = await MxcContainer.RunAsync(request);
