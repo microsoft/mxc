@@ -51,13 +51,12 @@ function fixtureEnvironment(overrides = {}) {
 }
 
 function packFixture(directory) {
-  const deadline = performance.now() + 30_000;
-  const options = () => ({
+  const options = {
     cwd: directory,
     env: fixtureEnvironment(),
     encoding: "utf8",
-    timeout: Math.max(1, Math.floor(deadline - performance.now())),
-  });
+    timeout: 30_000,
+  };
   if (!npmCommand) {
     const name = process.platform === "win32" ? "npm.cmd" : "npm";
     assert.ok(process.env.PATH, "npm packaging fixtures require PATH");
@@ -72,7 +71,7 @@ function packFixture(directory) {
       const prefixScript = join(base, "node_modules", "npm", "bin", "npm-prefix.js");
       let cli = join(base, "node_modules", "npm", "bin", "npm-cli.js");
       if (existsSync(prefixScript)) {
-        const prefix = spawnSync(node, [prefixScript], options());
+        const prefix = spawnSync(node, [prefixScript], options);
         assert.ifError(prefix.error);
         assert.equal(prefix.status, 0, prefix.stdout + prefix.stderr);
         const configured = join(prefix.stdout.trim(), "node_modules", "npm", "bin", "npm-cli.js");
@@ -86,7 +85,7 @@ function packFixture(directory) {
   }
   const result = spawnSync(npmCommand[0], [
     npmCommand[1], "pack", "--ignore-scripts", "--offline", "--json", "--timing",
-  ], options());
+  ], options);
   if (result.error || result.status !== 0) {
     console.error(`npm pack in ${directory} using ${npmCommand.join(" ")}\n` +
       `${result.stdout || ""}\n${result.stderr || ""}`);
@@ -536,7 +535,7 @@ test("Azure release artifact recursively copies the NVX bundle unchanged", () =>
   assert.deepEqual(fileDigests(join(extracted, "x64", "aci-edge-sandboxes")), expected);
 });
 
-test("npm pack excludes NVX runtime and validation payloads without removing supported SDK binaries", () => {
+test("npm pack excludes NVX runtime and validation payloads without removing supported SDK binaries", (t) => {
   const result = azureBundleFixture();
   assert.equal(result.status, 0, result.output);
   const packageRoot = join(result.directory, "node-sdk");
@@ -574,6 +573,10 @@ test("npm pack excludes NVX runtime and validation payloads without removing sup
   ].join("\n"));
   const copied = runScript(script, [], {});
   assert.equal(copied.status, 0, copied.output);
+  const started = performance.now();
+  let clockReads = 0;
+  // Model slow CLI discovery without sleeping or extending subprocess timeouts.
+  t.mock.method(performance, "now", () => started + (clockReads++ === 0 ? 0 : 30_000));
   const packed = packFixture(packageRoot);
   assert.ifError(packed.error);
   assert.equal(packed.status, 0, packed.stdout + packed.stderr);
