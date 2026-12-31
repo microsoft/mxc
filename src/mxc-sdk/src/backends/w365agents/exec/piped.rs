@@ -239,10 +239,21 @@ fn wait_for_output(pipe: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+fn publish_output_marker(path: &std::path::Path) -> io::Result<()> {
+    let mut pending = path.as_os_str().to_os_string();
+    pending.push(".pending");
+    let pending = std::path::PathBuf::from(pending);
+    // Publish a closed marker so the fixture can safely remove it.
+    std::fs::write(&pending, [])?;
+    std::fs::rename(pending, path)
+}
+
 fn output_worker(
     pipe: io::PipeWriter,
     mut source: StreamReader,
     fault: Arc<Mutex<Option<io::Error>>>,
+    #[cfg(feature = "test-support")] acknowledgement: Option<std::path::PathBuf>,
 ) -> io::Result<Worker> {
     prepare_pipe_io(&pipe)?;
     let pipe = Arc::new(pipe);
@@ -271,10 +282,39 @@ fn output_worker(
             }
             Ok(())
         })();
+        #[cfg(feature = "test-support")]
+        let mut failed_acknowledgement = None;
+        #[cfg(feature = "test-support")]
+        if !stop.cancelled()
+            && result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+        {
+            drop(source);
+            if let Some(path) = acknowledgement {
+                if let Err(error) = publish_output_marker(&path) {
+                    eprintln!(
+                        "W365 fixture abandonment acknowledgement {} failed: {error}",
+                        path.display()
+                    );
+                    failed_acknowledgement = Some(path.with_extension("failed"));
+                }
+            }
+        }
         if let Err(error) = result {
             // Closing a caller-owned reader intentionally abandons its output.
             if !stop.cancelled() && error.kind() != io::ErrorKind::BrokenPipe {
                 *fault.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+            }
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(path) = failed_acknowledgement {
+            // The failure test must observe error classification before allowing Exit.
+            if let Err(error) = publish_output_marker(&path) {
+                eprintln!(
+                    "W365 fixture failure-completion marker {} failed: {error}",
+                    path.display()
+                );
             }
         }
     })
@@ -328,6 +368,18 @@ fn input_worker(pipe: io::PipeReader, tx: mpsc::SyncSender<Input>) -> io::Result
 
 pub(crate) fn run(target: UpgradeTarget, start: ExecStartPayload) -> Result<ExecHandle, MxcError> {
     let start_frame = start.encode()?;
+    #[cfg(feature = "test-support")]
+    let acknowledgement_directory =
+        std::env::var_os("MXC_W365_TEST_OUTPUT_ACK_DIR").map(std::path::PathBuf::from);
+    #[cfg(feature = "test-support")]
+    if let Some(path) = &acknowledgement_directory {
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(setup_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "W365 fixture output acknowledgement directory must be an existing absolute path",
+            )));
+        }
+    }
     let (stdout_reader, stdout_pipe) = io::pipe().map_err(setup_error)?;
     let (stderr_reader, stderr_pipe) = io::pipe().map_err(setup_error)?;
     let (stdin_pipe, stdin_writer) = io::pipe().map_err(setup_error)?;
@@ -342,11 +394,19 @@ pub(crate) fn run(target: UpgradeTarget, start: ExecStartPayload) -> Result<Exec
             stdout_pipe,
             out_source,
             Arc::clone(&output_fault),
+            #[cfg(feature = "test-support")]
+            acknowledgement_directory
+                .as_ref()
+                .map(|path| path.join("stdout")),
         )?);
         workers.push(output_worker(
             stderr_pipe,
             err_source,
             Arc::clone(&output_fault),
+            #[cfg(feature = "test-support")]
+            acknowledgement_directory
+                .as_ref()
+                .map(|path| path.join("stderr")),
         )?);
         workers.push(input_worker(stdin_pipe, tx)?);
         Ok::<(), io::Error>(())
