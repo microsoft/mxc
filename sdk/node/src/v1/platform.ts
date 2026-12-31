@@ -1137,8 +1137,9 @@ export function _setWxcExecutableVerifier(
  */
 function verifyExecutable(execPath: string): boolean {
   try {
-    // Paths inside Electron's app.asar exist to fs but can't be executed
-    if (execPath.includes('.asar')) {
+    // Paths inside Electron's app.asar exist to fs but can't be executed.
+    // Files under app.asar.unpacked are real and can be.
+    if (/\.asar(?:[\\/]|$)/.test(execPath)) {
       return false;
     }
     if (!fs.existsSync(execPath) || !fs.statSync(execPath).isFile()) {
