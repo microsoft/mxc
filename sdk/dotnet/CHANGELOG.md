@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The SDK no longer prints a "Falling back to the default loader" warning when
+  the host has already registered its own native library resolver for the SDK
+  assembly. The host's resolver stays in use, as before.
+
 - ProcessContainer rejects filesystem policy paths that are not fully qualified
   Windows paths, including relative denies that could leave files accessible
   through broader grants. This applies to all supported contracts and SDK V1,
