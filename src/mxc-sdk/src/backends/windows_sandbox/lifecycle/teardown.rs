@@ -534,6 +534,10 @@ fn wsb_vm_running() -> Option<bool> {
 /// Apply an upstream ownership-scoped kill plan and wait for host processes to
 /// exit. Markers may be cleared only on [`TeardownOutcome::ConfirmedGone`].
 fn teardown_owned_blocking(kill_set: &[VmProcId], poll_budget: Duration) -> TeardownOutcome {
+    let graceful_deadline = Instant::now() + Duration::from_secs(10);
+    while wsb_vm_running() == Some(true) && Instant::now() < graceful_deadline {
+        std::thread::sleep(Duration::from_millis(250));
+    }
     terminate_processes(kill_set);
 
     let deadline = Instant::now() + poll_budget;

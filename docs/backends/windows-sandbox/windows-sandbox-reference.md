@@ -154,6 +154,12 @@ No host runtime, including Python, is implicitly discovered or mapped.
 
 ## Container Lifecycle Operations
 
+Per-execution command data is staged below the protected guest-local
+`C:\MxcController` directory, not in the workload's working directory. The
+workload can read its command file but cannot modify, rename, or delete it.
+The controller retains a delete-on-close handle so cleanup never resolves a
+workload-controlled path.
+
 ### Provision
 
 Provision generates a strict `wsb:<8-lowercase-hex>` ID and writes a

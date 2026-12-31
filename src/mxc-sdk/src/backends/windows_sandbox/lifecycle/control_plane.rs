@@ -19,7 +19,8 @@ pub use os::*;
 pub const RECORD_SCHEMA_VERSION: u32 = 1;
 
 /// IPC wire-protocol version: the line protocol (`PING`/`STOP`/`EXEC`) plus the
-/// [`crate::windows_sandbox_lifecycle::ipc_exec`] frame format. Bump on any incompatible framing change so
+/// [`crate::windows_sandbox_lifecycle::ipc_exec`] frame format. Bump on incompatible
+/// framing or security-capability changes so
 /// a daemon left by a *different* mxc install is refused rather than driven
 /// against a mismatched peer. Versioned separately from [`RECORD_SCHEMA_VERSION`]
 /// (the on-disk shape), which it need not track.
@@ -30,7 +31,8 @@ pub const RECORD_SCHEMA_VERSION: u32 = 1;
 /// This makes the check bilateral and daemon-enforced, so it also protects a
 /// client that never reads the record. A client that predates versioning sends no
 /// token and is treated as [`LEGACY_IPC_PROTOCOL_VERSION`].
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+/// Version 2 requires the standard-user workload launcher.
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 
 /// IPC wire-protocol version attributed to a *pre-versioning* client — one that
 /// sends `EXEC <nonce>` with no trailing version token. Fixed at the wire format

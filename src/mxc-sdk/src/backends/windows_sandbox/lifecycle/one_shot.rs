@@ -7,7 +7,6 @@
 //! host VM-slot mutex serialises one-shot runs with each other and with the
 //! state-aware daemon.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::mxc_common::logger::Logger;
@@ -51,7 +50,7 @@ impl WindowsSandboxRunner {
         if let Err(e) = check_sandbox_available() {
             return Err(OneShotError::SandboxUnavailable(e));
         }
-        let guest_dir = current_exe_dir().map_err(OneShotError::Launch)?;
+        let guest_dir = vm::current_exe_dir().map_err(OneShotError::Launch)?;
 
         let plan = policy::plan_policy(request)?;
 
@@ -285,16 +284,6 @@ fn exec_to_response(exec: bridge::ExecResult) -> ScriptResponse {
         failure_phase,
         ..Default::default()
     }
-}
-
-/// Directory containing the running `wxc-exec` binary, alongside which the
-/// guest agent binary is mapped read-only into the sandbox.
-fn current_exe_dir() -> Result<PathBuf, String> {
-    std::env::current_exe()
-        .map_err(|e| format!("current_exe: {e}"))?
-        .parent()
-        .map(|p| p.to_path_buf())
-        .ok_or_else(|| "current_exe has no parent directory".to_string())
 }
 
 /// Preflight: is Windows Sandbox installed here?

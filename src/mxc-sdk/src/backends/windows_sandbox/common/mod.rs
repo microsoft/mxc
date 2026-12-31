@@ -6,4 +6,5 @@
 //! `wxc-windows-sandbox-guest` agent inside the VM.
 
 pub mod auth;
+pub mod guest_paths;
 pub mod sandbox_protocol;
