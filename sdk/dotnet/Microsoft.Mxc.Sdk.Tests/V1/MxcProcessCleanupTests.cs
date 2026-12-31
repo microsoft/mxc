@@ -63,7 +63,6 @@ public sealed class MxcProcessCleanupTests
         Assert.False(capture.IsCompleted, "the capture returned while its output was still open");
 
         cancel.Cancel();
-        fake.ReleaseOutput();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => capture.WaitAsync(Prompt, TestContext.Current.CancellationToken));
@@ -221,8 +220,6 @@ public sealed class MxcProcessCleanupTests
             Assert.True(AwaitWait(_control, 10_000) != 0, "the wait never started the native cleanup");
 
         public void ReleaseWait() => ReleaseWaitExport(_control);
-
-        public void ReleaseOutput() => ReleaseOutputExport(_control);
 
         public void Dispose()
         {

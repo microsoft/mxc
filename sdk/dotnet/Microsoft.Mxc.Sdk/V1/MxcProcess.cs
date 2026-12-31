@@ -799,12 +799,16 @@ public class MxcProcess : IMxcProcess
             var readsClosed =
                 CloseQuietly(outCloser, outStream is not null) &
                 CloseQuietly(errCloser, errStream is not null);
-            if (!readsClosed)
+            var reads = Task.WhenAll(SwallowAsync(stdoutTask), SwallowAsync(stderrTask));
+            if (readsClosed)
             {
+                await reads.ConfigureAwait(false);
+            }
+            else
+            {
+                // A descendant can hold the output open after the kill, so don't wait for the reads.
                 KillQuietly();
             }
-            await Task.WhenAll(SwallowAsync(stdoutTask), SwallowAsync(stderrTask))
-                .ConfigureAwait(false);
             outStream?.Dispose();
             errStream?.Dispose();
             throw;
