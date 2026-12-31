@@ -881,8 +881,7 @@ pub(crate) fn prepare_request_with_procfs_policy(
         environment
             .iter()
             .filter(|(key, _)| {
-                key.split_once('=')
-                    .map_or(key.as_str(), |(name, _)| name)
+                key.split_once('=').map_or(key.as_str(), |(name, _)| name)
                     != crate::mxc_common::models::INTERNAL_MOUNT_PROCFS_ENV
             })
             .map(|(key, value)| format!("{key}={value}"))
