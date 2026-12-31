@@ -952,3 +952,159 @@ fn fail_stdout_read(proc: &mut mxc_sdk::v1::MxcProcess, context: &str, error: io
         .expect("reap workload after stdout read failure");
     panic!("{context}: {error}");
 }
+
+#[test]
+fn bubblewrap_procfs_policy_run_and_spawn_control_proc_and_pid_isolation() {
+    use mxc_sdk::v1::{
+        run, run_with_procfs_policy, spawn_with_procfs_policy, Containment, ProcfsPolicy,
+        RunOptions, SpawnOptions,
+    };
+
+    if !bwrap_available() {
+        return;
+    }
+
+    let host_pid = std::process::id();
+    let probe_cmd = format!(
+        "if [ -e /proc ]; then echo proc=present; else echo proc=absent; fi; \
+         if [ -r /proc/self/stat ]; then echo self=readable; else echo self=absent; fi; \
+         if [ -e /proc/{host_pid} ]; then echo host=visible; else echo host=hidden; fi; \
+         echo pid=$$; \
+         echo env=${{MXC_INTERNAL_MOUNT_PROCFS:-unset}}"
+    );
+
+    let make_req = || {
+        let mut req = bwrap_request(&probe_cmd, 30_000);
+        req.containment = Containment::Bubblewrap;
+        req.environment = Some(vec![("MXC_INTERNAL_MOUNT_PROCFS".into(), "on".into())]);
+        req
+    };
+
+    let parse_pid = |output: &str| -> u32 {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix("pid="))
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .expect("probe should print workload PID")
+    };
+
+    // Omit via run_with_procfs_policy: /proc absent, PID namespace isolated, caller env preserved.
+    let omit = run_with_procfs_policy(make_req(), ProcfsPolicy::Omit, RunOptions::default())
+        .expect("run_with_procfs_policy(Omit)");
+    let omit_stdout = String::from_utf8_lossy(&omit.stdout);
+    let omit_stderr = String::from_utf8_lossy(&omit.stderr);
+    assert_eq!(omit.outcome, WaitResult::Exited(0), "stderr: {omit_stderr}");
+    assert!(omit_stdout.contains("proc=absent"), "{omit_stdout}");
+    assert!(omit_stdout.contains("self=absent"), "{omit_stdout}");
+    assert!(omit_stdout.contains("host=hidden"), "{omit_stdout}");
+    assert!(omit_stdout.contains("env=on"), "{omit_stdout}");
+    assert_ne!(parse_pid(&omit_stdout), host_pid);
+
+    // Omit via spawn_with_procfs_policy (pipe API).
+    let spawned =
+        spawn_with_procfs_policy(make_req(), ProcfsPolicy::Omit, SpawnOptions::default())
+            .expect("spawn_with_procfs_policy(Omit)");
+    let spawned_out = spawned.wait_with_output().expect("wait_with_output");
+    assert_eq!(spawned_out.outcome, WaitResult::Exited(0));
+    let spawned_stdout = String::from_utf8_lossy(&spawned_out.stdout);
+    assert!(spawned_stdout.contains("proc=absent"), "{spawned_stdout}");
+    assert!(spawned_stdout.contains("env=on"), "{spawned_stdout}");
+    assert_ne!(parse_pid(&spawned_stdout), host_pid);
+
+    // Mount and LegacyBackendDefault both expose a private /proc with host PID hidden.
+    for (label, result) in [
+        (
+            "Mount",
+            run_with_procfs_policy(make_req(), ProcfsPolicy::Mount, RunOptions::default())
+                .expect("run_with_procfs_policy(Mount)"),
+        ),
+        (
+            "LegacyBackendDefault",
+            run_with_procfs_policy(
+                make_req(),
+                ProcfsPolicy::LegacyBackendDefault,
+                RunOptions::default(),
+            )
+            .expect("run_with_procfs_policy(LegacyBackendDefault)"),
+        ),
+        (
+            "legacy run()",
+            run(make_req(), RunOptions::default()).expect("legacy run()"),
+        ),
+    ] {
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(
+            result.outcome,
+            WaitResult::Exited(0),
+            "{label} stderr: {stderr}"
+        );
+        assert!(stdout.contains("proc=present"), "{label}: {stdout}");
+        assert!(stdout.contains("self=readable"), "{label}: {stdout}");
+        assert!(stdout.contains("host=hidden"), "{label}: {stdout}");
+        assert!(stdout.contains("env=on"), "{label}: {stdout}");
+        assert_ne!(parse_pid(&stdout), host_pid, "{label}");
+    }
+}
+
+#[test]
+fn bubblewrap_procfs_policy_pty_controls_proc_and_pid_isolation() {
+    use mxc_sdk::v1::{
+        spawn_with_pty_and_procfs_policy, Containment, ProcfsPolicy, SpawnWithPtyOptions,
+    };
+    use std::io::Read;
+
+    if !bwrap_available() {
+        return;
+    }
+
+    let host_pid = std::process::id();
+    let probe_cmd = format!(
+        "if [ -e /proc ]; then echo PROC=PRESENT; else echo PROC=ABSENT; fi; \
+         if [ -r /proc/self/stat ]; then echo SELF=READABLE; else echo SELF=ABSENT; fi; \
+         if [ -e /proc/{host_pid} ]; then echo HOST=VISIBLE; else echo HOST=HIDDEN; fi; \
+         echo PID=$$"
+    );
+
+    for (policy, expected_proc, expected_self) in [
+        (ProcfsPolicy::Omit, "PROC=ABSENT", "SELF=ABSENT"),
+        (ProcfsPolicy::Mount, "PROC=PRESENT", "SELF=READABLE"),
+        (
+            ProcfsPolicy::LegacyBackendDefault,
+            "PROC=PRESENT",
+            "SELF=READABLE",
+        ),
+    ] {
+        let mut req = bwrap_request(&probe_cmd, 30_000);
+        req.containment = Containment::Bubblewrap;
+        let proc = spawn_with_pty_and_procfs_policy(req, policy, SpawnWithPtyOptions::default())
+            .expect("spawn_with_pty_and_procfs_policy");
+        let mut output = proc.try_clone_reader().expect("PTY reader");
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = output.read_to_string(&mut text);
+            text
+        });
+        let outcome = proc.wait().expect("PTY wait");
+        let transcript = reader.join().expect("PTY reader join");
+        assert_eq!(outcome, WaitResult::Exited(0), "{policy:?}: {transcript:?}");
+        assert!(
+            transcript.contains(expected_proc),
+            "{policy:?}: {transcript:?}"
+        );
+        assert!(
+            transcript.contains(expected_self),
+            "{policy:?}: {transcript:?}"
+        );
+        assert!(
+            transcript.contains("HOST=HIDDEN"),
+            "{policy:?}: {transcript:?}"
+        );
+        let workload_pid = transcript
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("PID="))
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("{policy:?} missing PID: {transcript:?}"));
+        assert_ne!(workload_pid, host_pid, "{policy:?}");
+    }
+}

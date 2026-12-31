@@ -1009,9 +1009,6 @@ pub(crate) fn build_args_classified_with_mode(
     for env_str in resolved_env(request) {
         // An entry with no `=` names no variable, so it is dropped here too.
         if let Some((key, value)) = env_str.split_once('=') {
-            if key == crate::mxc_common::models::INTERNAL_MOUNT_PROCFS_ENV {
-                continue;
-            }
             // When the proxy is active, drop any caller-supplied proxy env
             // entries so they cannot override the values we set below.
             if proxy_address.is_some() && is_managed_proxy_key(key) {
@@ -1633,13 +1630,10 @@ mod tests {
     }
 
     #[test]
-    fn explicit_procfs_omit_keeps_pid_namespace_and_hides_internal_marker() {
+    fn explicit_procfs_omit_keeps_pid_namespace_and_preserves_caller_env() {
         let mut request = base_request();
         request.mount_procfs = Some(false);
-        request.env = Some(vec![format!(
-            "{}=on",
-            crate::mxc_common::models::INTERNAL_MOUNT_PROCFS_ENV
-        )]);
+        request.env = Some(vec!["MXC_INTERNAL_MOUNT_PROCFS=on".into()]);
         request.inherit_default_env = true;
 
         let args = build_args(&request, None);
@@ -1651,8 +1645,9 @@ mod tests {
         assert!(!args[..separator]
             .iter()
             .any(|argument| argument == "--proc"));
-        assert!(!args.windows(3).any(|window| window[0] == "--setenv"
-            && window[1] == crate::mxc_common::models::INTERNAL_MOUNT_PROCFS_ENV));
+        assert!(args
+            .windows(3)
+            .any(|window| window == ["--setenv", "MXC_INTERNAL_MOUNT_PROCFS", "on"]));
         assert!(args
             .windows(3)
             .any(|window| window == ["--setenv", "PATH", DEFAULT_PATH]));
@@ -1662,15 +1657,15 @@ mod tests {
     fn explicit_procfs_mount_and_legacy_default_keep_procfs_available() {
         let mut request = base_request();
         request.mount_procfs = Some(true);
-        request.env = Some(vec![format!(
-            "{}=off",
-            crate::mxc_common::models::INTERNAL_MOUNT_PROCFS_ENV
-        )]);
+        request.env = Some(vec!["MXC_INTERNAL_MOUNT_PROCFS=off".into()]);
         request.inherit_default_env = true;
         let explicit_mount = build_args(&request, None);
         assert!(explicit_mount
             .windows(2)
             .any(|window| window == ["--proc", "/proc"]));
+        assert!(explicit_mount
+            .windows(3)
+            .any(|window| window == ["--setenv", "MXC_INTERNAL_MOUNT_PROCFS", "off"]));
 
         request.env = None;
         request.inherit_default_env = false;

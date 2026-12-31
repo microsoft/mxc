@@ -880,10 +880,6 @@ pub(crate) fn prepare_request_with_procfs_policy(
     prepared.inner.env = request.environment.as_ref().map(|environment| {
         environment
             .iter()
-            .filter(|(key, _)| {
-                key.split_once('=').map_or(key.as_str(), |(name, _)| name)
-                    != crate::mxc_common::models::INTERNAL_MOUNT_PROCFS_ENV
-            })
             .map(|(key, value)| format!("{key}={value}"))
             .collect()
     });
@@ -1362,23 +1358,19 @@ mod tests {
             .any(|path| path == "/proc"));
         assert!(omitted.inner.env.is_none());
 
-        let mut spoofed = super::ContainerRequest::new("/usr/bin/true");
-        spoofed.containment = super::Containment::Bubblewrap;
-        spoofed.environment = Some(vec![(
-            crate::mxc_common::models::INTERNAL_MOUNT_PROCFS_ENV.into(),
-            "off".into(),
-        )]);
+        let mut caller_env = super::ContainerRequest::new("/usr/bin/true");
+        caller_env.containment = super::Containment::Bubblewrap;
+        caller_env.environment = Some(vec![("MXC_INTERNAL_MOUNT_PROCFS".into(), "off".into())]);
         let prepared = super::prepare_request_with_procfs_policy(
-            &spoofed,
+            &caller_env,
             crate::options::ProcfsPolicy::LegacyBackendDefault,
         )
         .unwrap();
-        assert!(!prepared
-            .inner
-            .env
-            .unwrap()
-            .iter()
-            .any(|entry| entry == "MXC_INTERNAL_MOUNT_PROCFS=off"));
+        assert_eq!(prepared.inner.mount_procfs, None);
+        assert_eq!(
+            prepared.inner.env,
+            Some(vec!["MXC_INTERNAL_MOUNT_PROCFS=off".into()])
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1386,6 +1378,7 @@ mod tests {
     fn explicit_procfs_policy_rejects_lxc_but_legacy_default_proceeds() {
         let mut request = super::ContainerRequest::new("/usr/bin/true");
         request.containment = super::Containment::Lxc(crate::configs::LxcConfig::default());
+        request.environment = Some(vec![("MXC_INTERNAL_MOUNT_PROCFS".into(), "on".into())]);
 
         for procfs_policy in [
             crate::options::ProcfsPolicy::Omit,
@@ -1403,12 +1396,11 @@ mod tests {
             crate::options::ProcfsPolicy::LegacyBackendDefault,
         )
         .expect("legacy procfs behavior remains available for LXC");
-        assert!(!legacy
-            .inner
-            .env
-            .unwrap_or_default()
-            .iter()
-            .any(|entry| entry.starts_with("MXC_INTERNAL_MOUNT_PROCFS=")));
+        assert_eq!(legacy.inner.mount_procfs, None);
+        assert_eq!(
+            legacy.inner.env,
+            Some(vec!["MXC_INTERNAL_MOUNT_PROCFS=on".into()])
+        );
     }
 
     #[test]

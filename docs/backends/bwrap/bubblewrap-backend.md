@@ -352,9 +352,11 @@ to a fresh procfs; `LegacyBackendDefault` preserves the historical behavior.
 The existing `FilesystemPolicy` shape and the published JSON contract are
 unchanged.
 
-The internal control variable used to carry the typed choice is rejected in
-external `process.env` input and removed before the sandboxed child environment
-is assembled. Procfs selection is therefore not an undocumented JSON option.
+The typed choice is carried on the internal `ExecutionRequest::mount_procfs`
+field (marked `#[serde(skip)]`) rather than through an environment variable.
+External `process.env` entries are preserved unchanged, including any entry
+named `MXC_INTERNAL_MOUNT_PROCFS`, and cannot influence procfs selection.
+Procfs selection is therefore not an undocumented JSON option.
 
 Tentative compatibility schedule:
 
@@ -378,20 +380,19 @@ usage data. Do not emit warnings for explicit `Mount` or explicit
 ### Fuzzing the procfs request boundary
 
 The `procfs_policy` cargo-fuzz target exercises the external MXC request parser
-and asserts that an accepted request cannot retain the reserved internal
-`MXC_INTERNAL_MOUNT_PROCFS` environment variable. It does not start a sandboxed
-process. Run a bounded campaign from the MXC repository root:
+and asserts that no accepted JSON request sets the internal `mount_procfs`
+field, even when `process.env` contains `MXC_INTERNAL_MOUNT_PROCFS`. It does
+not start a sandboxed process. Run a bounded campaign from the MXC repository
+root:
 
 ```bash
 cargo +nightly fuzz run procfs_policy --fuzz-dir src/testing/fuzz -- \
   -max_total_time=300 -max_len=4096
 ```
 
-The 2026-10-24 Linux rerun reached the 300-second time limit after more than
-16.4 million executions, without a crash. Curated JSON inputs under
-`src/testing/fuzz/corpus/procfs_policy/` cover ordinary environment values and
-the reserved variable with omit, mount, and unknown values; generated corpus
-entries and artifacts remain local.
+Curated JSON inputs under `src/testing/fuzz/corpus/procfs_policy/` cover
+ordinary environment values and `MXC_INTERNAL_MOUNT_PROCFS` with omit, mount,
+and unknown values; generated corpus entries and artifacts remain local.
 
 ### Deny-by-default filesystem
 

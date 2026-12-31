@@ -7,10 +7,6 @@ use std::net::IpAddr;
 use crate::mxc_common::error::WxcError;
 use crate::mxc_common::mxc_error::{ErrorEnvelope, MxcError, MxcErrorCode};
 
-/// Reserved environment name rejected for caller-supplied values. Procfs
-/// selection travels separately on [`ExecutionRequest::mount_procfs`].
-pub(crate) const INTERNAL_MOUNT_PROCFS_ENV: &str = "MXC_INTERNAL_MOUNT_PROCFS";
-
 /// Selects which containment backend to use for script execution.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
