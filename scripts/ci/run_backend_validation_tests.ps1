@@ -160,19 +160,31 @@ function Invoke-ProcessContainerSampleTests {
         foreach ($file in $node, $dotnetSample, $nodeSample) { Assert-File -Path $file }
 
         foreach ($run in @(
-                @{ Language = 'dotnet'; FilePath = $dotnetSample; Arguments = @() }
-                @{ Language = 'node'; FilePath = $node; Arguments = @($nodeSample) })) {
+                @{ Language = 'dotnet'; Command = @{ FilePath = $dotnetSample } }
+                @{ Language = 'node'; Command = @{ FilePath = $node; ArgumentList = "`"$nodeSample`"" } })) {
             $name = "$($run.Language) $($sample.Name) sample"
-            $result = Invoke-LoggedNative -FilePath $run.FilePath -ArgumentList $run.Arguments `
-                -LogName "process-container-$($run.Language)-$($sample.Name)-sample.log"
-            if ($result.ExitCode -ne 0) {
-                $failures += '{0} exited {1} (0x{1:X8})' -f $name, $result.ExitCode
+            $log = Join-Path $env:TEMP "process-container-$($run.Language)-$($sample.Name)-sample.log"
+            $command = $run.Command
+            $process = Start-Process @command -NoNewWindow -PassThru `
+                -RedirectStandardOutput $log -RedirectStandardError "$log.stderr"
+            $null = $process.Handle # Keeps ExitCode available after the process exits.
+            $exited = $process.WaitForExit(120000)
+            if (-not $exited) {
+                $process.Kill($true)
+                $null = $process.WaitForExit(30000)
+            }
+            Get-Content -LiteralPath $log, "$log.stderr" | Out-Host
+            if (-not $exited) {
+                $failures += "$name did not exit within 120 seconds"
                 continue
             }
-            # Diagnostics share the log, so check the expected lines and their order.
-            $lines = @(Get-Content -LiteralPath $result.Log | Where-Object { $_ -cin $sample.Expected })
+            if ($process.ExitCode -ne 0) {
+                $failures += '{0} exited {1} (0x{1:X8})' -f $name, $process.ExitCode
+                continue
+            }
+            $lines = @(Get-Content -LiteralPath $log | Where-Object { $_ -cin $sample.Expected })
             if (($lines -join "`n") -cne ($sample.Expected -join "`n")) {
-                $failures += "$name did not print the expected output: $($sample.Expected -join ', ')"
+                $failures += "$name did not print the expected lines to stdout: $($sample.Expected -join ', ')"
             }
         }
     }
