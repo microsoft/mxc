@@ -911,7 +911,9 @@ Every run also opens with the host's Windows caption, release, build, and
 edition. The matrix schedules by pool name, so that banner is the only evidence
 in the log that a pool really booted the release it advertises. ProcessContainer
 jobs require native PSEC and run `run_base_container_network_tests.ps1` after
-the checked filesystem write/read smoke. Network cases verify omitted and explicit host-loopback
+the checked filesystem write/read smoke. They also run the .NET and Node versions
+of the network containment and stdio streaming samples and check their output and
+exit code. Network cases verify omitted and explicit host-loopback
 deny, allow with either ingress default, and successful proxy access paired with
 denied direct access to other IPv4/IPv6 loopback endpoints. It retains stdout,
 stderr, request JSON, and diagnostic logs under the job's temporary directory.
