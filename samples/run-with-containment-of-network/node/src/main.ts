@@ -38,6 +38,8 @@ async function main(): Promise<number> {
           hostLoopback: 'deny',
         },
       },
+      // PowerShell needs UI access to start in a Windows process container.
+      ...(os.platform() === 'win32' ? { ui: { disable: false } } : {}),
       timeoutMs: 30_000,
     };
     const result = await run(request);

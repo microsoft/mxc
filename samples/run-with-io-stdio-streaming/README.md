@@ -8,6 +8,9 @@ streams are drained concurrently before the process handle is released.
 The Node sample demonstrates the `Readable.on('data', ...)` callback exposed by
 `MxcProcess.standardOutput` and `standardError`.
 
+On Windows, the .NET and Node samples set the UI policy's `disable` to false,
+because PowerShell cannot start in a process container without UI access.
+
 ## Run
 
 From this sample's corresponding language directory:
