@@ -276,6 +276,19 @@ impl BubblewrapScriptRunner {
             ));
         }
 
+        // bwrap cannot set a variable with no name, and it fails after the
+        // sandbox is half built. The value is not echoed: it may be a secret.
+        if request
+            .env_entries()
+            .iter()
+            .any(|entry| entry.starts_with('='))
+        {
+            return Err(ScriptResponse::error(
+                "Bubblewrap: a process.env entry has an empty variable name; \
+                 entries must look like NAME=value.",
+            ));
+        }
+
         // Refuse a credential-bearing proxy URL here as well as at parse time.
         // The parser guard only covers requests it built; `ExecutionRequest`
         // and `ProxyAddress::from_url` are public, so a caller can hand this
@@ -2740,6 +2753,34 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.error_message.contains("script_code is empty"));
+    }
+
+    #[test]
+    fn validate_rejects_an_environment_entry_with_no_name_before_the_environment_probe() {
+        // bwrap cannot setenv an empty name. Left to bwrap, the launch dies
+        // mid-startup and the error blames the host's namespace limits.
+        for inherit_default_env in [false, true] {
+            let mut req = base_request();
+            req.env = Some(vec!["API_KEY=secret".into(), "=value".into()]);
+            req.inherit_default_env = inherit_default_env;
+
+            let runner = BubblewrapScriptRunner::new();
+            let err = runner
+                .validate_prepared_with_probe(&req, || {
+                    panic!("environment probe must not run for invalid input")
+                })
+                .unwrap_err();
+            assert!(
+                err.error_message.contains("empty variable name"),
+                "{}",
+                err.error_message
+            );
+            assert!(
+                !err.error_message.contains("secret"),
+                "{}",
+                err.error_message
+            );
+        }
     }
 
     #[test]
