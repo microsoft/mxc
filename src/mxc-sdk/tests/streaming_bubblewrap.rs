@@ -1108,3 +1108,110 @@ fn bubblewrap_procfs_policy_pty_controls_proc_and_pid_isolation() {
         assert_ne!(workload_pid, host_pid, "{policy:?}");
     }
 }
+
+/// Exercises issue #1507's motivating failure: inside a procfs-restricted
+/// container (such as rootless Podman) where `bwrap --proc /proc` fails with
+/// `EPERM`, the procfs-mounting control (`Mount` and legacy `run()`) must fail
+/// while `ProcfsPolicy::Omit` succeeds across `run`, `spawn`, and PTY APIs
+/// with `/proc` absent, PID isolation retained, and caller env preserved.
+#[test]
+#[ignore = "requires a procfs-restricted container (e.g. rootless Podman) where bwrap --proc /proc fails with EPERM"]
+fn bubblewrap_procfs_omit_succeeds_when_proc_mount_is_denied() {
+    use mxc_sdk::v1::{
+        run, run_with_procfs_policy, spawn_with_procfs_policy, spawn_with_pty_and_procfs_policy,
+        Containment, ProcfsPolicy, RunOptions, SpawnOptions, SpawnWithPtyOptions,
+    };
+    use std::io::Read;
+
+    if !bwrap_available() {
+        return;
+    }
+
+    let host_pid = std::process::id();
+    let probe_cmd = format!(
+        "if [ -e /proc ]; then echo proc=present; else echo proc=absent; fi; \
+         if [ -r /proc/self/stat ]; then echo self=readable; else echo self=absent; fi; \
+         if [ -e /proc/{host_pid} ]; then echo host=visible; else echo host=hidden; fi; \
+         echo pid=$$; \
+         echo env=${{MXC_INTERNAL_MOUNT_PROCFS:-unset}}"
+    );
+    let make_req = || {
+        let mut req = bwrap_request(&probe_cmd, 30_000);
+        req.containment = Containment::Bubblewrap;
+        req.environment = Some(vec![("MXC_INTERNAL_MOUNT_PROCFS".into(), "on".into())]);
+        req
+    };
+    let parse_pid = |output: &str| -> u32 {
+        output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("pid="))
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("probe missing pid: {output:?}"))
+    };
+
+    // Control: mounting /proc must fail in this restricted environment.
+    for (label, err) in [
+        (
+            "Mount",
+            run_with_procfs_policy(make_req(), ProcfsPolicy::Mount, RunOptions::default())
+                .expect_err("expected procfs mount to fail when /proc mount is denied"),
+        ),
+        (
+            "legacy run()",
+            run(make_req(), RunOptions::default())
+                .expect_err("expected legacy run() to fail when /proc mount is denied"),
+        ),
+    ] {
+        assert!(
+            err.message.contains("proc") && err.message.contains("Operation not permitted"),
+            "{label} failed with unexpected error: {err:?}"
+        );
+    }
+
+    // Omit via run_with_procfs_policy.
+    let omit = run_with_procfs_policy(make_req(), ProcfsPolicy::Omit, RunOptions::default())
+        .expect("run_with_procfs_policy(Omit) should succeed without /proc mount");
+    let omit_stdout = String::from_utf8_lossy(&omit.stdout);
+    let omit_stderr = String::from_utf8_lossy(&omit.stderr);
+    assert_eq!(omit.outcome, WaitResult::Exited(0), "stderr: {omit_stderr}");
+    assert!(omit_stdout.contains("proc=absent"), "{omit_stdout}");
+    assert!(omit_stdout.contains("self=absent"), "{omit_stdout}");
+    assert!(omit_stdout.contains("host=hidden"), "{omit_stdout}");
+    assert!(omit_stdout.contains("env=on"), "{omit_stdout}");
+    assert_ne!(parse_pid(&omit_stdout), host_pid);
+
+    // Omit via spawn_with_procfs_policy (pipe API).
+    let spawned =
+        spawn_with_procfs_policy(make_req(), ProcfsPolicy::Omit, SpawnOptions::default())
+            .expect("spawn_with_procfs_policy(Omit) should succeed without /proc mount");
+    let spawned_out = spawned.wait_with_output().expect("wait_with_output");
+    assert_eq!(spawned_out.outcome, WaitResult::Exited(0));
+    let spawned_stdout = String::from_utf8_lossy(&spawned_out.stdout);
+    assert!(spawned_stdout.contains("proc=absent"), "{spawned_stdout}");
+    assert!(spawned_stdout.contains("self=absent"), "{spawned_stdout}");
+    assert!(spawned_stdout.contains("host=hidden"), "{spawned_stdout}");
+    assert!(spawned_stdout.contains("env=on"), "{spawned_stdout}");
+    assert_ne!(parse_pid(&spawned_stdout), host_pid);
+
+    // Omit via spawn_with_pty_and_procfs_policy (PTY API).
+    let pty = spawn_with_pty_and_procfs_policy(
+        make_req(),
+        ProcfsPolicy::Omit,
+        SpawnWithPtyOptions::default(),
+    )
+    .expect("spawn_with_pty_and_procfs_policy(Omit) should succeed without /proc mount");
+    let mut reader = pty.try_clone_reader().expect("PTY reader");
+    let handle = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = reader.read_to_string(&mut text);
+        text
+    });
+    let outcome = pty.wait().expect("PTY wait");
+    let transcript = handle.join().expect("PTY reader join");
+    assert_eq!(outcome, WaitResult::Exited(0), "{transcript:?}");
+    assert!(transcript.contains("proc=absent"), "{transcript:?}");
+    assert!(transcript.contains("self=absent"), "{transcript:?}");
+    assert!(transcript.contains("host=hidden"), "{transcript:?}");
+    assert!(transcript.contains("env=on"), "{transcript:?}");
+    assert_ne!(parse_pid(&transcript), host_pid);
+}
