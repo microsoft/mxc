@@ -142,6 +142,8 @@ export type HyperlightRuntime = "agent" | "python" | "python-shell" | "node" | "
 
 export type ImageReference = string;
 
+export type IpLiteral = string;
+
 export type IsolationSessionContainment = "isolation_session";
 
 /**
@@ -572,6 +574,10 @@ export interface PortMapping {
    * Optional transport protocol. Only TCP is currently supported.
    */
   protocol?: TransportProtocol;
+  /**
+   * Optional Windows address to listen on. Defaults to `127.0.0.1`.
+   */
+  windowsAddress?: IpLiteral;
   /**
    * Non-zero TCP port on the Windows host.
    */

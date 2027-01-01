@@ -6,6 +6,7 @@
 //! whole-request contract.
 
 use serde::Serialize;
+use std::net::IpAddr;
 
 /// State-aware lifecycle phase.
 #[derive(Debug, Clone, Serialize)]
@@ -608,6 +609,8 @@ pub struct PortMapping {
     pub container_port: u16,
     /// Transport protocol for the mapping. Only `tcp` is currently supported.
     pub protocol: Option<TransportProtocol>,
+    /// Windows address to listen on.
+    pub windows_address: Option<IpAddr>,
 }
 
 /// Port-forward transport protocol. Only `tcp` is currently supported by the

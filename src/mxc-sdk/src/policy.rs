@@ -1792,28 +1792,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn wslc_rejects_an_invalid_port_mapping() {
-        // Validation is the shared parser's, so a bad mapping is rejected at
-        // build time rather than at spawn.
-        let wslc = WslcConfig {
-            port_mappings: vec![(8080, 80), (8080, 81)],
-            ..Default::default()
-        };
-        let err = build_request_with_containment(
-            &minimal_policy(),
-            &Containment::Wslc(wslc),
-            TEST_COMMAND,
-            None,
-        )
-        .expect_err("duplicate windowsPort must be rejected");
-        assert!(
-            err.message.contains("duplicate windowsPort"),
-            "got: {}",
-            err.message
-        );
-    }
-
     /// The canonical unrestricted-network acknowledgment the IsolationSession
     /// backend requires: outbound allowed, local network allowed, no host
     /// rules, no proxy.

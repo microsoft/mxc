@@ -110,17 +110,16 @@ applies only to the container that declared it. `cpuCount`, `memoryMb`, and
 the daemon leases its store from the slot pool rather than taking a caller-named
 path (see [Image store](#image-store)).
 
-The create-and-run `wslc.portMappings` list and `wslc.provision.portMappings` share
-one duplicate check, so two entries claiming the same `windowsPort` are
-rejected identically. Zero ports and non-TCP protocols are rejected when the
-version-specific JSON request is deserialized.
+The create-and-run `wslc.portMappings` list and `wslc.provision.portMappings` share the same
+[`windowsAddress` rules](wsl-container-getting-started.md#windows-address).
+Zero ports and non-TCP protocols are rejected when the version-specific JSON
+request is deserialized.
 
-The forward listens on `127.0.0.1` only, so a mapped port reaches the container
-from the host itself and not from other machines. For a bridged sandbox, WSLC
-installs it when the container starts, so a `windowsPort` that another process
-already holds on loopback fails the `start` phase. Behind the built-in proxy,
-the proxy container holds the port from `provision` to `deprovision`, so the
-conflict fails `provision`.
+For a bridged sandbox, WSLC binds the mapping's Windows address when the
+container starts and releases it at `stop`, so a `windowsPort` that another
+process holds fails the `start` phase. Behind the built-in proxy, the proxy
+container holds the port from `provision` to `deprovision`, so the conflict
+fails `provision`.
 
 ### Bridged networking
 
@@ -162,15 +161,19 @@ sandboxes have no network at all.
 - **WSL version.** Creating the network needs WSL 3.0.5 or later. On an older
   runtime, a bridged provision fails with `backend_unavailable`.
 
-- **Mapped ports are reachable inside the session.** WSLC publishes each mapped
-  container port on every address of the session VM, on a VM port it chooses,
-  separate from `windowsPort`. Another container in the session can connect to
-  that VM port through a VM address and reach the mapped container. Container
-  ports that aren't mapped stay unreachable. Sandboxes in other sessions can't
-  reach the VM port, so a session of its own keeps other sandboxes off a mapped
-  service's VM port; see [Sessions](#sessions). It doesn't protect the
-  `windowsPort`: bridged sandboxes, and proxied ones with
-  `hostLoopback: "allow"`, reach that on Windows `127.0.0.1` from any session.
+- **Other sandboxes can reach mapped ports.** Each mapping is exposed in two
+  places. Container ports that aren't mapped stay unreachable.
+
+  - **A port on the session VM.** WSLC picks this port, separate from
+    `windowsPort`, and publishes it on every VM address. Only containers in the
+    same session can reach it, so giving a service its own session keeps other
+    sandboxes off it; see [Sessions](#sessions).
+
+  - **`windowsPort` on Windows.** Sandboxes in any session can reach this, so a
+    separate session doesn't protect it. On `127.0.0.1`, it is open to bridged
+    sandboxes and to proxied ones with `hostLoopback: "allow"`. On a LAN address
+    or `0.0.0.0`, it is open to any sandbox whose egress allows that address; see
+    [Windows address](wsl-container-getting-started.md#windows-address).
 
 ### Built-in proxy
 
@@ -742,9 +745,9 @@ The network posture picks one of three modes at provision (see
 
 Bridged sandboxes aren't filtered. With the built-in proxy, egress rules and
 the custom proxy follow the create-and-run
-[filtering rules](wsl-container-getting-started.md#filtering), and
-`ingress.default: "allow"` has no effect. Provision returns the warnings these
-rules produce in its result's `warnings`, as create-and-run execution does.
+[filtering rules](wsl-container-getting-started.md#filtering). Provision
+returns the warnings these rules produce in its result's `warnings`, as
+create-and-run execution does.
 
 | Field | provision | start / stop / deprovision | exec |
 |-------|-----------|----------------------------|------|
@@ -837,9 +840,9 @@ success for a request it only partly honoured — a sandbox that is quietly not
 what was asked for. A refusal the caller can see is better.
 
 Upgrading an install that may have a live daemon therefore means stopping the
-old one first. `PROTOCOL_VERSION` is **13** as of the daemon running sandboxes
-behind the built-in proxy, so a client never sends a filtered posture to an
-older daemon that can't enforce it.
+old one first. `PROTOCOL_VERSION` is **14** as of port mappings carrying a
+Windows address, so a client never sends a LAN mapping to an older daemon that
+would listen on `127.0.0.1` instead.
 
 ## Daemon idle-timeout env overrides
 
@@ -957,13 +960,12 @@ configuration rather than routing. Exercise these fixtures **through the harness
 - **A sandbox's policy identity does not cover its session's sizing.** See
   [the section above](#a-sandboxs-policy-identity-does-not-cover-its-sessions-sizing).
 
-- **Mapped ports are reachable from other containers in the session.** Each
-  sandbox has its own networks, but WSLC publishes mapped ports on every
-  address of the session VM, and a proxied sandbox whose egress allows VM
-  addresses reaches them through its proxy. Give a mapped service that other
-  sandboxes must not reach a session of its own. That keeps them off its VM
-  ports, but not off its `windowsPort`, which any sandbox with host loopback
-  reaches (see the next item). See [Bridged networking](#bridged-networking).
+- **A separate session protects only a mapped service's VM port.** Containers in
+  the same session can reach that port even though each sandbox has its own
+  networks, including through the built-in proxy if egress allows VM addresses.
+  Sandboxes in any session can reach the `windowsPort` through host loopback, or
+  through a LAN or `0.0.0.0` mapping their egress allows. See
+  [Bridged networking](#bridged-networking).
 
 - **Host loopback covers every Windows loopback port.** A bridged sandbox, or a
   proxied one with `hostLoopback: "allow"`, reaches every TCP service on

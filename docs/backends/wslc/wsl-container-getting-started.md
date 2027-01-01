@@ -390,7 +390,7 @@ WSLC-specific settings go under `wslc` in the JSON config:
 | `gpu` | boolean | `false` | Enable GPU passthrough |
 | `storagePath` | string | System default | Host path for container storage (VHD). Create-and-run execution only |
 | `imageTarPath` | string | — | Path to a local tar file to import as the image |
-| `portMappings` | array | `[]` | Host→container TCP forwards; each entry takes `windowsPort` and `containerPort` |
+| `portMappings` | array | `[]` | Host→container TCP forwards; each entry takes `windowsPort`, `containerPort` and, in `1.1.0-alpha`, an optional `windowsAddress` |
 
 ### `containerId` names the WSL session
 
@@ -412,15 +412,43 @@ one `containerId` are not isolated from each other by the id alone.
 ```
 
 TCP only — the WSLC SDK runtime returns `E_NOTIMPL` for UDP, so a `"udp"`
-protocol is rejected. Two entries claiming the same `windowsPort` are also
-rejected.
+protocol is rejected.
+
+#### Windows address
+
+A mapping listens on Windows `127.0.0.1` unless it sets `windowsAddress`, an IP
+literal available in schema `1.1.0-alpha`:
+
+```json
+"network": { "ingress": { "default": "allow" } },
+"wslc": {
+    "portMappings": [
+        { "windowsPort": 8080, "containerPort": 80, "windowsAddress": "192.168.1.20" }
+    ]
+}
+```
+
+- `network.ingress.default: "allow"` must be set to use `windowsAddress` with addresses that aren't loopback.
+- `0.0.0.0` is accepted and includes every Windows IPv4 address, including `127.0.0.1`. It cannot be combined with another IPv4 mapping on the same `windowsPort`.
+- Rejected: other `127.0.0.0/8`, multicast, broadcast, and IPv6 other than `::1`
+- Entries with the same `windowsPort` and `windowsAddress` are rejected.
+- The address picks where the port is exposed, not which clients may connect. The workload never sees the client's address.
+- Sandboxes in any WSLC session can reach a LAN or `0.0.0.0` mapping if their egress allows that Windows address, even with `hostLoopback: "deny"`. Behind the built-in proxy, an egress `deny` entry for the address blocks it.
+- WSLC's shared COM Surrogate (`dllhost.exe`) owns the listener. Other
+  machines need a Windows Firewall rule, and Windows may prompt for "COM
+  Surrogate" on the first non-loopback listen. MXC doesn't add rules. A rule limited to the port and profile:
+
+  ```powershell
+  New-NetFirewallRule -DisplayName "MXC WSLC 8080" -Direction Inbound -Protocol TCP -LocalPort 8080 -Profile Private -Action Allow
+  ```
+
+#### Built-in proxy and lifecycle
 
 With the [built-in proxy](#built-in-proxy), including a policy that denies
 everything else, the mapping is set on the proxy container, which relays it to
-the workload's `containerPort`. Each mapping is reachable only on Windows
-`127.0.0.1`, regardless of `network.ingress`, and the workload sees the proxy
-container's address as the source. Each mapping accepts at most 512 open
-connections; more wait until one closes.
+the workload's `containerPort`. The workload sees the proxy container's address
+as the source. Each mapping accepts at most 512 open connections; more wait
+until one closes.
 
 The separate `provision` operation takes the same list under
 `wslc.provision.portMappings`, which requires schema `1.1.0-alpha`:
@@ -589,9 +617,9 @@ as follows:
   for `udp` or `icmp` have no effect, because only TCP leaves through the
   proxy, and log a warning.
 
-- The workload accepts connections only through [port mappings](#port-mappings),
-  which listen on Windows `127.0.0.1`, not a LAN address. So
-  `network.ingress.default: "allow"` has no effect and logs a warning.
+- The workload accepts connections only through [port mappings](#port-mappings).
+  `network.ingress.default: "allow"` lets a mapping listen on a
+  [non-loopback address](#windows-address).
 
 - The proxy image ships as `mxc-wslc-gateway.tar` beside the MXC binaries and
   is imported into the image store on first use. If the tar is missing or

@@ -135,15 +135,6 @@ impl StateAwareOperation {
                 .map_err(crate::mxc_common::error::WxcError::Validation)?;
         }
         match self {
-            Self::Provision(StateAwareProvision::Wslc(Some(config))) => {
-                match config.port_mappings.as_deref() {
-                    Some(mappings) => crate::mxc_common::validator::validate_port_mappings(
-                        "wslc.provision.portMappings",
-                        mappings,
-                    ),
-                    None => Ok(()),
-                }
-            }
             Self::DeprovisionSession { session_id } => {
                 validate_wslc_session_id(session_id).map_err(Into::into)
             }

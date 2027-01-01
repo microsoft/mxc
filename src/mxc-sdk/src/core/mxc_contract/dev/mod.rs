@@ -238,7 +238,7 @@ pub use network::{
     NetworkProtocol, NetworkRule,
 };
 pub use one_shot::{Containment as OneShotContainment, OneShotMicroVm, Request as OneShotRequest};
-pub use primitives::{ImageReference, NonEmptyString, NonEmptyVec, OptionalField, True};
+pub use primitives::{ImageReference, IpLiteral, NonEmptyString, NonEmptyVec, OptionalField, True};
 pub use request::{parse_request, validate_one_shot_request, Request, RequestParseError};
 #[cfg(feature = "schema-gen")]
 pub use schema::development_schema;

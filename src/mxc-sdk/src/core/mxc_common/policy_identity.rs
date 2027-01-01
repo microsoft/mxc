@@ -80,12 +80,14 @@
 //! Do not add a low-entropy secret to the projection without switching to a
 //! keyed construction first.
 
+use std::net::{IpAddr, Ipv4Addr};
+
 use serde_json::{Map, Value};
 
 use crate::mxc_common::hashing::sha256_hex;
 use crate::mxc_common::models::{
-    ExecutionRequest, IsolationSessionProvisionConfig, MicroVmProvisionConfig, WslcProvisionConfig,
-    WslcProvisionSessionConfig,
+    ExecutionRequest, IsolationSessionProvisionConfig, MicroVmProvisionConfig, PortMapping,
+    WslcProvisionConfig, WslcProvisionSessionConfig,
 };
 use crate::mxc_common::state_aware_operation::{StateAwareOperation, StateAwareProvision};
 
@@ -165,6 +167,9 @@ fn state_aware_config_projection(operation: &StateAwareOperation) -> Value {
                         entry.insert("windowsPort".into(), Value::from(mapping.windows_port));
                         entry.insert("containerPort".into(), Value::from(mapping.container_port));
                         entry.insert("protocol".into(), Value::String(mapping.protocol.clone()));
+                        if let Some(address) = hashed_windows_address(mapping) {
+                            entry.insert("windowsAddress".into(), Value::String(address.to_string()));
+                        }
                         Value::Object(entry)
                     })
                     .collect();
@@ -355,6 +360,12 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         }
     }
     root.insert("seatbelt".into(), seatbelt_value);
+    let wslc = wslc.clone().map(|mut config| {
+        for mapping in &mut config.port_mappings {
+            mapping.windows_address = hashed_windows_address(mapping);
+        }
+        config
+    });
     root.insert(
         "wslc".into(),
         serde_json::to_value(wslc).unwrap_or(Value::Null),
@@ -375,6 +386,13 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
     }
 
     Value::Object(root)
+}
+
+/// A mapping's Windows address, or `None` for the default `127.0.0.1`, so an
+/// omitted and an explicit loopback address hash as one policy.
+fn hashed_windows_address(mapping: &PortMapping) -> Option<IpAddr> {
+    let address = mapping.effective_windows_address();
+    (address != IpAddr::V4(Ipv4Addr::LOCALHOST)).then_some(address)
 }
 
 /// An omitted Seatbelt custom-list `default` denies, so hash it like `"deny"`.
@@ -1128,6 +1146,52 @@ mod tests {
             cfg.memory_mb = Some(4096);
         }
         assert_ne!(policy_hash(&changed), policy_hash(&more));
+    }
+
+    #[test]
+    fn only_a_non_default_windows_address_changes_the_wslc_hash() {
+        let with_address = |address: Option<&str>| {
+            let mut request = request();
+            request.containment = ContainmentBackend::Wslc;
+            request.wslc = Some(crate::mxc_common::models::WslcConfig {
+                image: "alpine:latest".to_string(),
+                port_mappings: vec![PortMapping {
+                    windows_port: 8080,
+                    container_port: 80,
+                    protocol: "tcp".to_string(),
+                    windows_address: address.map(|a| a.parse().unwrap()),
+                }],
+                ..Default::default()
+            });
+            policy_hash(&request)
+        };
+        let loopback = with_address(None);
+        assert_eq!(loopback, with_address(Some("127.0.0.1")));
+        assert_eq!(loopback, with_address(Some("::ffff:127.0.0.1")));
+        assert_ne!(loopback, with_address(Some("192.168.1.10")));
+        assert_ne!(loopback, with_address(Some("0.0.0.0")));
+    }
+
+    #[test]
+    fn only_a_non_default_windows_address_changes_the_wslc_provision_hash() {
+        let hash = |address: Option<&str>| {
+            let address = address
+                .map(|a| format!(r#","windowsAddress":"{a}""#))
+                .unwrap_or_default();
+            let json = provision_json(
+                "wslc",
+                &format!(
+                    r#","wslc":{{"provision":{{"portMappings":[{{"windowsPort":8080,"containerPort":80{address}}}]}}}}"#
+                ),
+            );
+            let parsed = parse_state_aware(&json);
+            state_aware_policy_hash(parsed.request(), "wslc", parsed.operation())
+        };
+        let loopback = hash(None);
+        assert_eq!(loopback, hash(Some("127.0.0.1")));
+        assert_eq!(loopback, hash(Some("::ffff:127.0.0.1")));
+        assert_ne!(loopback, hash(Some("192.168.1.10")));
+        assert_ne!(loopback, hash(Some("0.0.0.0")));
     }
 
     #[test]

@@ -1,0 +1,17 @@
+{
+  "$schema": "../../schemas/dev/mxc-config.schema.1.1.0-alpha.json",
+  "version": "1.1.0-alpha",
+  "containerId": "wslc-network-egress-port-mapping-ipv6-any-rejected",
+  "containment": "wslc",
+  "process": {
+    "commandLine": "echo WSLC_EGRESS_RULES_SHOULD_NOT_RUN"
+  },
+  "network": {
+    "egress": { "default": "deny" },
+    "ingress": { "default": "allow", "hostLoopback": "deny" }
+  },
+  "wslc": {
+    "image": "alpine:latest",
+    "portMappings": [{ "windowsPort": 18093, "containerPort": 80, "protocol": "tcp", "windowsAddress": "::" }]
+  }
+}

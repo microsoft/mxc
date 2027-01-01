@@ -42,7 +42,7 @@ use crate::wslc_common::daemon_protocol::{
     ProvisionSessionConfig as DaemonProvisionSessionConfig, StartConfig, StopConfig, VolumeMount,
 };
 use crate::wslc_common::policy::{
-    exec_proxy_url, validate_exec_policy, validate_post_provision_policy,
+    exec_proxy_url, validate_exec_policy, validate_port_mappings, validate_post_provision_policy,
     validate_provision_policy, NetworkMode,
 };
 use crate::wslc_common::process_env::EnvScope;
@@ -221,6 +221,10 @@ impl StatefulSandboxBackend for WslcStateAwareRunner {
         request: &ExecutionRequest,
         config: Option<&WslcProvisionConfig>,
     ) -> Result<(), MxcError> {
+        let port_mappings = config
+            .and_then(|config| config.port_mappings.as_deref())
+            .unwrap_or_default();
+        validate_port_mappings("wslc.provision.portMappings", port_mappings)?;
         if let Some(session_id) = config.and_then(|config| config.session_id.as_deref()) {
             validate_wslc_session_id(session_id)?;
         }
@@ -229,10 +233,7 @@ impl StatefulSandboxBackend for WslcStateAwareRunner {
             crate::wslc_common::policy::network_policy_support(),
         )?;
         validate_provision_policy(request)?;
-        let has_port_mappings = config
-            .and_then(|config| config.port_mappings.as_ref())
-            .is_some_and(|mappings| !mappings.is_empty());
-        crate::wslc_common::policy::network_mode(request, has_port_mappings).map(drop)
+        crate::wslc_common::policy::network_mode(request, port_mappings).map(drop)
     }
 
     fn validate_provision_session(
@@ -829,19 +830,18 @@ fn build_provision_config(
         .as_ref()
         .and_then(|c| c.image.clone())
         .unwrap_or_else(|| DEFAULT_IMAGE.to_string());
-    let port_mappings: Vec<DaemonPortMapping> = config
+    let model_port_mappings = config
         .as_ref()
-        .and_then(|c| c.port_mappings.as_ref())
-        .map(|mappings| {
-            mappings
-                .iter()
-                .map(|mapping| DaemonPortMapping {
-                    windows_port: mapping.windows_port,
-                    container_port: mapping.container_port,
-                })
-                .collect()
-        })
+        .and_then(|c| c.port_mappings.clone())
         .unwrap_or_default();
+    let port_mappings: Vec<DaemonPortMapping> = model_port_mappings
+        .iter()
+        .map(|mapping| DaemonPortMapping {
+            windows_port: mapping.windows_port,
+            container_port: mapping.container_port,
+            windows_address: mapping.windows_address,
+        })
+        .collect();
     let image_tar_path = config.as_ref().and_then(|c| c.image_tar_path.clone());
     let session_id = config.and_then(|c| c.session_id);
     if let Some(session_id) = session_id.as_deref() {
@@ -868,7 +868,7 @@ fn build_provision_config(
     };
 
     let volumes = build_daemon_volumes(request)?;
-    let network = crate::wslc_common::policy::network_mode(request, !port_mappings.is_empty())?;
+    let network = crate::wslc_common::policy::network_mode(request, &model_port_mappings)?;
 
     Ok(ProvisionConfig {
         image,
@@ -1531,6 +1531,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn validate_provision_reports_overlapping_port_mappings_as_malformed() {
+        let mapping = |container_port| crate::mxc_common::models::PortMapping {
+            windows_port: 8080,
+            container_port,
+            protocol: "tcp".to_string(),
+            windows_address: None,
+        };
+        let config = WslcProvisionConfig {
+            port_mappings: Some(vec![mapping(80), mapping(81)]),
+            ..Default::default()
+        };
+        let error = WslcStateAwareRunner::new()
+            .validate_provision(&ExecutionRequest::default(), Some(&config))
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            crate::mxc_common::mxc_error::MxcErrorCode::MalformedRequest
+        );
+        assert_eq!(
+            error.message,
+            "Configuration parse error: wslc.provision.portMappings[1]: windowsPort 8080 on \
+             127.0.0.1 overlaps wslc.provision.portMappings[0] on 127.0.0.1"
+        );
+    }
+
     /// An egress allow entry the built-in proxy can't carry is refused before
     /// provision.
     #[test]
@@ -1678,11 +1704,13 @@ mod tests {
                     windows_port: 8080,
                     container_port: 80,
                     protocol: "tcp".to_string(),
+                    windows_address: None,
                 },
                 crate::mxc_common::models::PortMapping {
                     windows_port: 8443,
                     container_port: 443,
                     protocol: "tcp".to_string(),
+                    windows_address: None,
                 },
             ]),
             ..Default::default()
@@ -1694,10 +1722,12 @@ mod tests {
                 DaemonPortMapping {
                     windows_port: 8080,
                     container_port: 80,
+                    windows_address: None,
                 },
                 DaemonPortMapping {
                     windows_port: 8443,
                     container_port: 443,
+                    windows_address: None,
                 },
             ]
         );
@@ -1746,6 +1776,7 @@ mod tests {
                 windows_port: 8080,
                 container_port: 80,
                 protocol: "tcp".to_string(),
+                windows_address: None,
             }]),
             ..Default::default()
         };

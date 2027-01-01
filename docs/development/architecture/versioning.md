@@ -472,6 +472,20 @@ behind the built-in proxy reaches Windows loopback only with
 This approved behavior change applies within V1 and does not require a new
 versioned API surface.
 
+### Approved behavior change: WSLc port mappings in policy preparation
+
+With empty observations, `prepare_policy_json` and its .NET and Node
+equivalents return a WSLc create-and-run request unchanged even if its
+`portMappings` repeat a `windowsPort`. Before, they failed with
+`malformed_request`. Creating the container still fails with
+`malformed_request` before any session or container exists.
+
+WSLc never reports policy observations, so preparation has nothing to apply to
+its requests.
+
+This approved behavior change applies within V1 and does not require a new
+versioned API surface.
+
 ### Shipped vs Experimental
 
 Development features use their intended permanent top-level locations in the

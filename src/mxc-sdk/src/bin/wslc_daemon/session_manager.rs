@@ -1039,6 +1039,9 @@ struct ContainerEntry {
     /// The proxy URL set at provision, applied to every exec.
     network_proxy: Option<String>,
 
+    /// The mappings the container itself publishes, which WSLC binds at start.
+    port_mappings: Vec<mxc_sdk::mxc_common::models::PortMapping>,
+
     network: Option<SandboxNetworking>,
 }
 
@@ -2883,6 +2886,7 @@ impl Worker {
                 session_ref: session_ref.to_string(),
                 exec_slot: None,
                 network_proxy: config.network_proxy.clone(),
+                port_mappings,
                 network,
             },
         );
@@ -2930,7 +2934,12 @@ impl Worker {
         }
         // SAFETY: `sdk` is valid and `entry.container` is a live handle.
         unsafe {
-            container_steps::start_daemon_container(sdk, entry.container.as_raw(), &mut self.logger)
+            container_steps::start_daemon_container(
+                sdk,
+                entry.container.as_raw(),
+                &entry.port_mappings,
+                &mut self.logger,
+            )
         }
         .map_err(sr_err)?;
         entry.started = true;
@@ -3947,6 +3956,7 @@ fn to_model_port_mappings(
             windows_port: mapping.windows_port,
             container_port: mapping.container_port,
             protocol: "tcp".to_string(),
+            windows_address: mapping.windows_address,
         })
         .collect()
 }
@@ -3963,14 +3973,17 @@ mod tests {
 
     #[test]
     fn port_mappings_convert_to_tcp_models_in_order() {
+        let lan = "192.168.1.5".parse().ok();
         let converted = to_model_port_mappings(&[
             PortMapping {
                 windows_port: 8080,
                 container_port: 80,
+                windows_address: None,
             },
             PortMapping {
                 windows_port: 8443,
                 container_port: 443,
+                windows_address: lan,
             },
         ]);
 
@@ -3981,11 +3994,13 @@ mod tests {
                     windows_port: 8080,
                     container_port: 80,
                     protocol: "tcp".to_string(),
+                    windows_address: None,
                 },
                 mxc_sdk::mxc_common::models::PortMapping {
                     windows_port: 8443,
                     container_port: 443,
                     protocol: "tcp".to_string(),
+                    windows_address: lan,
                 },
             ]
         );
@@ -4021,6 +4036,7 @@ mod tests {
             session_ref: TEST_SESSION.to_string(),
             exec_slot: None,
             network_proxy: None,
+            port_mappings: Vec::new(),
             network: None,
         }
     }
@@ -6337,6 +6353,7 @@ mod tests {
             session_ref: TEST_SESSION.to_string(),
             exec_slot: None,
             network_proxy: None,
+            port_mappings: Vec::new(),
             network: None,
         }
     }

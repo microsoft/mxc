@@ -361,7 +361,8 @@ fn stdin_handle_requires_the_stdin_process_flag() {
         )
         .expect("create container");
         keepalive.mark_process_created();
-        start_daemon_container(&sdk, container.as_raw(), &mut logger).expect("start container");
+        start_daemon_container(&sdk, container.as_raw(), &[], &mut logger)
+            .expect("start container");
 
         let expectations = [
             (off, Callbacks::None, rejected, available),

@@ -25,6 +25,8 @@
 //! this protocol; keeping them decoupled lets the daemon + IPC ship and be
 //! fully tested without touching the wire schema or its CI gates.
 
+use std::net::IpAddr;
+
 use serde::de::DeserializeOwned;
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -55,7 +57,7 @@ pub const MAX_EXEC_ID_BYTES: usize = 128;
 ///
 /// Changing this strands whatever a running daemon is holding, since the SDK
 /// offers no way to re-attach to a live session from another process.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Largest payload one [`StreamFrame::Stdin`] may carry.
 pub const MAX_STDIN_CHUNK_BYTES: usize = 64 * 1024;
@@ -102,6 +104,9 @@ pub use crate::wslc_common::policy::NetworkMode;
 pub struct PortMapping {
     pub windows_port: u16,
     pub container_port: u16,
+    /// Windows address to listen on. `None` is `127.0.0.1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_address: Option<IpAddr>,
 }
 
 /// Inputs to `provision_session`: size and boot one WSL2 utility VM, so later
@@ -545,6 +550,7 @@ mod tests {
             port_mappings: vec![PortMapping {
                 windows_port: 8080,
                 container_port: 80,
+                windows_address: None,
             }],
             session_ref: Some("wslcsess:abc".to_string()),
             network_proxy: None,

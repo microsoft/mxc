@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::primitives::OptionalField;
+use super::primitives::{IpLiteral, OptionalField};
 use std::num::NonZeroU16;
 
 string_enum! {
@@ -25,6 +25,9 @@ pub struct PortMapping {
     /// Optional transport protocol. Only TCP is currently supported.
     #[serde(default)]
     pub protocol: OptionalField<TransportProtocol>,
+    /// Optional Windows address to listen on. Defaults to `127.0.0.1`.
+    #[serde(default)]
+    pub windows_address: OptionalField<IpLiteral>,
 }
 
 /// One-shot WSLC backend settings.

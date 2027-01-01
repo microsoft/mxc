@@ -61,6 +61,7 @@ fn convert_wslc_port_mapping(
         windows_port,
         container_port,
         protocol,
+        windows_address,
     } = value;
     crate::mxc_common::models::PortMapping {
         windows_port: windows_port.get(),
@@ -68,6 +69,9 @@ fn convert_wslc_port_mapping(
         protocol: match protocol.into_option() {
             Some(contract::TransportProtocol::Tcp) | None => "tcp".to_string(),
         },
+        windows_address: windows_address
+            .into_option()
+            .map(contract::IpLiteral::into_inner),
     }
 }
 

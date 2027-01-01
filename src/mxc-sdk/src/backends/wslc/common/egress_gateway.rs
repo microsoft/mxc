@@ -301,7 +301,8 @@ impl Gateway {
         }
         // Published ports reach only a container with a non-internal network,
         // so the gateway takes the workload's mappings and relays them.
-        let mappings = container_steps::sdk_port_mappings(port_mappings);
+        let sdk_mappings = container_steps::SdkPortMappings::new(port_mappings);
+        let mappings = sdk_mappings.as_slice();
         if !mappings.is_empty() {
             let hr = sdk.WslcSetContainerSettingsPortMappings(
                 &mut settings,
@@ -340,7 +341,10 @@ impl Gateway {
         let mut err_msg = CoTaskMemPWSTR::null();
         let hr = sdk.WslcCreateContainer(session, &settings, &mut container, err_msg.as_mut_ptr());
         if hr != S_OK {
-            return Err(create_container_error(hr, &err_msg.to_string_lossy()).into_response());
+            return Err(
+                create_container_error(hr, &err_msg.to_string_lossy(), port_mappings)
+                    .into_response(),
+            );
         }
         let container = WslcContainerGuard::from_raw(container, sdk.release_container_fn());
         let mut err_msg = CoTaskMemPWSTR::null();
@@ -351,7 +355,11 @@ impl Gateway {
         );
         if hr != S_OK {
             return Err(sdk_error(
-                "Could not start the built-in proxy's container",
+                &container_steps::port_mapping_bind_context(
+                    "Could not start the built-in proxy's container",
+                    hr,
+                    port_mappings,
+                ),
                 hr,
                 &err_msg.to_string_lossy(),
             ));
@@ -729,7 +737,7 @@ fn network_failure(error: WslcError, operation: &str) -> WslcStepError {
     session_resources::session_network_failure(error, operation, "the built-in proxy")
 }
 
-fn create_container_error(hr: HRESULT, sdk_msg: &str) -> WslcError {
+fn create_container_error(hr: HRESULT, sdk_msg: &str, port_mappings: &[PortMapping]) -> WslcError {
     if hr == WSLC_E_CAPABILITY_ADDITIONS_DISABLED {
         return WslcError::Unavailable(
             "WSLc: network.ingress.hostLoopback 'allow' needs the built-in proxy to add \
@@ -738,7 +746,11 @@ fn create_container_error(hr: HRESULT, sdk_msg: &str) -> WslcError {
         );
     }
     WslcError::sdk(
-        "Could not create the built-in proxy's container",
+        container_steps::port_mapping_bind_context(
+            "Could not create the built-in proxy's container",
+            hr,
+            port_mappings,
+        ),
         hr,
         sdk_msg,
     )
@@ -925,13 +937,37 @@ mod tests {
     #[test]
     fn a_capability_policy_refusal_reports_the_host_unavailable() {
         assert!(matches!(
-            create_container_error(WSLC_E_CAPABILITY_ADDITIONS_DISABLED, ""),
+            create_container_error(WSLC_E_CAPABILITY_ADDITIONS_DISABLED, "", &[]),
             WslcError::Unavailable(m) if m.contains("AllowWSLContainerPrivileged")
         ));
         assert!(matches!(
-            create_container_error(E_FAIL, "boom"),
+            create_container_error(E_FAIL, "boom", &[]),
             WslcError::Sdk { hr: E_FAIL, .. }
         ));
+    }
+
+    #[test]
+    fn a_failed_bind_names_the_port_mappings() {
+        const WSAEADDRNOTAVAIL: HRESULT = 0x8007_2741_u32 as HRESULT;
+        let mappings = [PortMapping {
+            windows_port: 8080,
+            container_port: 80,
+            protocol: "tcp".to_string(),
+            windows_address: Some("192.0.2.10".parse().unwrap()),
+        }];
+        let WslcError::Sdk { context, .. } =
+            create_container_error(WSAEADDRNOTAVAIL, "", &mappings)
+        else {
+            panic!("expected an SDK error");
+        };
+        assert!(
+            context.ends_with("could not bind a port mapping (windowsPort 8080 on 192.0.2.10)"),
+            "{context}"
+        );
+        let WslcError::Sdk { context, .. } = create_container_error(E_FAIL, "", &mappings) else {
+            panic!("expected an SDK error");
+        };
+        assert!(!context.contains("port mapping"), "{context}");
     }
 
     #[test]
@@ -968,6 +1004,7 @@ mod tests {
             windows_port,
             container_port,
             protocol: "tcp".to_string(),
+            windows_address: None,
         };
         let egress = ProxiedEgress {
             egress: gateway::Egress {

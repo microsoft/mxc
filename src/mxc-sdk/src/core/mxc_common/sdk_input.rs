@@ -309,6 +309,7 @@ mod tests {
             windows_port,
             container_port,
             protocol: "tcp".to_string(),
+            windows_address: None,
         }
     }
 
@@ -399,25 +400,6 @@ mod tests {
         for version in [ContractVersion::V1_0_0, ContractVersion::V1_1_0Alpha] {
             SdkStateAwareInput::new(version, wslc_provision_in_session(None))
                 .expect("unnamed-session provisioning must remain compatible");
-        }
-    }
-
-    #[test]
-    fn the_constructor_validates_ports_before_normalization() {
-        for mappings in [
-            vec![mapping(0, 80)],
-            vec![mapping(8080, 0)],
-            vec![mapping(8080, 80), mapping(8080, 81)],
-        ] {
-            let error = SdkStateAwareInput::new(
-                ContractVersion::V1_1_0Alpha,
-                wslc_provision(Some(mappings)),
-            )
-            .expect_err("a direct caller bypasses the exact contract's structural checks");
-            assert!(
-                error.to_string().contains("portMappings"),
-                "the message must name the field; got: {error}"
-            );
         }
     }
 }

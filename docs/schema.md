@@ -158,6 +158,9 @@ depends on the backend; see its guide. When `network`, `network.egress`, or
 Both ingress controls also default to `deny` when omitted. `hostLoopback`
 resolves independently of `ingress.default`, so host-loopback access must
 be requested explicitly.
+For WSLC, `ingress.default: "allow"` lets a port mapping listen on a
+[non-loopback Windows address](backends/wslc/wsl-container-getting-started.md#windows-address);
+loopback mappings don't require it.
 A runtime proxy may omit `network.egress`: the effective egress policy is
 still `deny` with no direct allow or deny rules.
 A ProcessContainer proxy requires `ingress.default: "allow"`. Identity-scoped
@@ -793,8 +796,8 @@ and `wslc` (all Windows-only). IsolationSession does not require runtime
 experimental authorization; Windows Sandbox does.
 
 WSLC `provision` accepts `wslc.provision.portMappings`, the same
-`windowsPort` / `containerPort` / `protocol` entries as the create-and-run
-`wslc.portMappings` list, applied to the sandbox's own container:
+`windowsPort` / `containerPort` / `protocol` / `windowsAddress` entries as the
+create-and-run `wslc.portMappings` list, applied to the sandbox's own container:
 
 ```json
 {
@@ -817,10 +820,8 @@ WSLC `provision` accepts `wslc.provision.portMappings`, the same
 }
 ```
 
-Mappings require the bridged (all-`allow`) posture shown above; the isolated
-posture is rejected at provision.
-
-Two entries claiming the same `windowsPort` are rejected on both surfaces.
+Without the bridged (all-`allow`) posture shown above, the sandbox runs behind
+the [built-in proxy](backends/wslc/wslc-state-aware.md#built-in-proxy).
 
 #### WSLC session operations
 

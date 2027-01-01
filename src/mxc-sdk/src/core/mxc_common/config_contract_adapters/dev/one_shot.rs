@@ -332,11 +332,15 @@ fn convert_wslc_port_mapping(value: contract::PortMapping) -> wire::PortMapping 
         windows_port,
         container_port,
         protocol,
+        windows_address,
     } = value;
     wire::PortMapping {
         windows_port: windows_port.get(),
         container_port: container_port.get(),
         protocol: protocol.into_option().map(convert_protocol),
+        windows_address: windows_address
+            .into_option()
+            .map(contract::IpLiteral::into_inner),
     }
 }
 

@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use crate::mxc_common::error::WxcError;
 use crate::mxc_common::mxc_error::{ErrorEnvelope, MxcError, MxcErrorCode};
@@ -908,6 +908,20 @@ pub struct PortMapping {
     pub container_port: u16,
     /// Protocol: "tcp" or "udp". Default: "tcp".
     pub protocol: String,
+    /// Windows address to listen on, as given. `None` is `127.0.0.1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_address: Option<IpAddr>,
+}
+
+impl PortMapping {
+    /// The Windows address this mapping listens on, with IPv4-mapped IPv6
+    /// treated as IPv4.
+    pub fn effective_windows_address(&self) -> IpAddr {
+        self.windows_address
+            .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |address| {
+                address.to_canonical()
+            })
+    }
 }
 
 /// Configuration for the WSL Container (WSLC SDK) backend.

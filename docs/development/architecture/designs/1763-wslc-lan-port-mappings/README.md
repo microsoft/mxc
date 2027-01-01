@@ -2,10 +2,10 @@
 
 > **Audience:** MXC developers
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Issue:** [#1763](https://github.com/microsoft/mxc/issues/1763)
 - **Contributor:** `@theelliotm`
-- **Implementation PRs:** Not started.
+- **Implementation PRs:** [#2051](https://github.com/microsoft/mxc/pull/2051).
 
 WSLC port mappings listen only on Windows `127.0.0.1`. This design adds an
 optional `windowsAddress` to each mapping so a container can be reached on a
@@ -158,9 +158,8 @@ flowchart LR
 ```
 
 - **Changed components:**
-  - Contract and adapters: carry the address string.
-  - `mxc_common` validator: parses the IP and checks overlap.
-  - WSLC policy: address rules and the ingress gate.
+  - Contract and adapters: parse and carry the IP address.
+  - WSLC policy: overlap, address rules and the ingress gate.
   - SDK mapping setup: owns one address per mapping until container create.
   - Daemon protocol and policy identity: carry the address.
 
@@ -180,11 +179,12 @@ flowchart LR
   egress: `egress.default: "allow"`, a rule covering the address, or a proxy.
   An egress `deny` entry for the host address blocks it in proxied mode.
 
-- **Shadowing:** after one container maps `0.0.0.0:P`, another can still map
-  a specific LAN address on `P` and receives that address's connections.
-  The reverse order, or `127.0.0.1` after `0.0.0.0`, fails with
-  `WSAEADDRINUSE`. This is WSLC's socket behavior; MXC doesn't track ports
-  across sandboxes. Use a specific address when this matters.
+- **Shadowing:** across containers, `0.0.0.0:P` and a specific LAN address on
+  `P` can be mapped in either order, and the specific mapping receives that
+  address's connections. `127.0.0.1` and `0.0.0.0` on one port fail with
+  `WSAEADDRINUSE` in either order. This is WSLC's socket behavior; MXC
+  doesn't track ports across sandboxes. Use a specific address when this
+  matters.
 
 - **Client address:** the workload sees the WSLC relay or the controller as
   the source, never the LAN client. A workload that must tell addresses apart
@@ -232,13 +232,13 @@ the LAN-unreachable check.
 | One `windowsPort` and `containerPort` on `127.0.0.1` and the host address, bridged and proxied | Payload received through both | Extend Built-in Proxy Tests |
 | `::1`, and `0.0.0.0` with `::1` on one port, bridged and proxied | Payload received through each address | Extend Built-in Proxy Tests |
 | Host address, `0.0.0.0` or `::ffff:` host address with `ingress.default: deny` or omitted | `policy_validation` error; no container created | New rejection configs; `provision` rejection in `run_wslc_state_aware_tests.ps1` |
-| `127.0.0.2`, `224.0.0.1`, `255.255.255.255`, `::`, `2001:db8::1`, hostname | Rejected before creation | Rejection configs and parser/validator unit tests |
-| Overlap: `0.0.0.0` and omitted address on one port; same address twice, including an `::ffff:` spelling | Rejected; same port on two non-wildcard addresses, or `0.0.0.0` and `::1`, accepted | Validator unit tests; update the existing duplicate rejection config |
+| `127.0.0.2`, `224.0.0.1`, `255.255.255.255`, `::`, `2001:db8::1`, hostname | Rejected before creation | Rejection configs, contract tests and WSLC policy unit tests |
+| Overlap: `0.0.0.0` and omitted address on one port; same address twice, including an `::ffff:` spelling | Rejected; same port on two non-wildcard addresses, or `0.0.0.0` and `::1`, accepted | WSLC policy unit tests; update the existing duplicate rejection config |
 | Valid address on no interface (`192.0.2.1`), proxied | WSLC error naming the mapping; no controller, workload or networks remain; next run succeeds | Extend Built-in Proxy Tests |
 | Same, bridged lifecycle | `start` fails naming the mapping; deprovision succeeds | Extend `run_wslc_state_aware_tests.ps1` |
 | Lifecycle provision on host IPv4, exec a server, deprovision, re-provision the same address and port | Reached during the sandbox; the port is reusable afterward | Extend `run_wslc_state_aware_tests.ps1` |
 | Bridged lifecycle on host IPv4: `start`, `stop`, `start` | Payload received after each `start`; port free while stopped | Extend `run_wslc_state_aware_tests.ps1` |
-| Second sandbox on the same port: wildcard then loopback, wildcard then LAN, and each reversed | Matches the measured [shadowing](#design-and-security) results | Extend the lifecycle CQ collision scenario |
+| Second sandbox on the same port: wildcard then loopback, wildcard then LAN, and each reversed | Matches the measured [shadowing](#design-and-security) results | Extend `run_wslc_state_aware_tests.ps1` |
 | Sandbox A maps `0.0.0.0`; proxied sandbox B with `egress.default: allow`, then with a deny entry for the host address | B reaches A's port through the host address; with the deny entry, refused | Extend Built-in Proxy Tests |
 | Configs valid today | Unchanged results; no ingress warning | Existing tests |
 | Policy identity, create-and-run and lifecycle | Omitted, `127.0.0.1` and `::ffff:127.0.0.1` hash as today; loopback, LAN and `0.0.0.0` hash differently | Unit tests |
@@ -261,9 +261,12 @@ the LAN-unreachable check.
     `stop`; another container took the port while it was stopped. The
     lifecycle CQ collision test already shows bridged bind failures at `start`.
   - Cross-container wildcard results are under
-    [shadowing](#design-and-security).
-  - The implementation PR re-runs these on WSL 3.0.5 and records the
-    results. If they differ, the supported version is narrowed.
+    [shadowing](#design-and-security). On WSL 3.1.0.15, MXC lifecycle
+    sandboxes mapped a specific address and `0.0.0.0` on one port, in either
+    order, for the Wi-Fi, Default Switch and WSL switch addresses.
+  - The create-and-run and lifecycle port-mapping tests, including the
+    shadowing and start-time failure cases, also pass on WSL 3.0.5.0 with
+    the WSL switch address.
 
 - **Not testable in CI:** connections from another machine, Windows Firewall
   prompts and rules, and an address disappearing after creation.

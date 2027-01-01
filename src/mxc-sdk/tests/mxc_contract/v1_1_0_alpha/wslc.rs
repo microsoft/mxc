@@ -227,6 +227,30 @@ fn rejects_unknown_wslc_port_mapping_field() {
 }
 
 #[test]
+fn accepts_wslc_port_mapping_windows_addresses() {
+    for address in ["127.0.0.1", "192.168.1.10", "0.0.0.0", "::1"] {
+        let mappings =
+            format!(r#"[{{"windowsPort": 8080, "containerPort": 80, "windowsAddress": "{address}"}}]"#);
+        assert_valid(&wslc_port_mappings_request(&mappings));
+    }
+}
+
+#[test]
+fn rejects_non_ip_wslc_port_mapping_windows_addresses() {
+    for address in [
+        r#""""#,
+        r#""localhost""#,
+        r#""192.168.1.10:80""#,
+        r#""10.0.0.0/8""#,
+        "123",
+    ] {
+        let mappings =
+            format!(r#"[{{"windowsPort": 8080, "containerPort": 80, "windowsAddress": {address}}}]"#);
+        assert_invalid(&wslc_port_mappings_request(&mappings));
+    }
+}
+
+#[test]
 fn rejects_duplicate_wslc_port_mapping_fields() {
     let version_and_process = r#""version": "1.1.0-alpha", "process": {"commandLine": "echo"}"#;
 

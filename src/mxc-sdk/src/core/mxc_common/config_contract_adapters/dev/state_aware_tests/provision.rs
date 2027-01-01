@@ -219,22 +219,6 @@ fn wslc_port_mappings_do_not_leak_into_the_one_shot_wslc_section() {
 }
 
 #[test]
-fn wslc_rejects_duplicate_windows_ports() {
-    let json = source(
-        "wslc",
-        r#","wslc":{"provision":{"portMappings":[{"windowsPort":8080,"containerPort":80},{"windowsPort":8080,"containerPort":81}]}}"#,
-    );
-    let request = contract::parse_request(&json).expect("exact contract accepts the shape");
-    let Err(error) = crate::mxc_common::config_contract_adapters::dev::adapt_request(request)
-    else {
-        panic!("duplicate windowsPort must be rejected");
-    };
-    let message = error.to_string();
-    assert!(message.contains("duplicate windowsPort 8080"), "{message}");
-    assert!(message.contains("wslc.provision.portMappings"), "{message}");
-}
-
-#[test]
 fn wslc_accepts_the_same_container_port_behind_distinct_host_ports() {
     let json = source(
         "wslc",

@@ -29,13 +29,15 @@
 //! stable message rather than one that depends on field order (asserted by
 //! tests). [`reject_ui_policy`] applies to both one-shot and state-aware validation.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::mxc_common::error::WxcError;
 use crate::mxc_common::models::{
     ExecutionRequest, NetworkAction, NetworkCidr, NetworkEgressPolicy, NetworkPeer, NetworkPort,
-    NetworkProtocol,
+    NetworkProtocol, PortMapping,
 };
 use crate::mxc_common::mxc_error::MxcError;
 use crate::mxc_common::validator::NetworkPolicySupport;
@@ -186,11 +188,13 @@ pub enum CustomProxyHost {
 /// container with them is proxied rather than unnetworked.
 pub(crate) fn network_mode(
     request: &ExecutionRequest,
-    has_port_mappings: bool,
+    port_mappings: &[PortMapping],
 ) -> Result<NetworkMode, MxcError> {
     let egress = request.policy.network_egress.clone().unwrap_or_default();
     let ingress = request.policy.network_ingress.clone().unwrap_or_default();
     let proxy = request.policy.network_proxy.is_enabled();
+    check_port_mapping_addresses(port_mappings, ingress.default)?;
+    let has_port_mappings = !port_mappings.is_empty();
 
     // Nothing reaches a container with no network, so ingress and deny
     // rules are already enforced.
@@ -224,24 +228,111 @@ pub(crate) fn network_mode(
         None
     };
     let mut proxied = proxied_egress(&egress)?;
-    if ingress.default == NetworkAction::Allow {
-        let warning = if egress.default == NetworkAction::Deny
-            && egress.allow.is_empty()
-            && custom_proxy.is_none()
-            && !host_loopback
-            && !has_port_mappings
-        {
-            "the workload has no network access: network.ingress.default 'allow' has no effect \
-             behind the built-in proxy, and everything else is denied"
-        } else {
-            "network.ingress.default 'allow' has no effect: a workload behind the built-in \
-             proxy accepts connections only through port mappings on Windows 127.0.0.1"
-        };
-        proxied.warnings.push(warning.to_string());
-    }
     proxied.host_loopback = host_loopback;
     proxied.custom_proxy = custom_proxy;
     Ok(NetworkMode::Proxied(proxied))
+}
+
+/// Reject WSLC port mappings the WSLC runtime cannot apply, and mappings
+/// that overlap on a Windows port and address.
+///
+/// The JSON contract already rejects a zero port and a non-TCP protocol, but a
+/// caller building the runtime config directly bypasses it, and the daemon
+/// would apply any other protocol as TCP.
+pub(crate) fn validate_port_mappings(
+    field_path: &str,
+    mappings: &[PortMapping],
+) -> Result<(), MxcError> {
+    let malformed = |message: String| WxcError::ConfigParse(message).into_state_aware();
+    for (index, mapping) in mappings.iter().enumerate() {
+        for (name, port) in [
+            ("windowsPort", mapping.windows_port),
+            ("containerPort", mapping.container_port),
+        ] {
+            if port == 0 {
+                return Err(malformed(format!(
+                    "{field_path}[{index}]: '{name}' must be > 0"
+                )));
+            }
+        }
+        if mapping.protocol != "tcp" {
+            return Err(malformed(format!(
+                "{field_path}[{index}]: 'protocol' must be 'tcp', got '{}'",
+                mapping.protocol
+            )));
+        }
+    }
+
+    // `0.0.0.0` covers every IPv4 address.
+    let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let mut by_address: HashMap<(u16, IpAddr), usize> = HashMap::new();
+    let mut first_ipv4: HashMap<u16, usize> = HashMap::new();
+    for (later, mapping) in mappings.iter().enumerate() {
+        let port = mapping.windows_port;
+        let address = mapping.effective_windows_address();
+        let overlapping = if address == any {
+            first_ipv4.get(&port)
+        } else {
+            by_address
+                .get(&(port, address))
+                .or_else(|| by_address.get(&(port, any)).filter(|_| address.is_ipv4()))
+        };
+        if let Some(&earlier) = overlapping {
+            let other_address = mappings[earlier].effective_windows_address();
+            // SDK v2: policy_validation. See docs/development/plans/sdk-v2-error-codes.md.
+            return Err(malformed(format!(
+                "{field_path}[{later}]: windowsPort {port} on {address} overlaps \
+                 {field_path}[{earlier}] on {other_address}"
+            )));
+        }
+        by_address.insert((port, address), later);
+        if address.is_ipv4() {
+            first_ipv4.entry(port).or_insert(later);
+        }
+    }
+    Ok(())
+}
+
+/// Reject a mapping WSLC can't serve on its Windows address, and one that
+/// exposes the workload beyond loopback without `ingress.default` 'allow'.
+fn check_port_mapping_addresses(
+    mappings: &[PortMapping],
+    ingress: NetworkAction,
+) -> Result<(), MxcError> {
+    for mapping in mappings {
+        let address = mapping.effective_windows_address();
+        let rejected = |reason: &str| {
+            MxcError::policy_validation(format!(
+                "WSLc: port mapping windowsPort {} on {address} {reason}",
+                mapping.windows_port
+            ))
+        };
+        match address {
+            IpAddr::V4(v4) if v4 == Ipv4Addr::LOCALHOST => {}
+            IpAddr::V6(v6) if v6.is_loopback() => {}
+            IpAddr::V4(v4) if v4.is_loopback() => {
+                return Err(rejected(
+                    "isn't supported: WSLC forwards only 127.0.0.1 on Windows loopback",
+                ));
+            }
+            IpAddr::V4(v4) if v4.is_multicast() || v4.is_broadcast() => {
+                return Err(rejected("isn't supported: use a unicast address"));
+            }
+            IpAddr::V6(_) => {
+                return Err(rejected(
+                    "isn't supported: WSLC doesn't forward IPv6 addresses other than ::1",
+                ));
+            }
+            IpAddr::V4(_) if ingress != NetworkAction::Allow => {
+                return Err(rejected(
+                    "requires network.ingress.default 'allow', since it accepts connections \
+                     from beyond this machine",
+                ));
+            }
+            IpAddr::V4(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn custom_proxy(request: &ExecutionRequest) -> Result<CustomProxy, MxcError> {
@@ -720,7 +811,7 @@ mod tests {
                     );
                     let request = parsed(&source);
                     validate_provision_policy(&request).unwrap();
-                    let mode = network_mode(&request, false).unwrap();
+                    let mode = network_mode(&request, &[]).unwrap();
                     match (egress, ingress, loopback) {
                         ("deny", "deny", "deny") => assert_eq!(mode, NetworkMode::None),
                         ("allow", "allow", "allow") => assert_eq!(mode, NetworkMode::Bridged),
@@ -737,7 +828,7 @@ mod tests {
         let defaults =
             parsed(r#"{"version":"0.9.0-alpha","phase":"provision","containment":"wslc"}"#);
         validate_provision_policy(&defaults).unwrap();
-        assert_eq!(network_mode(&defaults, false).unwrap(), NetworkMode::None);
+        assert_eq!(network_mode(&defaults, &[]).unwrap(), NetworkMode::None);
     }
 
     #[test]
@@ -787,12 +878,12 @@ mod tests {
         let bridged = parsed(
             r#"{"version":"0.9.0-alpha","containment":"wslc","process":{"commandLine":"echo"},"network":{"egress":{"default":"allow"},"ingress":{"default":"allow","hostLoopback":"allow"}},"runtimeConfig":{"networkProxy":"http://proxy.example:8080"}}"#,
         );
-        assert_eq!(network_mode(&bridged, false).unwrap(), NetworkMode::Bridged);
+        assert_eq!(network_mode(&bridged, &[]).unwrap(), NetworkMode::Bridged);
         assert_eq!(exec_proxy_url(&bridged), Some("http://proxy.example:8080"));
         let isolated = parsed(
             r#"{"version":"0.9.0-alpha","containment":"wslc","process":{"commandLine":"echo"},"runtimeConfig":{"networkProxy":"http://proxy.example:8080"}}"#,
         );
-        let NetworkMode::Proxied(proxied) = network_mode(&isolated, false).unwrap() else {
+        let NetworkMode::Proxied(proxied) = network_mode(&isolated, &[]).unwrap() else {
             panic!("an isolated proxy must be relayed by the built-in proxy");
         };
         assert!(proxied.custom_proxy.is_some());
@@ -1193,7 +1284,24 @@ mod tests {
     }
 
     fn mode(network: &str) -> Result<NetworkMode, MxcError> {
-        network_mode(&one_shot(network), false)
+        network_mode(&one_shot(network), &[])
+    }
+
+    fn mapping(address: Option<&str>) -> PortMapping {
+        PortMapping {
+            windows_port: 8080,
+            container_port: 80,
+            protocol: "tcp".to_string(),
+            windows_address: address.map(|address| address.parse().unwrap()),
+        }
+    }
+
+    fn mappings_if(present: bool) -> Vec<PortMapping> {
+        if present {
+            vec![mapping(None)]
+        } else {
+            Vec::new()
+        }
     }
 
     fn proxied(network: &str) -> ProxiedEgress {
@@ -1210,10 +1318,7 @@ mod tests {
             r#"{"egress":{"deny":[{"to":[{"cidr":"10.0.0.0/8"}]}]},"ingress":{"default":"allow"}}"#,
         );
         assert!(
-            ingress_only
-                .warnings
-                .iter()
-                .any(|w| w.contains("no network access")),
+            ingress_only.warnings.is_empty(),
             "{:?}",
             ingress_only.warnings
         );
@@ -1227,13 +1332,7 @@ mod tests {
         assert_eq!(open.egress.default, gateway::Action::Allow);
         assert!(open.egress.allow.is_empty() && open.egress.deny.is_empty());
         assert!(!open.host_loopback);
-        assert!(
-            open.warnings
-                .iter()
-                .any(|w| w.contains("ingress.default 'allow' has no effect")),
-            "{:?}",
-            open.warnings
-        );
+        assert!(open.warnings.is_empty(), "{:?}", open.warnings);
 
         let filtered = proxied(
             r#"{"egress":{"allow":[{"to":[{"cidr":"192.0.2.0/24","except":["192.0.2.8/29"]}],"ports":[{"protocol":"tcp","port":8000,"endPort":8010},{"protocol":"tcp","port":443}]}]}}"#,
@@ -1262,7 +1361,7 @@ mod tests {
 
     #[test]
     fn port_mappings_are_proxied_unless_bridged() {
-        let with_mappings = |network: &str| network_mode(&one_shot(network), true);
+        let with_mappings = |network: &str| network_mode(&one_shot(network), &[mapping(None)]);
         for network in [
             "{}",
             r#"{"egress":{"deny":[{"to":[{"cidr":"10.0.0.0/8"}]}]}}"#,
@@ -1277,13 +1376,7 @@ mod tests {
         else {
             panic!("ingress-only was not proxied");
         };
-        assert!(
-            p.warnings
-                .iter()
-                .any(|w| w.contains("only through port mappings")),
-            "{:?}",
-            p.warnings
-        );
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
         assert!(matches!(
             with_mappings(r#"{"egress":{"allow":[{"ports":[{"protocol":"tcp","port":443}]}]}}"#)
                 .unwrap(),
@@ -1294,6 +1387,187 @@ mod tests {
                 .unwrap(),
             NetworkMode::Bridged
         );
+    }
+
+    fn port_mapping(windows_port: u16, container_port: u16) -> PortMapping {
+        PortMapping {
+            windows_port,
+            container_port,
+            protocol: "tcp".to_string(),
+            windows_address: None,
+        }
+    }
+
+    fn port_mapping_on(address: &str, windows_port: u16, container_port: u16) -> PortMapping {
+        PortMapping {
+            windows_address: Some(address.parse().unwrap()),
+            ..port_mapping(windows_port, container_port)
+        }
+    }
+
+    #[test]
+    fn port_mapping_messages_name_the_caller_supplied_field_path() {
+        for field_path in ["wslc.portMappings", "wslc.provision.portMappings"] {
+            for (mapping, name) in [
+                (port_mapping(0, 80), "windowsPort"),
+                (port_mapping(8080, 0), "containerPort"),
+            ] {
+                let zero = validate_port_mappings(field_path, &[mapping]).unwrap_err();
+                assert!(
+                    zero.to_string()
+                        .ends_with(&format!("{field_path}[0]: '{name}' must be > 0")),
+                    "{zero}"
+                );
+            }
+
+            let duplicate =
+                validate_port_mappings(field_path, &[port_mapping(80, 8080), port_mapping(80, 81)])
+                    .unwrap_err();
+            assert!(
+                duplicate.to_string().ends_with(&format!(
+                    "{field_path}[1]: windowsPort 80 on 127.0.0.1 overlaps {field_path}[0] on \
+                     127.0.0.1"
+                )),
+                "{duplicate}"
+            );
+        }
+    }
+
+    #[test]
+    fn mappings_overlap_on_the_same_address_or_under_ipv4_any() {
+        for (first, second) in [
+            (None, Some("127.0.0.1")),
+            (None, Some("::ffff:127.0.0.1")),
+            (Some("192.168.1.5"), Some("192.168.1.5")),
+            (Some("0.0.0.0"), None),
+            (Some("192.168.1.5"), Some("0.0.0.0")),
+            (Some("::1"), Some("::1")),
+        ] {
+            let mapping = |address: Option<&str>, container_port| match address {
+                Some(address) => port_mapping_on(address, 8080, container_port),
+                None => port_mapping(8080, container_port),
+            };
+            let error = validate_port_mappings(
+                "wslc.portMappings",
+                &[mapping(first, 80), mapping(second, 81)],
+            )
+            .expect_err("overlapping mappings must be rejected");
+            assert!(error.to_string().contains("overlaps"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_overlap_names_the_first_overlapping_mapping() {
+        let mappings = [
+            port_mapping_on("0.0.0.0", 9090, 80),
+            port_mapping_on("::1", 8080, 81),
+            port_mapping_on("192.168.1.5", 8080, 82),
+            port_mapping_on("192.168.1.6", 8080, 83),
+            port_mapping_on("0.0.0.0", 8080, 84),
+        ];
+        let error = validate_port_mappings("wslc.portMappings", &mappings).unwrap_err();
+        assert!(
+            error.to_string().ends_with(
+                "wslc.portMappings[4]: windowsPort 8080 on 0.0.0.0 overlaps \
+                 wslc.portMappings[2] on 192.168.1.5"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mappings_on_distinct_addresses_may_share_a_windows_port() {
+        let mappings = [
+            port_mapping(8080, 80),
+            port_mapping_on("192.168.1.5", 8080, 81),
+            port_mapping_on("::1", 8080, 80),
+        ];
+        assert!(validate_port_mappings("wslc.portMappings", &mappings).is_ok());
+        let any_and_ipv6_loopback = [
+            port_mapping_on("0.0.0.0", 8080, 80),
+            port_mapping_on("::1", 8080, 81),
+        ];
+        assert!(validate_port_mappings("wslc.portMappings", &any_and_ipv6_loopback).is_ok());
+    }
+
+    #[test]
+    fn a_zero_port_outranks_an_earlier_duplicate() {
+        let mappings = [
+            port_mapping(8080, 80),
+            port_mapping(8080, 81),
+            port_mapping(0, 82),
+        ];
+        let error = validate_port_mappings("wslc.portMappings", &mappings).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .ends_with("wslc.portMappings[2]: 'windowsPort' must be > 0"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn distinct_host_ports_and_an_empty_list_are_accepted() {
+        assert!(validate_port_mappings("wslc.portMappings", &[]).is_ok());
+        assert!(validate_port_mappings(
+            "wslc.portMappings",
+            &[port_mapping(8080, 80), port_mapping(8081, 80)]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_protocol_the_daemon_cannot_carry_is_rejected() {
+        // The daemon wire format drops the protocol and the worker rebuilds
+        // every mapping as TCP, so anything else would be applied as something
+        // the caller did not ask for.
+        for protocol in ["udp", "UDP", "Tcp", "sctp", ""] {
+            let mapping = PortMapping {
+                windows_port: 8080,
+                container_port: 80,
+                protocol: protocol.to_string(),
+                windows_address: None,
+            };
+            let error = validate_port_mappings("wslc.portMappings", &[mapping])
+                .expect_err("only 'tcp' is applicable");
+            assert!(
+                error.to_string().contains("'protocol' must be 'tcp'"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_addresses_are_checked_against_ingress() {
+        let proxied_ingress = r#"{"ingress":{"default":"allow"}}"#;
+        let bridged_ingress = r#"{"egress":{"default":"allow"},"ingress":{"default":"allow","hostLoopback":"allow"}}"#;
+        let with = |network: &str, address: &str| {
+            network_mode(&one_shot(network), &[mapping(Some(address))])
+        };
+
+        for address in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(with("{}", address).is_ok(), "{address}");
+        }
+        for address in ["192.0.2.10", "0.0.0.0", "::ffff:192.0.2.10"] {
+            assert_policy_validation(with("{}", address).unwrap_err(), "ingress.default 'allow'");
+            assert!(matches!(
+                with(proxied_ingress, address).unwrap(),
+                NetworkMode::Proxied(_)
+            ));
+            assert_eq!(
+                with(bridged_ingress, address).unwrap(),
+                NetworkMode::Bridged
+            );
+        }
+        for (address, needle) in [
+            ("127.0.0.2", "127.0.0.1"),
+            ("224.0.0.1", "unicast"),
+            ("255.255.255.255", "unicast"),
+            ("::", "IPv6"),
+            ("2001:db8::1", "IPv6"),
+        ] {
+            assert_policy_validation(with(proxied_ingress, address).unwrap_err(), needle);
+        }
     }
 
     #[test]
@@ -1310,13 +1584,12 @@ mod tests {
                 false,
             ),
         ] {
-            let mode = network_mode(&one_shot(network), mappings).unwrap();
+            let mode = network_mode(&one_shot(network), &mappings_if(mappings)).unwrap();
             assert!(mode.session_host_loopback(), "{network}");
             let NetworkMode::Proxied(p) = mode else {
                 panic!("{network} was not proxied");
             };
             assert!(p.host_loopback);
-            assert!(!p.warnings.iter().any(|w| w.contains("no network access")));
         }
         let proxied = proxy_mode(
             r#"{"ingress":{"hostLoopback":"allow"}}"#,
@@ -1340,7 +1613,7 @@ mod tests {
         request.policy.network_proxy = ProxyConfig {
             address: Some(ProxyAddress::from_url(url, String::new(), 0)),
         };
-        network_mode(&request, port_mappings)
+        network_mode(&request, &mappings_if(port_mappings))
     }
 
     #[test]
@@ -1386,7 +1659,6 @@ mod tests {
                     panic!("{url} with {network} was not proxied");
                 };
                 assert_eq!(p.egress.default, gateway::Action::Deny);
-                assert!(!p.warnings.iter().any(|w| w.contains("no network access")));
                 assert!(!p.host_loopback);
                 assert_eq!(
                     NetworkMode::Proxied(p.clone()).session_host_loopback(),
@@ -1437,7 +1709,7 @@ mod tests {
         }
         let mut non_url = one_shot("{}");
         non_url.policy.network_proxy = non_url_proxy();
-        assert_policy_validation(network_mode(&non_url, false).unwrap_err(), "URL-backed");
+        assert_policy_validation(network_mode(&non_url, &[]).unwrap_err(), "URL-backed");
         for (network, needle) in [
             (
                 r#"{"egress":{"allow":[{"ports":[{"protocol":"udp","port":53}]}]}}"#,

@@ -493,7 +493,7 @@ impl WSLContainerRunner {
     }
 
     fn network_mode(&self, request: &ExecutionRequest) -> Result<policy::NetworkMode, MxcError> {
-        policy::network_mode(request, !self.config.port_mappings.is_empty())
+        policy::network_mode(request, &self.config.port_mappings)
     }
 
     fn validate_target_os(&self) -> Result<(), ScriptResponse> {
@@ -519,6 +519,8 @@ impl ScriptRunner for WSLContainerRunner {
     /// session-name conversion can truncate it and before a dry-run can
     /// report success.
     fn validate_runner(&self, request: &ExecutionRequest) -> Result<(), ScriptResponse> {
+        policy::validate_port_mappings("wslc.portMappings", &self.config.port_mappings)
+            .map_err(|err| ScriptResponse::rejected(&err.message).with_error(err))?;
         reject_embedded_nul_container_id(&request.container_id)?;
         self.validate_target_os()?;
         reject_unsupported_lifecycle(request)?;
@@ -1180,7 +1182,12 @@ impl WSLContainerRunner {
         );
         if hr != S_OK {
             let msg = err_msg.to_string_lossy();
-            return Err(sdk_error("WslcCreateContainer failed", hr, &msg));
+            let context = container_steps::port_mapping_bind_context(
+                "WslcCreateContainer failed",
+                hr,
+                port_mappings,
+            );
+            return Err(sdk_error(&context, hr, &msg));
         }
         let container_guard = WslcContainerGuard::from_raw(container, sdk.release_container_fn());
         let _ = writeln!(logger, "[WSLC] Container created");
@@ -1193,7 +1200,12 @@ impl WSLContainerRunner {
         );
         if hr != S_OK {
             let msg = err_msg.to_string_lossy();
-            return Err(sdk_error("WslcStartContainer failed", hr, &msg));
+            let context = container_steps::port_mapping_bind_context(
+                "WslcStartContainer failed",
+                hr,
+                port_mappings,
+            );
+            return Err(sdk_error(&context, hr, &msg));
         }
         let _ = writeln!(logger, "[WSLC] Container started");
 
@@ -2611,6 +2623,7 @@ mod tests {
                 windows_port: 8080,
                 container_port: 80,
                 protocol: "tcp".to_string(),
+                windows_address: None,
             }],
             ..Default::default()
         };
@@ -2628,12 +2641,41 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_reports_overlapping_port_mappings_as_malformed() {
+        let source = r#"{"version":"1.0.0","containment":"wslc","process":{"commandLine":"echo"},"wslc":{"portMappings":[{"windowsPort":8080,"containerPort":80},{"windowsPort":8080,"containerPort":81}]}}"#;
+        let request = crate::mxc_common::config_parser::load_mxc_request_from_json(
+            source,
+            &mut Logger::new(Mode::Buffer),
+        )
+        .unwrap();
+        let crate::mxc_common::state_aware_request::MxcRequest::OneShot(request) = request else {
+            panic!("expected a create-and-run request");
+        };
+        let runner = WSLContainerRunner::new(request.wslc.as_ref().unwrap());
+
+        let error = runner
+            .validate_runner(&request)
+            .unwrap_err()
+            .into_mxc_error();
+        assert_eq!(
+            error.code,
+            crate::mxc_common::mxc_error::MxcErrorCode::MalformedRequest
+        );
+        assert_eq!(
+            error.message,
+            "Configuration parse error: wslc.portMappings[1]: windowsPort 8080 on 127.0.0.1 \
+             overlaps wslc.portMappings[0] on 127.0.0.1"
+        );
+    }
+
+    #[test]
     fn one_shot_accepts_port_mappings_under_bridged_networking() {
         let config = WslcConfig {
             port_mappings: vec![crate::mxc_common::models::PortMapping {
                 windows_port: 8080,
                 container_port: 80,
                 protocol: "tcp".to_string(),
+                windows_address: None,
             }],
             ..Default::default()
         };
