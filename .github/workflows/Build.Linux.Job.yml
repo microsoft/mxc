@@ -188,6 +188,8 @@ jobs:
       # Exercises #1507 inside a rootless Podman container where `bwrap --proc /proc`
       # is rejected with EPERM: the Mount/legacy controls must fail while
       # ProcfsPolicy::Omit succeeds across run, spawn, and PTY APIs.
+      # Packages are installed as root, then the test runs as a non-root user
+      # because `RootIdentity::for_caller()` rejects UID 0 in a shifted userns.
       - name: Test Bubblewrap procfs omit in rootless Podman
         working-directory: src
         shell: bash
@@ -204,7 +206,7 @@ jobs:
             -v "$binary:/mxc-streaming-bubblewrap:ro" \
             -v /tmp:/tmp \
             docker.io/library/ubuntu:24.04 \
-            bash -lc 'set -euo pipefail; apt-get update -qq && apt-get install -y -qq bubblewrap >/dev/null && /mxc-streaming-bubblewrap --ignored --exact bubblewrap_procfs_omit_succeeds_when_proc_mount_is_denied' \
+            bash -lc 'set -euo pipefail; apt-get update -qq; apt-get install -y -qq bubblewrap >/dev/null; if ! id -u mxc_test >/dev/null 2>&1; then useradd -m -s /bin/bash mxc_test; fi; runuser -u mxc_test -- env MXC_BWRAP_TESTS_REQUIRE_EXECUTION=1 /mxc-streaming-bubblewrap --ignored --exact bubblewrap_procfs_omit_succeeds_when_proc_mount_is_denied' \
             2>&1 | tee "$log"
           grep -qE 'test result: ok\. 1 passed' "$log"
 
