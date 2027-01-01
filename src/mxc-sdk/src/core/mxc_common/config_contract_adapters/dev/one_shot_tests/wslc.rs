@@ -27,6 +27,18 @@ const WSLC_REQUEST_JSON: &str = r#"{
                 "containerPort": 443,
                 "protocol": "tcp"
             }
+        ],
+        "namedVolumes": [
+            {
+                "name": "node_modules",
+                "containerPath": "/work/node_modules",
+                "owner": { "uid": 1000, "gid": 1001 }
+            },
+            {
+                "name": "seed",
+                "containerPath": "/seed",
+                "readOnly": true
+            }
         ]
     }
 }"#;
@@ -71,6 +83,18 @@ fn maps_expected_wire_fields() {
         &mappings[1].protocol,
         Some(super::wire::TransportProtocol::Tcp)
     ));
+
+    let volumes = wslc
+        .named_volumes
+        .expect("namedVolumes should be populated");
+    assert_eq!(volumes.len(), 2);
+    assert_eq!(volumes[0].name, "node_modules");
+    assert_eq!(volumes[0].container_path, "/work/node_modules");
+    assert_eq!(volumes[0].read_only, None);
+    assert_eq!(volumes[0].owner, Some((1000, 1001)));
+    assert_eq!(volumes[1].name, "seed");
+    assert_eq!(volumes[1].read_only, Some(true));
+    assert_eq!(volumes[1].owner, None);
 
     assert!(wire.telemetry.is_none());
 }
