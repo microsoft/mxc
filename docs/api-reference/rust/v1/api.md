@@ -15,10 +15,10 @@ Attached execution in an existing container is not exposed by the V1 SDK.
 
 | Output | Create and run a container | Run in an existing container | Result |
 |---|---|---|---|
-| Capture stdout and stderr | `v1::run` | `v1::container::run_in_container` | `ExecutionResult` |
-| Live standard pipes | `v1::spawn` | `v1::container::spawn_in_container` | `MxcProcess` |
+| Capture stdout and stderr | `v1::run`, `v1::run_with_procfs_policy` | `v1::container::run_in_container` | `ExecutionResult` |
+| Live standard pipes | `v1::spawn`, `v1::spawn_with_procfs_policy` | `v1::container::spawn_in_container` | `MxcProcess` |
 | Live stdout and stderr in one pipe (ProcessContainer) | `v1::spawn_with_extended_options` with `SpawnStdio::MergedPipes` | — | `MxcProcess` |
-| Interactive terminal | `v1::spawn_with_pty` | `v1::container::spawn_in_container_with_pty` | `MxcPtyProcess` |
+| Interactive terminal | `v1::spawn_with_pty`, `v1::spawn_with_pty_and_procfs_policy` | `v1::container::spawn_in_container_with_pty` | `MxcPtyProcess` |
 | The caller's own stdin, stdout, and stderr | `v1::spawn_with_extended_options` with `SpawnStdio::Inherit` | — | `MxcProcess` |
 
 Creation takes `ContainerRequest` and operation options. Existing-container
@@ -232,10 +232,44 @@ pub fn probe(request: Option<&ContainerRequest>) -> Result<crate::ProbeOutput, E
 
 ## `mxc_sdk::v1::run`
 
-Run a [ContainerRequest] to completion and capture its output.
+Run a [ContainerRequest] to completion and capture its output. This entrypoint
+preserves the historical backend procfs default; new callers targeting Linux
+Process or Bubblewrap should use [`run_with_procfs_policy`](#mxc_sdkv1run_with_procfs_policy)
+with `ProcfsPolicy::default()`.
 
 ```rust
 pub fn run(request: ContainerRequest, options: RunOptions) -> Result<ExecutionResult, Error>;
+```
+
+
+## `mxc_sdk::v1::run_with_procfs_policy`
+
+Run a [ContainerRequest] to completion with an explicit Linux Bubblewrap
+[ProcfsPolicy](types.md#mxc_sdkv1procfspolicy).
+
+This API is **Rust-only** (not part of the versioned JSON contract or Node/.NET
+SDKs). `ProcfsPolicy::default()` is `Omit`, which skips mounting `/proc` while
+retaining the private PID namespace. Explicit `ProcfsPolicy::Omit` and
+`ProcfsPolicy::Mount` selections fail with `ErrorCode::PolicyValidation`
+outside Linux `Containment::Process` or `Containment::Bubblewrap`; only
+`ProcfsPolicy::LegacyBackendDefault` proceeds on other hosts/backends.
+
+```rust
+pub fn run_with_procfs_policy(
+request: ContainerRequest,
+procfs_policy: ProcfsPolicy,
+options: RunOptions,
+) -> Result<ExecutionResult, Error>;
+```
+
+Migration example:
+
+```rust
+use mxc_sdk::v1::{run_with_procfs_policy, ContainerRequest, Containment, ProcfsPolicy, RunOptions};
+
+let mut request = ContainerRequest::new("test ! -e /proc");
+request.containment = Containment::Bubblewrap;
+let result = run_with_procfs_policy(request, ProcfsPolicy::default(), RunOptions::default())?;
 ```
 
 
@@ -258,8 +292,33 @@ Spawn a [ContainerRequest] and return its live process. On WSLC,
 `MxcProcess::take_stdin` returns a writable stdin. Close or drop it to give the
 workload end-of-file. Waiting closes an untaken stdin.
 
+This entrypoint preserves the historical backend procfs default; new callers
+targeting Linux Process or Bubblewrap should use
+[`spawn_with_procfs_policy`](#mxc_sdkv1spawn_with_procfs_policy) with
+`ProcfsPolicy::default()`.
+
 ```rust
 pub fn spawn(request: ContainerRequest, options: SpawnOptions) -> Result<MxcProcess, Error>;
+```
+
+
+## `mxc_sdk::v1::spawn_with_procfs_policy`
+
+Spawn a [ContainerRequest] with an explicit Linux Bubblewrap
+[ProcfsPolicy](types.md#mxc_sdkv1procfspolicy).
+
+This API is **Rust-only**. `ProcfsPolicy::default()` is `Omit` while retaining
+the private PID namespace. Explicit `Omit` and `Mount` selections fail with
+`ErrorCode::PolicyValidation` outside Linux `Containment::Process` or
+`Containment::Bubblewrap`; use `ProcfsPolicy::LegacyBackendDefault` to preserve
+historical backend behavior.
+
+```rust
+pub fn spawn_with_procfs_policy(
+request: ContainerRequest,
+procfs_policy: ProcfsPolicy,
+options: SpawnOptions,
+) -> Result<MxcProcess, Error>;
 ```
 
 
@@ -282,11 +341,33 @@ options: SpawnInContainerOptions,
 
 ## `mxc_sdk::v1::spawn_with_pty`
 
-Spawn a [ContainerRequest] attached to a caller-controlled PTY.
+Spawn a [ContainerRequest] attached to a caller-controlled PTY. This entrypoint
+preserves the historical backend procfs default; new callers targeting Linux
+Process or Bubblewrap can choose explicitly with
+[`spawn_with_pty_and_procfs_policy`](#mxc_sdkv1spawn_with_pty_and_procfs_policy).
 
 ```rust
 pub fn spawn_with_pty(
 request: ContainerRequest,
+options: SpawnWithPtyOptions,
+) -> Result<MxcPtyProcess, Error>;
+```
+
+
+## `mxc_sdk::v1::spawn_with_pty_and_procfs_policy`
+
+Spawn a [ContainerRequest] on a caller-controlled PTY with an explicit Linux
+Bubblewrap [ProcfsPolicy](types.md#mxc_sdkv1procfspolicy).
+
+This API is **Rust-only**. Explicit `Omit` and `Mount` selections fail with
+`ErrorCode::PolicyValidation` outside Linux `Containment::Process` or
+`Containment::Bubblewrap`; use `ProcfsPolicy::LegacyBackendDefault` to preserve
+historical backend behavior.
+
+```rust
+pub fn spawn_with_pty_and_procfs_policy(
+request: ContainerRequest,
+procfs_policy: ProcfsPolicy,
 options: SpawnWithPtyOptions,
 ) -> Result<MxcPtyProcess, Error>;
 ```

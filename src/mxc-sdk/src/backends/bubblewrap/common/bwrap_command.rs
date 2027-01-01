@@ -897,7 +897,11 @@ pub(crate) fn build_args_classified_with_mode(
     // Standard virtual filesystems (applied before policy mounts so policy
     // paths under /dev, /proc, or /tmp survive).
     args.extend(["--dev".into(), "/dev".into()]);
-    args.extend(["--proc".into(), "/proc".into()]);
+
+    if request.mount_procfs.unwrap_or(true) {
+        args.extend(["--proc".into(), "/proc".into()]);
+    }
+
     if private_tmp {
         args.extend(["--tmpfs".into(), "/tmp".into()]);
     }
@@ -1623,6 +1627,99 @@ mod tests {
         assert!(args.contains(&"--unshare-pid".to_string()));
         assert!(args.contains(&"--unshare-ipc".to_string()));
         assert!(args.contains(&"--unshare-uts".to_string()));
+    }
+
+    #[test]
+    fn explicit_procfs_omit_keeps_pid_namespace_and_preserves_caller_env() {
+        let mut request = base_request();
+        request.mount_procfs = Some(false);
+        request.env = Some(vec!["MXC_INTERNAL_MOUNT_PROCFS=on".into()]);
+        request.inherit_default_env = true;
+
+        let args = build_args(&request, None);
+
+        let separator = args.iter().position(|argument| argument == "--").unwrap();
+        assert!(args[..separator]
+            .iter()
+            .any(|argument| argument == "--unshare-pid"));
+        assert!(!args[..separator]
+            .iter()
+            .any(|argument| argument == "--proc"));
+        assert!(args
+            .windows(3)
+            .any(|window| window == ["--setenv", "MXC_INTERNAL_MOUNT_PROCFS", "on"]));
+        assert!(args
+            .windows(3)
+            .any(|window| window == ["--setenv", "PATH", DEFAULT_PATH]));
+    }
+
+    #[test]
+    fn explicit_procfs_mount_and_legacy_default_keep_procfs_available() {
+        let mut request = base_request();
+        request.mount_procfs = Some(true);
+        request.env = Some(vec!["MXC_INTERNAL_MOUNT_PROCFS=off".into()]);
+        request.inherit_default_env = true;
+        let explicit_mount = build_args(&request, None);
+        assert!(explicit_mount
+            .windows(2)
+            .any(|window| window == ["--proc", "/proc"]));
+        assert!(explicit_mount
+            .windows(3)
+            .any(|window| window == ["--setenv", "MXC_INTERNAL_MOUNT_PROCFS", "off"]));
+
+        request.env = None;
+        request.inherit_default_env = false;
+        request.mount_procfs = None;
+        let legacy_default = build_args(&request, None);
+        assert!(legacy_default
+            .windows(2)
+            .any(|window| window == ["--proc", "/proc"]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepared_procfs_omit_stays_separate_from_filesystem_mounts() {
+        let mut request = crate::policy::ContainerRequest::new("/usr/bin/true");
+        request.containment = crate::policy::Containment::Bubblewrap;
+        request.filesystem = Some(crate::policy::FilesystemPolicy {
+            readonly_paths: vec!["/proc".into()],
+            ..Default::default()
+        });
+
+        let prepared = crate::policy::prepare_request_with_procfs_policy(
+            &request,
+            crate::options::ProcfsPolicy::Omit,
+        )
+        .expect("typed Bubblewrap request should prepare");
+        assert_eq!(prepared.inner.mount_procfs, Some(false));
+        assert!(prepared.inner.policy.denied_paths.is_empty());
+        assert!(prepared
+            .inner
+            .policy
+            .readonly_paths
+            .iter()
+            .any(|path| path == "/proc"));
+
+        let args = build_args(&prepared.inner, None);
+        assert!(!args.windows(2).any(|window| window == ["--proc", "/proc"]));
+        assert!(args
+            .windows(3)
+            .any(|window| window == ["--ro-bind", "/proc", "/proc"]));
+        assert!(!args.windows(2).any(|window| window == ["--tmpfs", "/proc"]));
+
+        request.filesystem = None;
+        let omitted = crate::policy::prepare_request_with_procfs_policy(
+            &request,
+            crate::options::ProcfsPolicy::Omit,
+        )
+        .expect("typed Bubblewrap request without a grant should prepare");
+        let args = build_args(&omitted.inner, None);
+        assert!(!args
+            .windows(2)
+            .any(|window| window[1] == "/proc" && window[0] == "--proc"));
+        assert!(!args
+            .windows(2)
+            .any(|window| window[1] == "/proc" && window[0] == "--tmpfs"));
     }
 
     /// Dropping this flag silently reintroduces a real leak: a backgrounded

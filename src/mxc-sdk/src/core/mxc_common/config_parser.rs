@@ -1801,6 +1801,7 @@ fn normalize_common_request_ir(
         working_directory,
         script_timeout,
         containment,
+        mount_procfs: None,
         lifecycle,
         policy,
         lxc_config,
@@ -4974,6 +4975,25 @@ mod tests {
 
         assert!(request.policy.readonly_paths.is_empty());
         assert_eq!(request.policy.enumerate_paths, vec!["C:\\tools"]);
+    }
+
+    #[test]
+    fn external_process_environment_preserves_procfs_named_env_without_setting_policy() {
+        for value in ["off", "on"] {
+            let json = format!(
+                r#"{{"version":"1.0.0","process":{{"commandLine":"echo hi","env":["MXC_INTERNAL_MOUNT_PROCFS={value}"]}}}}"#
+            );
+            let MxcRequest::OneShot(request) =
+                load_mxc_request_from_json(&json, &mut test_logger()).unwrap()
+            else {
+                panic!("expected one-shot request");
+            };
+            assert_eq!(request.mount_procfs, None);
+            assert_eq!(
+                request.env,
+                Some(vec![format!("MXC_INTERNAL_MOUNT_PROCFS={value}")])
+            );
+        }
     }
 
     #[test]

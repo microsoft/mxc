@@ -666,6 +666,28 @@ pub enum ProvisionMetadata {
 ```
 
 
+## `mxc_sdk::v1::ProcfsPolicy`
+
+Procfs mount policy for Linux Bubblewrap execution. This type is **Rust-only**
+(not part of the versioned JSON contract). Explicit `Omit` and `Mount`
+selections fail with `ErrorCode::PolicyValidation` outside Linux
+`Containment::Process` or `Containment::Bubblewrap`; `LegacyBackendDefault`
+preserves historical backend behavior on all hosts and backends.
+
+```rust
+#[non_exhaustive]
+pub enum ProcfsPolicy {
+  /// Do not mount procfs. Bubblewrap still uses a private PID namespace.
+  #[default]
+  Omit,
+  /// Mount a fresh procfs inside the sandbox's private PID namespace.
+  Mount,
+  /// Preserve the historical backend default for compatibility.
+  LegacyBackendDefault,
+}
+```
+
+
 ## `mxc_sdk::v1::ProvisionOptions`
 
 Invocation controls for provisioning a container.

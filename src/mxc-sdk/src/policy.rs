@@ -26,6 +26,7 @@ use crate::configs::{ProcessContainerConfig, WslcConfig};
 #[cfg(test)]
 use crate::mxc_common::logger::{Logger, Mode};
 use crate::mxc_common::models::{ExecutionRequest, TelemetryConfig};
+use crate::options::ProcfsPolicy;
 pub use network::{
     NetworkAction, NetworkEgressPolicy, NetworkIngressPolicy, NetworkPeerPolicy, NetworkPolicy,
     NetworkPortPolicy, NetworkProtocol, NetworkRulePolicy, NetworkRuntimeConfig,
@@ -834,9 +835,35 @@ pub(crate) fn build_request_with_containment(
     exact::build_request(policy, containment, script, container_name)
 }
 
+#[cfg(any(test, target_os = "windows"))]
 pub(crate) fn prepare_request(
     request: &ContainerRequest,
 ) -> Result<PreparedContainerRequest, crate::Error> {
+    prepare_request_with_procfs_policy(request, ProcfsPolicy::LegacyBackendDefault)
+}
+
+pub(crate) fn prepare_request_with_procfs_policy(
+    request: &ContainerRequest,
+    procfs_policy: ProcfsPolicy,
+) -> Result<PreparedContainerRequest, crate::Error> {
+    let mount_procfs = match procfs_policy {
+        ProcfsPolicy::Omit => Some(false),
+        ProcfsPolicy::Mount => Some(true),
+        ProcfsPolicy::LegacyBackendDefault => None,
+    };
+    if mount_procfs.is_some()
+        && !(cfg!(target_os = "linux")
+            && matches!(
+                request.containment,
+                Containment::Process | Containment::Bubblewrap
+            ))
+    {
+        return Err(crate::mxc_common::mxc_error::MxcError::policy_validation(
+            "procfs policy is supported only on Linux Process or Bubblewrap containment",
+        )
+        .into());
+    }
+
     let policy = ContainerPolicy {
         filesystem: request.filesystem.clone(),
         network: request.network.clone(),
@@ -857,6 +884,7 @@ pub(crate) fn prepare_request(
             .collect()
     });
     prepared.inner.inherit_default_env = request.inherit_default_environment.unwrap_or(false);
+    prepared.inner.mount_procfs = mount_procfs;
     Ok(prepared)
 }
 
@@ -864,7 +892,19 @@ pub(crate) fn prepare_creation_request(
     request: &ContainerRequest,
     telemetry: Option<crate::options::TelemetryConfig>,
 ) -> Result<PreparedContainerRequest, crate::Error> {
-    let mut prepared = prepare_request(request)?;
+    prepare_creation_request_with_procfs_policy(
+        request,
+        telemetry,
+        ProcfsPolicy::LegacyBackendDefault,
+    )
+}
+
+pub(crate) fn prepare_creation_request_with_procfs_policy(
+    request: &ContainerRequest,
+    telemetry: Option<crate::options::TelemetryConfig>,
+    procfs_policy: ProcfsPolicy,
+) -> Result<PreparedContainerRequest, crate::Error> {
+    let mut prepared = prepare_request_with_procfs_policy(request, procfs_policy)?;
     prepared.inner.experimental_enabled = false;
     if let Some(telemetry) = telemetry {
         prepared.inner.telemetry = Some(TelemetryConfig {
@@ -1242,6 +1282,125 @@ mod tests {
             .contains(&"/tmp".to_string()));
         assert!(request.inner.script_code.contains(TEST_COMMAND));
         assert_eq!(request.inner.container_id, "test-container".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn procfs_policy_controls_bubblewrap_without_changing_legacy_requests() {
+        let mut request = super::ContainerRequest::new("/usr/bin/true");
+        request.containment = super::Containment::Bubblewrap;
+        request.filesystem = Some(super::FilesystemPolicy {
+            readonly_paths: vec!["/proc".to_string()],
+            ..Default::default()
+        });
+
+        let prepared = super::prepare_request_with_procfs_policy(
+            &request,
+            crate::options::ProcfsPolicy::default(),
+        )
+        .unwrap();
+
+        assert!(!prepared.inner.inherit_default_env);
+        assert_eq!(prepared.inner.mount_procfs, Some(false));
+        assert!(!prepared
+            .inner
+            .policy
+            .denied_paths
+            .iter()
+            .any(|path| path == "/proc"));
+        assert!(prepared
+            .inner
+            .policy
+            .readonly_paths
+            .iter()
+            .any(|path| path == "/proc"));
+        assert!(prepared.inner.env.is_none());
+
+        let legacy = super::prepare_request(&request).unwrap();
+        assert_eq!(legacy.inner.mount_procfs, None);
+
+        let explicit_mount = super::prepare_request_with_procfs_policy(
+            &request,
+            crate::options::ProcfsPolicy::Mount,
+        )
+        .unwrap();
+        assert_eq!(explicit_mount.inner.mount_procfs, Some(true));
+        assert!(!explicit_mount
+            .inner
+            .policy
+            .denied_paths
+            .iter()
+            .any(|path| path == "/proc"));
+        assert!(explicit_mount.inner.env.is_none());
+
+        // Omission is an independent procfs selection, not a filesystem
+        // denial: with no explicit grant, `/proc` remains absent from both
+        // filesystem lists instead of becoming an empty tmpfs mount.
+        let mut no_procfs_grant = super::ContainerRequest::new("/usr/bin/true");
+        no_procfs_grant.containment = super::Containment::Bubblewrap;
+        let omitted = super::prepare_request_with_procfs_policy(
+            &no_procfs_grant,
+            crate::options::ProcfsPolicy::Omit,
+        )
+        .unwrap();
+        assert_eq!(omitted.inner.mount_procfs, Some(false));
+        assert!(!omitted
+            .inner
+            .policy
+            .denied_paths
+            .iter()
+            .any(|path| path == "/proc"));
+        assert!(!omitted
+            .inner
+            .policy
+            .readonly_paths
+            .iter()
+            .any(|path| path == "/proc"));
+        assert!(omitted.inner.env.is_none());
+
+        let mut caller_env = super::ContainerRequest::new("/usr/bin/true");
+        caller_env.containment = super::Containment::Bubblewrap;
+        caller_env.environment = Some(vec![("MXC_INTERNAL_MOUNT_PROCFS".into(), "off".into())]);
+        let prepared = super::prepare_request_with_procfs_policy(
+            &caller_env,
+            crate::options::ProcfsPolicy::LegacyBackendDefault,
+        )
+        .unwrap();
+        assert_eq!(prepared.inner.mount_procfs, None);
+        assert_eq!(
+            prepared.inner.env,
+            Some(vec!["MXC_INTERNAL_MOUNT_PROCFS=off".into()])
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_procfs_policy_rejects_lxc_but_legacy_default_proceeds() {
+        let mut request = super::ContainerRequest::new("/usr/bin/true");
+        request.containment = super::Containment::Lxc(crate::configs::LxcConfig::default());
+        request.environment = Some(vec![("MXC_INTERNAL_MOUNT_PROCFS".into(), "on".into())]);
+
+        for procfs_policy in [
+            crate::options::ProcfsPolicy::Omit,
+            crate::options::ProcfsPolicy::Mount,
+        ] {
+            let error = super::prepare_request_with_procfs_policy(&request, procfs_policy)
+                .err()
+                .expect("explicit procfs policy must be rejected for LXC");
+            assert_eq!(error.code, crate::mxc_engine::ErrorCode::PolicyValidation);
+            assert!(error.message.contains("Linux Process or Bubblewrap"));
+        }
+
+        let legacy = super::prepare_request_with_procfs_policy(
+            &request,
+            crate::options::ProcfsPolicy::LegacyBackendDefault,
+        )
+        .expect("legacy procfs behavior remains available for LXC");
+        assert_eq!(legacy.inner.mount_procfs, None);
+        assert_eq!(
+            legacy.inner.env,
+            Some(vec!["MXC_INTERNAL_MOUNT_PROCFS=on".into()])
+        );
     }
 
     #[test]

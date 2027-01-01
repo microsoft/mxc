@@ -1114,6 +1114,10 @@ pub struct ExecutionRequest {
     pub script_timeout: u32,
     /// Which containment backend to use. Default: ProcessContainer.
     pub containment: ContainmentBackend,
+    /// Whether Bubblewrap should mount procfs. `None` preserves its backend default.
+    /// This is an internal typed-SDK setting and is not part of the wire contract.
+    #[serde(skip)]
+    pub mount_procfs: Option<bool>,
     /// Shared lifecycle settings.
     pub lifecycle: LifecycleConfig,
     /// ProcessContainer-specific policy (used when containment == ProcessContainer).
