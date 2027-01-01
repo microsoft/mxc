@@ -17,7 +17,8 @@ pub struct ProbeOutput {
     /// Native ProcessContainer implementation, omitted when it cannot serve the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<&'static str>,
-    /// Retained for probe wire compatibility; native PSEC never augments DACLs.
+    /// Retained for probe wire compatibility. Always false: a caller cannot opt
+    /// into host DACL changes, and the removed fallback is not used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_dacl_augmentation: Option<bool>,
     /// Reserved for operator-visible capability warnings.

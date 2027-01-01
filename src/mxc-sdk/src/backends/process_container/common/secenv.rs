@@ -293,12 +293,51 @@ impl Drop for ProcessSecurityEnvironment {
 /// standard `PROC_THREAD_ATTRIBUTE_INPUT` flag.
 const PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT: usize = 35 | 0x0002_0000;
 
+/// `ProcThreadAttributeBnoIsolation` (enum value 19), input-only. The windows
+/// crate metadata does not declare this attribute. CreateProcess creates
+/// `\Sessions\<session>\BaseNamedObjects\<prefix>` and kernel32 sends
+/// unqualified named objects there. The attribute is set on the process
+/// MXC creates. A process that process starts can still open the same
+/// short name.
+const PROC_THREAD_ATTRIBUTE_BNO_ISOLATION: usize = 19 | 0x0002_0000;
+
+/// Win32 `PROC_THREAD_BNOISOLATION_ATTRIBUTE`. The prefix buffer stays owned
+/// by [`SecurityEnvironmentStartupInfo`] for the life of the attribute list.
+#[repr(C)]
+struct BnoIsolationAttribute {
+    isolation_enabled: i32,
+    isolation_prefix: [u16;
+        crate::backend_modules::process_container_object_namespace::BNO_ISOLATION_PREFIX_CHARS],
+}
+
+impl BnoIsolationAttribute {
+    fn from_nonce(nonce: &[u8; 16]) -> Self {
+        Self {
+            isolation_enabled: 1,
+            isolation_prefix:
+                crate::backend_modules::process_container_object_namespace::bno_isolation_prefix(
+                    nonce,
+                ),
+        }
+    }
+}
+
+fn bno_isolation_attribute() -> Result<Box<BnoIsolationAttribute>, LearningModeError> {
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce).map_err(|error| LearningModeError::InvalidInput {
+        parameter: "object namespace prefix",
+        detail: error.to_string(),
+    })?;
+    Ok(Box::new(BnoIsolationAttribute::from_nonce(&nonce)))
+}
+
 /// Owns the extended startup information required to insert a process into an
 /// existing process security environment through `CreateProcessW`.
 pub struct SecurityEnvironmentStartupInfo {
     storage: Vec<usize>,
     attribute_list: LPPROC_THREAD_ATTRIBUTE_LIST,
     environment_value: Box<HANDLE>,
+    bno_isolation: Box<BnoIsolationAttribute>,
     inherited_handles: Vec<HANDLE>,
     startup_info: STARTUPINFOEXW,
 }
@@ -310,7 +349,8 @@ impl SecurityEnvironmentStartupInfo {
         environment: HANDLE,
         inherited_handles: &[HANDLE],
     ) -> Result<Self, LearningModeError> {
-        let attribute_count = 1 + u32::from(!inherited_handles.is_empty());
+        // Security environment, private object namespace, and optional handles.
+        let attribute_count = 2 + u32::from(!inherited_handles.is_empty());
         let mut byte_count = 0usize;
         // SAFETY: the documented sizing call uses a null list and writes only
         // the required byte count.
@@ -375,6 +415,37 @@ impl SecurityEnvironmentStartupInfo {
             });
         }
 
+        let bno_isolation = match bno_isolation_attribute() {
+            Ok(attribute) => attribute,
+            Err(error) => {
+                // SAFETY: balances the successful initialization above.
+                unsafe { DeleteProcThreadAttributeList(attribute_list) };
+                return Err(error);
+            }
+        };
+        // SAFETY: the attribute list is initialized, and `bno_isolation` is
+        // stored on the returned value so the prefix outlives CreateProcess.
+        let bno_update = unsafe {
+            UpdateProcThreadAttribute(
+                attribute_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_BNO_ISOLATION,
+                Some((&*bno_isolation as *const BnoIsolationAttribute).cast()),
+                std::mem::size_of::<BnoIsolationAttribute>(),
+                None,
+                None,
+            )
+        };
+        if bno_update.is_err() {
+            let code = last_error();
+            // SAFETY: balances the successful initialization above.
+            unsafe { DeleteProcThreadAttributeList(attribute_list) };
+            return Err(LearningModeError::ApiCall {
+                function: "UpdateProcThreadAttribute(BnoIsolation)",
+                code,
+            });
+        }
+
         let inherited_handles = inherited_handles.to_vec();
         if !inherited_handles.is_empty()
             && unsafe {
@@ -414,6 +485,7 @@ impl SecurityEnvironmentStartupInfo {
             storage,
             attribute_list,
             environment_value,
+            bno_isolation,
             inherited_handles,
             startup_info,
         })
@@ -439,6 +511,10 @@ impl std::fmt::Debug for SecurityEnvironmentStartupInfo {
                 &(self.storage.len() * std::mem::size_of::<usize>()),
             )
             .field("environment", &self.environment_value)
+            .field(
+                "bno_isolation_enabled",
+                &self.bno_isolation.isolation_enabled,
+            )
             .field("inherited_handles", &self.inherited_handles)
             .finish()
     }

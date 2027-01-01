@@ -62,6 +62,11 @@ struct ProbeArgs {
     clipboard_token: Option<String>,
     mouse_speed: Option<u32>,
     query_win32k: bool,
+    /// File that receives the semaphore name once CreateSemaphoreA has returned
+    /// a handle. Absent when the probe should exit after the calls.
+    object_ready_file: Option<String>,
+    /// File the host creates after it has tried to open that semaphore name.
+    object_release_file: Option<String>,
 }
 
 #[repr(C)]
@@ -191,6 +196,75 @@ extern "system" {
     fn SetLastError(error: Dword);
     fn GetModuleHandleW(name: LpcWstr) -> Hmodule;
     fn GetCurrentProcessId() -> Dword;
+    fn GetTickCount() -> Dword;
+    fn CreatePipe(
+        read: *mut *mut c_void,
+        write: *mut *mut c_void,
+        attributes: *const SecurityAttributes,
+        size: u32,
+    ) -> Bool;
+    fn ReadFile(
+        handle: *mut c_void,
+        buffer: *mut u8,
+        bytes: u32,
+        read: *mut u32,
+        overlapped: *mut c_void,
+    ) -> Bool;
+    fn WriteFile(
+        handle: *mut c_void,
+        buffer: *const u8,
+        bytes: u32,
+        written: *mut u32,
+        overlapped: *mut c_void,
+    ) -> Bool;
+    fn CreateProcessW(
+        application: *const u16,
+        command: *mut u16,
+        process_attributes: *mut c_void,
+        thread_attributes: *mut c_void,
+        inherit_handles: Bool,
+        flags: u32,
+        environment: *mut c_void,
+        directory: *const u16,
+        startup: *mut StartupInfoW,
+        information: *mut ProcessInformation,
+    ) -> Bool;
+    fn OpenSemaphoreA(access: u32, inherit: Bool, name: *const u8) -> *mut c_void;
+    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    fn TerminateProcess(process: *mut c_void, exit_code: u32) -> Bool;
+    fn CreateSemaphoreA(
+        attributes: *const SecurityAttributes,
+        initial: i32,
+        maximum: i32,
+        name: *const u8,
+    ) -> *mut c_void;
+    fn CreateEventA(
+        attributes: *const SecurityAttributes,
+        manual_reset: Bool,
+        initial_state: Bool,
+        name: *const u8,
+    ) -> *mut c_void;
+    fn CreateNamedPipeA(
+        name: *const u8,
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        out_buffer: u32,
+        in_buffer: u32,
+        default_timeout: u32,
+        attributes: *const SecurityAttributes,
+    ) -> *mut c_void;
+    fn CreateFileA(
+        name: *const u8,
+        access: u32,
+        share: u32,
+        attributes: *const SecurityAttributes,
+        disposition: u32,
+        flags: u32,
+        template: *mut c_void,
+    ) -> *mut c_void;
+    fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> Bool;
+    fn CloseHandle(handle: *mut c_void) -> Bool;
     fn GetCurrentProcess() -> *mut c_void;
     fn GetProcessMitigationPolicy(
         process: *mut c_void,
@@ -1400,6 +1474,349 @@ fn probe_win32k(user32: Hmodule) {
     emit_fail("WIN32K");
 }
 
+#[repr(C)]
+#[allow(dead_code)]
+struct StartupInfoW {
+    cb: u32,
+    reserved: *mut u16,
+    desktop: *mut u16,
+    title: *mut u16,
+    x: u32,
+    y: u32,
+    x_size: u32,
+    y_size: u32,
+    x_count_chars: u32,
+    y_count_chars: u32,
+    fill_attribute: u32,
+    flags: u32,
+    show_window: u16,
+    cb_reserved2: u16,
+    reserved2: *mut u8,
+    std_input: *mut c_void,
+    std_output: *mut c_void,
+    std_error: *mut c_void,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct ProcessInformation {
+    process: *mut c_void,
+    thread: *mut c_void,
+    pid: u32,
+    tid: u32,
+}
+
+fn kernel_ready_text(semaphore_name: &str, pid: u32) -> String {
+    format!("{semaphore_name}\n{pid}")
+}
+
+fn publish_text_file(path: &str, contents: &str) -> bool {
+    let temporary = format!("{path}.tmp");
+    if std::fs::write(&temporary, contents).is_err() {
+        return false;
+    }
+    if std::fs::rename(&temporary, path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return false;
+    }
+    true
+}
+
+fn probe_kernel_child(tags: &[String]) -> i32 {
+    let Some(handle_text) = tags.get(1) else {
+        return 1;
+    };
+    let Ok(handle_bits) = handle_text.parse::<usize>() else {
+        return 1;
+    };
+    let handle = handle_bits as *mut c_void;
+    let byte = b"1";
+    let mut written = 0u32;
+    let wrote = unsafe { WriteFile(handle, byte.as_ptr(), 1, &mut written, std::ptr::null_mut()) };
+    if wrote == 0 || written != 1 {
+        eprintln!("CHILDPIPE write gle={}", unsafe { GetLastError() });
+        return 1;
+    }
+    if let Some(name) = tags.get(2) {
+        report_child_semaphore(name);
+    }
+    0
+}
+
+fn report_child_semaphore(name: &str) {
+    let mut bytes: Vec<u8> = name.bytes().collect();
+    bytes.push(0);
+    let opened = unsafe { OpenSemaphoreA(0x100000, 0, bytes.as_ptr()) };
+    if opened.is_null() {
+        println!("CHILDOPEN=FAIL");
+    } else {
+        println!("CHILDOPEN=OK");
+        unsafe {
+            let _ = CloseHandle(opened);
+        }
+    }
+    let created = create_named_semaphore(&format!("{name}c"));
+    println!(
+        "CHILDCREATE={}",
+        if created.is_null() { "FAIL" } else { "OK" }
+    );
+    close_kernel_handle(created);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+}
+
+fn child_received_pipe_byte(semaphore_name: &str) -> bool {
+    let attributes = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: std::ptr::null_mut(),
+        b_inherit_handle: 1,
+    };
+    let mut read = std::ptr::null_mut();
+    let mut write = std::ptr::null_mut();
+    if unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) } == 0 {
+        eprintln!("CHILDPIPE CreatePipe gle={}", unsafe { GetLastError() });
+        return false;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("CHILDPIPE current_exe: {error}");
+            close_kernel_handle(read);
+            close_kernel_handle(write);
+            return false;
+        }
+    };
+    let mut command = to_wide(&format!(
+        "\"{}\" KERNELOBJECTS-CHILD {} {semaphore_name}",
+        exe.display(),
+        write as usize
+    ));
+    let mut startup = StartupInfoW {
+        cb: std::mem::size_of::<StartupInfoW>() as u32,
+        reserved: std::ptr::null_mut(),
+        desktop: std::ptr::null_mut(),
+        title: std::ptr::null_mut(),
+        x: 0,
+        y: 0,
+        x_size: 0,
+        y_size: 0,
+        x_count_chars: 0,
+        y_count_chars: 0,
+        fill_attribute: 0,
+        flags: 0,
+        show_window: 0,
+        cb_reserved2: 0,
+        reserved2: std::ptr::null_mut(),
+        std_input: std::ptr::null_mut(),
+        std_output: std::ptr::null_mut(),
+        std_error: std::ptr::null_mut(),
+    };
+    let mut info = ProcessInformation {
+        process: std::ptr::null_mut(),
+        thread: std::ptr::null_mut(),
+        pid: 0,
+        tid: 0,
+    };
+    let created = unsafe {
+        CreateProcessW(
+            std::ptr::null(),
+            command.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            1,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &mut startup,
+            &mut info,
+        )
+    };
+    if created == 0 {
+        eprintln!("CHILDPIPE CreateProcess gle={}", unsafe { GetLastError() });
+        close_kernel_handle(read);
+        close_kernel_handle(write);
+        return false;
+    }
+    let wait = unsafe { WaitForSingleObject(info.process, 10_000) };
+    if wait != 0 {
+        unsafe {
+            let _ = TerminateProcess(info.process, 1);
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(write);
+    }
+    let mut byte = [0u8; 1];
+    let mut got = 0u32;
+    let read_ok = unsafe { ReadFile(read, byte.as_mut_ptr(), 1, &mut got, std::ptr::null_mut()) };
+    close_kernel_handle(read);
+    close_kernel_handle(info.process);
+    close_kernel_handle(info.thread);
+    if wait != 0 || read_ok == 0 || got != 1 || byte[0] != b'1' {
+        eprintln!(
+            "CHILDPIPE exchange failed wait={wait} read={read_ok} bytes={got} value={}",
+            byte[0]
+        );
+        return false;
+    }
+    true
+}
+
+fn probe_kernel_objects(probe_args: &ProbeArgs) -> i32 {
+    let pipe_ok = create_inheritable_pipe();
+    let semaphore_name = kernel_object_name();
+    let semaphore = create_named_semaphore(&semaphore_name);
+    let event_ok = create_unnamed_event();
+    println!("CREATEPIPE={}", if pipe_ok { "OK" } else { "FAIL" });
+    println!(
+        "CREATESEMAPHORE={}",
+        if semaphore.is_null() { "FAIL" } else { "OK" }
+    );
+    println!("CREATEEVENT={}", if event_ok { "OK" } else { "FAIL" });
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    report_ordinary_named_pipe();
+    let mut succeeded = pipe_ok && !semaphore.is_null() && event_ok;
+    if succeeded && probe_args.object_ready_file.is_some() {
+        let child_ok = child_received_pipe_byte(&semaphore_name);
+        println!("CHILDPIPE={}", if child_ok { "OK" } else { "FAIL" });
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        succeeded = child_ok;
+    }
+    if succeeded {
+        if let (Some(ready), Some(release)) = (
+            probe_args.object_ready_file.as_deref(),
+            probe_args.object_release_file.as_deref(),
+        ) {
+            // The semaphore handle stays open so the host can see whether the
+            // short name was created in the host namespace. Rename publishes
+            // the name only after the write is complete.
+            let ready_text = kernel_ready_text(&semaphore_name, unsafe { GetCurrentProcessId() });
+            if !publish_text_file(ready, &ready_text) {
+                eprintln!("KERNELOBJECTS ready file was not written");
+                close_kernel_handle(semaphore);
+                return 1;
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !Path::new(release).exists() {
+                if Instant::now() >= deadline {
+                    eprintln!("KERNELOBJECTS release file was not created");
+                    close_kernel_handle(semaphore);
+                    return 1;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    close_kernel_handle(semaphore);
+    if succeeded {
+        0
+    } else {
+        1
+    }
+}
+
+fn kernel_object_name() -> String {
+    format!("mxc{:x}{:x}", unsafe { GetCurrentProcessId() }, unsafe {
+        GetTickCount()
+    })
+}
+
+fn create_inheritable_pipe() -> bool {
+    let sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: std::ptr::null_mut(),
+        b_inherit_handle: 1,
+    };
+    let mut read = std::ptr::null_mut();
+    let mut write = std::ptr::null_mut();
+    let ok = unsafe { CreatePipe(&mut read, &mut write, &sa, 0) };
+    if ok == 0 {
+        eprintln!("CreatePipe gle={}", unsafe { GetLastError() });
+        return false;
+    }
+    let inheritable = handle_is_inheritable(read) && handle_is_inheritable(write);
+    unsafe {
+        let _ = CloseHandle(read);
+        let _ = CloseHandle(write);
+    }
+    if !inheritable {
+        eprintln!("CreatePipe returned handles that are not inheritable");
+    }
+    inheritable
+}
+
+fn handle_is_inheritable(handle: *mut c_void) -> bool {
+    let mut flags = 0u32;
+    let ok = unsafe { GetHandleInformation(handle, &mut flags) };
+    ok != 0 && flags & 1 != 0
+}
+
+fn create_named_semaphore(name: &str) -> *mut c_void {
+    let mut bytes: Vec<u8> = name.bytes().collect();
+    bytes.push(0);
+    let handle = unsafe { CreateSemaphoreA(std::ptr::null(), 1, 1, bytes.as_ptr()) };
+    if handle.is_null() {
+        eprintln!("CreateSemaphoreA gle={}", unsafe { GetLastError() });
+    }
+    handle
+}
+
+fn close_kernel_handle(handle: *mut c_void) {
+    if !handle.is_null() && handle != invalid_handle() {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+fn create_unnamed_event() -> bool {
+    let handle = unsafe { CreateEventA(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if handle.is_null() {
+        eprintln!("CreateEventA gle={}", unsafe { GetLastError() });
+        return false;
+    }
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    true
+}
+
+fn report_ordinary_named_pipe() {
+    let name = format!("\\\\.\\pipe\\{}", kernel_object_name());
+    let mut bytes: Vec<u8> = name.bytes().collect();
+    bytes.push(0);
+    let server = unsafe { CreateNamedPipeA(bytes.as_ptr(), 0x3, 0, 1, 0, 0, 0, std::ptr::null()) };
+    if server.is_null() || server == invalid_handle() {
+        eprintln!("NAMEDPIPE_OPEN=FAIL gle={}", unsafe { GetLastError() });
+        return;
+    }
+    let client = unsafe {
+        CreateFileA(
+            bytes.as_ptr(),
+            0x8000_0000 | 0x4000_0000,
+            0,
+            std::ptr::null(),
+            3,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if client.is_null() || client == invalid_handle() {
+        eprintln!("NAMEDPIPE_OPEN=FAIL gle={}", unsafe { GetLastError() });
+    } else {
+        eprintln!("NAMEDPIPE_OPEN=OK");
+        unsafe {
+            let _ = CloseHandle(client);
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(server);
+    }
+}
+
+fn invalid_handle() -> *mut c_void {
+    (-1isize) as *mut c_void
+}
+
 fn run_probe(tag: &str, user32: Option<Hmodule>, probe_args: &ProbeArgs) {
     match tag {
         "GLOBALATOMS" => probe_globalatoms(probe_args),
@@ -1499,6 +1916,10 @@ fn parse_args(raw: Vec<String>) -> (Vec<String>, ProbeArgs) {
             Some(("clipboard-token", value)) => args.clipboard_token = Some(value.to_string()),
             Some(("mouse-speed", value)) => args.mouse_speed = value.parse::<u32>().ok(),
             Some(("win32k-query", "true")) => args.query_win32k = true,
+            Some(("object-ready-file", value)) => args.object_ready_file = Some(value.to_string()),
+            Some(("object-release-file", value)) => {
+                args.object_release_file = Some(value.to_string())
+            }
             Some(_) => {} // unknown flag: ignore
             None => tags.push(arg),
         }
@@ -1515,11 +1936,18 @@ fn main() {
         }
         return;
     }
+    if tags.first().is_some_and(|tag| tag == "KERNELOBJECTS-CHILD") {
+        std::process::exit(probe_kernel_child(&tags));
+    }
+    if tags == ["KERNELOBJECTS"] {
+        std::process::exit(probe_kernel_objects(&probe_args));
+    }
     if tags.is_empty() {
         eprintln!(
             "usage: wxc-ui-probe <TAG>... (or MXC_UI_PROBE_TAGS=TAG,TAG); \
              valid tags: GLOBALATOMS READCLIPBOARD WRITECLIPBOARD SYSTEMPARAMETERS \
-             DISPLAYSETTINGS DESKTOP EXITWINDOWS HANDLES INJECTION WIN32K SERVICES. \
+             DISPLAYSETTINGS DESKTOP EXITWINDOWS HANDLES INJECTION WIN32K SERVICES \
+             KERNELOBJECTS. \
              GLOBALATOMS accepts --atom-host-name=, --atom-guest-name=, \
              --atom-ready-file=, --atom-release-file= for the host/guest \
              isolation handshake; HANDLES accepts --handle-hwnd=, --handle-pid= \
@@ -1546,5 +1974,25 @@ fn main() {
     }
     for tag in win32k {
         run_probe(&tag, user32, &probe_args);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ready_file_appears_with_its_full_contents() {
+        let dir = std::env::temp_dir().join(format!("mxc-probe-ready-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp directory");
+        let ready = dir.join("kernel-objects.ready");
+        let path = ready.to_str().expect("utf-8 temp path");
+        let body = super::kernel_ready_text("mxcabc", 42);
+        assert_eq!(body, "mxcabc\n42");
+        assert!(super::publish_text_file(path, &body));
+        assert_eq!(
+            std::fs::read_to_string(&ready).expect("ready"),
+            "mxcabc\n42"
+        );
+        assert!(!dir.join("kernel-objects.ready.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,6 +15,37 @@ Meeting the Session Isolation build does not guarantee that isolation sessions
 are available; see
 [IsolationSession availability](../isolation-session/availability.md).
 
+## Named kernel objects
+
+Each ProcessContainer launch passes a private BaseNamedObjects isolation
+prefix on `CreateProcessW`. Unqualified names passed to calls such as
+`CreateSemaphoreA` are created in that per-launch directory. The prefix is
+one path component and is not applied to the session directory's existing
+objects. While the creating process holds the semaphore, a host open of
+that short name fails with not found. A process the guest starts can open
+that name and create its own short name.
+
+When the child token has an AppContainer package SID, MXC adds one allow
+entry on the named-pipe device for that SID. `CreatePipe` requests those
+rights for a new `\\.\pipe\Win32Pipes.<pid>.<n>` name. There is no separate
+pipe directory for that call, so every process with that package SID can
+create a new pipe name while the entry exists. Existing pipe instances keep
+their own access checks. The entry is removed when the last sandbox using
+that SID is torn down, and removal deletes only the entry MXC added.
+
+The host process needs `READ_CONTROL` and `WRITE_DAC` on `\\.\pipe`, which
+normally means it is elevated. If it cannot read or update the device, or a
+deny entry for the package SID or for a group in the child token already
+blocks pipe creation, MXC leaves the device unchanged, records a launch
+warning, and still starts the process. `CreatePipe` can then fail with
+access denied. A null device DACL is left unchanged. A host that exits before
+teardown leaves the entry until a later MXC process on this machine runs.
+If that entry is already present and this launch cannot record that it is
+using it, the launch fails instead of leaving the entry to be removed while
+the new process is running. The session object directory is not modified. A
+package-SID grant does not change how the file system translates
+`\\.\pipe\LOCAL\`.
+
 ## Merged output pipes
 
 The Rust V1 `spawn_with_extended_options` and
