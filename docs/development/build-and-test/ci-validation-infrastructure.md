@@ -288,6 +288,9 @@ copy under a temporary `WindowsApps` directory must preserve zero/nonzero exit
 codes, stdout, stderr and a host-observed file without a false launch diagnostic.
 This exercises the path heuristic without requiring Store provisioning; the
 runner's optional `-PackagedPowerShell` adds an installed MSIX PowerShell check.
+The same script checks issue #2070: with `--log-file`, a long command with
+multibyte characters must run, and the log must show its first 200 characters
+and the total character count.
 
 The policy suite also runs the native CLI contract boundary cases, including
 the six network-policy rejection shapes and a launched valid control for each

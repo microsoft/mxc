@@ -78,4 +78,23 @@ foreach ($shell in $shells) {
         Write-Host "PASSED: $name preserved exit, output and host file without a false launch diagnostic"
     }
 }
+
+# The logged command preview is cut after 200 characters. Byte 200 is inside the first CJK character.
+$preview = 'cmd /d /c echo LOG_PREVIEW_OK& rem '.PadRight(199, 'a') + [char]0x4E2D
+$name = 'multibyte-command-preview'
+$config = Join-Path $scratch "$name.json"
+@{
+    version = '1.0.0'
+    containment = 'processcontainer'
+    process = @{ commandLine = $preview + [char]0x6587; timeout = 30000 }
+} | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $config
+$result = Invoke-NativeProcessContainer -WxcExec $wxc -ScratchRoot $scratch -Name $name -Arguments @($config)
+if (-not (Test-NativeProcessContainerSuccess -Result $result -ExpectedOutput 'LOG_PREVIEW_OK')) {
+    throw "$name did not complete in native PSEC: exit=$($result.ExitCode); stdout=$($result.Stdout); stderr=$($result.Stderr)"
+}
+if (-not $result.Log.Contains("`"$preview... (201 chars total)`"")) {
+    throw "$name logged an unexpected command preview. See $scratch."
+}
+$passed++
+Write-Host "PASSED: $name ran the command and logged its first 200 characters"
 Write-Host "PASSED: all $passed native launch diagnostic cases"
