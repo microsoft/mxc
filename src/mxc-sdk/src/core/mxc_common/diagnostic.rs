@@ -181,9 +181,13 @@ pub fn redacted_request_json(request: &ExecutionRequest) -> String {
     });
 
     // Truncate script_code.
-    if redacted.script_code.len() > SCRIPT_CODE_TRUNCATE_LEN {
-        let total_len = redacted.script_code.len();
-        redacted.script_code.truncate(SCRIPT_CODE_TRUNCATE_LEN);
+    if let Some((cut, _)) = redacted
+        .script_code
+        .char_indices()
+        .nth(SCRIPT_CODE_TRUNCATE_LEN)
+    {
+        let total_len = redacted.script_code.chars().count();
+        redacted.script_code.truncate(cut);
         redacted
             .script_code
             .push_str(&format!("... ({total_len} chars total)"));
@@ -365,6 +369,26 @@ mod tests {
         let json = redacted_request_json(&request);
         assert!(json.contains("500 chars total"));
         assert!(!json.contains(&"x".repeat(500)));
+    }
+
+    #[test]
+    fn redacted_request_truncates_script_code_by_characters() {
+        // Byte SCRIPT_CODE_TRUNCATE_LEN falls inside the first multibyte character.
+        let preview = format!("{}中", "a".repeat(SCRIPT_CODE_TRUNCATE_LEN - 1));
+        let request = ExecutionRequest {
+            script_code: format!("{preview}文"),
+            ..Default::default()
+        };
+        let json = redacted_request_json(&request);
+        let total_len = SCRIPT_CODE_TRUNCATE_LEN + 1;
+        assert!(json.contains(&format!("\"{preview}... ({total_len} chars total)\"")));
+
+        let request = ExecutionRequest {
+            script_code: "中".repeat(SCRIPT_CODE_TRUNCATE_LEN),
+            ..Default::default()
+        };
+        let json = redacted_request_json(&request);
+        assert!(json.contains(&format!("\"{}\"", request.script_code)));
     }
 
     #[test]
